@@ -169,6 +169,10 @@ const CLASSES: &str = "
       over(LRuns;)V
       over({O})V
     class SubSelf : Self = <V::LHolds<-LSelf<TV;>;>;>LSelf<TV;>;
+    class Held = <T::Ljava/lang/CharSequence;>{O}
+      put({O}Ljava/lang/CharSequence;)V = ({O}TT;)V
+    class Under = <T:{S}>{O}
+      get(){S} = ()TT;
     class Put = <T:{O}>{O}
       put({O}{O})V = ({O}TT;)V
     class Marked = <A::LMark;>{O}
@@ -266,6 +270,8 @@ const CLASSES: &str = "
       box()LBox; = ()LBox<-LRuns;>;
       ofItem()LOfItem; = ()LOfItem<-{S}>;
       put()LPut; = ()LPut<{N}>;
+      held()LHeld; = ()LHeld<{S}>;
+      under()LUnder; = ()LUnder<-{I}>;
       rawArrays()LRawArrays; = ()LRawArrays<-{S}>;
       ofRawInts()LRawArrays; = ()LRawArrays<-LList<{I}>;>;
       intList()LList; = ()LList<{I}>;
@@ -427,21 +433,39 @@ fn a_call_that_a_lower_bound_can_change_is_refused() {
 }
 
 #[test]
-fn a_call_is_refused_if_the_cast_of_its_argument_is_open() {
+fn an_argument_is_cast_to_the_type_of_the_parameter_in_the_declaration() {
     let (_root, library) = library();
-    for call in [
-        // An element of the array that the call creates.
-        "u.run().va(5, 5)",
-        // The declaration has another type for the parameter than the call.
-        "u.put().put(u.num().get(), \"x\")",
+    for (call, parameters, cast) in [
+        // The declaration has the type `Object`, or `CharSequence`, and the call the type `Number`
+        // or `String`.
+        ("u.put().put(u.num().get(), \"x\")", OBJECT_AND_OBJECT, None),
+        (
+            "u.held().put(u.under().get(), 5)",
+            "Ljava/lang/Object;Ljava/lang/CharSequence;",
+            Some("java/lang/CharSequence"),
+        ),
+        (
+            "u.held().put(u.under().get(), raw == null ? 5 : null)",
+            "Ljava/lang/Object;Ljava/lang/CharSequence;",
+            Some("java/lang/CharSequence"),
+        ),
+        // The declaration has the type of the call.
+        (
+            "u.both(u.num().get(), \"x\")",
+            OBJECT_AND_NUMBER,
+            Some("java/lang/Number"),
+        ),
+        // The store checks an element of the array that the call creates.
+        ("u.run().va(5, 5)", "[LRuns;", None),
     ] {
-        let (code, message) = refusal(&library, &in_method(&format!("{call};")));
-        assert_eq!(code, UnsupportedSemantic, "{call}: {message}");
-        let expected = "an argument that only a lower bound of a wildcard permits";
-        assert!(message.contains(expected), "{call}: {message}");
+        select(&library, call, parameters);
+        let found = references(&library, &in_method(&format!("{call};")));
+        let casts: Vec<_> = found
+            .iter()
+            .filter_map(|it| it.strip_prefix("checkcast "))
+            .collect();
+        assert_eq!(casts, Vec::from_iter(cast), "{call}: {found:?}");
     }
-    // An argument that the class permits needs no path.
-    select(&library, "u.put().put(u.num().get(), 5)", OBJECT_AND_OBJECT);
 }
 
 #[test]
@@ -493,7 +517,6 @@ fn a_lower_bound_makes_a_value_a_subtype() {
             "u.beside(u.num().list(), \"x\")",
             "LList;Ljava/lang/Number;",
         ),
-        ("u.both(u.num().get(), \"x\")", OBJECT_AND_NUMBER),
         ("u.both(u.num().array(), \"x\")", OBJECT_AND_NUMBER),
         ("u.both(u.num().listArray(), \"x\")", OBJECT_AND_NUMBER),
         // The argument is a type variable, and the wildcard is in its bound.

@@ -108,6 +108,8 @@ fn argument_types_become_parameter_types() {
         // is another argument.
         ("c ? Below.any() : s", "Ljava/lang/Object;"),
         ("c ? Below.any() : null, 1", "Ljava/lang/Object;I"),
+        // The first operand is a subtype of an array type through its wildcard.
+        ("c ? Below.object() : null", "[Ljava/lang/Object;"),
         // The component type of these arrays is a type that no declaration can have.
         (
             "(c ? new int[1][] : new String[1])[0]",
@@ -255,11 +257,6 @@ fn other_calls_follow_the_ordinary_rules() {
                 UnsupportedSemantic,
                 "a conditional expression that perhaps is an array as the argument of a signature polymorphic method is unsupported",
                 &[&row("v.set(c ¦? Below.any() : null);")],
-            ),
-            (
-                UnsupportedSemantic,
-                "an argument that only a lower bound of a wildcard permits is unsupported for this parameter",
-                &[&row("v.set(c ? Below.object¦() : null);")],
             ),
             (
                 SemanticError,
