@@ -198,6 +198,7 @@ mod tests {
     mod concat;
     mod desugar;
     mod enhanced_for;
+    mod evident_arguments;
     mod exceptions;
     mod finally_clauses;
     mod inheritance;

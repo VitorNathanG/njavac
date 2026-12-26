@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{
-    ABSTRACT, ClassSpec, FINAL, INTERFACE, PRIVATE, PUBLIC, STATIC, SYNTHETIC, Tables, VARARGS,
-    library_of_image, resources, standard_classes,
+    ABSTRACT, ClassSpec, FINAL, INTERFACE, PRIVATE, PROTECTED, PUBLIC, STATIC, SYNTHETIC, Tables,
+    VARARGS, library_of_image, resources, standard_classes,
 };
 use crate::library::Library;
 
@@ -82,8 +82,9 @@ pub(crate) fn nest_in(outer: &str, class: ClassSpec, flags: u16, name: &str) -> 
 /// declares. Its constructor takes the enclosing instance unless it is `static`. A class or method
 /// is `public` unless it is `package` or `private`, and a method has a body unless it is
 /// `abstract`. `bridge` makes it synthetic, and it calls the method with the descriptor after `>`.
-/// A field has its descriptor after its name, and can be `final`. `{O}`, `{C}`, `{S}`, and `{I}`
-/// stand for `Object`, `CharSequence`, `String`, and `Integer`:
+/// A field has its descriptor after its name. It is `public` unless it is `protected`, and can be
+/// `final` or `static`. `{O}`, `{C}`, `{S}`, and `{I}` stand for `Object`, `CharSequence`,
+/// `String`, and `Integer`:
 ///
 /// ```text
 /// class D : Outer$In I = LOuter<{S}>.In;LI;
@@ -152,8 +153,16 @@ pub(crate) fn class_path(text: &str) -> (Root, Library) {
             }
             classes.push(spec);
         } else if let [modifiers @ .., "field", name, descriptor] = &words[..] {
-            let is_final = modifiers.contains(&"final");
-            let flags = if is_final { PUBLIC | FINAL } else { PUBLIC };
+            let is_protected = modifiers.contains(&"protected");
+            let mut flags = if is_protected { PROTECTED } else { PUBLIC };
+            for modifier in modifiers {
+                flags |= match *modifier {
+                    "protected" => 0,
+                    "final" => FINAL,
+                    "static" => STATIC,
+                    other => panic!("{other}"),
+                };
+            }
             let mut spec = classes.pop().unwrap().field(flags, name, descriptor);
             if let Some(signature) = signature {
                 spec = spec.signed(signature);

@@ -20,9 +20,9 @@ use super::super::constants::{
     eval_constant,
 };
 use super::super::library_member::{
-    LowerBound, MemberView, ParameterType, ValueType, declaring_position, erased_parameters,
-    is_abstract, is_permitted, is_signature_polymorphic, lower_bound_of_field, parameter_types,
-    result_type, thrown_exceptions,
+    LowerBound, MemberView, ParameterType, ValueType, declared_type, declaring_position,
+    erased_parameters, is_abstract, is_permitted, is_signature_polymorphic, lower_bound_of_field,
+    parameter_types, result_type, thrown_exceptions,
 };
 use super::super::member::{Denied, Found, FoundField, FoundMethod, undecided_methods};
 use super::super::overriding::invocation;
@@ -425,7 +425,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         chosen: &Chosen<'_>,
     ) -> SemaResult<()> {
         let callee = Callee {
-            kind: "method",
+            kind: CalleeKind::Method,
             name,
         };
         if chosen.method.is_static() {
@@ -1946,6 +1946,12 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         types: &mut [SourceType],
         exprs: &ExprArena,
     ) -> SemaResult<Chosen<'c>> {
+        if candidates.iter().any(MethodCandidate::is_undecidable) {
+            let is_on_value = receiver.is_some() || callee.kind == CalleeKind::Constructor;
+            if is_on_value || !self.are_evident(args, exprs) {
+                return Err(undecided_call(callee).into());
+            }
+        }
         let mut operands = Vec::with_capacity(args.len());
         for (position, &arg) in args.iter().enumerate() {
             self.add_operands(position, arg, exprs, &mut operands);
@@ -2088,19 +2094,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         call: &CallTypes<'_, '_>,
         operands: &[Operand],
     ) -> SemaResult<Chosen<'c>> {
-        let unsupported = |reason: &str| {
-            Diagnostic::unsupported_semantic(
-                callee.name.span,
-                format!("{reason} in a call of {callee} is unsupported"),
-            )
-        };
         let ambiguous = || {
             let message = format!("reference to {callee} is ambiguous");
             Diagnostic::semantic(callee.name.span, message)
         };
-        if candidates.iter().any(MethodCandidate::is_undecidable) {
-            return Err(unsupported("a generic or inaccessible type").into());
-        }
         let classes = self.class.classes;
         // The parameter `Object...` accepts all arguments, and no other method has the name.
         if let [candidate] = &candidates[..]
@@ -2162,14 +2159,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                         })
                     }
                     Err(OverloadError::Undecided) => {
-                        Err(unsupported("several methods with equivalent signatures").into())
+                        let reason = "several methods with equivalent signatures";
+                        Err(unsupported_call(callee, reason).into())
                     }
                     Err(_) => Err(ambiguous().into()),
                 }
             }
-            Err(OverloadError::Undecided) => {
-                Err(unsupported("a generic or inaccessible type").into())
-            }
+            Err(OverloadError::Undecided) => Err(undecided_call(callee).into()),
             Err(OverloadError::Ambiguous) => Err(ambiguous().into()),
         }
     }
@@ -2484,7 +2480,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             _ => None,
         };
         let callee = Callee {
-            kind: "method",
+            kind: CalleeKind::Method,
             name,
         };
         let (chosen, arg_types) =
@@ -2770,7 +2766,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             denied: found.denied,
         };
         let callee = Callee {
-            kind: "constructor",
+            kind: CalleeKind::Constructor,
             name,
         };
         let (chosen, arg_types) =
@@ -2858,7 +2854,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             denied: found.denied,
         };
         let callee = Callee {
-            kind: "constructor",
+            kind: CalleeKind::Constructor,
             name,
         };
         let (chosen, arg_types) =
@@ -3301,16 +3297,29 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CalleeKind {
+    Method,
+    Constructor,
+    /// A field, which a use through an accessor calls.
+    Field,
+}
+
 /// The invoked member as diagnostics name it.
 #[derive(Clone, Copy)]
 pub(super) struct Callee<'n> {
-    pub(super) kind: &'static str,
+    pub(super) kind: CalleeKind,
     pub(super) name: &'n Name,
 }
 
 impl fmt::Display for Callee<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} `{}`", self.kind, self.name.text)
+        let kind = match self.kind {
+            CalleeKind::Method => "method",
+            CalleeKind::Constructor => "constructor",
+            CalleeKind::Field => "field",
+        };
+        write!(f, "{kind} `{}`", self.name.text)
     }
 }
 
@@ -3322,6 +3331,16 @@ fn position_of(
 ) -> Result<Option<usize>, LibraryError> {
     let record = classes.record(class)?;
     Ok(types.iter().position(|it| it.record.name == record.name))
+}
+
+fn unsupported_call(callee: Callee<'_>, reason: &str) -> Diagnostic {
+    let message = format!("{reason} in a call of {callee} is unsupported");
+    Diagnostic::unsupported_semantic(callee.name.span, message)
+}
+
+/// The refusal of a call for which it is not known whether a candidate is applicable.
+fn undecided_call(callee: Callee<'_>) -> Diagnostic {
+    unsupported_call(callee, "a generic or inaccessible type")
 }
 
 fn missing_instance(callee: Callee<'_>, problem: &str) -> Diagnostic {
@@ -3413,7 +3432,8 @@ pub(super) enum MethodCandidate<'c> {
         owner: ClassType,
         method: &'c MethodRecord,
         view: MemberView<'c>,
-        /// Nothing if the type of a parameter is not known or not supported.
+        /// Nothing if the type of a parameter is not known or not supported. It can then be known
+        /// that the method is not applicable, but never that it is.
         params: Option<Vec<ParameterType>>,
     },
 }
@@ -3561,10 +3581,20 @@ impl MethodCandidate<'_> {
     /// it open.
     fn is_applicable(
         &self,
+        classes: &ClassTable<'_>,
         call: &CallTypes<'_, '_>,
         operands: &[Operand],
         phase: Phase,
     ) -> Result<Option<bool>, LibraryError> {
+        if let MethodCandidate::Library {
+            method,
+            params: None,
+            ..
+        } = self
+        {
+            let is_excluded = is_excluded_by_erasure(classes, method, call, operands, phase);
+            return Ok(is_excluded.then_some(false));
+        }
         let count = argument_count(operands);
         let fits = match phase {
             Phase::Strict | Phase::Loose => count == self.parameter_count(),
@@ -3744,6 +3774,49 @@ struct Operand {
     /// The operand, with parentheses around it.
     expr: ExprId,
     ty: SourceType,
+}
+
+/// Whether the erased parameters tell that `method`, whose parameter types are not known, is not
+/// applicable in `phase`. The operands have primitive types, or are arrays with primitive elements.
+/// The supertypes of such a type and of its wrapper class are known, and erasure preserves that
+/// they are supertypes (JLS 25 §4.6, §4.10). An argument for a type parameter is below its bounds
+/// (§18.1.3), and a type parameter stands for no primitive component of an array (§18.2.3).
+fn is_excluded_by_erasure(
+    classes: &ClassTable<'_>,
+    method: &MethodRecord,
+    call: &CallTypes<'_, '_>,
+    operands: &[Operand],
+    phase: Phase,
+) -> bool {
+    let Some(parameters) = method.signature.known_erasures() else {
+        return false;
+    };
+    let count = argument_count(operands);
+    let fits = match phase {
+        Phase::Strict | Phase::Loose => count == parameters.len(),
+        Phase::VariableArity => method.is_variable_arity(),
+    };
+    if !fits {
+        return true;
+    }
+    operands.iter().any(|operand| {
+        let last = parameters.len() - 1;
+        let is_component = phase == Phase::VariableArity && operand.position >= last;
+        let Some(erased) = parameters[operand.position.min(last)] else {
+            return false;
+        };
+        // Without the class files that the comparison needs, it has no answer.
+        let relation = declared_type(classes, erased).and_then(|erased| {
+            let param = ParameterType::Type(erased);
+            let param = if is_component {
+                param.component()
+            } else {
+                param
+            };
+            call.argument_relation(operand.ty, param.target(), phase)
+        });
+        relation.is_ok_and(|it| it.converts() == Some(false))
+    })
 }
 
 /// The number of the arguments that have these operands. Each has at least one.
@@ -4008,7 +4081,7 @@ fn most_specific(
 ) -> Result<Result<usize, OverloadError>, LibraryError> {
     let mut applicable = Vec::new();
     for (position, candidate) in candidates.iter().enumerate() {
-        match candidate.is_applicable(call, operands, phase)? {
+        match candidate.is_applicable(classes, call, operands, phase)? {
             Some(true) => applicable.push(position),
             Some(false) => {}
             None => return Ok(Err(OverloadError::Undecided)),

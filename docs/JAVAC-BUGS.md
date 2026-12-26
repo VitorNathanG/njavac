@@ -4001,6 +4001,27 @@ public class DefaultMethodBesideClassMethod {
 - Required `njavac` behavior: call `Named.name`, so that the program prints `interface`. Give the call of `m` the type `Object`.
 - Current `njavac` status: implemented (`corpus/divergences/DefaultMethodBesideClassMethod`), except that a call returns `NJS1001` if the bounds are unrelated, or if both methods have the same descriptor. It is planned with the bounds of captured type variables in [Roadmap](ROADMAP.md).
 
+### Generic Method Not Found Applicable by Strict Invocation for a Conditional With a Primitive Operand (JLS 25 §15.12.2.2, §15.25.3, §18.5.1)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: a method with type parameters is not applicable by strict invocation if an argument is a standalone expression of a primitive type and the parameter has a reference type (JLS 25 §18.5.1). A reference conditional in an invocation context is a poly expression (§15.25.3), so its operands are compared with the parameter: ‹`1` → `T`› reduces to ‹`Integer` → `T`› (§18.2.1, §18.2.2) and holds. `m(Object, String)` has no type parameters, and an `int` does not convert to `Object` in a strict invocation context (§5.3). So only the generic method is applicable in the first phase.
+- Minimal reproducer (`StrictPhaseConditional.java`):
+
+```java
+class StrictPhaseConditional {
+    static <T> void m(T a, Object b) { System.out.println("T, Object"); }
+    static void m(Object a, String b) { System.out.println("Object, String"); }
+
+    public static void main(String[] args) {
+        m(args.length == 0 ? 1 : "x", "s");
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and `java -Xverify:all StrictPhaseConditional` prints `Object, String`.
+- Required `njavac` behavior: select `m(T, Object)`, so that the program prints `T, Object`.
+- Current `njavac` status: the declaration of a generic method returns `NJP1001`. With such methods in class files the call returns `NJS1001`. Inference in [Roadmap](ROADMAP.md) selects the required method.
+
 ## Paired JDK `25.0.2` Runtime, Reflection, CLI, and Spec-Gap Divergences
 
 Items below are not classified as standalone JLS 25 / JVMS 25 `javac` bytecode-legality violations: they involve core-library reflection bugs paired with JVMS-permitted classfile layouts, CLI-flag asymmetries outside JLS, compiler convention gaps, diagnostic wording defects, or literal-text JLS specification gaps.

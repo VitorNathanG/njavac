@@ -4,6 +4,7 @@ mod assertions;
 mod attribution;
 mod enclosing;
 mod enhanced_for;
+mod evident_arguments;
 mod exceptions;
 mod intersections;
 mod local_class;

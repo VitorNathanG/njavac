@@ -121,6 +121,24 @@ impl MethodSignature {
         }
     }
 
+    /// The erasure of each parameter that is known, whatever the type arguments are: that of a type
+    /// parameter of a class is not, nor is one in which the signature and the descriptor differ.
+    /// Nothing if the parameters are unmatched.
+    pub(crate) fn known_erasures(&self) -> Option<Vec<Option<&ErasedType>>> {
+        if self.unmatched.is_some() {
+            return None;
+        }
+        let bounds = self.type_parameters.iter().map(|it| it.bounds.clone());
+        let bounds: Vec<_> = bounds.collect();
+        let is_known = |it: &&TypeUse| match &it.generic {
+            Some(generic) => generic.erasure(&bounds).as_ref() == Some(&it.erased),
+            None => true,
+        };
+        let parameters = self.parameters.iter();
+        let erasures = parameters.map(|it| Some(it).filter(is_known).map(|it| &it.erased));
+        Some(erasures.collect())
+    }
+
     /// Whether the types are those of the descriptor.
     pub(crate) fn is_erased(&self) -> bool {
         let mut types = self.parameters.iter().chain(&self.result);

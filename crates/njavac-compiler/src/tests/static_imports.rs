@@ -423,6 +423,17 @@ fn methods_of_several_imports_take_part_in_overload_selection() {
         "valueOf(1)",
         "static java/lang/String.valueOf:(I)Ljava/lang/String;",
     );
+    // The method with a type parameter needs boxing.
+    selects(
+        "import static java.util.GregorianCalendar.calc; import static q.F2.*;",
+        "calc(1)",
+        "static q/F2.calc:(I)I",
+    );
+    selects(
+        "import static q.F2.calc; import static java.util.GregorianCalendar.*;",
+        "calc(1)",
+        "static q/F2.calc:(I)I",
+    );
     // A method that two classes offer counts once.
     let calendars =
         "import static java.util.GregorianCalendar.*; import static java.util.Calendar.*;";
@@ -479,9 +490,9 @@ fn methods_of_several_imports_take_part_in_overload_selection() {
             "a generic or inaccessible type in a call of method `calc` is unsupported",
             &[
                 "import static java.util.GregorianCalendar.calc; import static q.F2.*; \
-                 class C { void f() { ¦calc(1); } }",
+                 class C { void f(int i) { ¦calc((Integer) i); } }",
                 "import static q.F2.calc; import static java.util.GregorianCalendar.*; \
-                 class C { void f() { ¦calc(1); } }",
+                 class C { void f(int i) { ¦calc((Integer) i); } }",
             ],
         ),
         (

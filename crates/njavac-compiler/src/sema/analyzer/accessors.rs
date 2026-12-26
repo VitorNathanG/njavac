@@ -2,7 +2,7 @@
 //! (JLS 25 §6.6.2.1, JVMS 25 §5.4.4).
 
 use super::MethodAnalyzer;
-use super::attribution::{Callee, MethodCandidate};
+use super::attribution::{Callee, CalleeKind, MethodCandidate};
 use crate::ast::{ClassId, ClassMember, ClassType, ClassUse, ExprId, Name};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::{
@@ -52,7 +52,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             && members.is_static(field)
         {
             let callee = Callee {
-                kind: "field",
+                kind: CalleeKind::Field,
                 name,
             };
             self.check_initialization(host, StaticMember::Field(field), callee)?;
