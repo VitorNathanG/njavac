@@ -22,8 +22,7 @@ use crate::fxhash::FxHashSet;
 use crate::library::{
     LibraryError, View, arguments_in_scope, bounds_with_types, types_of_parameters,
 };
-use crate::sema::primitive_widens_to;
-use crate::sema::subtyping::{class_of, is_reference_subtype, parts, unboxed_type};
+use crate::sema::subtyping::{class_of, is_reference_subtype, parts};
 use crate::source_type::{
     ArgumentsId, Capture, CaptureId, Certain, Hidden, SourceElement, SourceType, TypeArgument,
     TypeArguments, Unknown, UpperType, any_holds, arguments_of,
@@ -336,8 +335,7 @@ impl<'c, 'l> Search<'c, 'l> {
     }
 
     fn relation(mut self, to: SourceType) -> Relation {
-        // The steps are not compared before an unboxing conversion.
-        if to.is_reference() && self.follow(to, Use::Subtype, is_certain) {
+        if self.follow(to, Use::Subtype, is_certain) {
             return Relation::SUBTYPE;
         }
         // The pairs are here those of the bounds that a path certainly reaches.
@@ -349,7 +347,6 @@ impl<'c, 'l> Search<'c, 'l> {
         };
         let can_be_subtype = self.from.is_array()
             || to.is_array()
-            || !to.is_reference()
             || self.pairs.found.iter().any(is_open)
             || self.follow(to, Use::Subtype, is_possible)
             || self.pairs.found.iter().any(is_open);
@@ -643,10 +640,6 @@ impl Pairs {
             (None, _) | (_, End::Unknown) => true,
             (_, End::Variable) => false,
             (Some(upper), End::Type(to)) => {
-                if let Some(to) = to.as_primitive() {
-                    return unboxed_type(classes, upper)
-                        .is_some_and(|it| primitive_widens_to(it, to));
-                }
                 // An array with more dimensions fits only if one more is enough.
                 let most = if can_grow {
                     to.dims().saturating_add(1)

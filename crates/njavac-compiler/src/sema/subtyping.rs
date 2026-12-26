@@ -354,7 +354,7 @@ pub(super) fn is_interface(classes: &ClassTable<'_>, class: ClassType) -> bool {
     }
 }
 
-const PRIMITIVE_TYPES: [PrimitiveType; 8] = [
+pub(super) const PRIMITIVE_TYPES: [PrimitiveType; 8] = [
     PrimitiveType::Boolean,
     PrimitiveType::Byte,
     PrimitiveType::Short,

@@ -82,8 +82,8 @@ impl Relation {
         self.converts
     }
 
-    /// That of an intersection type of which two parts convert like this. One part is enough.
-    fn or(self, other: Self) -> Self {
+    /// The answers for two ways of which one is enough, as for two parts of an intersection type.
+    pub(super) fn or(self, other: Self) -> Self {
         Self {
             is_subtype: any_holds([self.is_subtype, other.is_subtype]),
             converts: any_holds([self.converts, other.converts]),

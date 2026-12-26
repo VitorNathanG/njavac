@@ -5,7 +5,7 @@ use crate::ast::{
 use crate::primitive::PrimitiveType;
 use crate::source_type::{
     Capture, Certain, ClassId, ClassType, ClassUse, Hidden, IntersectionId, JAVA_LANG_OBJECT,
-    SourceType, TypeArguments, Unknown, UpperType, all_hold,
+    SourceType, TypeArguments, Unknown, UpperType, all_hold, any_holds,
 };
 use crate::types::{ClassTable, Type};
 use std::borrow::Cow;
@@ -353,8 +353,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             && match usage {
                 FieldUse::Read => false,
                 FieldUse::Assign => true,
-                // A numeric or boolean result must be within the lower bound. That of a
-                // concatenation is cast to the upper bounds instead.
+                // A numeric or boolean result must be within the lower bound. For a concatenation,
+                // the bound is only needed if the upper bounds do not permit the cast.
                 FieldUse::Update => boxed_value(self.class.classes, ty).is_some(),
             };
         if is_needed {
@@ -1486,32 +1486,69 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 .unsupported_assignment(target, exprs.span(value))
                 .into());
         }
-        let upper = self.class.classes.upper(ty).ty();
-        let place = match self.declared_field_type(target) {
-            Some(declared) => {
-                let required = SourceType::from(declared);
-                // The operands of a conditional expression are cast to its type, that of the field.
-                let kept = if operands.len() > 1 { upper } else { required };
-                Place { required, kept }
-            }
-            None => Place::element(upper),
-        };
+        let place = self.place_of_variable(target, operands.len() > 1);
         let context = Context::Invocation(&types, Phase::Loose);
         self.convert_to_place(value, &operands, ty, context, place, exprs)
     }
 
-    /// Whether a `String` can be cast to `ty`, a type variable or an array of one (JLS 25 §5.1.6.1).
-    fn is_string_castable(&self, ty: SourceType) -> Result<Certain, LibraryError> {
+    /// Whether a `String` can be cast to the type of `target`, a type variable or an array of one
+    /// (JLS 25 §5.1.5, §5.1.6.1).
+    fn is_string_castable(&self, target: ActiveTarget) -> Result<Certain, LibraryError> {
         let classes = self.class.classes;
+        let ty = self.target_type(target);
         let string = UpperType::erased(ClassType::String);
         let upper = classes.upper(ty);
-        if !is_reference_subtype(classes, string, upper)? {
-            return Ok(Ok(false));
+        let is_castable = if is_reference_subtype(classes, string, upper)? {
+            match relation(classes, string, upper)?.is_subtype() {
+                Ok(true) => return Ok(Ok(true)),
+                Ok(false) => Err(Unknown::TypeArguments),
+                found => found,
+            }
+        } else {
+            Ok(false)
+        };
+        record_lower_bound(classes, ty)?;
+        let string = string.ty();
+        let types = types_of_assignment(classes, target, [string, ty].into_iter());
+        let is_subtype = types.relation(string, ty)?.is_subtype();
+        Ok(any_holds([is_castable, is_subtype]))
+    }
+
+    /// Cast the result of the concatenation `expr` where the type of `target`, a type variable or an
+    /// array of one, needs it (JLS 25 §15.26.2).
+    fn convert_concatenation(
+        &mut self,
+        expr: ExprId,
+        target: ActiveTarget,
+        span: Span,
+    ) -> SemaResult<()> {
+        let classes = self.class.classes;
+        let ty = self.target_type(target);
+        let place = self.place_of_variable(target, false);
+        let fitted = self.fit(SourceType::string(), None, place, span)?;
+        let given = match fitted.step {
+            None => SourceType::string(),
+            Some(cast) => {
+                self.expr_facts.record_store_conversion(expr, cast);
+                fitted.given
+            }
+        };
+        self.record_member_value(expr, given.erasure(classes), ty, span)
+    }
+
+    /// Where a value goes that is assigned to `target`, whose type is a type variable or an array of
+    /// one.
+    fn place_of_variable(&self, target: ActiveTarget, is_conditional: bool) -> Place {
+        let upper = self.class.classes.upper(self.target_type(target)).ty();
+        match self.declared_field_type(target) {
+            Some(declared) => {
+                let required = SourceType::from(declared);
+                // The operands of a conditional expression are cast to its type, that of the field.
+                let kept = if is_conditional { upper } else { required };
+                Place { required, kept }
+            }
+            None => Place::element(upper),
         }
-        Ok(match relation(classes, string, upper)?.is_subtype() {
-            Ok(false) => Err(Unknown::TypeArguments),
-            found => found,
-        })
     }
 
     /// Check that a numeric compound assignment to `target` or an increment or decrement
@@ -1573,7 +1610,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let is_string = op == BinOp::Add && source_ty == SourceType::string();
         let is_concat = if target_ty.is_of_type_variable() {
             if is_string {
-                match self.is_string_castable(target_ty)? {
+                match self.is_string_castable(var)? {
                     Ok(true) => {}
                     Ok(false) => {
                         let span = exprs.span(value);
@@ -1581,6 +1618,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     }
                     Err(_) => return Err(self.unsupported_assignment(var, span).into()),
                 }
+                self.convert_concatenation(expr, var, span)?;
             }
             is_string
         } else {
@@ -2046,30 +2084,15 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let classes = self.class.classes;
         let mut given = place.kept;
         for operand in operands {
-            let mut step = step_of_permitted(classes, operand.ty, ty, context)?;
-            let mut accepted = place.kept;
-            if !fits_after(classes, step, operand.ty, place.required)? {
-                let target = place.required.erasure(classes);
-                if !self.class.is_accessible_erasure(target)? {
-                    let name = place.required.source_name(classes);
-                    let message =
-                        format!("a cast to the inaccessible type `{name}` is unsupported");
-                    let span = exprs.span(operand.expr);
-                    return Err(Diagnostic::unsupported_semantic(span, message).into());
-                }
-                step = Some(with_cast(step, target));
-                given = place.required;
-                accepted = SourceType::object();
-            } else if place.kept != place.required
-                && !fits_after(classes, step, operand.ty, place.kept)?
-            {
-                given = place.required;
-                accepted = place.required;
+            let step = step_of_permitted(classes, operand.ty, ty, context)?;
+            let fitted = self.fit(operand.ty, step, place, exprs.span(operand.expr))?;
+            if fitted.given != place.kept {
+                given = fitted.given;
             }
-            if accepted.is_reference() {
-                self.accept_wider(operand.expr, accepted.erasure(classes), exprs)?;
+            if fitted.accepted.is_reference() {
+                self.accept_wider(operand.expr, fitted.accepted.erasure(classes), exprs)?;
             }
-            if let Some(step) = step {
+            if let Some(step) = fitted.step {
                 self.expr_facts.record_use_conversion(operand.expr, step);
             }
         }
@@ -2077,6 +2100,43 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             self.set_conditional_type(value, given, exprs);
         }
         Ok(given)
+    }
+
+    /// Add a cast to `step`, the conversion of a value of the type `source`, if `place` needs one.
+    fn fit(
+        &self,
+        source: SourceType,
+        step: Option<UseConversion>,
+        place: Place,
+        span: Span,
+    ) -> SemaResult<Fitted> {
+        let classes = self.class.classes;
+        if !fits_after(classes, step, source, place.required)? {
+            let target = place.required.erasure(classes);
+            if !self.class.is_accessible_erasure(target)? {
+                let name = place.required.source_name(classes);
+                let message = format!("a cast to the inaccessible type `{name}` is unsupported");
+                return Err(Diagnostic::unsupported_semantic(span, message).into());
+            }
+            return Ok(Fitted {
+                step: Some(with_cast(step, target)),
+                given: place.required,
+                accepted: SourceType::object(),
+            });
+        }
+        let is_kept =
+            place.kept == place.required || fits_after(classes, step, source, place.kept)?;
+        let given = if is_kept { place.kept } else { place.required };
+        let accepted = if step.is_some_and(UseConversion::begins_with_cast) {
+            SourceType::object()
+        } else {
+            given
+        };
+        Ok(Fitted {
+            step,
+            given,
+            accepted,
+        })
     }
 
     /// Give a reference conditional expression, the parentheses around it, and those among its
@@ -3171,13 +3231,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         if !found.is_permitted() {
             return Ok(false);
         }
-        if source.is_reference_or_null() && target.is_reference() {
-            // A cast at run time takes each value.
-            let accepted = match found.step {
-                Some(_) => Type::object(),
-                None => target.erasure(self.class.classes),
-            };
-            self.accept_wider(expr, accepted, exprs)?;
+        if found.step.is_some_and(UseConversion::begins_with_cast) {
+            self.accept_wider(expr, Type::object(), exprs)?;
+        } else if source.is_reference_or_null() && target.is_reference() {
+            self.accept_wider(expr, target.erasure(self.class.classes), exprs)?;
         }
         if let Some(step) = found.step {
             self.expr_facts.record_use_conversion(expr, step);
@@ -3888,6 +3945,15 @@ impl Place {
             kept: component,
         }
     }
+}
+
+/// A value whose conversion fits its place.
+struct Fitted {
+    step: Option<UseConversion>,
+    /// The type that the value has there.
+    given: SourceType,
+    /// What the conversion takes: the value needs no other cast before it.
+    accepted: SourceType,
 }
 
 /// An expression whose value an argument can have.

@@ -126,15 +126,20 @@ impl Gen<'_, '_> {
 
     pub(super) fn gen_string_compound_assign(
         &mut self,
-        target: ExprId,
+        assignment: ExprId,
+        variable: ExprId,
         value: ExprId,
         keep_value: bool,
     ) -> Result<(), CodegenError> {
-        let target = self.resolve_variable_target(target);
+        let target = self.resolve_variable_target(variable);
         self.gen_target_operands(target)?;
         self.emit_target_load(target)?;
         self.emit_string_conversion(self.target_type(target))?;
         self.emit_concat(value, true)?;
+        if let Some(conversion) = self.analysis.store_conversion(assignment) {
+            let line = self.exprs.first_line(self.exprs.unwrap_parens(variable));
+            self.emit_use_conversion(conversion, line)?;
+        }
         if keep_value {
             self.emit_target_dup(target)?;
         }

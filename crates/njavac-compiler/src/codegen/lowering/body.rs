@@ -758,7 +758,7 @@ impl<'a, 'm> Gen<'a, 'm> {
         keep_value: bool,
     ) -> Result<(), CodegenError> {
         if self.analysis.is_string_concat(expr) {
-            return self.gen_string_compound_assign(variable, value, keep_value);
+            return self.gen_string_compound_assign(expr, variable, value, keep_value);
         }
         let target = self.resolve_variable_target(variable);
         let target_ty = self.target_type(target);

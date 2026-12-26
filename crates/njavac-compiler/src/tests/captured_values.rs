@@ -20,6 +20,9 @@ const CLASSES: &str = "
     class Thing
       own()I
     package class p/Hidden
+    class Wraps = <A:Ljava/lang/Short;B:{I}>{O}
+      same(I)V
+      wider(D)V
     class Box = <T:{O}>{O}
       field v {O} = TT;
       final field last {O} = TT;
@@ -191,6 +194,7 @@ const CLASSES: &str = "
       texts()LBox; = ()LBox<+Ljava/lang/CharSequence;>;
       sameTexts()LBox; = ()LBox<+Ljava/lang/Comparable<{S}>;>;
       rights()LBox; = ()LBox<+LRight;>;
+      wraps()LWraps; = ()LWraps<-{S}-{S}>;
       box()LBox; = ()LBox<{I}>;
       numBox()LNumBox; = ()LNumBox<-{I}>;
       whole()LWhole; = ()LWhole<-{I}>;
@@ -201,6 +205,7 @@ const CLASSES: &str = "
       wholeBox()LWholeBox; = ()LWholeBox<-{I}>;
       holder()LHolder; = ()LHolder<-{I}>;
       sorted()LSorted; = ()LSorted<*>;
+      sortedAboveText()LSorted; = ()LSorted<-{S}>;
       chars()LChars; = ()LChars<*>;
       sortedRight()LSortedRight; = ()LSortedRight<**>;
       own()LBox; = ()LBox<+LX;>;
@@ -221,6 +226,7 @@ const CLASSES: &str = "
       rightAboveLeft()LLeftRights; = ()LLeftRights<-LLeft;>;
       left()LLeft;
       chained()LChained; = ()LChained<-{I}-LRuns;>;
+      chainedAboveText()LChained; = ()LChained<-{S}-LRuns;>;
       bothBox()LThingBox; = ()LThingBox<*>;
       hiddenAboveText()LOfHidden; = ()LOfHidden<-{S}>;
       numTop()LNum; = ()LNum<-Ljava/lang/Number;>;
@@ -721,6 +727,24 @@ fn a_value_is_cast_to_its_type() {
         // The first of several interfaces.
         ("u.bothAboveText().set(\"a\");", &["Left"]),
         ("u.bothAboveInteger().set(5);", &["Left"]),
+        // The value is cast before it is unboxed. Paths lead to `Short` and `Integer`. That of the
+        // parameter type comes first, and else the narrower one.
+        ("u.wraps().same(\"a\");", &[integer]),
+        ("u.wraps().wider(\"a\");", &["java/lang/Short"]),
+        // No cast to the bound of the value comes first, because the object need not fit it.
+        ("u.wraps().same(u.strs().v);", &[integer]),
+        ("int i = (int) u.numBoxAboveText().v;", &[integer]),
+        // The result of a concatenation is stored like another value.
+        ("u.numAboveText().v += \"a\";", &[number]),
+        ("Number n = u.numAboveText().v += \"a\";", &[number]),
+        ("u.numBoxAboveText().v += \"a\";", &[]),
+        // The lower bound of the other type variable leads to that of the field.
+        ("u.chainedAboveText().v += \"a\";", &[integer]),
+        ("u.numAboveText().array()[0] += \"a\";", &[]),
+        (
+            "Number n = u.numAboveText().array()[0] += \"a\";",
+            &[number],
+        ),
         // The virtual machine checks what is stored in an array.
         ("u.numAboveText().array()[0] = \"a\";", &[]),
         ("u.numAboveText().array()[0] = u.strs().v;", &[]),
@@ -856,6 +880,7 @@ fn a_field_takes_the_values_within_the_lower_bound() {
         "a cast to the inaccessible type `p.Hidden` is unsupported",
         &[
             "u.hiddenAboveText().v = \"a\";",
+            "u.hiddenAboveText().v += \"a\";",
             "u.hiddenAboveText().set(\"a\");",
         ],
     );
@@ -903,9 +928,16 @@ fn a_concatenation_is_cast_to_the_type_variable_of_the_field() {
             "u.sup().v += \"a\";",
             "u.sameTexts().v += \"a\";",
             "u.chars().v += \"a\";",
+            // The bound does not decide it, but the lower bound does.
+            "u.sortedAboveText().v += \"a\";",
         ],
     );
-    for code in ["u.rights().v += \"a\";", "u.sortedRight().v += \"a\";"] {
+    for code in [
+        "u.rights().v += \"a\";",
+        "u.sortedRight().v += \"a\";",
+        // The lower bound is no supertype of `String`.
+        "u.numSup().v += \"a\";",
+    ] {
         let (code_found, message) = refusal(&library, &in_method(code));
         assert_eq!(code_found, SemanticError, "{code}: {message}");
         assert!(message.contains("incompatible types"), "{message}");

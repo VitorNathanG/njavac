@@ -52,6 +52,7 @@ const CLASSES: &str = "
       strict({O})V
       loose(J)V
       varargs loose([{O})V
+      varargs any([J)V
     class Lists = <T::LList<{S}>;U:{N}>{O}
       over(LList;)V = (LList<{S}>;)V
       over({O})V
@@ -486,8 +487,6 @@ fn a_call_that_a_lower_bound_can_change_is_refused() {
         "u.pair(u.twoNums())",
         // A type argument in the first step needs the other lower bound.
         "u.nestedIn().over(names)",
-        // Unboxing of what is above the text.
-        "u.of().loose(\"x\")",
         // Arrays as lower bounds and as declared ones.
         "u.numArray().over(new Integer[0][0])",
         "u.texts().grow(\"x\")",
@@ -658,6 +657,10 @@ fn a_lower_bound_makes_a_value_a_subtype() {
         ("u.run().over(5)", "LRuns;"),
         // Each operand has its own path.
         ("u.num().over(raw == null ? \"x\" : 5)", NUMBER),
+        // The value is unboxed after the path, and widened, also as an operand or as an element.
+        ("u.of().loose(\"x\")", "J"),
+        ("u.of().loose(raw == null ? \"x\" : 5)", "J"),
+        ("u.of().any(\"x\", 5)", "[J"),
         // The declared bound is an array.
         ("u.boxed().longs(5)", "[J"),
         ("u.longs().longs(new int[0])", "[J"),
@@ -732,6 +735,10 @@ fn a_call_that_no_lower_bound_can_change_selects_a_method() {
         ("u.num().prim(\"x\")", OBJECTS),
         ("u.order().other(\"x\")", OBJECT),
         ("u.texts().runs(\"x\")", OBJECT),
+        // The argument is no subtype of the lower bound, and `null` has no unboxing conversion.
+        ("u.of().loose(names)", OBJECTS),
+        ("u.of().loose(null)", OBJECTS),
+        ("u.of().loose(raw == null ? \"x\" : null)", OBJECTS),
         // No conversion unboxes in the first phase, or after boxing.
         ("u.of().strict(\"x\")", OBJECT),
         ("u.ofObject().loose(true)", OBJECTS),

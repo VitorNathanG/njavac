@@ -1,12 +1,15 @@
 //! Conversions of values (JLS 25 §5).
 
 use super::relation::{CallTypes, Relation};
-use super::subtyping::{boxed_value, is_castable, is_reference_subtype, unboxed_type};
+use super::subtyping::{
+    PRIMITIVE_TYPES, boxed_value, is_castable, is_reference_subtype, unboxed_type,
+};
 use super::{Conversion, PrimitiveConstant, UseConversion, primitive_widens_to};
 use crate::library::LibraryError;
 use crate::primitive::PrimitiveType;
 use crate::source_type::{SourceType, UpperType};
 use crate::types::{ClassTable, Type};
+use std::iter;
 
 /// How the arguments of a call are matched with the parameters of a method.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -273,9 +276,11 @@ fn unboxing(
         }));
     }
     match context {
-        Context::Invocation(call, _) if call.can_have_path(source) => Ok(Converted::without_step(
-            call.with_paths(Relation::NO, source, target.into()),
-        )),
+        Context::Invocation(call, _)
+            if source != SourceType::Null && call.can_have_path(source) =>
+        {
+            unboxing_after_path(call, source, target)
+        }
         // A cast can narrow the reference to the wrapper class first.
         Context::Cast if own.is_none() && source != SourceType::Null => {
             let wrapper = classes.class_type(target.wrapper_name())?;
@@ -290,6 +295,35 @@ fn unboxing(
         }
         Context::Assignment(_) | Context::Invocation(..) | Context::Cast => Ok(Converted::NO),
     }
+}
+
+/// A widening reference conversion to a wrapper class, to which only a path leads, and then an
+/// unboxing conversion (JLS 25 §5.3). If the paths lead to several such classes, each of them is
+/// permitted, and that of `target` comes first.
+#[inline(never)]
+fn unboxing_after_path(
+    call: &CallTypes<'_, '_>,
+    source: SourceType,
+    target: PrimitiveType,
+) -> Result<Converted, LibraryError> {
+    let mut found = Relation::NO;
+    let others = PRIMITIVE_TYPES.into_iter().filter(|&it| it != target);
+    for value in iter::once(target).chain(others) {
+        if !primitive_widens_to(value, target) {
+            continue;
+        }
+        let wrapper = call.classes().class_type(value.wrapper_name())?;
+        let relation = call.with_paths(Relation::NO, source, UpperType::erased(wrapper));
+        if relation.converts() == Ok(true) {
+            return Ok(Converted::by(UseConversion::Unboxing {
+                wrapper,
+                value: Conversion::new(value, target),
+                is_checked: true,
+            }));
+        }
+        found = found.or(relation);
+    }
+    Ok(Converted::without_step(found))
 }
 
 /// The conversion of a reference or `null` to a reference type.

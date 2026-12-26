@@ -9,6 +9,10 @@ public class Source<R, S> {
         return new Source<>();
     }
 
+    public static Source<String, String> strings() {
+        return new Source<>();
+    }
+
     public static Source<String[], Object> objects() {
         return new Source<>();
     }

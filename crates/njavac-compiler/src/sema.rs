@@ -386,6 +386,16 @@ impl UseConversion {
         }
     }
 
+    /// Whether the conversion begins with a cast of the reference. It then takes any object, and
+    /// an earlier cast to another type could fail.
+    fn begins_with_cast(self) -> bool {
+        match self {
+            UseConversion::Cast(_) => true,
+            UseConversion::Unboxing { is_checked, .. } => is_checked,
+            UseConversion::Primitive(_) | UseConversion::Boxing { .. } => false,
+        }
+    }
+
     /// The type of the converted value if it is primitive.
     pub(crate) fn primitive(self) -> Option<PrimitiveType> {
         match self {

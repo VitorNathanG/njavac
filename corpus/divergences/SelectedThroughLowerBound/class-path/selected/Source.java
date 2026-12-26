@@ -11,6 +11,14 @@ public class Source<R, S> {
         return new Source<>();
     }
 
+    public static Source<Integer, Comparable<Integer>> comparable() {
+        return new Source<>();
+    }
+
+    public static Comparable<Integer> five() {
+        return 5;
+    }
+
     public static List<String> words() {
         return List.of("a");
     }

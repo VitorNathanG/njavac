@@ -31,6 +31,18 @@ public class SelectedThroughLowerBound {
         } catch (ClassCastException e) {
             System.out.println("operand");
         }
+        // The value is unboxed after the wildcards.
+        try {
+            Source.text().tasks().count("a");
+        } catch (ClassCastException e) {
+            System.out.println("unboxed text");
+        }
+        try {
+            Source.text().tasks().count((String) null);
+        } catch (NullPointerException e) {
+            System.out.println("unboxed null");
+        }
+        Source.comparable().tasks().count(Source.five());
         // The value is the argument of a constructor.
         try {
             Source.text().numbers().new Item("a");

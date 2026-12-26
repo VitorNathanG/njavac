@@ -14,6 +14,18 @@ public class CastToDeclaredParameter {
         } catch (ArrayStoreException e) {
             System.out.println("element");
         }
+        // The result of a concatenation is cast to the declared type of a field. The virtual machine
+        // checks it when an array element is stored.
+        try {
+            Source.strings().tasks().item += "a";
+        } catch (ClassCastException e) {
+            System.out.println("concatenation");
+        }
+        try {
+            Source.strings().tasks().items[0] += "a";
+        } catch (ArrayStoreException e) {
+            System.out.println("concatenation in an array");
+        }
         // The operand is an `Object[]` through the wildcard, so the parameter is one, too.
         count(false);
         try {

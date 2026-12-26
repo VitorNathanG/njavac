@@ -4,6 +4,9 @@ Number
 two wildcards
 boxed
 operand
+unboxed text
+unboxed null
+long 5
 constructor
 anonymous class
 constructor of the superclass

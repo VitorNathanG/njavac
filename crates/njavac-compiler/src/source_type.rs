@@ -896,12 +896,6 @@ impl From<IntersectionId> for UpperType {
     }
 }
 
-impl From<PrimitiveType> for UpperType {
-    fn from(value: PrimitiveType) -> Self {
-        Self(value.into())
-    }
-}
-
 impl From<PrimitiveType> for SourceElement {
     fn from(value: PrimitiveType) -> Self {
         SourceElement::Primitive(value)
