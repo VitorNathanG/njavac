@@ -160,7 +160,28 @@ const CLASSES: &str = "
       <init>(LBase;{O})V
     class Sub : Base = <T:{N}>LBase;
     class SubOfX : X = <T:{N}>LX;
+    interface NumI = <T:{N}>{O}
+    class BoxI = <R:{O}T::LNumI<-TR;>;>{O}
+      list()LList; = ()LList<TT;>;
+      get()LNumI; = ()TT;
+    class RunBox = <E::LRuns;>{O}
+    class Source = <T::LNumI<-LRuns;>;>{O}
+      runBox()LRunBox; = ()LRunBox<+TT;>;
+    class BoxV = <R:{O}A::LNumI<-TR;>;B:TA;>{O}
+    class BoxTwo = <R:{O}T::LRuns;:LNumI<-TR;>;>{O}
     class Use
+      boxI()LBoxI; = ()LBoxI<LRuns;+LRuns;>;
+      boxTwo()LBoxTwo; = ()LBoxTwo<LRuns;*>;
+      takeBox(LBoxI;)V = (LBoxI<LRuns;+{N}>;)V
+      takeBox({O})V
+      takeTwo(LBoxTwo;)V = (LBoxTwo<LRuns;+{N}>;)V
+      takeTwo({O})V
+      source()LSource; = ()LSource<*>;
+      takeRuns(LRunBox;)V = (LRunBox<+{N}>;)V
+      takeRuns({O})V
+      boxV()LBoxV; = ()LBoxV<LRuns;*+LRuns;>;
+      takeV(LBoxV;)V = (LBoxV<LRuns;*+{N}>;)V
+      takeV({O})V
       num()LNum; = ()LNum<-{S}>;
       cell()LOfCell; = ()LOfCell<-{S}>;
       both({O}{N})V
@@ -260,6 +281,13 @@ fn refuse(library: &Library, source: &str) {
 fn a_call_that_a_lower_bound_can_change_is_refused() {
     let (_root, library) = library();
     for call in [
+        // One bound of a type variable leads through the wildcard in another one.
+        "u.take(u.boxI().list())",
+        "u.takeBox(u.boxI())",
+        "u.takeTwo(u.boxTwo())",
+        // The bound is a type variable itself, and one of its bounds has the wildcard.
+        "u.takeRuns(u.source().runBox())",
+        "u.takeV(u.boxV())",
         "u.num().over(\"x\")",
         "u.num().ext(names)",
         "u.num().sup(numbers)",

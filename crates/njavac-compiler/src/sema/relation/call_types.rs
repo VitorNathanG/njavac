@@ -9,14 +9,17 @@
 
 use std::cell::OnceCell;
 
-use super::{MAX_WORK, Question, Relation, erased, has_variable_bound, known_class, relation_in};
+use super::{
+    MAX_WORK, Question, Relation, erased, has_variable_bound, known_class, relation_in,
+    upper_bounds, wildcard,
+};
 use crate::fxhash::FxHashSet;
 use crate::library::{LibraryError, arguments_in_scope, bounds_with_types, types_of_parameters};
 use crate::sema::primitive_widens_to;
 use crate::sema::subtyping::{class_of, is_reference_subtype, parts, unboxed_type};
 use crate::source_type::{
-    Capture, CaptureId, Hidden, SourceElement, SourceType, TypeArgument, TypeArguments, Unknown,
-    UpperType, any_holds, arguments_of,
+    ArgumentsId, Capture, CaptureId, Hidden, SourceElement, SourceType, TypeArgument,
+    TypeArguments, Unknown, UpperType, any_holds, arguments_of,
 };
 use crate::types::ClassTable;
 
@@ -156,14 +159,14 @@ impl<'c, 'l> CallTypes<'c, 'l> {
             let of_receiver = self.of_receiver.iter().map(|&it| Open::Capture(it));
             pairs.add_open(self.classes, of_receiver.collect());
             for &ty in &self.captured {
-                pairs.add_type(self.classes, ty);
+                pairs.add(self.classes, ty);
             }
             pairs
         };
         let mut pairs = self.pairs.get_or_init(of_all).clone();
         pairs.work = MAX_WORK;
         if !self.captured.contains(&from) {
-            pairs.add_type(self.classes, from);
+            pairs.add(self.classes, from);
         }
         pairs
     }
@@ -250,7 +253,7 @@ impl Pairs {
     fn of_types(classes: &ClassTable<'_>, types: impl IntoIterator<Item = SourceType>) -> Self {
         let mut pairs = Self::new();
         for ty in types {
-            pairs.add_type(classes, ty);
+            pairs.add(classes, ty);
         }
         pairs
     }
@@ -374,7 +377,7 @@ impl Pairs {
             end(from)
         };
         let to = match question.variable(to) {
-            Some((capture, position)) => match question.wildcard(&capture, position) {
+            Some((capture, position)) => match wildcard(classes, &capture, position) {
                 Ok(TypeArgument::Super(lower)) => {
                     let lower = lower.array(to.dims());
                     lower.map_or(End::Unknown, end)
@@ -387,27 +390,9 @@ impl Pairs {
         self.has_path(classes, from, to)
     }
 
-    /// Add the pairs of the classes with type arguments that `ty` is or has as array element. For a
-    /// type variable these are the pairs of its capture and of its bounds.
-    fn add_type(&mut self, classes: &ClassTable<'_>, ty: SourceType) {
-        let upper = UpperType::of(ty);
-        if upper.is_none() {
-            self.add(classes, ty);
-            self.add_type(classes, classes.upper(ty).ty());
-            return;
-        }
-        if let Some(parts) = upper.and_then(|it| parts(classes, it)) {
-            for part in parts {
-                self.add_type(classes, part.ty());
-            }
-            return;
-        }
-        self.add(classes, ty);
-    }
-
-    /// Add the pairs of the capture of `ty`, of those that it mentions, and of the bounds in the
-    /// pairs. The bounds can have ever larger types. If that is too much work, a pair of
-    /// unknown types stands for the others.
+    /// Add the pairs of a type whose supertypes count: of its capture, of those that this mentions,
+    /// of the bounds of a type variable, and of the bounds in the pairs. The bounds can have ever
+    /// larger types. If that is too much work, a pair of unknown types stands for the others.
     pub(super) fn add(&mut self, classes: &ClassTable<'_>, ty: SourceType) {
         self.add_open(classes, vec![Open::Type(ty)]);
     }
@@ -415,7 +400,14 @@ impl Pairs {
     fn add_open(&mut self, classes: &ClassTable<'_>, mut open: Vec<Open>) {
         let table = classes.types();
         let mut seen = FxHashSet::default();
+        let mut variables = FxHashSet::default();
         while let Some(next) = open.pop() {
+            if let Open::Type(ty) = next
+                && let Some(parts) = UpperType::of(ty).and_then(|it| parts(classes, it))
+            {
+                open.extend(parts.iter().map(|it| Open::Type(it.ty())));
+                continue;
+            }
             let capture = match next {
                 Open::Capture(capture) => capture,
                 Open::Type(ty) => match (UpperType::of(ty).and_then(class_of), ty.arguments()) {
@@ -433,17 +425,24 @@ impl Pairs {
                             arguments,
                         }
                     }
-                    _ => match table.captured_variable(ty) {
-                        Some((capture, _)) => capture,
-                        None => continue,
-                    },
+                    _ => {
+                        let Some((capture, position)) = table.captured_variable(ty) else {
+                            continue;
+                        };
+                        if variables.insert((capture, position)) {
+                            for bound in upper_bounds(classes, &capture, position, &mut self.work) {
+                                match bound {
+                                    Ok(bound) => open.push(Open::Type(bound)),
+                                    Err(_) => self.add_unknown(),
+                                }
+                            }
+                        }
+                        capture
+                    }
                 },
             };
             if !seen.insert(capture) {
                 continue;
-            }
-            if table.has_hidden_bound(capture.arguments) {
-                self.add_unknown();
             }
             let levels = table.arguments(capture.arguments);
             let has_lower_bound =
@@ -465,13 +464,23 @@ impl Pairs {
                 return;
             };
             self.work = work;
-            let mentioned = table.captures_in(capture.arguments).into_iter();
-            open.extend(mentioned.map(Open::Capture));
+            open.extend(self.mentioned_in(classes, capture.arguments));
             if has_lower_bound {
                 self.add_capture(classes, &capture, &mut open);
                 self.visited.push(capture);
             }
         }
+    }
+
+    /// The captures that `arguments` mention. If they hide one with a lower bound, a pair of
+    /// unknown types is added for it.
+    fn mentioned_in(&mut self, classes: &ClassTable<'_>, arguments: ArgumentsId) -> Vec<Open> {
+        let table = classes.types();
+        if table.has_hidden_bound(arguments) {
+            self.add_unknown();
+        }
+        let captures = table.captures_in(arguments).into_iter();
+        captures.map(Open::Capture).collect()
     }
 
     /// Add a pair of unknown types, which stands for all that the search does not find.

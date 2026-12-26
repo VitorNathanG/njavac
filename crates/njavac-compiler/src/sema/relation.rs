@@ -2,8 +2,8 @@
 
 mod call_types;
 
-use self::call_types::Pairs;
 pub(super) use self::call_types::{CallTypes, can_be_below_lower_bound, hidden_in};
+use self::call_types::{Mark, Pairs};
 use super::library_member::{NoType, TypeError};
 use super::subtyping::{class_of, is_interface, is_reference_subtype, parts, unboxed_type};
 use crate::library::{
@@ -269,7 +269,7 @@ pub(super) fn lower_bound(
     capture: &Capture,
     position: usize,
 ) -> Result<Option<SourceType>, Unknown> {
-    let wildcard = Question::new(classes).wildcard(capture, position)?;
+    let wildcard = wildcard(classes, capture, position)?;
     Ok(match wildcard {
         TypeArgument::Super(bound) => Some(bound),
         TypeArgument::Unbounded | TypeArgument::Extends(_) | TypeArgument::Exact(_) => None,
@@ -645,25 +645,48 @@ impl<'c, 'l> Question<'c, 'l> {
             (Exact(_), Extends(_) | Unbounded | Super(_)) => Ok(false),
             (Super(_), Extends(_) | Unbounded) => Ok(false),
             (Extends(bound), Exact(other)) => self.is_subtype(other, bound),
-            (Extends(bound), Extends(other)) => match self.is_subtype(other, bound) {
-                Ok(true) => Ok(true),
-                found => {
-                    let declared = bounds(&mut self.work);
-                    any_holds([found, self.has_subtype(declared, bound)])
+            (Extends(bound), Extends(other)) => {
+                if self.are_equal(other, bound) == Ok(true) {
+                    return Ok(true);
                 }
-            },
+                let mut all = vec![Ok(other)];
+                all.extend(each_bound(bounds(&mut self.work)));
+                self.has_subtype(&all, bound)
+            }
             (Extends(bound), Unbounded | Super(_)) => {
-                let declared = bounds(&mut self.work);
-                self.has_subtype(declared, bound)
+                let declared: Vec<_> = each_bound(bounds(&mut self.work)).collect();
+                self.has_subtype(&declared, bound)
             }
             (Super(bound), Exact(other) | Super(other)) => self.is_subtype(bound, other),
         }
     }
 
     /// Whether one of `bounds` is a subtype of `ty`, so that a type variable with these bounds is
-    /// one (JLS 25 §4.10.2).
-    fn has_subtype(&mut self, bounds: Result<Vec<SourceType>, Unknown>, ty: SourceType) -> Certain {
-        any_holds(bounds?.into_iter().map(|bound| self.is_subtype(bound, ty)))
+    /// one (JLS 25 §4.10.2). A path from one of them can lead through a wildcard in another one, so
+    /// the pairs of all count for each.
+    fn has_subtype(&mut self, bounds: &[Result<SourceType, Unknown>], ty: SourceType) -> Certain {
+        let mark = self.add_pairs(bounds.iter().copied().flatten());
+        let found = any_holds(bounds.iter().map(|&bound| self.is_subtype(bound?, ty)));
+        self.reset_pairs(mark);
+        found
+    }
+
+    /// Add the pairs of `types` if pairs count here. `reset_pairs` removes them.
+    fn add_pairs(&mut self, types: impl IntoIterator<Item = SourceType>) -> Option<Mark> {
+        let pairs = self.pairs.as_mut()?;
+        let mark = pairs.mark();
+        pairs.comparisons = self.captures;
+        for ty in types {
+            pairs.add(self.classes, ty);
+        }
+        self.captures = pairs.comparisons;
+        Some(mark)
+    }
+
+    fn reset_pairs(&mut self, mark: Option<Mark>) {
+        if let (Some(pairs), Some(mark)) = (&mut self.pairs, mark) {
+            pairs.reset(mark);
+        }
     }
 
     /// Whether `ty` is a subtype of `other`. It is not known if a class file is missing or damaged,
@@ -678,26 +701,20 @@ impl<'c, 'l> Question<'c, 'l> {
         }
         take_work(&mut self.work)?;
         self.depth += 1;
-        let mark = self.pairs.as_mut().map(|pairs| {
-            let mark = pairs.mark();
-            pairs.comparisons = self.captures;
-            pairs.add(self.classes, ty);
-            self.captures = pairs.comparisons;
-            mark
-        });
+        let mark = self.add_pairs([ty]);
         let mut found = if self.variable(ty).is_some() || self.variable(other).is_some() {
             self.is_variable_subtype(ty, other)
         } else {
             self.of_types(ty, other)
                 .map_or(Err(Unknown::ClassFile), Relation::is_subtype)
         };
-        if let (Some(mut pairs), Some(mark)) = (self.pairs.take(), mark) {
-            if found == Ok(false) && pairs.has_path_between(self, ty, other) {
-                found = Err(Unknown::LowerBound);
-            }
-            pairs.reset(mark);
-            self.pairs = Some(pairs);
+        if found == Ok(false)
+            && let Some(pairs) = &self.pairs
+            && pairs.has_path_between(self, ty, other)
+        {
+            found = Err(Unknown::LowerBound);
         }
+        self.reset_pairs(mark);
         self.depth -= 1;
         found
     }
@@ -714,12 +731,11 @@ impl<'c, 'l> Question<'c, 'l> {
             {
                 return Ok(true);
             }
-            let bounds = self.upper_bounds(&capture, position);
-            any_holds(
-                bounds
-                    .into_iter()
-                    .map(|bound| self.is_subtype(bound?.array(ty.dims())?, other)),
-            )
+            let mut bounds = self.upper_bounds(&capture, position);
+            for bound in &mut bounds {
+                *bound = bound.and_then(|it| it.array(ty.dims()));
+            }
+            self.has_subtype(&bounds, other)
         } else {
             Ok(false)
         };
@@ -750,51 +766,23 @@ impl<'c, 'l> Question<'c, 'l> {
         let Some(component) = ty.component(dims) else {
             return is_no_subtype;
         };
-        match self.wildcard(capture, position)? {
+        match wildcard(self.classes, capture, position)? {
             TypeArgument::Super(bound) => self.is_subtype(component, bound),
             _ => is_no_subtype,
         }
-    }
-
-    /// The wildcard for which a captured type variable stands.
-    fn wildcard(&self, capture: &Capture, position: usize) -> Result<TypeArgument, Unknown> {
-        let class = self.captured_class(capture)?;
-        let levels = self.classes.types().arguments(capture.arguments);
-        let arguments = arguments_in_scope(class, &levels)?;
-        arguments.get(position).copied().ok_or(Unknown::Mismatch)
     }
 
     fn captured_class(&self, capture: &Capture) -> Result<&'c Supertype, Unknown> {
         known_class(self.classes, capture.class)
     }
 
-    /// The upper bounds of a captured type variable (JLS 25 §5.1.10), first that of the wildcard.
-    /// The last one is the reason if the declared ones are not known.
+    /// The function `upper_bounds` with the work of this question.
     fn upper_bounds(
         &mut self,
         capture: &Capture,
         position: usize,
     ) -> Vec<Result<SourceType, Unknown>> {
-        let mut bounds = Vec::new();
-        if let Ok(TypeArgument::Extends(bound)) = self.wildcard(capture, position) {
-            bounds.push(Ok(bound));
-        }
-        let class = self.captured_class(capture);
-        let declared = class.and_then(|class| {
-            bounds_of_parameter(
-                self.classes.types(),
-                class,
-                TypeArguments::Known(capture.arguments),
-                position,
-                capture.id,
-                &mut self.work,
-            )
-        });
-        match declared {
-            Ok(declared) => bounds.extend(declared.into_iter().map(Ok)),
-            Err(reason) => bounds.push(Err(reason)),
-        }
-        bounds
+        upper_bounds(self.classes, capture, position, &mut self.work)
     }
 
     /// The upper bounds of a captured type variable as they are written, with those of another
@@ -976,6 +964,56 @@ impl<'c, 'l> Question<'c, 'l> {
         take_work(&mut self.work)?;
         self.classes.types().equals(a, b)
     }
+}
+
+/// The wildcard for which a captured type variable stands.
+fn wildcard(
+    classes: &ClassTable<'_>,
+    capture: &Capture,
+    position: usize,
+) -> Result<TypeArgument, Unknown> {
+    let class = known_class(classes, capture.class)?;
+    let levels = classes.types().arguments(capture.arguments);
+    let arguments = arguments_in_scope(class, &levels)?;
+    arguments.get(position).copied().ok_or(Unknown::Mismatch)
+}
+
+/// The upper bounds of a captured type variable (JLS 25 §5.1.10), first that of the wildcard. The
+/// last one is the reason if the declared ones are not known. They take work from `left`.
+fn upper_bounds(
+    classes: &ClassTable<'_>,
+    capture: &Capture,
+    position: usize,
+    left: &mut usize,
+) -> Vec<Result<SourceType, Unknown>> {
+    let mut bounds = Vec::new();
+    if let Ok(TypeArgument::Extends(bound)) = wildcard(classes, capture, position) {
+        bounds.push(Ok(bound));
+    }
+    let arguments = TypeArguments::Known(capture.arguments);
+    let declared = known_class(classes, capture.class).and_then(|class| {
+        bounds_of_parameter(
+            classes.types(),
+            class,
+            arguments,
+            position,
+            capture.id,
+            left,
+        )
+    });
+    bounds.extend(each_bound(declared));
+    bounds
+}
+
+/// The bounds, or the reason in their place if they are not known.
+fn each_bound(
+    bounds: Result<Vec<SourceType>, Unknown>,
+) -> impl Iterator<Item = Result<SourceType, Unknown>> {
+    let (bounds, reason) = match bounds {
+        Ok(bounds) => (bounds, None),
+        Err(reason) => (Vec::new(), Some(Err(reason))),
+    };
+    bounds.into_iter().map(Ok).chain(reason)
 }
 
 fn known_class<'c>(
