@@ -94,9 +94,7 @@ pub(super) fn parts(classes: &ClassTable<'_>, ty: SourceType) -> Option<Vec<Sour
 /// A function of its own keeps `parts` small enough to be inlined.
 #[inline(never)]
 fn arrays_of_parts(classes: &ClassTable<'_>, id: IntersectionId, dims: u8) -> Vec<SourceType> {
-    let array = |part: ClassUse| {
-        SourceType::with_dims(part.class.into(), dims).with_arguments(part.arguments)
-    };
+    let array = |part: ClassUse| SourceType::with_dims(part.into(), dims);
     classes.intersection(id).parts().map(array).collect()
 }
 
@@ -131,7 +129,7 @@ pub(super) fn class_of(ty: SourceType) -> Option<ClassType> {
     match ty {
         SourceType::Class(class, _) => Some(class),
         SourceType::Array(array) => match array.element() {
-            SourceElement::Class(class) => Some(class),
+            SourceElement::Class(class) => Some(class.class),
             SourceElement::Primitive(_) | SourceElement::Intersection(_) => None,
         },
         SourceType::Void

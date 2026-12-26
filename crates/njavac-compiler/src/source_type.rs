@@ -359,7 +359,7 @@ pub(crate) enum SourceType {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum SourceElement {
     Primitive(PrimitiveType),
-    Class(ClassType),
+    Class(ClassUse),
     Intersection(IntersectionId),
 }
 
@@ -367,8 +367,6 @@ pub(crate) enum SourceElement {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct SourceArray {
     element: SourceElement,
-    /// Those of the class of the element. The parts of an intersection have their own.
-    arguments: TypeArguments,
     dims: NonZeroU8,
 }
 
@@ -383,7 +381,7 @@ impl SourceArray {
 
     /// The type of `a[i]` for an array `a` of this type.
     pub(crate) fn component_type(self) -> SourceType {
-        SourceType::with_dims(self.element, self.dims.get() - 1).with_arguments(self.arguments)
+        SourceType::with_dims(self.element, self.dims.get() - 1)
     }
 }
 
@@ -393,7 +391,7 @@ impl SourceType {
     pub(crate) fn element(self) -> (SourceElement, u8) {
         match self {
             SourceType::Primitive(ty) => (ty.into(), 0),
-            SourceType::Class(class, _) => (class.into(), 0),
+            SourceType::Class(class, arguments) => (ClassUse { class, arguments }.into(), 0),
             SourceType::Intersection(id) => (SourceElement::Intersection(id), 0),
             SourceType::Array(array) => (array.element, array.dims.get()),
             SourceType::Void | SourceType::Null => unreachable!("the type has no values"),
@@ -409,11 +407,15 @@ impl SourceType {
     pub(crate) fn with_arguments(self, arguments: TypeArguments) -> Self {
         match self {
             SourceType::Class(class, _) => SourceType::Class(class, arguments),
-            SourceType::Array(array) => SourceType::Array(SourceArray { arguments, ..array }),
+            SourceType::Array(SourceArray {
+                element: SourceElement::Class(ClassUse { class, .. }),
+                dims,
+            }) => SourceType::with_dims(ClassUse { class, arguments }.into(), dims.get()),
             SourceType::Void
             | SourceType::Null
             | SourceType::Primitive(_)
-            | SourceType::Intersection(_) => self,
+            | SourceType::Intersection(_)
+            | SourceType::Array(_) => self,
         }
     }
 
@@ -421,11 +423,15 @@ impl SourceType {
     pub(crate) fn arguments(self) -> TypeArguments {
         match self {
             SourceType::Class(_, arguments) => arguments,
-            SourceType::Array(array) => array.arguments,
+            SourceType::Array(SourceArray {
+                element: SourceElement::Class(class),
+                ..
+            }) => class.arguments,
             SourceType::Void
             | SourceType::Null
             | SourceType::Primitive(_)
-            | SourceType::Intersection(_) => TypeArguments::None,
+            | SourceType::Intersection(_)
+            | SourceType::Array(_) => TypeArguments::None,
         }
     }
 
@@ -437,16 +443,12 @@ impl SourceType {
         SourceType::erased(ClassType::String)
     }
 
-    /// `element` without type arguments if `dims` is zero, or an array of it.
+    /// `element` if `dims` is zero, or an array of it.
     pub(crate) fn with_dims(element: SourceElement, dims: u8) -> Self {
         match (NonZeroU8::new(dims), element) {
-            (Some(dims), _) => SourceType::Array(SourceArray {
-                element,
-                arguments: TypeArguments::None,
-                dims,
-            }),
+            (Some(dims), _) => SourceType::Array(SourceArray { element, dims }),
             (None, SourceElement::Primitive(ty)) => SourceType::Primitive(ty),
-            (None, SourceElement::Class(class)) => SourceType::erased(class),
+            (None, SourceElement::Class(class)) => class.into(),
             (None, SourceElement::Intersection(id)) => SourceType::Intersection(id),
         }
     }
@@ -456,7 +458,7 @@ impl SourceType {
     pub(crate) fn array_of(component: SourceType) -> Self {
         debug_assert!(component.as_primitive().is_none());
         let (element, dims) = component.element();
-        SourceType::with_dims(element, dims + 1).with_arguments(component.arguments())
+        SourceType::with_dims(element, dims + 1)
     }
 
     /// The intersection type that this type is or has as array element, and the dimensions of the
@@ -558,9 +560,16 @@ impl From<PrimitiveType> for SourceElement {
     }
 }
 
+impl From<ClassUse> for SourceElement {
+    fn from(value: ClassUse) -> Self {
+        SourceElement::Class(value)
+    }
+}
+
+/// The class without type arguments.
 impl From<ClassType> for SourceElement {
     fn from(value: ClassType) -> Self {
-        SourceElement::Class(value)
+        ClassUse::erased(value).into()
     }
 }
 

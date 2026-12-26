@@ -71,9 +71,7 @@ use crate::library::{
     LibraryError, MethodRecord, Origin, SERIALIZABLE, Selection, Supertype,
 };
 use crate::primitive::PrimitiveType;
-use crate::source_type::{
-    ClassId, ClassType, ClassUse, IntersectionId, SourceElement, SourceType, TypeArguments,
-};
+use crate::source_type::{ClassId, ClassType, ClassUse, IntersectionId, SourceElement, SourceType};
 use crate::span::Span;
 use crate::types::{
     ArrayElement, ArrayType, ClassTable, ClassTableError, InducedClass, LocalContext, LocalScope,
@@ -2569,16 +2567,13 @@ fn resolve_type(
     span: Span,
     scope: Scope<'_>,
 ) -> SemaResult<SourceType> {
-    let (element, arguments) = match base {
-        TypeBase::Primitive(ty) => (SourceElement::from(*ty), TypeArguments::None),
-        TypeBase::Named(name) => {
-            let ty = scope.resolve_class_type(name, span)?;
-            (ty.class.into(), ty.arguments)
-        }
+    let element: SourceElement = match base {
+        TypeBase::Primitive(ty) => (*ty).into(),
+        TypeBase::Named(name) => scope.resolve_class_type(name, span)?.into(),
     };
     let dims = u8::try_from(dims)
         .map_err(|_| Diagnostic::codegen(span, "array type exceeds JVM 255-dimension limit"))?;
-    Ok(SourceType::with_dims(element, dims).with_arguments(arguments))
+    Ok(SourceType::with_dims(element, dims))
 }
 
 /// Typed, acyclic constant resolver for the `NonBlankFinal` fields of the class of `context`,

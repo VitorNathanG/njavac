@@ -252,7 +252,7 @@ impl SourceType {
             SourceType::Array(array) => {
                 let element = match array.element() {
                     SourceElement::Primitive(ty) => ArrayElement::Primitive(ty),
-                    SourceElement::Class(class) => ArrayElement::Class(class),
+                    SourceElement::Class(class) => ArrayElement::Class(class.class),
                     SourceElement::Intersection(id) => {
                         ArrayElement::Class(intersection_class(classes, id))
                     }

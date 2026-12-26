@@ -255,7 +255,7 @@ impl ResolvedType {
         let element = match element {
             SourceElement::Primitive(primitive) => ResolvedElement::Primitive(primitive),
             SourceElement::Class(class) => ResolvedElement::Class {
-                class,
+                class: class.class,
                 arguments: Some(Vec::new()),
             },
             SourceElement::Intersection(_) => unreachable!("an erased type is no intersection"),
