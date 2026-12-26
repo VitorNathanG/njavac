@@ -8,10 +8,10 @@ use super::SourceType;
 use super::library_member::{VariableParameter, can_be_in_class_file, declared_type};
 use super::subtyping::{class_of, is_interface, is_reference_subtype, parts, unboxed_type};
 use crate::library::{
-    Capture, CaptureId, ErasedType, GenericElement, GenericType, LevelArguments, LibraryError,
-    Substitution, Supertype, TypeArgument, View, all_hold, any_holds, arguments_in_scope,
-    arguments_of_supertype, bounds_of_parameter, has_variable_of, is_simple_capture,
-    position_in_scope, types_of_parameters,
+    Capture, CaptureId, Certain, ErasedType, GenericElement, GenericType, LevelArguments,
+    LibraryError, Substitution, Supertype, TypeArgument, Unknown, View, all_hold, any_holds,
+    arguments_in_scope, arguments_of_supertype, both, bounds_of_parameter, has_variable_of,
+    is_simple_capture, position_in_scope, take_work, types_of_parameters,
 };
 use crate::types::{ClassTable, ClassType, ClassUse, TypeArguments};
 
@@ -31,29 +31,27 @@ pub(super) enum Relation {
     /// It is no subtype, and an unchecked conversion of a raw type is needed.
     Unchecked,
     /// It is a subtype or needs an unchecked conversion.
-    Either,
+    Either(Unknown),
     No,
-    /// The known parts of the types do not tell, the comparison is too large, or in a call a lower
-    /// bound can change the answer.
-    Undecided,
+    Undecided(Unknown),
 }
 
 impl Relation {
-    /// Whether the type is a subtype, if this is known.
-    pub(super) fn is_subtype(self) -> Option<bool> {
+    /// Whether the type is a subtype.
+    pub(super) fn is_subtype(self) -> Certain {
         match self {
-            Relation::Subtype => Some(true),
-            Relation::Unchecked | Relation::No => Some(false),
-            Relation::Either | Relation::Undecided => None,
+            Relation::Subtype => Ok(true),
+            Relation::Unchecked | Relation::No => Ok(false),
+            Relation::Either(reason) | Relation::Undecided(reason) => Err(reason),
         }
     }
 
-    /// Whether the type converts, if this is known.
-    pub(super) fn converts(self) -> Option<bool> {
+    /// Whether the type converts.
+    pub(super) fn converts(self) -> Certain {
         match self {
-            Relation::Subtype | Relation::Unchecked | Relation::Either => Some(true),
-            Relation::No => Some(false),
-            Relation::Undecided => None,
+            Relation::Subtype | Relation::Unchecked | Relation::Either(_) => Ok(true),
+            Relation::No => Ok(false),
+            Relation::Undecided(reason) => Err(reason),
         }
     }
 
@@ -62,9 +60,14 @@ impl Relation {
         use Relation::{Either, No, Subtype, Unchecked, Undecided};
         match (self, other) {
             (Subtype, _) | (_, Subtype) => Subtype,
-            (Either, _) | (_, Either) | (Unchecked, Undecided) | (Undecided, Unchecked) => Either,
+            (Either(a), Either(b) | Undecided(b)) | (Undecided(a), Either(b)) => Either(a.min(b)),
+            (Either(reason), _)
+            | (_, Either(reason))
+            | (Unchecked, Undecided(reason))
+            | (Undecided(reason), Unchecked) => Either(reason),
             (Unchecked, _) | (_, Unchecked) => Unchecked,
-            (Undecided, _) | (_, Undecided) => Undecided,
+            (Undecided(a), Undecided(b)) => Undecided(a.min(b)),
+            (Undecided(reason), No) | (No, Undecided(reason)) => Undecided(reason),
             (No, No) => No,
         }
     }
@@ -75,9 +78,11 @@ impl Relation {
         use Relation::{Either, No, Subtype, Unchecked, Undecided};
         match (self, other) {
             (No, _) | (_, No) => No,
-            (Undecided, _) | (_, Undecided) => Undecided,
+            (Undecided(a), Undecided(b)) => Undecided(a.min(b)),
+            (Undecided(reason), _) | (_, Undecided(reason)) => Undecided(reason),
             (Unchecked, _) | (_, Unchecked) => Unchecked,
-            (Either, _) | (_, Either) => Either,
+            (Either(a), Either(b)) => Either(a.min(b)),
+            (Either(reason), Subtype) | (Subtype, Either(reason)) => Either(reason),
             (Subtype, Subtype) => Subtype,
         }
     }
@@ -172,13 +177,13 @@ pub(super) fn bounds_of_value(
     position: usize,
 ) -> Result<Option<Vec<GenericType>>, LibraryError> {
     let mut question = Question::new(classes);
-    let Some(bounds) = question.least_bounds(capture, position) else {
+    let Ok(bounds) = question.least_bounds(capture, position) else {
         return Ok(None);
     };
     if bounds.len() > 1 {
         let mut classes_among = 0;
         for bound in &bounds {
-            let Some(ty) = erased(classes, bound)?.filter(|_| bound.dims == 0) else {
+            let Some(ty) = erased(classes, bound)?.ok().filter(|_| bound.dims == 0) else {
                 return Ok(None);
             };
             if unboxed_type(classes, ty).is_some() {
@@ -193,7 +198,7 @@ pub(super) fn bounds_of_value(
     }
     for (at, bound) in bounds.iter().enumerate() {
         for other in &bounds[at + 1..] {
-            if !question.agree_on_supertypes([bound, other])? {
+            if question.agree_on_supertypes([bound, other])? != Ok(true) {
                 return Ok(None);
             }
         }
@@ -212,7 +217,7 @@ pub(super) fn erasure_of_variable(
     capture: &Capture,
     position: usize,
 ) -> Result<Option<SourceType>, LibraryError> {
-    let Some(bounds) = Question::new(classes).written_bounds(capture, position) else {
+    let Ok(bounds) = Question::new(classes).written_bounds(capture, position) else {
         return Ok(None);
     };
     // Each reference passes for one of an interface (JVMS 25 §4.10.1.2).
@@ -220,7 +225,7 @@ pub(super) fn erasure_of_variable(
         is_interface(classes, it) && declared == SourceType::with_dims(it.into(), dims)
     });
     for bound in &bounds {
-        let Some(SourceType::Class(class, _)) = erased(classes, bound)? else {
+        let Ok(SourceType::Class(class, _)) = erased(classes, bound)? else {
             return Ok(None);
         };
         let erasure = SourceType::with_dims(class.into(), dims);
@@ -231,43 +236,46 @@ pub(super) fn erasure_of_variable(
     Ok(None)
 }
 
-/// The lower bound of a captured type variable, unless it is the null type. The bounds of the
-/// variable are known.
+/// The lower bound of a captured type variable, or nothing for the null type.
 pub(super) fn lower_bound(
     classes: &ClassTable<'_>,
     capture: &Capture,
     position: usize,
-) -> Option<GenericType> {
-    match Question::new(classes).wildcard(capture, position)? {
+) -> Result<Option<GenericType>, Unknown> {
+    let wildcard = Question::new(classes).wildcard(capture, position)?;
+    Ok(match wildcard {
         TypeArgument::Super(bound) => Some(bound),
         TypeArgument::Unbounded | TypeArgument::Extends(_) | TypeArgument::Exact(_) => None,
-    }
+    })
 }
 
 /// Whether `from` is a subtype of `to` (JLS 25 §4.10.2, §4.10.3), for the types of two parameters
-/// that the methods of one receiver have. Nothing if type arguments leave it open.
+/// that the methods of one receiver have.
 pub(super) fn is_parameter_subtype(
     classes: &ClassTable<'_>,
     call: &CallTypes<'_, '_>,
     from: &VariableParameter,
     to: &VariableParameter,
-) -> Result<Option<bool>, LibraryError> {
+) -> Result<Certain, LibraryError> {
     let mut question = Question::new(classes);
     // The bounds of a variable can be other variables of the receiver.
     let mut open = vec![from.ty.clone()];
+    let mut found = Ok(false);
     while let Some(ty) = open.pop() {
         if ty == to.ty {
-            return Ok(Some(true));
+            return Ok(Ok(true));
         }
         if let GenericElement::Captured(capture, position) = &ty.element {
-            let bounds = question.upper_bounds(capture, *position).into_iter();
-            open.extend(bounds.flatten().filter_map(|mut bound| {
-                bound.dims = bound.dims.checked_add(ty.dims)?;
-                Some(bound)
-            }));
+            for bound in question.upper_bounds(capture, *position) {
+                match bound.and_then(|it| it.array(ty.dims)) {
+                    Ok(bound) => open.push(bound),
+                    Err(reason) => found = any_holds([found, Err(reason)]),
+                }
+            }
         }
     }
-    call.is_below_variable(from.upper, to.lower)
+    let is_below = call.is_below_variable(from.upper, to.lower)?;
+    Ok(any_holds([found, is_below]))
 }
 
 /// A class with the type arguments of a type that names it.
@@ -309,9 +317,9 @@ impl<'a> Use<'a> {
     }
 }
 
-/// The comparison of two types, with the work that is left for it. An answer is missing if the
-/// types do not tell it, or if a limit is reached: that on the work ends the whole comparison, and
-/// that on the depth only the part that is too deep.
+/// The comparison of two types, with the work that is left for it. If a limit is reached, there is
+/// no answer: that on the work ends the whole comparison, and that on the depth only the part that
+/// is too deep.
 struct Question<'c, 'l> {
     classes: &'c ClassTable<'l>,
     /// How many types it has captured.
@@ -357,20 +365,25 @@ impl<'c, 'l> Question<'c, 'l> {
             Some(position) => classes.seen(seen, position)?.0,
         };
         let relation = match view {
-            View::Raw if to.arguments == TypeArguments::Perhaps => Relation::Either,
+            View::Raw if to.arguments == TypeArguments::Perhaps => {
+                Relation::Either(Unknown::TypeArguments)
+            }
             View::Raw => Relation::Unchecked,
             View::NotRaw => match self.has_contained_arguments(from, position, to)? {
-                Some(true) => Relation::Subtype,
-                Some(false) => Relation::No,
-                None => Relation::Undecided,
+                Ok(true) => Relation::Subtype,
+                Ok(false) => Relation::No,
+                Err(reason) => Relation::Undecided(reason),
             },
-            View::Undecided => match self.has_contained_arguments(from, position, to)? {
-                Some(true) => Relation::Either,
-                Some(false) | None => Relation::Undecided,
+            View::Undecided(reason) => match self.has_contained_arguments(from, position, to)? {
+                Ok(true) => Relation::Either(reason),
+                Ok(false) => Relation::Undecided(reason),
+                Err(other) => Relation::Undecided(reason.min(other)),
             },
         };
         Ok(match relation {
-            Relation::No if self.can_be_below_variable(from, to) => Relation::Undecided,
+            Relation::No if self.can_be_below_variable(from, to) => {
+                Relation::Undecided(Unknown::LowerBound)
+            }
             _ => relation,
         })
     }
@@ -381,7 +394,7 @@ impl<'c, 'l> Question<'c, 'l> {
     fn can_be_below_variable(&self, from: Use<'_>, to: Use<'_>) -> bool {
         let is_above = |capture: &Capture| {
             let mut all = capture.arguments.iter().flat_map(|it| &it.arguments);
-            !is_simple_capture(self.captured_class(capture), &capture.arguments)
+            is_simple_capture(|| self.captured_class(capture), &capture.arguments) != Ok(true)
                 && all.any(|it| match it {
                     TypeArgument::Super(lower) => self.can_be_subclass(from.class, lower),
                     _ => false,
@@ -393,10 +406,10 @@ impl<'c, 'l> Question<'c, 'l> {
     /// Whether `class` is a subclass of the class of `ty`, or this is not known.
     fn can_be_subclass(&self, class: ClassType, ty: &GenericType) -> bool {
         match erased(self.classes, ty) {
-            Ok(Some(ty)) => {
+            Ok(Ok(ty)) => {
                 is_reference_subtype(self.classes, SourceType::erased(class), ty) != Ok(false)
             }
-            Ok(None) | Err(_) => true,
+            Ok(Err(_)) | Err(_) => true,
         }
     }
 
@@ -407,58 +420,71 @@ impl<'c, 'l> Question<'c, 'l> {
         from: Use<'_>,
         position: Option<usize>,
         to: Use<'_>,
-    ) -> Result<Option<bool>, LibraryError> {
+    ) -> Result<Certain, LibraryError> {
         // The type is raw or has `?` for all type arguments.
         if to.arguments == TypeArguments::Perhaps {
-            return Ok(Some(true));
+            return Ok(Ok(true));
         }
         let Some(to_levels) = to.list else {
-            return Ok(None);
+            return Ok(Err(Unknown::TypeArguments));
         };
         let mut all = to_levels.iter().flat_map(|it| &it.arguments);
         if all.all(|it| *it == TypeArgument::Unbounded) {
-            return Ok(Some(true));
+            return Ok(Ok(true));
         }
         let id = self.new_capture();
+        let classes = self.classes;
         let Some(position) = position else {
             let Some(from_levels) = from.list else {
-                return Ok(None);
+                return Ok(Err(Unknown::TypeArguments));
             };
-            let Some(pairs) = paired(from_levels, to_levels) else {
-                return Ok(None);
-            };
-            let class = || Some(&self.classes.supertypes(from.class).ok()?[0]);
-            // Few types need the class to tell this.
-            let is_simple =
-                is_simple_capture(None, from_levels) || is_simple_capture(class(), from_levels);
-            let classes = self.classes;
-            let answers = pairs.enumerate().map(|(nth, (own, other))| {
-                let bounds = |left: &mut usize| {
-                    let class = &classes.supertypes(from.class).ok()?[0];
-                    let position = position_in_scope(class, from_levels, nth)?;
-                    bounds_of_parameter(class, from_levels, position, id, left)
-                };
-                self.contains_captured(other, own, is_simple, &bounds)
-            });
-            return Ok(all_hold(answers));
+            return Ok(self.has_contained_arguments_of_one(from.class, from_levels, to_levels, id));
         };
-        let types = self.classes.supertypes(from.class)?;
+        let types = classes.supertypes(from.class)?;
         let given = from.with_arguments(TypeArguments::Given);
-        let (_, seen) = self.classes.seen(given, position)?;
+        let (_, seen) = classes.seen(given, position)?;
         let own = arguments_of_supertype(&types[0], from.list, seen, id, &mut self.work);
         let others = arguments_in_scope(&types[position], to_levels);
-        let (Some(own), Some(others)) = (own, others) else {
-            return Ok(None);
+        let (own, others) = match both(own, others) {
+            Ok(both) => both,
+            Err(reason) => return Ok(Err(reason)),
         };
         let from_levels = from.list.unwrap_or_default();
-        let is_simple = is_simple_capture(Some(&types[0]), from_levels);
+        let is_simple = is_simple_capture(|| Ok(&types[0]), from_levels);
         let pairs = own.iter().zip(others);
         Ok(all_hold(pairs.map(|((own, position), other)| {
             let bounds = |left: &mut usize| {
-                bounds_of_parameter(&types[0], from_levels, (*position)?, id, left)
+                let position = position.ok_or(Unknown::TypeArguments)?;
+                bounds_of_parameter(&types[0], from_levels, position, id, left)
             };
             self.contains_captured(other, own, is_simple, &bounds)
         })))
+    }
+
+    /// `has_contained_arguments` for the type arguments of two types of the class `class`.
+    fn has_contained_arguments_of_one(
+        &mut self,
+        class: ClassType,
+        from: &[LevelArguments],
+        to: &[LevelArguments],
+        id: CaptureId,
+    ) -> Certain {
+        let classes = self.classes;
+        let pairs = paired(from, to)?;
+        // Few types need the class.
+        let class = || match classes.supertypes(class) {
+            Ok(types) => Ok(&types[0]),
+            Err(_) => Err(Unknown::ClassFile),
+        };
+        let is_simple = is_simple_capture(class, from);
+        all_hold(pairs.enumerate().map(|(nth, (own, other))| {
+            let bounds = |left: &mut usize| {
+                let class = class()?;
+                let position = position_in_scope(class, from, nth)?;
+                bounds_of_parameter(class, from, position, id, left)
+            };
+            self.contains_captured(other, own, is_simple, &bounds)
+        }))
     }
 
     /// `contains` for the type argument `other` of a type whose wildcards are captured, and
@@ -468,11 +494,11 @@ impl<'c, 'l> Question<'c, 'l> {
         &mut self,
         argument: &TypeArgument,
         other: &TypeArgument,
-        is_simple: bool,
-        bounds: &dyn Fn(&mut usize) -> Option<Vec<GenericType>>,
-    ) -> Option<bool> {
+        is_simple: Certain,
+        bounds: &dyn Fn(&mut usize) -> Result<Vec<GenericType>, Unknown>,
+    ) -> Certain {
         let found = self.contains(argument, other, bounds);
-        if is_simple || found != Some(false) {
+        if is_simple == Ok(true) || found != Ok(false) {
             return found;
         }
         let is_certain = match (argument, other) {
@@ -481,30 +507,34 @@ impl<'c, 'l> Question<'c, 'l> {
             (TypeArgument::Exact(_), _) => true,
             _ => false,
         };
-        is_certain.then_some(false)
+        if is_certain {
+            Ok(false)
+        } else {
+            Err(is_simple.err().unwrap_or(Unknown::LowerBound))
+        }
     }
 
     /// Whether the type argument `argument` contains `other` (JLS 25 §4.5.1). A wildcard as
     /// `other` stands for the type variable of its capture (§5.1.10), which is in no other type.
     /// `bounds` gives the declared bounds of its type parameter and takes work from the number.
-    /// This can read class files, and gives nothing if one is missing or damaged.
+    /// This can read class files, and there is no answer if one is missing or damaged.
     fn contains(
         &mut self,
         argument: &TypeArgument,
         other: &TypeArgument,
-        bounds: &dyn Fn(&mut usize) -> Option<Vec<GenericType>>,
-    ) -> Option<bool> {
+        bounds: &dyn Fn(&mut usize) -> Result<Vec<GenericType>, Unknown>,
+    ) -> Certain {
         use TypeArgument::{Exact, Extends, Super, Unbounded};
         match (argument, other) {
-            (Unbounded, _) => Some(true),
+            (Unbounded, _) => Ok(true),
             (Exact(ty), Exact(other)) => self.are_equal(other, ty),
-            (Exact(_), Extends(_) | Unbounded) | (Super(_), Extends(_) | Unbounded) => Some(false),
+            (Exact(_), Extends(_) | Unbounded) | (Super(_), Extends(_) | Unbounded) => Ok(false),
             // The type variable of `other` is new.
-            (Exact(ty), Super(_)) if ty.is_of_captured_variable() => Some(false),
+            (Exact(ty), Super(_)) if ty.is_of_captured_variable() => Ok(false),
             (Exact(ty), Super(bound)) => self.is_only_type_above(bound, ty),
             (Extends(bound), Exact(other)) => self.is_subtype(other, bound),
             (Extends(bound), Extends(other)) => match self.is_subtype(other, bound) {
-                Some(true) => Some(true),
+                Ok(true) => Ok(true),
                 found => {
                     let declared = bounds(&mut self.work);
                     any_holds([found, self.has_subtype(declared, bound)])
@@ -520,27 +550,34 @@ impl<'c, 'l> Question<'c, 'l> {
 
     /// Whether one of `bounds` is a subtype of `ty`, so that a type variable with these bounds is
     /// one (JLS 25 §4.10.2).
-    fn has_subtype(&mut self, bounds: Option<Vec<GenericType>>, ty: &GenericType) -> Option<bool> {
+    fn has_subtype(
+        &mut self,
+        bounds: Result<Vec<GenericType>, Unknown>,
+        ty: &GenericType,
+    ) -> Certain {
         any_holds(bounds?.iter().map(|bound| self.is_subtype(bound, ty)))
     }
 
     /// Whether `? super` with this bound is `ty`. The reference compiler takes both as one type if
     /// the type parameter has no other type above the bound, which JLS 25 §4.5.1 does not permit.
-    fn is_only_type_above(&mut self, bound: &GenericType, ty: &GenericType) -> Option<bool> {
-        self.are_equal(bound, ty).filter(|it| !*it)
+    fn is_only_type_above(&mut self, bound: &GenericType, ty: &GenericType) -> Certain {
+        match self.are_equal(bound, ty) {
+            Ok(true) => Err(Unknown::LowerBound),
+            found => found,
+        }
     }
 
     /// Whether `ty` is a subtype of `other`. It is not known if a class file is missing or damaged,
     /// or if one of the pairs can change a "no".
-    fn is_subtype(&mut self, ty: &GenericType, other: &GenericType) -> Option<bool> {
+    fn is_subtype(&mut self, ty: &GenericType, other: &GenericType) -> Certain {
         // This needs no class file.
-        if self.are_equal(ty, other) == Some(true) {
-            return Some(true);
+        if self.are_equal(ty, other) == Ok(true) {
+            return Ok(true);
         }
         if self.depth == MAX_DEPTH {
-            return None;
+            return Err(Unknown::Limit);
         }
-        self.work = self.work.checked_sub(1)?;
+        take_work(&mut self.work)?;
         self.depth += 1;
         let mark = self.pairs.as_mut().map(|pairs| {
             let mark = pairs.mark();
@@ -550,11 +587,12 @@ impl<'c, 'l> Question<'c, 'l> {
         let mut found = if ty.is_of_captured_variable() || other.is_of_captured_variable() {
             self.is_variable_subtype(ty, other)
         } else {
-            self.of_types(ty, other).map_or(None, Relation::is_subtype)
+            self.of_types(ty, other)
+                .map_or(Err(Unknown::ClassFile), Relation::is_subtype)
         };
         if let (Some(mut pairs), Some(mark)) = (self.pairs.take(), mark) {
-            if found == Some(false) && pairs.has_path_between(self, ty, other) {
-                found = None;
+            if found == Ok(false) && pairs.has_path_between(self, ty, other) {
+                found = Err(Unknown::LowerBound);
             }
             pairs.reset(mark);
             self.pairs = Some(pairs);
@@ -565,32 +603,32 @@ impl<'c, 'l> Question<'c, 'l> {
 
     /// `is_subtype` if one of the types is a captured type variable or an array of one
     /// (JLS 25 §4.10.2, §4.10.3).
-    fn is_variable_subtype(&mut self, ty: &GenericType, other: &GenericType) -> Option<bool> {
+    fn is_variable_subtype(&mut self, ty: &GenericType, other: &GenericType) -> Certain {
         let above = if let GenericElement::Captured(capture, position) = &ty.element {
             // This needs no bound.
             let objects = SourceType::with_dims(ClassType::Object.into(), ty.dims);
             let classes = self.classes;
-            if let Ok(Some(other)) = erased(classes, other)
+            if let Ok(Ok(other)) = erased(classes, other)
                 && is_reference_subtype(classes, objects, other) == Ok(true)
             {
-                return Some(true);
+                return Ok(true);
             }
             let bounds = self.upper_bounds(capture, *position);
-            any_holds(bounds.into_iter().map(|bound| {
-                let mut bound = bound?;
-                bound.dims = bound.dims.checked_add(ty.dims)?;
-                self.is_subtype(&bound, other)
-            }))
+            any_holds(
+                bounds
+                    .into_iter()
+                    .map(|bound| self.is_subtype(&bound?.array(ty.dims)?, other)),
+            )
         } else {
-            Some(false)
+            Ok(false)
         };
-        if above == Some(true) {
+        if above == Ok(true) {
             return above;
         }
         let below = if let GenericElement::Captured(capture, position) = &other.element {
             self.is_below_variable(ty, capture, *position, other.dims)
         } else {
-            Some(false)
+            Ok(false)
         };
         any_holds([above, below])
     }
@@ -603,10 +641,13 @@ impl<'c, 'l> Question<'c, 'l> {
         capture: &Capture,
         position: usize,
         dims: u8,
-    ) -> Option<bool> {
-        let is_known = !matches!(ty.element, GenericElement::Unknown);
+    ) -> Certain {
+        let is_no_subtype = match ty.element {
+            GenericElement::Unknown => Err(Unknown::TypeArguments),
+            _ => Ok(false),
+        };
         let Some(component_dims) = ty.dims.checked_sub(dims) else {
-            return is_known.then_some(false);
+            return is_no_subtype;
         };
         let component = GenericType {
             dims: component_dims,
@@ -614,28 +655,34 @@ impl<'c, 'l> Question<'c, 'l> {
         };
         match self.wildcard(capture, position)? {
             TypeArgument::Super(bound) => self.is_subtype(&component, &bound),
-            _ => is_known.then_some(false),
+            _ => is_no_subtype,
         }
     }
 
     /// The wildcard for which a captured type variable stands.
-    fn wildcard(&self, capture: &Capture, position: usize) -> Option<TypeArgument> {
+    fn wildcard(&self, capture: &Capture, position: usize) -> Result<TypeArgument, Unknown> {
         let class = self.captured_class(capture)?;
         let arguments = arguments_in_scope(class, &capture.arguments)?;
-        arguments.get(position).copied().cloned()
+        let argument = arguments.get(position).copied();
+        argument.cloned().ok_or(Unknown::Mismatch)
     }
 
-    fn captured_class(&self, capture: &Capture) -> Option<&'c Supertype> {
-        let class = self.classes.class_type(&capture.class).ok()?;
-        self.classes.supertypes(class).ok()?.first()
+    fn captured_class(&self, capture: &Capture) -> Result<&'c Supertype, Unknown> {
+        let class = self.classes.class_type(&capture.class);
+        let types = class.and_then(|it| self.classes.supertypes(it));
+        types.map_or(Err(Unknown::ClassFile), |it| Ok(&it[0]))
     }
 
     /// The upper bounds of a captured type variable (JLS 25 §5.1.10), first that of the wildcard.
-    /// The last one is missing if the declared ones are not known.
-    fn upper_bounds(&mut self, capture: &Capture, position: usize) -> Vec<Option<GenericType>> {
+    /// The last one is the reason if the declared ones are not known.
+    fn upper_bounds(
+        &mut self,
+        capture: &Capture,
+        position: usize,
+    ) -> Vec<Result<GenericType, Unknown>> {
         let mut bounds = Vec::new();
-        if let Some(TypeArgument::Extends(bound)) = self.wildcard(capture, position) {
-            bounds.push(Some(bound));
+        if let Ok(TypeArgument::Extends(bound)) = self.wildcard(capture, position) {
+            bounds.push(Ok(bound));
         }
         let class = self.captured_class(capture);
         let declared = class.and_then(|class| {
@@ -648,21 +695,25 @@ impl<'c, 'l> Question<'c, 'l> {
             )
         });
         match declared {
-            Some(declared) => bounds.extend(declared.into_iter().map(Some)),
-            None => bounds.push(None),
+            Ok(declared) => bounds.extend(declared.into_iter().map(Ok)),
+            Err(reason) => bounds.push(Err(reason)),
         }
         bounds
     }
 
     /// The upper bounds of a captured type variable as they are written, with those of another
-    /// type variable in its place. Nothing if they are not known.
-    fn written_bounds(&mut self, capture: &Capture, position: usize) -> Option<Vec<GenericType>> {
+    /// type variable in its place.
+    fn written_bounds(
+        &mut self,
+        capture: &Capture,
+        position: usize,
+    ) -> Result<Vec<GenericType>, Unknown> {
         let mut written = Vec::new();
         let mut open = self.upper_bounds(capture, position);
         open.reverse();
         while let Some(bound) = open.pop() {
             let bound = bound?;
-            self.work = self.work.checked_sub(1)?;
+            take_work(&mut self.work)?;
             if bound.dims == 0
                 && let GenericElement::Captured(capture, position) = &bound.element
             {
@@ -672,12 +723,16 @@ impl<'c, 'l> Question<'c, 'l> {
                 written.push(bound);
             }
         }
-        Some(written)
+        Ok(written)
     }
 
     /// The upper bounds of a captured type variable without those of which another one is a
-    /// subtype. Nothing if this is not known.
-    fn least_bounds(&mut self, capture: &Capture, position: usize) -> Option<Vec<GenericType>> {
+    /// subtype.
+    fn least_bounds(
+        &mut self,
+        capture: &Capture,
+        position: usize,
+    ) -> Result<Vec<GenericType>, Unknown> {
         let mut least: Vec<GenericType> = Vec::new();
         for bound in self.written_bounds(capture, position)? {
             let mut is_needed = true;
@@ -695,17 +750,20 @@ impl<'c, 'l> Question<'c, 'l> {
                 least = kept;
             }
         }
-        Some(least)
+        Ok(least)
     }
 
-    /// Whether it is certain that no generic class or interface is a supertype of both types with
-    /// different type arguments (JLS 25 §4.4).
-    fn agree_on_supertypes(&mut self, [a, b]: [&GenericType; 2]) -> Result<bool, LibraryError> {
+    /// Whether no generic class or interface is a supertype of both types with different type
+    /// arguments (JLS 25 §4.4).
+    fn agree_on_supertypes(&mut self, [a, b]: [&GenericType; 2]) -> Result<Certain, LibraryError> {
         let classes = self.classes;
         let (a_type, b_type) = (erased(classes, a)?, erased(classes, b)?);
-        let (Some(a_class), Some(b_class)) = (a_type.and_then(class_of), b_type.and_then(class_of))
-        else {
-            return Ok(false);
+        let (a_type, b_type) = match both(a_type, b_type) {
+            Ok(both) => both,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        let (Some(a_class), Some(b_class)) = (class_of(a_type), class_of(b_type)) else {
+            return Ok(Err(Unknown::Mismatch));
         };
         let (a_types, b_types) = (classes.supertypes(a_class)?, classes.supertypes(b_class)?);
         let (a, b) = (Use::of_generic(a_class, a), Use::of_generic(b_class, b));
@@ -719,57 +777,67 @@ impl<'c, 'l> Question<'c, 'l> {
             }
             let own = self.types_for_supertype(a, at)?;
             let others = self.types_for_supertype(b, other_at)?;
-            let (Some(own), Some(others)) = (own, others) else {
-                return Ok(false);
+            let (own, others) = match both(own, others) {
+                Ok(both) => both,
+                Err(reason) => return Ok(Err(reason)),
             };
-            let mut pairs = own.iter().zip(&others);
-            if !pairs.all(|((_, a), (_, b))| self.are_equal(a, b) == Some(true)) {
-                return Ok(false);
+            for ((_, a), (_, b)) in own.iter().zip(&others) {
+                let is_equal = self.are_equal(a, b);
+                if is_equal != Ok(true) {
+                    return Ok(is_equal);
+                }
             }
         }
-        Ok(true)
+        Ok(Ok(true))
     }
 
     /// The types that the capture of `from` gives the type parameters in scope in its supertype at
-    /// `position`, if they are known.
+    /// `position`.
     fn types_for_supertype(
         &mut self,
         from: Use<'_>,
         position: usize,
-    ) -> Result<Option<Substitution>, LibraryError> {
+    ) -> Result<Result<Substitution, Unknown>, LibraryError> {
         let class = &self.classes.supertypes(from.class)?[0];
         let id = self.new_capture();
         let (view, seen) = self
             .classes
             .seen(from.with_arguments(from.arguments), position)?;
-        if view != View::NotRaw {
-            return Ok(None);
+        match view {
+            View::NotRaw => {}
+            View::Raw => return Ok(Err(Unknown::TypeArguments)),
+            View::Undecided(reason) => return Ok(Err(reason)),
         }
-        let own = from.list.and_then(|it| types_of_parameters(class, it, id));
-        let (Some(own), Some(seen)) = (own, &seen.substitution) else {
-            return Ok(None);
+        let mut types = || {
+            let own = types_of_parameters(class, from.list.ok_or(Unknown::TypeArguments)?, id)?;
+            let seen = seen.substitution.as_ref().map_err(|it| *it)?.iter();
+            let types = seen.map(|(name, ty)| {
+                let ty = ty.produce(&own, &mut self.work)?;
+                Ok((name.clone(), ty))
+            });
+            types.collect()
         };
-        let types = seen.iter().map(|(name, ty)| {
-            let ty = ty.produce(&own, &mut self.work)?;
-            Some((name.clone(), ty))
-        });
-        Ok(types.collect())
+        Ok(types())
     }
 
     fn of_types(&mut self, from: &GenericType, to: &GenericType) -> Result<Relation, LibraryError> {
         let classes = self.classes;
-        let Some(to_erased) = erased(classes, to)? else {
-            return Ok(Relation::Undecided);
+        let to_erased = match erased(classes, to)? {
+            Ok(ty) => ty,
+            Err(reason) => return Ok(Relation::Undecided(reason)),
         };
-        let Some(from_erased) = erased(classes, from)? else {
-            // An unknown reference type is certainly a subtype only of what `Object` is one of, and
-            // an array of it only of what an array of `Object` is one of.
-            let objects = SourceType::with_dims(ClassType::Object.into(), from.dims);
-            return Ok(if is_reference_subtype(classes, objects, to_erased)? {
-                Relation::Subtype
-            } else {
-                Relation::Undecided
-            });
+        let from_erased = match erased(classes, from)? {
+            Ok(ty) => ty,
+            Err(reason) => {
+                // An unknown reference type is certainly a subtype only of what `Object` is one of,
+                // and an array of it only of what an array of `Object` is one of.
+                let objects = SourceType::with_dims(ClassType::Object.into(), from.dims);
+                return Ok(if is_reference_subtype(classes, objects, to_erased)? {
+                    Relation::Subtype
+                } else {
+                    Relation::Undecided(reason)
+                });
+            }
         };
         if !is_reference_subtype(classes, from_erased, to_erased)? {
             return Ok(Relation::No);
@@ -780,10 +848,10 @@ impl<'c, 'l> Question<'c, 'l> {
         // A class file can give a class type arguments that has no type parameters.
         let (Some(from_class), Some(to_class)) = (class_of(from_erased), class_of(to_erased))
         else {
-            return Ok(Relation::Undecided);
+            return Ok(Relation::Undecided(Unknown::Mismatch));
         };
         if !classes.has_raw_type(to_class)? {
-            return Ok(Relation::Undecided);
+            return Ok(Relation::Undecided(Unknown::Mismatch));
         }
         let from = Use::of_generic(from_class, from);
         self.of_classes(from, Use::of_generic(to_class, to))
@@ -791,8 +859,8 @@ impl<'c, 'l> Question<'c, 'l> {
 
     /// Whether both are one type. The answer is missing also for some different types with
     /// wildcards that the reference compiler takes as one, against JLS 25 §4.5.1.
-    fn are_equal(&mut self, a: &GenericType, b: &GenericType) -> Option<bool> {
-        self.work = self.work.checked_sub(1)?;
+    fn are_equal(&mut self, a: &GenericType, b: &GenericType) -> Certain {
+        take_work(&mut self.work)?;
         let (
             GenericElement::Class { name, arguments },
             GenericElement::Class {
@@ -804,17 +872,19 @@ impl<'c, 'l> Question<'c, 'l> {
             return self.are_equal_elements(a, b);
         };
         if a.dims != b.dims || name != other_name {
-            return Some(false);
+            return Ok(false);
         }
-        let (levels, others) = (arguments.as_ref()?, other_arguments.as_ref()?);
+        let (Some(levels), Some(others)) = (arguments, other_arguments) else {
+            return Err(Unknown::TypeArguments);
+        };
         if levels.is_empty() != others.is_empty() {
-            return Some(false);
+            return Ok(false);
         }
         all_hold(paired(levels, others)?.map(|(a, b)| self.are_equal_arguments(a, b)))
     }
 
     /// `are_equal` if one of the types is not of a class.
-    fn are_equal_elements(&mut self, a: &GenericType, b: &GenericType) -> Option<bool> {
+    fn are_equal_elements(&mut self, a: &GenericType, b: &GenericType) -> Certain {
         let (capture, position, dims, other) = match (&a.element, &b.element) {
             (GenericElement::Captured(capture, position), GenericElement::Class { .. }) => {
                 (capture, *position, a.dims, b)
@@ -825,7 +895,7 @@ impl<'c, 'l> Question<'c, 'l> {
             _ => return a.equals(b),
         };
         let Some(dims) = other.dims.checked_sub(dims) else {
-            return Some(false);
+            return Ok(false);
         };
         match self.wildcard(capture, position)? {
             TypeArgument::Super(bound) => {
@@ -835,33 +905,36 @@ impl<'c, 'l> Question<'c, 'l> {
                 };
                 self.is_only_type_above(&bound, &other)
             }
-            _ => Some(false),
+            _ => Ok(false),
         }
     }
 
-    fn are_equal_arguments(&mut self, a: &TypeArgument, b: &TypeArgument) -> Option<bool> {
+    fn are_equal_arguments(&mut self, a: &TypeArgument, b: &TypeArgument) -> Certain {
         use TypeArgument::{Exact, Extends, Super, Unbounded};
         match (a, b) {
             (Exact(a), Exact(b)) | (Super(a), Super(b)) => self.are_equal(a, b),
-            (Unbounded, Unbounded) => Some(true),
+            (Unbounded, Unbounded) => Ok(true),
             // The type parameter can have the bound.
-            (Extends(a), Extends(b)) => self.are_equal(a, b).filter(|it| *it),
-            (Unbounded, Extends(_)) | (Extends(_), Unbounded) => None,
+            (Extends(a), Extends(b)) => match self.are_equal(a, b) {
+                Ok(false) => Err(Unknown::TypeArguments),
+                found => found,
+            },
+            (Unbounded, Extends(_)) | (Extends(_), Unbounded) => Err(Unknown::TypeArguments),
             (Super(bound), Exact(ty)) | (Exact(ty), Super(bound)) => {
                 self.is_only_type_above(bound, ty)
             }
             (Exact(_) | Super(_), Unbounded | Extends(_))
-            | (Unbounded | Extends(_), Exact(_) | Super(_)) => Some(false),
+            | (Unbounded | Extends(_), Exact(_) | Super(_)) => Ok(false),
         }
     }
 }
 
-/// The type arguments of two types of one class in pairs. Nothing if they do not belong to the same
-/// type parameters, as for class files of different versions.
+/// The type arguments of two types of one class in pairs. They do not belong to the same type
+/// parameters if the class files are of different versions.
 fn paired<'a>(
     own: &'a [LevelArguments],
     others: &'a [LevelArguments],
-) -> Option<impl Iterator<Item = (&'a TypeArgument, &'a TypeArgument)>> {
+) -> Result<impl Iterator<Item = (&'a TypeArgument, &'a TypeArgument)>, Unknown> {
     let has_same_parameters = own.len() == others.len()
         && own
             .iter()
@@ -869,13 +942,20 @@ fn paired<'a>(
             .all(|(a, b)| a.name_length == b.name_length && a.arguments.len() == b.arguments.len());
     let own = own.iter().flat_map(|it| &it.arguments);
     let others = others.iter().flat_map(|it| &it.arguments);
-    has_same_parameters.then(|| own.zip(others))
+    if has_same_parameters {
+        Ok(own.zip(others))
+    } else {
+        Err(Unknown::Mismatch)
+    }
 }
 
-/// The type without its type arguments. Nothing if its class is not known.
-fn erased(classes: &ClassTable<'_>, ty: &GenericType) -> Result<Option<SourceType>, LibraryError> {
+/// The type without its type arguments.
+fn erased(
+    classes: &ClassTable<'_>,
+    ty: &GenericType,
+) -> Result<Result<SourceType, Unknown>, LibraryError> {
     let Some(erasure) = ty.erasure(&[]) else {
-        return Ok(None);
+        return Ok(Err(Unknown::TypeArguments));
     };
     class_file_type(classes, &erasure)
 }
@@ -888,28 +968,32 @@ pub(super) fn is_known_subtype(
     other: &ErasedType,
 ) -> bool {
     let is_subtype = || {
-        let other = class_file_type(classes, other)?;
+        let Ok(other) = class_file_type(classes, other)? else {
+            return Ok(false);
+        };
         // This needs no class file of `ty`.
-        if other == Some(SourceType::object()) {
+        if other == SourceType::object() {
             return Ok(true);
         }
-        let types = class_file_type(classes, ty)?.zip(other);
-        types.map_or(Ok(false), |(ty, other)| {
-            is_reference_subtype(classes, ty, other)
-        })
+        match class_file_type(classes, ty)? {
+            Ok(ty) => is_reference_subtype(classes, ty, other),
+            Err(_) => Ok(false),
+        }
     };
     ty == other || is_subtype().is_ok_and(|it: bool| it)
 }
 
-/// The type that a class file names. Nothing for a source class that it cannot mean.
+/// The type that a class file names. There is none for a source class that it cannot mean.
 fn class_file_type(
     classes: &ClassTable<'_>,
     ty: &ErasedType,
-) -> Result<Option<SourceType>, LibraryError> {
+) -> Result<Result<SourceType, Unknown>, LibraryError> {
     let found = declared_type(classes, ty)?;
     Ok(match class_of(found) {
-        Some(ClassType::Source(class)) if !can_be_in_class_file(classes, class)? => None,
-        _ => Some(found),
+        Some(ClassType::Source(class)) if !can_be_in_class_file(classes, class)? => {
+            Err(Unknown::Mismatch)
+        }
+        _ => Ok(found),
     })
 }
 
@@ -918,6 +1002,9 @@ mod tests {
     use super::Relation::{self, Either, No, Subtype, Unchecked, Undecided};
     use super::relation;
     use crate::library::Library;
+    use crate::library::Unknown::{
+        ClassFile, Limit, LowerBound, Mismatch, TypeArguments as Arguments,
+    };
     use crate::sema::SourceType;
     use crate::sema::library_member::{MemberView, ParameterType, parameter_types};
     use crate::test_library::class_files::{class_path, erased};
@@ -1001,7 +1088,7 @@ mod tests {
             ("LList<{S}>;", "LList<{C}>;", No),
             ("LList<+{S}>;", "LList<{S}>;", No),
             ("LList<*>;", "LList<{S}>;", No),
-            ("LList<-{S}>;", "LList<{S}>;", Undecided),
+            ("LList<-{S}>;", "LList<{S}>;", Undecided(LowerBound)),
             ("LList<-{S}>;", "LList<{C}>;", No),
             ("LList<{S}>;", "LList<+{C}>;", Subtype),
             ("LList<{I}>;", "LList<+{C}>;", No),
@@ -1035,12 +1122,12 @@ mod tests {
             ("LPar<**>;", "LPar<*+Ljava/lang/Number;>;", Subtype),
             ("LPar<**>;", "LPar<*+{I}>;", No),
             // A capture that says more than its type variables.
-            ("LPar<*-{I}>;", "LPar<-{I}*>;", Undecided),
+            ("LPar<*-{I}>;", "LPar<-{I}*>;", Undecided(LowerBound)),
             ("LPar<*-{I}>;", "LPar<{S}*>;", No),
             ("LPar<{I}-{I}>;", "LPar<{S}*>;", No),
             ("LPar<*-{I}>;", "LPar<*-{I}>;", Subtype),
             ("LPar<*-{I}>;", "LPar<+Ljava/lang/Number;*>;", Subtype),
-            ("LBroken<-{S}>;", "LBroken<-{I}>;", Undecided),
+            ("LBroken<-{S}>;", "LBroken<-{I}>;", Undecided(ClassFile)),
             ("LSink<{O}*>;", "LSink<{O}+LList<-LColl<*>;>;>;", Subtype),
             // The bounds are those of the class that names the wildcard.
             ("LFlip<**>;", "LN<+{C}+Ljava/lang/Number;>;", Subtype),
@@ -1079,7 +1166,7 @@ mod tests {
             (
                 "LLoop<*>;",
                 "LLoop<+Ljava/lang/Comparable<-LLoop<*>;>;>;",
-                Undecided,
+                Undecided(Limit),
             ),
             // Equal types inside an argument.
             ("LList<LList<{S}>;>;", "LList<LList<{S}>;>;", Subtype),
@@ -1087,13 +1174,33 @@ mod tests {
             ("LList<LList<*>;>;", "LList<LList<{S}>;>;", No),
             ("LList<LList<{S}>;>;", "LList<LColl<{S}>;>;", No),
             ("LList<LList<+{S}>;>;", "LList<LList<+{S}>;>;", Subtype),
-            ("LList<LList<+{S}>;>;", "LList<LList<+{C}>;>;", Undecided),
-            ("LList<LList<*>;>;", "LList<LList<+{C}>;>;", Undecided),
-            ("LList<LList<+{C}>;>;", "LList<LList<*>;>;", Undecided),
+            (
+                "LList<LList<+{S}>;>;",
+                "LList<LList<+{C}>;>;",
+                Undecided(Arguments),
+            ),
+            (
+                "LList<LList<*>;>;",
+                "LList<LList<+{C}>;>;",
+                Undecided(Arguments),
+            ),
+            (
+                "LList<LList<+{C}>;>;",
+                "LList<LList<*>;>;",
+                Undecided(Arguments),
+            ),
             ("LList<LList<*>;>;", "LList<LList<-{S}>;>;", No),
             ("LList<LList<-{S}>;>;", "LList<LList<-{C}>;>;", No),
-            ("LList<LList<-{S}>;>;", "LList<LList<{S}>;>;", Undecided),
-            ("LList<LList<{S}>;>;", "LList<LList<-{S}>;>;", Undecided),
+            (
+                "LList<LList<-{S}>;>;",
+                "LList<LList<{S}>;>;",
+                Undecided(LowerBound),
+            ),
+            (
+                "LList<LList<{S}>;>;",
+                "LList<LList<-{S}>;>;",
+                Undecided(LowerBound),
+            ),
             ("LList<LList<{I}>;>;", "LList<LList<-{S}>;>;", No),
             ("LList<LList;>;", "LList<LList<{S}>;>;", No),
             ("LList<LList<{S}>;>;", "LList<LList;>;", No),
@@ -1114,6 +1221,8 @@ mod tests {
             ("LList<-{C}>;", "LColl<-{S}>;", Subtype),
             ("LList<*>;", "LColl<{S}>;", No),
             ("LFixed<{I}>;", "LColl<{S}>;", Subtype),
+            // The type arguments do not fit the class, and it needs none of them for this.
+            ("LFixed<{S}{S}>;", "LColl<{S}>;", Subtype),
             ("LRows<{S}>;", "LColl<LList<{S}>;>;", Subtype),
             ("LRows<{S}>;", "LColl<LList<{I}>;>;", No),
             ("LRows<+{S}>;", "LColl<LList<{S}>;>;", No),
@@ -1130,7 +1239,7 @@ mod tests {
             ("LN<{S}{S}>;", "LN<{S}{I}>;", No),
             ("LN<+{I}{S}>;", "LN<+{C}{I}>;", No),
             // Two ways give one supertype different type arguments.
-            ("LTwoWays;", "LColl<{S}>;", Undecided),
+            ("LTwoWays;", "LColl<{S}>;", Undecided(Mismatch)),
             ("LTwoWays;", "LColl<*>;", Subtype),
             // Raw types.
             ("LList;", "LList<{S}>;", Unchecked),
@@ -1161,23 +1270,31 @@ mod tests {
             ("LList<LGone;>;", "LList<LGone;>;", Subtype),
             ("LList<LGone;>;", "LList<+LGone;>;", Subtype),
             ("LList<LGone;>;", "LList<{S}>;", No),
-            ("LList<LGone;>;", "LList<+{C}>;", Undecided),
-            ("LList<LLost;>;", "LList<+{C}>;", Undecided),
+            ("LList<LGone;>;", "LList<+{C}>;", Undecided(ClassFile)),
+            ("LList<LLost;>;", "LList<+{C}>;", Undecided(ClassFile)),
             // The bounds are needed only if that of the wildcard is no subtype.
             ("LBroken<{S}>;", "LBroken<{S}>;", Subtype),
             ("LBroken<+{S}>;", "LBroken<+{C}>;", Subtype),
-            ("LBroken<*>;", "LBroken<+{C}>;", Undecided),
+            ("LBroken<*>;", "LBroken<+{C}>;", Undecided(ClassFile)),
             ("LFar<+{S}>;", "LFar<+{C}>;", Subtype),
-            ("LFar<*>;", "LFar<+{C}>;", Undecided),
-            ("LNum<**>;", "LNum<+Ljava/lang/Number;*>;", Undecided),
+            ("LFar<*>;", "LFar<+{C}>;", Undecided(ClassFile)),
+            (
+                "LNum<**>;",
+                "LNum<+Ljava/lang/Number;*>;",
+                Undecided(Mismatch),
+            ),
             // The class has two larger types as supertypes in each step.
             (
                 "LDeep<{S}>;",
                 "LN<-LDeep<LDeep<{S}>;>;-LDeep<LDeep<{S}>;>;>;",
-                Undecided,
+                Undecided(Limit),
             ),
             // The class has one such supertype. What is beside it still decides.
-            ("LChain<{S}>;", "LColl<-LChain<LChain<{S}>;>;>;", Undecided),
+            (
+                "LChain<{S}>;",
+                "LColl<-LChain<LChain<{S}>;>;>;",
+                Undecided(Limit),
+            ),
             (
                 "LN<LChain<{S}>;{I}>;",
                 "LN<+LColl<-LChain<LChain<{S}>;>;>;{S}>;",
@@ -1208,22 +1325,22 @@ mod tests {
         ];
         with_types(&pairs, |classes, types| {
             for (at, own, other, expected) in [
-                (0, Given, None, Undecided),
+                (0, Given, None, Undecided(Arguments)),
                 (0, Given, Some(Perhaps), Subtype),
                 (0, Given, Some(Raw), Subtype),
-                (0, Raw, Some(Perhaps), Either),
+                (0, Raw, Some(Perhaps), Either(Arguments)),
                 (0, Raw, Some(Given), Unchecked),
-                (0, Perhaps, None, Undecided),
-                (0, Perhaps, Some(Given), Undecided),
-                (0, Perhaps, Some(Perhaps), Either),
+                (0, Perhaps, None, Undecided(Arguments)),
+                (0, Perhaps, Some(Given), Undecided(Arguments)),
+                (0, Perhaps, Some(Perhaps), Either(Arguments)),
                 (0, Perhaps, Some(Raw), Subtype),
                 (1, Given, None, Subtype),
-                (1, Perhaps, None, Either),
+                (1, Perhaps, None, Either(Arguments)),
                 // The raw type sees a raw supertype, and each other one `Coll<String>`.
                 (2, Given, None, Subtype),
-                (2, Perhaps, None, Either),
+                (2, Perhaps, None, Either(Arguments)),
                 (3, Given, None, No),
-                (3, Perhaps, None, Undecided),
+                (3, Perhaps, None, Undecided(Arguments)),
             ] {
                 let (from, to) = types[at];
                 let to = other.map_or(to, |it| to.with_arguments(it));
@@ -1244,8 +1361,8 @@ mod tests {
         let rows: &[(&str, &str, &str, Relation)] = &[
             (raw, "LNames;", "LColl<{S}>;", Subtype),
             (raw, "LNames;", "LColl<{I}>;", Unchecked),
-            (raw, "LFarColl<*>;", integers, Either),
-            ("LNames;", "LFarColl<*>;", integers, Undecided),
+            (raw, "LFarColl<*>;", integers, Either(ClassFile)),
+            ("LNames;", "LFarColl<*>;", integers, Undecided(ClassFile)),
             ("LNames;", "LList<{I}>;", "LColl<{C}>;", No),
         ];
         let pairs: Vec<_> = rows
@@ -1277,7 +1394,7 @@ mod tests {
             ("LNames;", "LColl<{S}>;", "LColl<*>;", Subtype),
             (raw, "LColl<{S}>;", "LColl<{I}>;", Unchecked),
             ("LNames;", "LColl<{S}>;", "LColl<{I}>;", No),
-            ("LFarColl<*>;", "LColl<*>;", integers, Undecided),
+            ("LFarColl<*>;", "LColl<*>;", integers, Undecided(ClassFile)),
         ];
         let pairs: Vec<_> = rows
             .iter()
@@ -1307,15 +1424,39 @@ mod tests {
         for (a, b, or, and) in [
             (Subtype, Subtype, Subtype, Subtype),
             (Subtype, Unchecked, Subtype, Unchecked),
-            (Subtype, Either, Subtype, Either),
-            (Subtype, Undecided, Subtype, Undecided),
+            (Subtype, Either(Limit), Subtype, Either(Limit)),
+            (Subtype, Undecided(Limit), Subtype, Undecided(Limit)),
             (Subtype, No, Subtype, No),
-            (Either, Unchecked, Either, Unchecked),
-            (Either, Undecided, Either, Undecided),
-            (Either, No, Either, No),
-            (Unchecked, Undecided, Either, Undecided),
+            (Either(Limit), Unchecked, Either(Limit), Unchecked),
+            (Either(Limit), No, Either(Limit), No),
+            (Unchecked, Undecided(Limit), Either(Limit), Undecided(Limit)),
             (Unchecked, No, Unchecked, No),
-            (Undecided, No, Undecided, No),
+            (Undecided(Limit), No, Undecided(Limit), No),
+            // Of two reasons, the first one counts that leaves the answer open.
+            (
+                Either(Limit),
+                Either(Arguments),
+                Either(Limit),
+                Either(Limit),
+            ),
+            (
+                Undecided(Mismatch),
+                Undecided(ClassFile),
+                Undecided(ClassFile),
+                Undecided(ClassFile),
+            ),
+            (
+                Either(Arguments),
+                Undecided(Limit),
+                Either(Limit),
+                Undecided(Limit),
+            ),
+            (
+                Either(ClassFile),
+                Undecided(Limit),
+                Either(ClassFile),
+                Undecided(Limit),
+            ),
         ] {
             assert_eq!((a.or(b), a.and(b)), (or, and), "{a:?} {b:?}");
             assert_eq!((b.or(a), b.and(a)), (or, and), "{b:?} {a:?}");

@@ -496,7 +496,7 @@ impl<'a> Scope<'a> {
         };
         Ok(match view {
             View::Raw => raw,
-            View::NotRaw | View::Undecided => ClassUse {
+            View::NotRaw | View::Undecided(_) => ClassUse {
                 class,
                 arguments: TypeArguments::Perhaps,
             },

@@ -10,16 +10,13 @@ use crate::ast::{Class, ClassKind};
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::library::{
-    ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, Access, ErasedType, JAVA_LANG_OBJECT,
-    JvmMethod, LibraryError, Member, NamedMethods, Origin, Selection, Supertype, any_holds,
-    conflicting_supertype, is_supertype,
+    ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, Access, Certain, ErasedType,
+    JAVA_LANG_OBJECT, JvmMethod, LibraryError, Member, NamedMethods, Origin, Selection, Supertype,
+    any_holds, conflicting_supertype, is_supertype, known_if,
 };
 use crate::types::{ArrayElement, ClassId, ClassTable, ClassType, Type};
 use std::cell::LazyCell;
 use std::ops::Deref;
-
-/// Whether something holds, if that is certain.
-pub(super) type Certain = Option<bool>;
 
 struct Inheritance<'a> {
     class: &'a Class,
@@ -166,7 +163,7 @@ impl<'a> Inheritance<'a> {
         other: &Member<'_>,
     ) -> bool {
         let mut parents = self.types[0].parents.iter();
-        parents.any(|&it| named.overrides(it, member, other) == Some(true))
+        parents.any(|&it| named.overrides(it, member, other) == Ok(true))
     }
 
     fn check(
@@ -198,7 +195,7 @@ impl<'a> Inheritance<'a> {
                 && !self.is_interface(member.owner)
                 && !member.method.is_abstract();
             for other in of_interfaces.iter().filter(|_| is_implementation) {
-                if named.is_subsignature(member, other) == Some(true)
+                if named.is_subsignature(member, other) == Ok(true)
                     && !self.overrides_above(named, member, other)
                 {
                     self.check_implementation(named, member, other)?;
@@ -265,7 +262,7 @@ impl<'a> Inheritance<'a> {
             !self.is_interface(it.owner) && (is_of_interface || it.owner < method.owner)
         });
         for other in of_classes {
-            if self.takes_place(named, other, method)? {
+            if self.takes_place(named, other, method).ok()? {
                 // A class below can override this method and not see that it takes that place.
                 return self.dynamic_method(named, other, declared);
             }
@@ -276,7 +273,7 @@ impl<'a> Inheritance<'a> {
         let mut specific = *method;
         for other in others().filter(|it| self.is_interface(it.owner)) {
             if is_supertype(self.types, specific.owner, other.owner)
-                && self.takes_place(named, other, method)?
+                && self.takes_place(named, other, method).ok()?
             {
                 specific = *other;
             }
@@ -306,8 +303,9 @@ impl<'a> Inheritance<'a> {
             of_classes().filter(|it| it.owner >= method.owner && !it.method.is_abstract());
         for other in concrete {
             let replacing = of_classes().filter(|it| it.owner < other.owner);
-            let is_replaced = any_holds(replacing.map(|it| self.takes_place(named, it, other)))?;
-            if !is_replaced && self.takes_place(named, other, method)? {
+            let is_replaced =
+                any_holds(replacing.map(|it| self.takes_place(named, it, other))).ok()?;
+            if !is_replaced && self.takes_place(named, other, method).ok()? {
                 return Some(*other);
             }
         }
@@ -332,7 +330,7 @@ impl<'a> Inheritance<'a> {
         let is_equivalent = is_beside.then(|| named.are_equivalent_members(member, other));
         let overrides = std::iter::once_with(|| named.overrides_in_any(member, other));
         let answer = any_holds(overrides.chain(is_equivalent));
-        answer.or_else(|| has_equal_erasure(member, other).then_some(true))
+        answer.or_else(|_| known_if(has_equal_erasure(member, other), true))
     }
 
     /// Refuse the class because its objects run another method than `member` for a call of
@@ -417,7 +415,7 @@ impl<'a> Inheritance<'a> {
     ) -> Vec<(Vec<ErasedType>, bool)> {
         let overridden = declared.iter().filter_map(|it| {
             let is_overridden = named.overrides_in_any(member, it);
-            (is_overridden != Some(false)).then_some((it, is_overridden == Some(true)))
+            (is_overridden != Ok(false)).then_some((it, is_overridden == Ok(true)))
         });
         std::iter::once((member, true))
             .chain(overridden)
@@ -468,7 +466,7 @@ impl<'a> Inheritance<'a> {
         } else {
             named.is_equivalent(member, other)
         };
-        if has_signature == Some(true) {
+        if has_signature == Ok(true) {
             return Ok(());
         }
         let pairs = erasures
@@ -476,25 +474,25 @@ impl<'a> Inheritance<'a> {
             .flat_map(|a| others.iter().map(move |b| (a, b)));
         let equal = pairs.filter(|((a, _), (b, _))| a == b);
         let is_replaced = any_holds(
-            equal.map(|((_, is_first), (_, is_second))| (*is_first && *is_second).then_some(true)),
+            equal.map(|((_, is_first), (_, is_second))| known_if(*is_first && *is_second, true)),
         );
-        if is_replaced == Some(false) && has_signature.is_some() {
+        if is_replaced == Ok(false) && has_signature.is_ok() {
             return Ok(());
         }
         // Below a raw type, the signatures can differ although one method overrides the other.
         let is_pair = [(member, other), (other, member)]
             .iter()
-            .any(|(a, b)| named.overrides_in_any(a, b) == Some(true));
+            .any(|(a, b)| named.overrides_in_any(a, b) == Ok(true));
         if is_pair {
             return Ok(());
         }
         let (name, owner) = (&member.method.name, self.name_of(member.owner));
         let other_owner = self.name_of(other.owner);
         Err(match has_signature.and(is_replaced) {
-            None => self.unsupported(format!(
+            Err(_) => self.unsupported(format!(
                 "inheriting the generic method `{name}` from `{owner}` and `{other_owner}` is unsupported"
             )),
-            Some(_) => self.refuse(format!(
+            Ok(_) => self.refuse(format!(
                 "`{name}` of `{owner}` has the erased parameters of a method of `{other_owner}` that it does not override"
             )),
         })
@@ -521,9 +519,9 @@ impl<'a> Inheritance<'a> {
             return refuse("has weaker access than the method");
         }
         match has_result_for(self.classes, named, member, other)? {
-            Some(true) => {}
-            Some(false) => return refuse("has another result than the method"),
-            None => {
+            Ok(true) => {}
+            Ok(false) => return refuse("has another result than the method"),
+            Err(_) => {
                 return Err(self.unsupported(format!(
                     "implementing `{name}` of `{other_owner}` with another generic result is unsupported"
                 )));
@@ -552,11 +550,11 @@ impl<'a> Inheritance<'a> {
         // Two methods can both be equivalent to a third one and not to each other, so each method
         // has a group of its own.
         for &first in &members {
-            let is_equal = |it: &&&Member<'_>| named.is_equivalent(first, it) == Some(true);
+            let is_equal = |it: &&&Member<'_>| named.is_equivalent(first, it) == Ok(true);
             let equal: Vec<_> = members.iter().filter(is_equal).copied().collect();
             let are_equal_above = |a: &Member<'_>, b: &Member<'_>| {
                 let mut parents = self.types[0].parents.iter();
-                parents.any(|&it| named.are_equivalent_members_in(it, a, b) == Some(true))
+                parents.any(|&it| named.are_equivalent_members_in(it, a, b) == Ok(true))
             };
             let is_new = |a: &Member<'_>| {
                 let mut equal = equal.iter();
@@ -587,8 +585,8 @@ impl<'a> Inheritance<'a> {
                 let mut replaces_all = true;
                 for b in &equal {
                     let replaces = has_result_for(self.classes, named, a, b)?;
-                    is_certain &= replaces.is_some();
-                    replaces_all &= replaces == Some(true);
+                    is_certain &= replaces.is_ok();
+                    replaces_all &= replaces == Ok(true);
                 }
                 has_result |= replaces_all;
             }

@@ -14,7 +14,7 @@ use crate::library::{
     CaptureId, ClassFileRecord, ErasedType, FieldRecord, Hierarchy, InducedPart, InducedTypes,
     InnerClassRecord, JAVA_LANG_OBJECT, JAVA_LANG_STRING, LevelArguments, Library, LibraryError,
     MethodNames, MethodRecord, Nesting, Origin, SeenSupertype, SourceClasses, Supertype,
-    TypeArgument, UsedClasses, View,
+    TypeArgument, Unknown, UsedClasses, View,
 };
 
 /// The classes of one compilation: those declared in source, in the order of the
@@ -305,7 +305,7 @@ impl<'l> ClassTable<'l> {
     pub(crate) fn own_view(&self, ty: ClassUse) -> Result<View, LibraryError> {
         Ok(match ty.arguments {
             TypeArguments::Given | TypeArguments::Known(_) => View::NotRaw,
-            TypeArguments::Perhaps => View::Undecided,
+            TypeArguments::Perhaps => View::Undecided(Unknown::TypeArguments),
             TypeArguments::None => {
                 let library = self.library.library();
                 let is_source = |name: &str| self.find(name).is_some();
@@ -329,8 +329,7 @@ impl<'l> ClassTable<'l> {
             TypeArguments::Given | TypeArguments::Known(_) => {
                 (with_arguments().view, with_arguments())
             }
-            TypeArguments::Perhaps if raw().view == with_arguments().view => (raw().view, raw()),
-            TypeArguments::Perhaps => (View::Undecided, raw()),
+            TypeArguments::Perhaps => (raw().view.merge(with_arguments().view), raw()),
         })
     }
 

@@ -10,7 +10,7 @@ use std::cell::OnceCell;
 use super::{MAX_WORK, Question, Relation, erased, relation_in};
 use crate::fxhash::FxHashSet;
 use crate::library::{
-    Capture, CaptureId, GenericElement, GenericType, LibraryError, TypeArgument,
+    Capture, CaptureId, Certain, GenericElement, GenericType, LibraryError, TypeArgument, Unknown,
     arguments_in_scope, bounds_of_parameter, captures_in,
 };
 use crate::sema::library_member::LowerBound;
@@ -122,40 +122,43 @@ impl<'c, 'l> CallTypes<'c, 'l> {
     }
 
     /// Whether an argument of type `from` converts in `phase` to a type variable with the lower
-    /// bound `lower`. No unchecked conversion ends at a type variable (JLS 25 §5.1.9). Nothing if
-    /// it is not known.
+    /// bound `lower`. No unchecked conversion ends at a type variable (JLS 25 §5.1.9).
     pub(in crate::sema) fn converts_to_variable(
         &self,
         from: SourceType,
         lower: LowerBound,
         phase: Phase,
-    ) -> Result<Option<bool>, LibraryError> {
+    ) -> Result<Certain, LibraryError> {
         if from == SourceType::Null {
-            return Ok(Some(true));
+            return Ok(Ok(true));
         }
         match lower {
             LowerBound::Type(lower) => Ok(self.argument_relation(from, lower, phase)?.is_subtype()),
             LowerBound::Null => match self.boxed(from, phase)? {
                 Some(from) => self.is_below_variable(from, lower),
-                None => Ok(Some(false)),
+                None => Ok(Ok(false)),
             },
         }
     }
 
     /// Whether the reference type `ty`, which is not the null type, is a subtype of a type variable
-    /// with the lower bound `lower`. Nothing if it is not known.
+    /// with the lower bound `lower`.
     pub(in crate::sema) fn is_below_variable(
         &self,
         ty: SourceType,
         lower: LowerBound,
-    ) -> Result<Option<bool>, LibraryError> {
+    ) -> Result<Certain, LibraryError> {
         match lower {
             LowerBound::Type(lower) => Ok(self.relation(ty, lower)?.is_subtype()),
             LowerBound::Null => {
                 let pairs = self.pairs_for(ty);
                 let has_path =
                     pairs.is_some_and(|it| it.has_path(self.classes, End::Type(ty), End::Variable));
-                Ok((!has_path).then_some(false))
+                Ok(if has_path {
+                    Err(Unknown::LowerBound)
+                } else {
+                    Ok(false)
+                })
             }
         }
     }
@@ -176,9 +179,9 @@ impl<'c, 'l> CallTypes<'c, 'l> {
     /// The answer `found` for `from` and `to`, or a weaker one if a path between them can change it.
     fn with_paths(&self, found: Relation, from: SourceType, to: SourceType) -> Relation {
         let changed = match found {
-            Relation::No => Relation::Undecided,
-            Relation::Unchecked => Relation::Either,
-            Relation::Subtype | Relation::Either | Relation::Undecided => return found,
+            Relation::No => Relation::Undecided(Unknown::LowerBound),
+            Relation::Unchecked => Relation::Either(Unknown::LowerBound),
+            Relation::Subtype | Relation::Either(_) | Relation::Undecided(_) => return found,
         };
         if from == SourceType::Null || !self.can_have_path(from) {
             return found;
@@ -336,15 +339,12 @@ impl Pairs {
         let to = match &to.element {
             GenericElement::Captured(capture, position) => {
                 match question.wildcard(capture, *position) {
-                    Some(TypeArgument::Super(mut lower)) => {
-                        let dims = lower.dims.checked_add(to.dims);
-                        dims.map_or(End::Unknown, |dims| {
-                            lower.dims = dims;
-                            end(&lower)
-                        })
+                    Ok(TypeArgument::Super(lower)) => {
+                        let lower = lower.array(to.dims);
+                        lower.map_or(End::Unknown, |lower| end(&lower))
                     }
-                    Some(_) => End::Variable,
-                    None => End::Unknown,
+                    Ok(_) => End::Variable,
+                    Err(_) => End::Unknown,
                 }
             }
             _ => end(to),
@@ -437,7 +437,7 @@ impl Pairs {
         let class = classes.class_type(&capture.class);
         let class = class.and_then(|it| Ok(classes.supertypes(it)?.first()));
         let in_scope = class.ok().flatten().and_then(|class| {
-            let arguments = arguments_in_scope(class, &capture.arguments)?;
+            let arguments = arguments_in_scope(class, &capture.arguments).ok()?;
             Some((class, arguments))
         });
         let Some((class, arguments)) = in_scope else {
@@ -450,7 +450,7 @@ impl Pairs {
             };
             let levels = &capture.arguments;
             let bounds = bounds_of_parameter(class, levels, position, capture.id, &mut self.work);
-            let Some(bounds) = bounds else {
+            let Ok(bounds) = bounds else {
                 // The bounds are too much work, and so are the pairs of their types.
                 self.add_unknown();
                 return;
@@ -487,7 +487,7 @@ impl Pairs {
         let found = question.is_subtype(ty, other);
         self.captures = question.captures;
         self.work = question.work;
-        found == Some(true)
+        found == Ok(true)
     }
 }
 
@@ -498,7 +498,7 @@ fn can_have_wildcards(ty: SourceType) -> bool {
 /// The erasure of `ty`. Nothing for a type variable of a capture, and if a class file is missing
 /// or damaged.
 fn known_erasure(classes: &ClassTable<'_>, ty: &GenericType) -> Option<SourceType> {
-    erased(classes, ty).ok().flatten()
+    erased(classes, ty).ok()?.ok()
 }
 
 /// Whether the erasure of `from` is a subtype of that of `to`, or this is not known.

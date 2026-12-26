@@ -2,7 +2,7 @@
 //! bridge methods that a class needs.
 
 use super::inheritance::{
-    Certain, check_inherited_methods, check_run_methods, check_type_arguments, names_of_interfaces,
+    check_inherited_methods, check_run_methods, check_type_arguments, names_of_interfaces,
     repeated_names,
 };
 use super::library_member::{
@@ -16,9 +16,9 @@ use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::library::{
     ACC_ABSTRACT, ACC_FINAL, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, BridgeCall,
-    ClassFileRecord, Element, LibraryError, Member, MethodRecord, NamedMethods, Origin,
-    SearchStart, SeenType, Supertype, any_holds, certainly_converts, is_overridable, is_supertype,
-    methods,
+    Certain, ClassFileRecord, Element, LibraryError, Member, MethodRecord, NamedMethods, Origin,
+    SearchStart, SeenType, Supertype, Unknown, any_holds, certainly_converts, is_overridable,
+    is_supertype, known_if, methods,
 };
 use crate::span::Span;
 use crate::types::{ClassId, ClassTable, ClassType, Type};
@@ -146,14 +146,14 @@ pub(super) fn check_methods(
                     continue;
                 }
                 let is_seen = if is_direct {
-                    Some(true)
+                    Ok(true)
                 } else {
                     is_overridden_by_direct(types, named, &member)
                 };
-                if is_seen == Some(false) {
+                if is_seen == Ok(false) {
                     continue;
                 }
-                let is_certain = is_seen == Some(true);
+                let is_certain = is_seen == Ok(true);
                 if !has_signature_of(named, &own_member, &ty.record, &member, is_certain, span)? {
                     overloaded.push((other, is_certain));
                     continue;
@@ -334,8 +334,8 @@ fn has_signature_of(
     span: Span,
 ) -> SemaResult<bool> {
     match named.is_subsignature(own, other) {
-        Some(true) => Ok(true),
-        Some(false) => {
+        Ok(true) => Ok(true),
+        Ok(false) => {
             let parameters = own.method.signature.parameters.iter();
             let others = other.method.signature.parameters.iter();
             if !parameters
@@ -355,7 +355,7 @@ fn has_signature_of(
             );
             Err(Diagnostic::semantic(span, message).into())
         }
-        None => Err(unsupported_override(own.method, span)),
+        Err(_) => Err(unsupported_override(own.method, span)),
     }
 }
 
@@ -392,9 +392,9 @@ fn check_override(
         return refuse("throws a checked exception that is not permitted by the method");
     }
     match has_result_for(classes, named, own_member, member)? {
-        Some(true) => Ok(()),
-        Some(false) => refuse("has another result than the method"),
-        None => Err(unsupported_override(own, span)),
+        Ok(true) => Ok(()),
+        Ok(false) => refuse("has another result than the method"),
+        Err(_) => Err(unsupported_override(own, span)),
     }
 }
 
@@ -408,17 +408,17 @@ pub(super) fn has_result_for(
 ) -> Result<Certain, LibraryError> {
     let is_void = |it: &Member<'_>| it.method.signature.result.is_none();
     if is_void(member) || is_void(other) {
-        return Ok(Some(is_void(member) && is_void(other)));
+        return Ok(Ok(is_void(member) && is_void(other)));
     }
     let (Some(own), Some(other)) = (named.result(member), named.result(other)) else {
-        return Ok(None);
+        return Ok(Err(Unknown::TypeArguments));
     };
     let has_equal_erasure = own.erased == other.erased;
     // Only the erasure can take the place of a type parameter of the method itself.
     if other.ty.is_of_method() {
         let is_erasure = has_equal_erasure && !own.is_of_generic && !own.ty.has_arguments();
-        let is_equal = own.ty.equals(&other.ty) == Some(true);
-        return Ok((is_equal || is_erasure).then_some(true));
+        let is_equal = own.ty.equals(&other.ty) == Ok(true);
+        return Ok(known_if(is_equal || is_erasure, true));
     }
     if !has_equal_erasure {
         let erased = to_type(classes, &other.erased)?;
@@ -426,7 +426,7 @@ pub(super) fn has_result_for(
             && is_erased_subtype(classes, to_type(classes, &own.erased)?, erased)?;
         if !is_subtype {
             // The erasure of a type parameter is that of its first bound only.
-            return Ok((!own.ty.is_of_method()).then_some(false));
+            return Ok(known_if(!own.ty.is_of_method(), false));
         }
     }
     let is_certain = if !other.ty.has_arguments() {
@@ -436,7 +436,7 @@ pub(super) fn has_result_for(
     } else {
         converts_with_arguments(classes, &own, &other)?
     };
-    Ok(is_certain.then_some(true))
+    Ok(known_if(is_certain, true))
 }
 
 /// Whether it is certain that `own` converts to `other`, which has type arguments. Its erasure
@@ -504,15 +504,15 @@ fn check_abstract_methods<'t>(
             // A class of another package does not have a method with package access, but its
             // objects need an implementation.
             let is_missing = match is_member {
-                Some(false) if member.has_package_access() => {
+                Ok(false) if member.has_package_access() => {
                     named.is_overridden_in_any(&member).map(|it| !it)
                 }
                 is_member => is_member,
             };
             match is_missing {
-                Some(true) => {}
-                Some(false) => continue,
-                None => {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(_) => {
                     open.get_or_insert(member.method);
                     continue;
                 }

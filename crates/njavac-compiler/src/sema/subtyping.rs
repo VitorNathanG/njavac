@@ -1,6 +1,7 @@
 //! Conversions between reference types, and between primitive and reference types.
 
 use std::cmp::Ordering;
+use std::mem::discriminant;
 
 use super::source_type::SourceElement;
 use super::{SourceType, primitive_widens_to};
@@ -155,9 +156,13 @@ pub(super) fn view(
             if !is_class_subtype(classes, part_class, ClassType::Library(class))? {
                 continue;
             }
-            let part_view = view(classes, part, class)?;
-            if seen.is_some_and(|it| it != part_view) {
-                return Ok(View::Undecided);
+            let mut part_view = view(classes, part, class)?;
+            if let Some(other) = seen {
+                let differs = discriminant(&part_view) != discriminant(&other);
+                part_view = part_view.merge(other);
+                if differs {
+                    return Ok(part_view);
+                }
             }
             seen = Some(part_view);
         }

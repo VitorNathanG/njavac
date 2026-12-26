@@ -116,7 +116,7 @@ impl MemberView<'_> {
             && let TypeArguments::Known(id) = receiver.arguments
         {
             let class = &classes.supertypes(receiver.class)?[0];
-            types_of_parameters(class, &classes.arguments(id), capture)
+            types_of_parameters(class, &classes.arguments(id), capture).ok()
         } else {
             None
         };
@@ -198,7 +198,7 @@ fn used_type(
     let can_have_arguments = class.map(|it| classes.has_raw_type(it)).transpose()?;
     Ok(Some(if can_have_arguments == Some(true) {
         erasure.with_arguments(match view.view {
-            View::Undecided => TypeArguments::Perhaps,
+            View::Undecided(_) => TypeArguments::Perhaps,
             View::Raw | View::NotRaw => TypeArguments::Given,
         })
     } else {
@@ -626,13 +626,14 @@ fn lower_bound_of_variable(
     let GenericElement::Captured(capture, position) = &ty.element else {
         unreachable!("the type is a captured type variable")
     };
-    let Some(mut lower) = lower_bound(classes, capture, *position) else {
-        return Ok(Some(LowerBound::Null));
+    let lower = match lower_bound(classes, capture, *position) {
+        Ok(Some(lower)) => lower.array(ty.dims),
+        Ok(None) => return Ok(Some(LowerBound::Null)),
+        Err(reason) => Err(reason),
     };
-    let Some(dims) = lower.dims.checked_add(ty.dims) else {
+    let Ok(lower) = lower else {
         return Ok(None);
     };
-    lower.dims = dims;
     Ok(match known_type(classes, declared, Some(&lower), view)? {
         Some(lower) if is_reference_subtype(classes, lower, upper)? => {
             Some(LowerBound::Type(lower))
@@ -713,7 +714,7 @@ pub(super) fn parameter_types(
                 }
                 return Ok(used_type(classes, ty, None, view)?.map(ParameterType::Type));
             };
-            if ty.has_type_argument && view.view == View::Undecided {
+            if ty.has_type_argument && matches!(view.view, View::Undecided(_)) {
                 return Ok(None);
             }
             let is_of_parameter = generic.is_of_parameter();
@@ -805,7 +806,7 @@ fn thrown_class(
     }
     let view = MemberView {
         view,
-        substitution: seen.substitution.as_ref(),
+        substitution: seen.substitution.as_ref().ok(),
         receiver: Some((receiver, classes.new_capture(receiver))),
     };
     let ty = view.substitute(classes, parameter)?;

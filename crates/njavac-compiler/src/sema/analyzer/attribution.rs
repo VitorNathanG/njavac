@@ -9,9 +9,10 @@ use std::fmt;
 
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::{
-    ACC_PRIVATE, ACC_PROTECTED, ACC_STATIC, Access, CLONEABLE, ClassFileRecord, JAVA_LANG_CLASS,
-    JAVA_LANG_OBJECT, JvmMethod, LibraryError, Member, MethodRecord, NamedMethods, Origin,
-    SERIALIZABLE, Selection, Supertype, all_hold, is_inherited, is_supertype,
+    ACC_PRIVATE, ACC_PROTECTED, ACC_STATIC, Access, CLONEABLE, Certain, ClassFileRecord,
+    JAVA_LANG_CLASS, JAVA_LANG_OBJECT, JvmMethod, LibraryError, Member, MethodRecord, NamedMethods,
+    Origin, SERIALIZABLE, Selection, Supertype, Unknown, all_hold, is_inherited, is_supertype,
+    known_if,
 };
 use crate::span::Span;
 
@@ -449,12 +450,12 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let named = NamedMethods::new(types, &name.text);
         for &direct in types[0].parents.iter().filter(|it| **it != position) {
             match named.is_overridden(direct, &member) {
-                Some(false) => {}
-                Some(true) => {
+                Ok(false) => {}
+                Ok(true) => {
                     let message = format!("another direct supertype overrides {callee}");
                     return Err(Diagnostic::semantic(name.span, message).into());
                 }
-                None => return Err(undecided_methods(&name.text, name.span)),
+                Err(_) => return Err(undecided_methods(&name.text, name.span)),
             }
         }
         Ok(())
@@ -1530,15 +1531,15 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         for operand in &operands {
             let converts = match lower {
                 Some(lower) => types.converts_to_variable(operand.ty, lower, Phase::Loose)?,
-                None => (operand.ty == SourceType::Null).then_some(true),
+                None => known_if(operand.ty == SourceType::Null, true),
             };
             match converts {
-                Some(true) => {}
-                Some(false) => {
+                Ok(true) => {}
+                Ok(false) => {
                     let span = exprs.span(operand.expr);
                     return Err(self.not_within_variable(operand.ty, span).into());
                 }
-                None => is_decided = false,
+                Err(_) => is_decided = false,
             }
         }
         if !is_decided {
@@ -1556,14 +1557,18 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// Whether a `String` can be cast to a type variable with the upper bounds `upper` (JLS 25
-    /// §5.1.6.1). Nothing if that depends on the type arguments of a bound.
-    fn is_string_castable(&self, upper: SourceType) -> Result<Option<bool>, LibraryError> {
+    /// §5.1.6.1).
+    fn is_string_castable(&self, upper: SourceType) -> Result<Certain, LibraryError> {
         let classes = self.class.classes;
         let string = SourceType::string();
         if !is_reference_subtype(classes, string, upper)? {
-            return Ok(Some(false));
+            return Ok(Ok(false));
         }
-        Ok((relation(classes, string, upper)? == Relation::Subtype).then_some(true))
+        Ok(match relation(classes, string, upper)? {
+            Relation::Subtype => Ok(true),
+            Relation::Unchecked | Relation::No => Err(Unknown::TypeArguments),
+            Relation::Either(reason) | Relation::Undecided(reason) => Err(reason),
+        })
     }
 
     /// Check that `update`, a numeric compound assignment to `target` or an increment or decrement
@@ -1580,12 +1585,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             return Ok(());
         };
         let types = CallTypes::outside_call(self.class.classes);
-        let is_storable = lower.map(|it| types.is_below_variable(upper, it));
-        let is_storable = is_storable.transpose()?;
-        match is_storable.flatten() {
-            Some(true) => self.record_variable_type(update),
-            Some(false) => return Err(self.not_within_variable(upper, span).into()),
-            None => return Err(self.unsupported_assignment(id, span).into()),
+        let is_storable = match lower {
+            Some(lower) => types.is_below_variable(upper, lower)?,
+            None => Err(Unknown::TypeArguments),
+        };
+        match is_storable {
+            Ok(true) => self.record_variable_type(update),
+            Ok(false) => return Err(self.not_within_variable(upper, span).into()),
+            Err(_) => return Err(self.unsupported_assignment(id, span).into()),
         }
         Ok(())
     }
@@ -1622,12 +1629,12 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             if let ActiveTarget::LibraryField(id, FieldType::Variable { upper, .. }) = var {
                 if is_string {
                     match self.is_string_castable(upper)? {
-                        Some(true) => self.record_variable_type(expr),
-                        Some(false) => {
+                        Ok(true) => self.record_variable_type(expr),
+                        Ok(false) => {
                             let span = exprs.span(value);
                             return Err(self.incompatible(source_ty, upper, span).into());
                         }
-                        None => return Err(self.unsupported_assignment(id, span).into()),
+                        Err(_) => return Err(self.unsupported_assignment(id, span).into()),
                     }
                 }
                 is_string
@@ -2018,18 +2025,18 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 // parameter, or of its components in an invocation with variable arity.
                 (true, true) => {
                     let objects = SourceType::with_dims(ClassType::Object.into(), 1);
-                    let mut is_array = Some(args.len() == 1);
+                    let mut is_array = Ok(args.len() == 1);
                     for operand in operands {
-                        if is_array == Some(false) {
+                        if is_array == Ok(false) {
                             break;
                         }
                         let found = call.argument_relation(operand.ty, objects, Phase::Loose)?;
                         is_array = all_hold([is_array, found.converts()]);
                     }
                     match is_array {
-                        Some(true) => objects,
-                        Some(false) => SourceType::object(),
-                        None => {
+                        Ok(true) => objects,
+                        Ok(false) => SourceType::object(),
+                        Err(_) => {
                             let message = "a conditional expression that perhaps is an array as \
                                            the argument of a signature polymorphic method is \
                                            unsupported";
@@ -2394,7 +2401,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             method: found.method,
         };
         let named = NamedMethods::new(types, chosen.name());
-        named.is_equivalent(&self.member_of(types, chosen), &found) == Some(true)
+        named.is_equivalent(&self.member_of(types, chosen), &found) == Ok(true)
     }
 
     /// The method `candidate`, which one of `types` declares, among theirs.
@@ -2603,7 +2610,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             MethodCandidate::Library { method, .. } => {
                 let result = library_result.expect("the result of a library method is known");
                 let value = call_type.unwrap_or(result);
-                let is_erased = matches!(conversion, Relation::Unchecked | Relation::Either);
+                let is_erased = matches!(conversion, Relation::Unchecked | Relation::Either(_));
                 if value.is_variable && is_erased {
                     return Err(Diagnostic::unsupported_semantic(
                         name.span,
@@ -2615,7 +2622,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 // An unchecked conversion erases the type of the call (JLS 25 §15.12.2.6).
                 if conversion == Relation::Unchecked {
                     result = result.with_arguments(TypeArguments::None);
-                } else if conversion == Relation::Either
+                } else if matches!(conversion, Relation::Either(_))
                     && result.arguments() != TypeArguments::None
                 {
                     result = result.with_arguments(TypeArguments::Perhaps);
@@ -3592,7 +3599,7 @@ impl MethodCandidate<'_> {
             return Ok(if is_excluded {
                 Relation::No
             } else {
-                Relation::Undecided
+                Relation::Undecided(Unknown::TypeArguments)
             });
         }
         let count = argument_count(operands);
@@ -3611,9 +3618,9 @@ impl MethodCandidate<'_> {
                 ParameterType::Type(param) => call.argument_relation(operand.ty, param, phase)?,
                 ParameterType::Variable(variable) => {
                     match call.converts_to_variable(operand.ty, variable.lower, phase)? {
-                        Some(true) => Relation::Subtype,
-                        Some(false) => Relation::No,
-                        None => Relation::Undecided,
+                        Ok(true) => Relation::Subtype,
+                        Ok(false) => Relation::No,
+                        Err(reason) => Relation::Undecided(reason),
                     }
                 }
             };
@@ -3626,8 +3633,7 @@ impl MethodCandidate<'_> {
     }
 
     /// Whether this candidate is more specific than `other`, or as specific, for `count`
-    /// arguments (JLS 25 §15.12.2.5). Both are applicable in `phase`. Nothing if the class
-    /// files leave it open.
+    /// arguments (JLS 25 §15.12.2.5). Both are applicable in `phase`.
     fn is_more_specific(
         &self,
         classes: &ClassTable<'_>,
@@ -3635,11 +3641,11 @@ impl MethodCandidate<'_> {
         other: &Self,
         mut count: usize,
         phase: Phase,
-    ) -> Result<Option<bool>, LibraryError> {
+    ) -> Result<Certain, LibraryError> {
         if phase == Phase::VariableArity && other.parameter_count() == count + 1 {
             count += 1;
         }
-        let mut is_decided = true;
+        let mut found = Ok(true);
         for position in 0..count {
             let from = self.parameter_type(position, phase);
             let to = other.parameter_type(position, phase);
@@ -3656,19 +3662,17 @@ impl MethodCandidate<'_> {
                 (ParameterType::Type(from), ParameterType::Variable(to)) if from.is_reference() => {
                     call.is_below_variable(from, to.lower)?
                 }
-                _ => Some(false),
+                _ => Ok(false),
             };
-            match is_as_specific {
-                Some(true) => {}
-                Some(false) => return Ok(Some(false)),
-                None => is_decided = false,
+            found = all_hold([found, is_as_specific]);
+            if found == Ok(false) {
+                break;
             }
         }
-        Ok(is_decided.then_some(true))
+        Ok(found)
     }
 
     /// Whether the type `from` of a parameter of this method is a subtype of `to`, that of `other`.
-    /// Nothing if the class files leave it open.
     fn is_type_as_specific(
         &self,
         classes: &ClassTable<'_>,
@@ -3676,9 +3680,9 @@ impl MethodCandidate<'_> {
         other: &Self,
         from: SourceType,
         to: SourceType,
-    ) -> Result<Option<bool>, LibraryError> {
+    ) -> Result<Certain, LibraryError> {
         if !from.is_reference() || !to.is_reference() {
-            return is_strict_applicable(classes, from, to).map(Some);
+            return is_strict_applicable(classes, from, to).map(Ok);
         }
         // Both parameters of one class are raw, or none is.
         let is_perhaps = |ty: SourceType| ty.arguments() == TypeArguments::Perhaps;
@@ -3815,7 +3819,7 @@ fn is_excluded_by_erasure(
             };
             call.argument_relation(operand.ty, param.target(), phase)
         });
-        relation.is_ok_and(|it| it.converts() == Some(false))
+        relation.is_ok_and(|it| it.converts() == Ok(false))
     })
 }
 
@@ -4085,9 +4089,9 @@ fn most_specific(
     for (position, candidate) in candidates.iter().enumerate() {
         let conversion = candidate.applicability(classes, call, operands, phase)?;
         match conversion.converts() {
-            Some(true) => applicable.push((position, conversion)),
-            Some(false) => {}
-            None => return Ok(Err(OverloadError::Undecided)),
+            Ok(true) => applicable.push((position, conversion)),
+            Ok(false) => {}
+            Err(_) => return Ok(Err(OverloadError::Undecided)),
         }
     }
     match applicable[..] {
@@ -4103,12 +4107,12 @@ fn most_specific(
         for &(other, _) in applicable.iter().filter(|it| it.0 != position) {
             let other = &candidates[other];
             let is_as_specific = candidate.is_more_specific(classes, call, other, count, phase)?;
-            if is_as_specific == Some(true) {
+            if is_as_specific == Ok(true) {
                 continue;
             }
             match other.is_more_specific(classes, call, candidate, count, phase)? {
-                Some(false) => {}
-                Some(true) if is_as_specific.is_some() => is_maximal = false,
+                Ok(false) => {}
+                Ok(true) if is_as_specific.is_ok() => is_maximal = false,
                 _ => return Ok(Err(OverloadError::Undecided)),
             }
         }

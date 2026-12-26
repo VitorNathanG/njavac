@@ -5,7 +5,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::generic::{
-    GenericSignature, GenericType, MemberTypes, Substitution, all_hold, any_holds,
+    Certain, GenericSignature, GenericType, MemberTypes, Substitution, Unknown, all_hold,
+    any_holds, known_if,
 };
 use super::hierarchy::{Link, MAX_WAYS, Scope, SeenSupertype, Supertype, is_inherited, views_of};
 use super::signature::{ErasedType, MethodSignature};
@@ -102,7 +103,7 @@ impl Member<'_> {
 struct Seen<'t> {
     member: Member<'t>,
     /// Whether the class has the method, declared or inherited.
-    is_member: Option<bool>,
+    is_member: Certain,
     /// Its types in the class, and in the raw type of the class.
     types: Ways,
     raw: Ways,
@@ -188,10 +189,10 @@ struct Overriding {
 }
 
 /// Whether `method` overrides `other` according to the pairs of a class.
-fn is_pair(pairs: &[Overriding], method: &Member<'_>, other: &Member<'_>) -> Option<bool> {
+fn is_pair(pairs: &[Overriding], method: &Member<'_>, other: &Member<'_>) -> Certain {
     let mut pairs = pairs.iter();
     let pair = pairs.find(|it| (it.method, it.other) == (method.place(), other.place()));
-    pair.map_or(Some(false), |it| it.is_certain.then_some(true))
+    pair.map_or(Ok(false), |it| known_if(it.is_certain, true))
 }
 
 /// The methods named `name` that the class at the start of `types` has, or nothing if this
@@ -288,10 +289,10 @@ fn is_subsignature(
     own: &MemberTypes,
     b: &MethodRecord,
     others: &MemberTypes,
-) -> Option<bool> {
+) -> Certain {
     let (a, b) = (&a.signature, &b.signature);
     if a.parameters.len() != b.parameters.len() {
-        return Some(false);
+        return Ok(false);
     }
     let erased = |it: &MethodSignature| {
         let parameters = it.parameters.iter();
@@ -304,10 +305,10 @@ fn is_subsignature(
         })
     };
     match (own, others) {
-        (MemberTypes::Unreadable, _) | (_, MemberTypes::Unreadable) => None,
+        (MemberTypes::Unreadable, _) | (_, MemberTypes::Unreadable) => Err(Unknown::TypeArguments),
         (MemberTypes::Erased, MemberTypes::Erased) => {
             let mut pairs = a.parameters.iter().zip(&b.parameters);
-            Some(pairs.all(|(a, b)| a.erased == b.erased))
+            Ok(pairs.all(|(a, b)| a.erased == b.erased))
         }
         (MemberTypes::Generic(own), MemberTypes::Generic(other)) => own.is_subsignature_of(other),
         (MemberTypes::Erased, MemberTypes::Generic(other)) => erased(a).is_subsignature_of(other),
@@ -321,21 +322,26 @@ impl<'t> Seen<'t> {
         match link {
             Link::Raw => self.raw.clone(),
             Link::Typed(substitution) => self.types.substitute(substitution),
-            Link::NotKnown if self.types == self.raw => self.types.clone(),
-            Link::NotKnown => Ways::one(MemberTypes::Unreadable),
+            Link::NotKnown(_) if self.types == self.raw => self.types.clone(),
+            Link::NotKnown(_) => Ways::one(MemberTypes::Unreadable),
         }
     }
 
-    /// Whether the signature is a subsignature of that of `other` in the same class. Nothing
-    /// if the ways to the methods give different answers.
-    fn is_subsignature_of(&self, other: &Self) -> Option<bool> {
+    /// Whether the signature is a subsignature of that of `other` in the same class. This is not
+    /// known if the ways to the methods give different answers.
+    fn is_subsignature_of(&self, other: &Self) -> Certain {
         let (a, b) = (self.member.method, other.member.method);
         let mut answers = self.types.iter().flat_map(|own| {
             let others = other.types.iter();
             others.map(move |others| is_subsignature(a, own, b, others))
         });
-        let first = answers.next().flatten();
-        answers.all(|it| it == first).then_some(first).flatten()
+        let open = Err(Unknown::TypeArguments);
+        let first = answers.next().unwrap_or(open);
+        if answers.all(|it| it == first) {
+            first
+        } else {
+            open
+        }
     }
 
     fn is_of_interface(&self, types: &[Supertype]) -> bool {
@@ -343,7 +349,7 @@ impl<'t> Seen<'t> {
     }
 
     /// The class does not have the method if `is_replaced` holds.
-    fn lose(&mut self, is_replaced: Option<bool>) {
+    fn lose(&mut self, is_replaced: Certain) {
         self.is_member = all_hold([self.is_member, is_replaced.map(|it| !it)]);
     }
 }
@@ -370,7 +376,7 @@ impl<'t> NamedMethods<'t> {
                 };
                 Seen {
                     member,
-                    is_member: Some(true),
+                    is_member: Ok(true),
                     types: Ways::one(declared),
                     raw: Ways::one(raw),
                 }
@@ -378,7 +384,7 @@ impl<'t> NamedMethods<'t> {
             let own: Vec<Seen<'_>> = own.collect();
             named.replace(position, &own, &mut seen);
             let parents = &types[position].parents;
-            named.is_decided[position] = seen.iter().all(|it| it.is_member.is_some())
+            named.is_decided[position] = seen.iter().all(|it| it.is_member.is_ok())
                 && parents.iter().all(|&it| named.is_decided[it]);
             seen.extend(own);
             named.seen[position] = seen;
@@ -403,7 +409,7 @@ impl<'t> NamedMethods<'t> {
                     is_member: if is_inherited {
                         seen.is_member
                     } else {
-                        Some(false)
+                        Ok(false)
                     },
                     types: seen.in_subtype(link),
                     raw: seen.in_subtype(&of_raw),
@@ -414,10 +420,7 @@ impl<'t> NamedMethods<'t> {
                     continue;
                 };
                 // Only the ways on which the method can be a member count, if there is one.
-                match (
-                    known.is_member != Some(false),
-                    found.is_member != Some(false),
-                ) {
+                match (known.is_member != Ok(false), found.is_member != Ok(false)) {
                     (true, false) => {}
                     (false, true) => *known = found,
                     _ => {
@@ -436,7 +439,7 @@ impl<'t> NamedMethods<'t> {
     fn replace(&self, position: usize, own: &[Seen<'t>], inherited: &mut [Seen<'t>]) {
         let parents = &self.types[position].parents;
         for seen in &mut *inherited {
-            if seen.is_member == Some(false) {
+            if seen.is_member == Ok(false) {
                 continue;
             }
             let by_own = own.iter().map(|it| it.is_subsignature_of(seen));
@@ -451,11 +454,11 @@ impl<'t> NamedMethods<'t> {
             |it: &Seen<'_>| !it.member.method.is_abstract() && !it.is_of_interface(self.types);
         for index in 0..inherited.len() {
             let seen = &inherited[index];
-            if seen.is_member == Some(false) || is_concrete(seen) {
+            if seen.is_member == Ok(false) || is_concrete(seen) {
                 continue;
             }
             let concrete = inherited.iter().filter(|it| is_concrete(it));
-            let concrete = concrete.filter(|it| it.is_member != Some(false));
+            let concrete = concrete.filter(|it| it.is_member != Ok(false));
             let is_replaced =
                 any_holds(concrete.map(|it| all_hold([it.is_member, it.is_subsignature_of(seen)])));
             inherited[index].lose(is_replaced);
@@ -464,9 +467,9 @@ impl<'t> NamedMethods<'t> {
 
     /// Whether a method overrides `other` from the type at `position` (JLS 25 §8.4.8.1,
     /// §9.4.1.1).
-    pub(crate) fn is_overridden(&self, position: usize, other: &Member<'_>) -> Option<bool> {
+    pub(crate) fn is_overridden(&self, position: usize, other: &Member<'_>) -> Certain {
         let Some(other) = self.overridable_in(position, other) else {
-            return Some(false);
+            return Ok(false);
         };
         let seen = self.seen[position].iter();
         any_holds(seen.map(|it| self.is_overriding(position, it, other)))
@@ -479,30 +482,30 @@ impl<'t> NamedMethods<'t> {
         position: usize,
         method: &Member<'_>,
         other: &Member<'_>,
-    ) -> Option<bool> {
+    ) -> Certain {
         let other = self.overridable_in(position, other);
         let mut seen = self.seen[position].iter();
         let method = seen.find(|it| it.member.is_same(method));
-        method.zip(other).map_or(Some(false), |(method, other)| {
+        method.zip(other).map_or(Ok(false), |(method, other)| {
             self.is_overriding(position, method, other)
         })
     }
 
     /// Whether `method` overrides `other` from the first type or one of its supertypes.
-    pub(crate) fn overrides_in_any(&self, method: &Member<'_>, other: &Member<'_>) -> Option<bool> {
+    pub(crate) fn overrides_in_any(&self, method: &Member<'_>, other: &Member<'_>) -> Certain {
         let positions = (0..=method.owner.min(other.owner)).rev();
         any_holds(positions.map(|it| self.overrides(it, method, other)))
     }
 
     /// Whether a method overrides `other` from the first type or one of its supertypes.
-    pub(crate) fn is_overridden_in_any(&self, other: &Member<'_>) -> Option<bool> {
+    pub(crate) fn is_overridden_in_any(&self, other: &Member<'_>) -> Certain {
         let positions = (0..other.owner).rev();
         any_holds(positions.map(|it| self.is_overridden(it, other)))
     }
 
     /// Whether the first type or one of its supertypes has both methods, and their signatures are
     /// override-equivalent there.
-    pub(crate) fn are_equivalent_members(&self, a: &Member<'_>, b: &Member<'_>) -> Option<bool> {
+    pub(crate) fn are_equivalent_members(&self, a: &Member<'_>, b: &Member<'_>) -> Certain {
         any_holds((0..self.types.len()).map(|it| self.are_equivalent_members_in(it, a, b)))
     }
 
@@ -513,13 +516,13 @@ impl<'t> NamedMethods<'t> {
         position: usize,
         a: &Member<'_>,
         b: &Member<'_>,
-    ) -> Option<bool> {
+    ) -> Certain {
         let find = |member: &Member<'_>| {
             let mut seen = self.seen[position].iter();
-            seen.find(|it| it.member.is_same(member) && it.is_member != Some(false))
+            seen.find(|it| it.member.is_same(member) && it.is_member != Ok(false))
         };
         let Some((a, b)) = find(a).zip(find(b)) else {
-            return Some(false);
+            return Ok(false);
         };
         let is_equivalent = any_holds([a.is_subsignature_of(b), b.is_subsignature_of(a)]);
         all_hold([a.is_member, b.is_member, is_equivalent])
@@ -532,14 +535,14 @@ impl<'t> NamedMethods<'t> {
             it.member.is_same(other)
                 && it.member.can_override()
                 && it.member.owner != position
-                && it.is_member != Some(true)
+                && it.is_member != Ok(true)
         })
     }
 
     /// Whether `method` overrides `other`, which `overridable_in` gave.
-    fn is_overriding(&self, position: usize, method: &Seen<'_>, other: &Seen<'_>) -> Option<bool> {
-        if !method.member.can_override() || method.is_member == Some(false) {
-            return Some(false);
+    fn is_overriding(&self, position: usize, method: &Seen<'_>, other: &Seen<'_>) -> Certain {
+        if !method.member.can_override() || method.is_member == Ok(false) {
+            return Ok(false);
         }
         if other.member.has_package_access() && !other.is_of_interface(self.types) {
             let pairs = &self.over_package_access;
@@ -550,9 +553,9 @@ impl<'t> NamedMethods<'t> {
     }
 
     /// Whether a method overrides another one if the access permits it.
-    fn has_overriding_signature(&self, method: &Seen<'_>, other: &Seen<'_>) -> Option<bool> {
+    fn has_overriding_signature(&self, method: &Seen<'_>, other: &Seen<'_>) -> Certain {
         if method.member.is_same(&other.member) {
-            return Some(false);
+            return Ok(false);
         }
         let is_missing = other.is_member.map(|it| !it);
         all_hold([
@@ -575,12 +578,12 @@ impl<'t> NamedMethods<'t> {
             let seen = &self.seen[position];
             let others = seen.iter().filter(|it| it.member.has_package_access());
             let others = others.filter_map(|it| self.overridable_in(position, &it.member));
-            let mut candidates: Vec<(&Seen<'_>, &Seen<'_>, Option<bool>)> = others
+            let mut candidates: Vec<(&Seen<'_>, &Seen<'_>, Certain)> = others
                 .flat_map(|other| {
                     let methods = seen.iter().filter(|it| it.member.can_override());
                     methods.map(move |it| (it, other, self.has_overriding_signature(it, other)))
                 })
-                .filter(|(_, _, has_signature)| *has_signature != Some(false))
+                .filter(|(_, _, has_signature)| *has_signature != Ok(false))
                 .collect();
             // A method can override one through others of the class, so that each new pair can
             // give another one.
@@ -590,18 +593,19 @@ impl<'t> NamedMethods<'t> {
                     let is_permitted = self.permits_access(position, method, other, &found);
                     let answer = all_hold([is_permitted, has_signature]);
                     let (method, other) = (&method.member, &other.member);
-                    if answer != is_pair(&found[position], method, other) {
+                    // The reason for a missing answer does not count.
+                    if answer.ok() != is_pair(&found[position], method, other).ok() {
                         let (method, other) = (method.place(), other.place());
                         let pairs = &mut found[position];
                         pairs.retain(|it| (it.method, it.other) != (method, other));
                         pairs.push(Overriding {
                             method,
                             other,
-                            is_certain: answer == Some(true),
+                            is_certain: answer == Ok(true),
                         });
                         is_changed = true;
                     }
-                    answer != Some(true)
+                    answer != Ok(true)
                 });
                 if !is_changed {
                     break;
@@ -620,18 +624,18 @@ impl<'t> NamedMethods<'t> {
         method: &Seen<'_>,
         other: &Seen<'_>,
         found: &[Vec<Overriding>],
-    ) -> Option<bool> {
+    ) -> Certain {
         let from_superclass = |method: &Member<'_>| {
             let superclasses = found[position + 1..].iter();
             any_holds(superclasses.map(|it| is_pair(it, method, &other.member)))
         };
         let through = |third: &Seen<'_>| {
             let passes_on = from_superclass(&third.member);
-            if passes_on == Some(false) {
+            if passes_on == Ok(false) {
                 return passes_on;
             }
             let Some(third) = self.overridable_in(position, &third.member) else {
-                return Some(false);
+                return Ok(false);
             };
             let overrides = if third.member.has_package_access() {
                 is_pair(&found[position], &method.member, &third.member)
@@ -658,19 +662,19 @@ impl<'t> NamedMethods<'t> {
         position: usize,
         method: &Member<'_>,
         other: &Member<'_>,
-    ) -> Option<bool> {
+    ) -> Certain {
         let package = self.types[position].record.package();
         if self.types[other.owner].record.package() != package {
-            return Some(false);
+            return Ok(false);
         }
         if method.owner == position {
-            return Some(true);
+            return Ok(true);
         }
         let mut parents = self.types[position].parents.iter();
         let superclass = parents.find(|it| !self.types[**it].record.is_interface());
         let mut seen = superclass.into_iter().flat_map(|&it| &self.seen[it]);
         let other = seen.find(|it| it.member.is_same(other));
-        other.map_or(Some(false), |it| it.is_member)
+        other.map_or(Ok(false), |it| it.is_member)
     }
 
     /// Whether it is known which methods the first type has.
@@ -681,12 +685,12 @@ impl<'t> NamedMethods<'t> {
     /// The methods that the first type has, or nothing if this cannot be decided.
     pub(crate) fn members(&self) -> Option<Vec<Member<'t>>> {
         let seen = self.is_decided[0].then(|| self.seen())?;
-        let members = seen.into_iter().filter(|(_, it)| *it == Some(true));
+        let members = seen.into_iter().filter(|(_, it)| *it == Ok(true));
         Some(members.map(|(member, _)| member).collect())
     }
 
     /// The methods that the first type and its supertypes declare, and whether it has them.
-    pub(crate) fn seen(&self) -> Vec<(Member<'t>, Option<bool>)> {
+    pub(crate) fn seen(&self) -> Vec<(Member<'t>, Certain)> {
         let seen = self.seen[0].iter();
         let mut seen: Vec<_> = seen.map(|it| (it.member, it.is_member)).collect();
         seen.sort_unstable_by_key(|(it, _)| it.place());
@@ -700,14 +704,14 @@ impl<'t> NamedMethods<'t> {
     }
 
     /// Whether the signature of `method` is a subsignature of that of `other` in the first type.
-    pub(crate) fn is_subsignature(&self, method: &Member<'_>, other: &Member<'_>) -> Option<bool> {
+    pub(crate) fn is_subsignature(&self, method: &Member<'_>, other: &Member<'_>) -> Certain {
         let other = self.seen_in_first(other);
         self.seen_in_first(method).is_subsignature_of(other)
     }
 
     /// Whether the signature of one of the methods is a subsignature of that of the other in
     /// the first type (JLS 25 §8.4.2).
-    pub(crate) fn is_equivalent(&self, a: &Member<'_>, b: &Member<'_>) -> Option<bool> {
+    pub(crate) fn is_equivalent(&self, a: &Member<'_>, b: &Member<'_>) -> Certain {
         any_holds([(a, b), (b, a)].map(|(a, b)| self.is_subsignature(a, b)))
     }
 

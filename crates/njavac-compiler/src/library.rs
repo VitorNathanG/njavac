@@ -32,8 +32,9 @@ pub(crate) use class_file::{
 };
 pub(crate) use dispatch::JvmMethod;
 pub(crate) use generic::{
-    Capture, CaptureId, GenericElement, GenericType, LevelArguments, Substitution, TypeArgument,
-    all_hold, any_holds, captures_in, has_variable_of,
+    Capture, CaptureId, Certain, GenericElement, GenericType, LevelArguments, Substitution,
+    TypeArgument, Unknown, all_hold, any_holds, both, captures_in, has_variable_of, known_if,
+    take_work,
 };
 pub(crate) use hierarchy::{
     CapturedParameter, InducedPart, InducedTypes, Link, SeenSupertype, SourceClasses, Supertype,

@@ -91,7 +91,8 @@ fn is_class_assignable(class: ClassType, expected: ClassType, classes: &ClassTab
     let is_subclass = || {
         let expected = expected.internal_name(classes);
         let types = classes.supertypes(class);
-        types.is_ok_and(|types| types.iter().any(|it| it.record.name == expected))
+        let types = types.expect("semantic analysis has read the supertypes");
+        types.iter().any(|it| it.record.name == expected)
     };
     is_interface || is_subclass()
 }

@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use super::class_file::MAX_NESTING;
 use super::generic::{
-    Capture, CaptureId, GenericElement, GenericType, LevelArguments, Substitution, TypeArgument,
-    all_equal,
+    Capture, CaptureId, Certain, GenericElement, GenericType, LevelArguments, Substitution,
+    TypeArgument, Unknown, all_equal,
 };
 use super::signature::TypeParameter;
 use super::{
@@ -39,8 +39,8 @@ pub(crate) enum Link {
     Typed(Substitution),
     /// The type arguments of an enclosing class are not known, the class file of one is missing,
     /// or a class file gives a number of them that the supertype does not have, because it was
-    /// compiled against another version of it.
-    NotKnown,
+    /// compiled against another version of it. Or there are too many ways to the supertype.
+    NotKnown(Unknown),
 }
 
 impl Link {
@@ -53,7 +53,8 @@ impl Link {
         match (self, subtype) {
             // The supertypes of a raw type are erased (JLS 25 §4.8).
             (Self::Raw, _) | (_, Self::Raw) => Self::Raw,
-            (Self::NotKnown, _) | (_, Self::NotKnown) => Self::NotKnown,
+            (Self::NotKnown(a), Self::NotKnown(b)) => Self::NotKnown((*a).min(*b)),
+            (Self::NotKnown(reason), _) | (_, Self::NotKnown(reason)) => Self::NotKnown(*reason),
             (Self::Typed(own), Self::Typed(subtype)) => {
                 let own = own.iter();
                 let own = own.map(|(name, ty)| (Arc::clone(name), ty.substitute(subtype)));
@@ -63,11 +64,11 @@ impl Link {
     }
 
     /// Whether both are one type, if the known parts decide this.
-    fn equals(&self, other: &Self) -> Option<bool> {
+    fn equals(&self, other: &Self) -> Certain {
         match (self, other) {
-            (Self::NotKnown, _) | (_, Self::NotKnown) => None,
-            (Self::Raw, Self::Raw) => Some(true),
-            (Self::Raw, Self::Typed(_)) | (Self::Typed(_), Self::Raw) => Some(false),
+            (Self::NotKnown(reason), _) | (_, Self::NotKnown(reason)) => Err(*reason),
+            (Self::Raw, Self::Raw) => Ok(true),
+            (Self::Raw, Self::Typed(_)) | (Self::Typed(_), Self::Raw) => Ok(false),
             (Self::Typed(own), Self::Typed(other)) => {
                 all_equal(own, other, |(_, a), (_, b)| a.equals(b))
             }
@@ -222,7 +223,7 @@ impl InducedPart<'_> {
     /// The type for each type parameter in scope after the capture `id` of the part.
     pub(crate) fn types(&self, id: CaptureId) -> Substitution {
         let levels = self.levels.as_ref();
-        let types = levels.and_then(|levels| types_of_parameters(self.class, levels, id));
+        let types = levels.and_then(|levels| types_of_parameters(self.class, levels, id).ok());
         types.unwrap_or_else(|| {
             let parameters = self.class.scope.parameters();
             let unknown = |it: &TypeParameter| (Arc::clone(&it.name), GenericType::UNKNOWN);
@@ -239,7 +240,7 @@ impl InducedPart<'_> {
         position: usize,
         is_subtype: &dyn Fn(&ErasedType, &ErasedType) -> bool,
     ) -> Option<ErasedType> {
-        let argument = arguments_in_scope(self.class, self.levels.as_ref()?)?[position];
+        let argument = arguments_in_scope(self.class, self.levels.as_ref()?).ok()?[position];
         let parameter = self.class.scope.parameters().nth(position)?;
         // Another type parameter as the bound can have a type argument.
         let mut declared = parameter.bounds.iter().map(|it| it.erasure(&[]));
@@ -290,7 +291,8 @@ impl InducedTypes {
                     }
                     Link::Typed(types)
                 }
-                View::NotRaw | View::Undecided => Link::NotKnown,
+                View::NotRaw => Link::NotKnown(Unknown::ClassFile),
+                View::Undecided(reason) => Link::NotKnown(reason),
             };
             induced.links.push(link);
         }
@@ -333,7 +335,7 @@ fn link(
             return Ok(if arguments.is_empty() {
                 Link::Raw
             } else {
-                Link::NotKnown
+                Link::NotKnown(Unknown::Mismatch)
             });
         }
         let is_outer = **class != *record.name;
@@ -361,8 +363,22 @@ pub(crate) enum View {
     Raw,
     /// With type arguments, or as a class without type parameters.
     NotRaw,
-    /// The class files do not tell.
-    Undecided,
+    /// This is not known.
+    Undecided(Unknown),
+}
+
+impl View {
+    /// The view of a type that has one of the two.
+    pub(crate) fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Undecided(a), Self::Undecided(b)) => Self::Undecided(a.min(b)),
+            (Self::Undecided(reason), _) | (_, Self::Undecided(reason)) => Self::Undecided(reason),
+            (Self::Raw, Self::Raw) | (Self::NotRaw, Self::NotRaw) => self,
+            (Self::Raw, Self::NotRaw) | (Self::NotRaw, Self::Raw) => {
+                Self::Undecided(Unknown::TypeArguments)
+            }
+        }
+    }
 }
 
 /// How a type sees one of its supertypes.
@@ -371,7 +387,7 @@ pub(crate) struct SeenSupertype {
     pub(crate) view: View,
     /// The types for the type parameters in scope in the supertype, if it is not raw and all ways
     /// to it give the same.
-    pub(crate) substitution: Option<Substitution>,
+    pub(crate) substitution: Result<Substitution, Unknown>,
 }
 
 /// The different types that the class at the start of `types` has for each of `types` on the ways
@@ -385,40 +401,59 @@ fn ways(types: &[Supertype], itself: Link) -> Vec<Vec<Link>> {
         for (&parent, link) in ty.parents.iter().zip(&ty.links) {
             let of_parent = &mut above[parent - position - 1];
             for subtype in &known[position] {
-                let found = link.through(&types[parent], subtype);
-                if of_parent.contains(&found) {
-                    continue;
-                }
-                if of_parent.len() < MAX_WAYS {
-                    of_parent.push(found);
-                } else if !of_parent.contains(&Link::NotKnown) {
-                    of_parent.push(Link::NotKnown);
-                }
+                add_way(of_parent, link.through(&types[parent], subtype));
             }
         }
     }
     ways
 }
 
+/// Add `found` if it is not among the `ways`. Those that are not known count as one.
+fn add_way(ways: &mut Vec<Link>, found: Link) {
+    if ways.contains(&found) {
+        return;
+    }
+    let reason = match found {
+        Link::NotKnown(reason) => reason,
+        Link::Raw | Link::Typed(_) if ways.len() < MAX_WAYS => {
+            ways.push(found);
+            return;
+        }
+        Link::Raw | Link::Typed(_) => Unknown::Limit,
+    };
+    let known = ways.iter_mut().find_map(|it| match it {
+        Link::NotKnown(known) => Some(known),
+        Link::Raw | Link::Typed(_) => None,
+    });
+    match known {
+        Some(known) => *known = reason.min(*known),
+        None => ways.push(Link::NotKnown(reason)),
+    }
+}
+
+/// Whether two of the types are certainly different.
+fn certainly_differ(ways: &[Link]) -> bool {
+    let mut pairs = ways.iter().enumerate();
+    pairs.any(|(index, a)| ways[..index].iter().any(|b| a.equals(b) == Ok(false)))
+}
+
 /// How a type of the class at the start of `types` sees each of `types`. It is raw if the class
 /// or one of its enclosing instances has type parameters and `has_arguments` does not hold.
 pub(super) fn views_of(types: &[Supertype], has_arguments: bool) -> Vec<SeenSupertype> {
     let seen = |mut ways: Vec<Link>| {
-        let mut views = ways.iter().map(|it| match it {
+        // Two ways to the type can differ.
+        let views = ways.iter().map(|it| match it {
             Link::Raw => View::Raw,
             Link::Typed(_) => View::NotRaw,
-            Link::NotKnown => View::Undecided,
+            Link::NotKnown(reason) => View::Undecided(*reason),
         });
-        let first = views.next().expect("there is a way to each supertype");
-        // Two ways to the type can differ.
-        let view = if views.all(|it| it == first) {
-            first
-        } else {
-            View::Undecided
-        };
-        let substitution = match ways.pop() {
-            Some(Link::Typed(substitution)) if ways.is_empty() => Some(substitution),
-            _ => None,
+        let view = views.reduce(View::merge);
+        let view = view.expect("there is a way to each supertype");
+        let substitution = match (view, &mut ways[..]) {
+            (View::Undecided(reason), _) => Err(reason),
+            (_, [Link::Typed(substitution)]) => Ok(std::mem::take(substitution)),
+            (View::NotRaw, ways) if certainly_differ(ways) => Err(Unknown::Mismatch),
+            (View::NotRaw | View::Raw, _) => Err(Unknown::TypeArguments),
         };
         SeenSupertype { view, substitution }
     };
@@ -444,7 +479,7 @@ pub(crate) fn certainly_converts(
     let itself = if own_levels.is_empty() {
         scope.named(&types[0].record, true)
     } else {
-        let Some(own_types) = types_of_parameters(&types[0], own_levels, CaptureId::Comparison(0))
+        let Ok(own_types) = types_of_parameters(&types[0], own_levels, CaptureId::Comparison(0))
         else {
             return false;
         };
@@ -454,7 +489,7 @@ pub(crate) fn certainly_converts(
     let [Link::Typed(seen)] = &links[..] else {
         return false;
     };
-    let Some(other_arguments) = arguments_in_scope(&types[position], other_levels) else {
+    let Ok(other_arguments) = arguments_in_scope(&types[position], other_levels) else {
         return false;
     };
     if is_raw {
@@ -477,15 +512,15 @@ pub(crate) fn certainly_converts(
 
 /// The types that a type of `class` with the type arguments `levels` gives the type parameters in
 /// its scope. For a wildcard this is the type variable of the capture `id` (JLS 25 §5.1.10), or an
-/// unknown type if the capture tells more of several type variables. Nothing if the numbers differ,
-/// as for class files of different versions.
+/// unknown type if the capture tells more of several type variables. There are none if the numbers
+/// differ, as for class files of different versions.
 pub(crate) fn types_of_parameters(
     class: &Supertype,
     levels: &[LevelArguments],
     id: CaptureId,
-) -> Option<Substitution> {
+) -> Result<Substitution, Unknown> {
     let arguments = arguments_in_scope(class, levels)?;
-    let is_known = has_known_variables(class, levels);
+    let is_known = has_known_variables(class, levels) == Ok(true);
     let mut capture = None;
     let arguments = arguments.into_iter().enumerate();
     let types = arguments.map(|(position, argument)| match argument {
@@ -506,47 +541,48 @@ pub(crate) fn types_of_parameters(
         _ => GenericType::UNKNOWN,
     });
     let names = class.scope.parameters().map(|it| Arc::clone(&it.name));
-    Some(names.zip(types).collect())
+    Ok(names.zip(types).collect())
 }
 
 /// Whether the bounds of the type variables tell all that is known of them after the capture of a
 /// type of `class` with the type arguments `levels`. The variable of `? super L` is above `L` and
 /// below the declared bounds, so that `L` is a subtype of these (JLS 25 §4.10.2). This says
 /// something new if `L` or a bound has a type variable: with `Par<A, B extends A>`, `Integer` is a
-/// subtype of the first variable of `Par<?, ? super Integer>`. If `class` or a part of the types is
-/// not known, it can do so.
-pub(crate) fn is_simple_capture(class: Option<&Supertype>, levels: &[LevelArguments]) -> bool {
+/// subtype of the first variable of `Par<?, ? super Integer>`. If a part of the types is not known,
+/// it can do so. Few types need the class to tell this.
+pub(crate) fn is_simple_capture<'c>(
+    class: impl FnOnce() -> Result<&'c Supertype, Unknown>,
+    levels: &[LevelArguments],
+) -> Certain {
     lower_bounds_allow(class, levels, |_, bound| bound.is_closed())
 }
 
 /// Whether the type variables in the capture of a type of `class` with the type arguments `levels`
 /// are known. No lower bound that counts has a type variable, and the bounds of its type parameter
 /// mention no other one, as with `T extends Comparable<T>`.
-fn has_known_variables(class: &Supertype, levels: &[LevelArguments]) -> bool {
-    lower_bounds_allow(Some(class), levels, |own, bound| {
-        bound.is_closed_except_for(Some(own))
-    })
+fn has_known_variables(class: &Supertype, levels: &[LevelArguments]) -> Certain {
+    lower_bounds_allow(
+        || Ok(class),
+        levels,
+        |own, bound| bound.is_closed_except_for(Some(own)),
+    )
 }
 
 /// Whether the bounds of each type parameter with an argument `? super L` are `Object`, or `L` has
 /// no type variable and `holds` for the name of the type parameter and each bound.
-fn lower_bounds_allow(
-    class: Option<&Supertype>,
+fn lower_bounds_allow<'c>(
+    class: impl FnOnce() -> Result<&'c Supertype, Unknown>,
     levels: &[LevelArguments],
     holds: fn(&str, &GenericType) -> bool,
-) -> bool {
+) -> Certain {
     let mut arguments = levels.iter().flat_map(|it| &it.arguments);
     if !arguments.any(|it| matches!(it, TypeArgument::Super(_))) {
-        return true;
+        return Ok(true);
     }
-    let Some(class) = class else {
-        return false;
-    };
-    let Some(arguments) = arguments_in_scope(class, levels) else {
-        return false;
-    };
+    let class = class()?;
+    let arguments = arguments_in_scope(class, levels)?;
     let mut pairs = arguments.into_iter().zip(class.scope.parameters());
-    pairs.all(|(argument, parameter)| {
+    Ok(pairs.all(|(argument, parameter)| {
         !matches!(argument, TypeArgument::Super(_))
             || parameter.bounds.iter().all(GenericType::is_object)
             || argument.is_closed()
@@ -554,24 +590,24 @@ fn lower_bounds_allow(
                     .bounds
                     .iter()
                     .all(|bound| holds(&parameter.name, bound))
-    })
+    }))
 }
 
 /// The type arguments that a type of `class` has for the supertype that it sees as `seen`, for
 /// each type parameter in scope there. `levels` are those of the type, if they are known. A
 /// wildcard that the class passes on stays one, and comes with the position of its type parameter
 /// among all in the scope of `class`. Other types have the type variables of the capture `id`.
-/// Nothing if they are not known, or if this takes more than `left`.
+/// They are not known if those of `seen` are not, or if this takes more than `left`.
 pub(crate) fn arguments_of_supertype(
     class: &Supertype,
     levels: Option<&[LevelArguments]>,
     seen: &SeenSupertype,
     id: CaptureId,
     left: &mut usize,
-) -> Option<Vec<(TypeArgument, Option<usize>)>> {
+) -> Result<Vec<(TypeArgument, Option<usize>)>, Unknown> {
     let own = levels.and_then(|levels| {
-        let types = types_of_parameters(class, levels, id)?;
-        Some((arguments_in_scope(class, levels)?, types))
+        let types = types_of_parameters(class, levels, id).ok()?;
+        Some((arguments_in_scope(class, levels).ok()?, types))
     });
     let (own, own_types) = own.unwrap_or_default();
     let passed_on = |ty: &GenericType| {
@@ -581,7 +617,7 @@ pub(crate) fn arguments_of_supertype(
         let position = own_types.iter().position(|(it, _)| it == name);
         position.filter(|_| ty.dims == 0)
     };
-    let types = seen.substitution.as_ref()?.iter();
+    let types = seen.substitution.as_ref().map_err(|it| *it)?.iter();
     types
         .map(|(_, ty)| {
             let position = passed_on(ty);
@@ -589,23 +625,22 @@ pub(crate) fn arguments_of_supertype(
                 Some(position) => own[position].produce(&Substitution::new(), left)?,
                 None => TypeArgument::Exact(ty.produce(&own_types, left)?),
             };
-            Some((argument, position))
+            Ok((argument, position))
         })
         .collect()
 }
 
 /// The declared bounds of the type parameter at `position` of all in the scope of `class`, with
 /// the types that a type with the type arguments `levels` and the capture `id` gives the type
-/// parameters in them.
-/// Nothing if the numbers differ, as for class files of different versions, or if this takes more
-/// than `left`.
+/// parameters in them. There are none if the numbers differ, as for class files of different
+/// versions, or if this takes more than `left`.
 pub(crate) fn bounds_of_parameter(
     class: &Supertype,
     levels: &[LevelArguments],
     position: usize,
     id: CaptureId,
     left: &mut usize,
-) -> Option<Vec<GenericType>> {
+) -> Result<Vec<GenericType>, Unknown> {
     let mut types = types_of_parameters(class, levels, id)?;
     let mut inner = 0;
     for (_, parameters) in &class.scope.levels {
@@ -621,7 +656,7 @@ pub(crate) fn bounds_of_parameter(
         }
         inner += parameters.len();
     }
-    None
+    Err(Unknown::Mismatch)
 }
 
 /// The position among all type parameters in the scope of `class` of the one to which the type
@@ -630,32 +665,35 @@ pub(crate) fn position_in_scope(
     class: &Supertype,
     levels: &[LevelArguments],
     position: usize,
-) -> Option<usize> {
+) -> Result<usize, Unknown> {
     let mut all = levels.iter().flat_map(|it| &it.arguments);
-    let argument = all.nth(position)?;
+    let argument = all.nth(position).ok_or(Unknown::Mismatch)?;
     let mut in_scope = arguments_in_scope(class, levels)?.into_iter();
-    in_scope.position(|it| std::ptr::eq(it, argument))
+    let position = in_scope.position(|it| std::ptr::eq(it, argument));
+    position.ok_or(Unknown::Mismatch)
 }
 
-/// The type arguments `levels` of a type of `class` for each type parameter in its scope. Nothing
-/// if the numbers differ, as for class files of different versions.
+/// The type arguments `levels` of a type of `class` for each type parameter in its scope. There
+/// are none if the numbers differ, as for class files of different versions.
 pub(crate) fn arguments_in_scope<'a>(
     class: &Supertype,
     levels: &'a [LevelArguments],
-) -> Option<Vec<&'a TypeArgument>> {
+) -> Result<Vec<&'a TypeArgument>, Unknown> {
     let scope = &class.scope;
-    if scope.missing.is_some() || scope.levels.len() != levels.len() {
-        return None;
+    if scope.missing.is_some() {
+        return Err(Unknown::ClassFile);
+    }
+    if scope.levels.len() != levels.len() {
+        return Err(Unknown::Mismatch);
     }
     let mut arguments = Vec::new();
     for (name, parameters) in &scope.levels {
-        let level = levels.iter().find(|it| it.name_length == name.len())?;
-        if level.arguments.len() != parameters.len() {
-            return None;
-        }
-        arguments.extend(&level.arguments);
+        let mut levels = levels.iter();
+        let level = levels.find(|it| it.name_length == name.len());
+        let level = level.filter(|it| it.arguments.len() == parameters.len());
+        arguments.extend(&level.ok_or(Unknown::Mismatch)?.arguments);
     }
-    Some(arguments)
+    Ok(arguments)
 }
 
 /// The type parameters in scope in a class (JLS 25 §6.3).
@@ -719,8 +757,10 @@ impl Scope {
         let is_own = |(level, _): &(Arc<str>, _)| **level == *class.name;
         if !has_arguments && !self.levels.is_empty() {
             Link::Raw
-        } else if self.missing.is_some() || !self.levels.iter().all(is_own) {
-            Link::NotKnown
+        } else if self.missing.is_some() {
+            Link::NotKnown(Unknown::ClassFile)
+        } else if !self.levels.iter().all(is_own) {
+            Link::NotKnown(Unknown::TypeArguments)
         } else {
             Link::Typed(self.types.clone())
         }
@@ -817,7 +857,7 @@ pub(super) fn view_without_arguments(
     Ok(if !scope.levels.is_empty() {
         View::Raw
     } else if scope.missing.is_some() {
-        View::Undecided
+        View::Undecided(Unknown::ClassFile)
     } else {
         View::NotRaw
     })
@@ -837,12 +877,9 @@ pub(super) fn is_in_generic_class(
 /// (JLS 25 §8.1.5).
 pub(crate) fn conflicting_supertype(types: &[Supertype]) -> Option<&Supertype> {
     let ways = ways(types, Link::Typed(types[0].scope.types.clone()));
-    let differs = |ways: &Vec<Link>| {
-        let mut pairs = ways.iter().enumerate();
-        pairs.any(|(index, a)| ways[..index].iter().any(|b| a.equals(b) == Some(false)))
-    };
     let mut supertypes = types.iter().zip(&ways);
-    let conflicting = supertypes.find(|(ty, ways)| ty.record.is_generic() && differs(ways));
+    let conflicting =
+        supertypes.find(|(ty, ways)| ty.record.is_generic() && certainly_differ(ways));
     conflicting.map(|(ty, _)| ty)
 }
 
@@ -913,4 +950,41 @@ pub(crate) fn is_supertype(types: &[Supertype], supertype: usize, of: usize) -> 
         }
     }
     of != supertype && reached[supertype]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Unknown::{ClassFile, Limit, Mismatch};
+    use super::{Link, MAX_WAYS, Substitution, View, add_way};
+    use crate::library::GenericType;
+
+    #[test]
+    fn the_first_reason_counts_for_several_ways() {
+        for [a, b] in [[ClassFile, Mismatch], [Mismatch, ClassFile]] {
+            let view = View::Undecided(a).merge(View::Undecided(b));
+            assert_eq!(view, View::Undecided(ClassFile));
+            let mut ways = vec![Link::Raw];
+            add_way(&mut ways, Link::NotKnown(a));
+            add_way(&mut ways, Link::NotKnown(b));
+            assert_eq!(ways, [Link::Raw, Link::NotKnown(ClassFile)]);
+        }
+    }
+
+    #[test]
+    fn too_many_ways_are_a_limit() {
+        let way = |dims| {
+            let ty = GenericType {
+                dims,
+                ..GenericType::UNKNOWN
+            };
+            let types = [("T".into(), ty)];
+            Link::Typed(types.into_iter().collect::<Substitution>())
+        };
+        let mut ways = Vec::new();
+        for dims in 0..=MAX_WAYS {
+            add_way(&mut ways, way(u8::try_from(dims).unwrap()));
+        }
+        assert_eq!(ways.len(), MAX_WAYS + 1);
+        assert_eq!(ways[MAX_WAYS], Link::NotKnown(Limit));
+    }
 }

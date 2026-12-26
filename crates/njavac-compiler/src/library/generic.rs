@@ -82,32 +82,67 @@ pub(crate) enum TypeArgument {
 /// The type for each type parameter in scope, the innermost first.
 pub(crate) type Substitution = Vec<(Arc<str>, GenericType)>;
 
+/// Why there is no answer. If there are several reasons, the first one in this order counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Unknown {
+    /// A class file is missing or damaged.
+    ClassFile,
+    /// The class files do not fit each other, because they come from different versions.
+    Mismatch,
+    /// The question is beyond a limit of the compiler.
+    Limit,
+    /// The lower bound of a type variable can change the answer.
+    LowerBound,
+    /// Type arguments leave the answer open. This also stands for each reason without a name.
+    TypeArguments,
+}
+
+/// Whether something holds, or why this is not known.
+pub(crate) type Certain = Result<bool, Unknown>;
+
+/// `answer` if it `is_known`, where nothing else has the reason.
+pub(crate) fn known_if(is_known: bool, answer: bool) -> Certain {
+    is_known.then_some(answer).ok_or(Unknown::TypeArguments)
+}
+
+/// Take one from the work that is `left`.
+pub(crate) fn take_work(left: &mut usize) -> Result<(), Unknown> {
+    *left = left.checked_sub(1).ok_or(Unknown::Limit)?;
+    Ok(())
+}
+
 /// Whether all parts hold, where a part without an answer matters only if no part fails.
-pub(crate) fn all_hold(answers: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
-    let mut known = Some(true);
+pub(crate) fn all_hold(answers: impl IntoIterator<Item = Certain>) -> Certain {
+    let mut known = Ok(true);
     for answer in answers {
-        match answer {
-            Some(true) => {}
-            Some(false) => return Some(false),
-            None => known = None,
+        match (answer, known) {
+            (Ok(true), _) => {}
+            (Ok(false), _) => return answer,
+            (Err(reason), Err(other)) => known = Err(reason.min(other)),
+            (Err(_), Ok(_)) => known = answer,
         }
     }
     known
 }
 
 /// Whether one of the parts holds, where a part without an answer matters only if none does.
-pub(crate) fn any_holds(answers: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
+pub(crate) fn any_holds(answers: impl IntoIterator<Item = Certain>) -> Certain {
     all_hold(answers.into_iter().map(|it| it.map(|it| !it))).map(|it| !it)
 }
 
+/// Both values, unless one is not known.
+pub(crate) fn both<A, B>(a: Result<A, Unknown>, b: Result<B, Unknown>) -> Result<(A, B), Unknown> {
+    match (a, b) {
+        (Ok(a), Ok(b)) => Ok((a, b)),
+        (Err(a), Err(b)) => Err(a.min(b)),
+        (Err(reason), Ok(_)) | (Ok(_), Err(reason)) => Err(reason),
+    }
+}
+
 /// Whether the elements of two lists are equal in pairs.
-pub(super) fn all_equal<T>(
-    a: &[T],
-    b: &[T],
-    is_equal: impl Fn(&T, &T) -> Option<bool>,
-) -> Option<bool> {
+pub(super) fn all_equal<T>(a: &[T], b: &[T], is_equal: impl Fn(&T, &T) -> Certain) -> Certain {
     if a.len() != b.len() {
-        return Some(false);
+        return Ok(false);
     }
     all_hold(a.iter().zip(b).map(|(a, b)| is_equal(a, b)))
 }
@@ -221,6 +256,12 @@ impl GenericType {
             return Some(ErasedType { element, dims });
         }
         None
+    }
+
+    /// The array of the type with `more` dimensions more.
+    pub(crate) fn array(mut self, more: u8) -> Result<Self, Unknown> {
+        self.dims = self.dims.checked_add(more).ok_or(Unknown::Limit)?;
+        Ok(self)
     }
 
     /// Whether the type is a type parameter or an array of one.
@@ -349,7 +390,7 @@ impl GenericType {
     pub(crate) fn substitute(&self, substitution: &Substitution) -> Self {
         let mut left = MAX_PRODUCED;
         self.produce(substitution, &mut left)
-            .unwrap_or_else(|| match &self.element {
+            .unwrap_or_else(|_| match &self.element {
                 GenericElement::Class { name, .. } => Self {
                     element: GenericElement::Class {
                         name: Arc::clone(name),
@@ -361,23 +402,27 @@ impl GenericType {
             })
     }
 
-    /// Like `substitute`, or nothing if this takes more than `left`.
-    pub(crate) fn produce(&self, substitution: &Substitution, left: &mut usize) -> Option<Self> {
+    /// Like `substitute`, but without a type if this takes more than `left`.
+    pub(crate) fn produce(
+        &self,
+        substitution: &Substitution,
+        left: &mut usize,
+    ) -> Result<Self, Unknown> {
         let element = match &self.element {
             GenericElement::Named(name) | GenericElement::Variable { name, .. } => {
                 let found = substitution.iter().find(|(it, _)| it == name);
                 let Some((_, ty)) = found else {
-                    return Some(Self::unknown(self.dims));
+                    return Ok(Self::unknown(self.dims));
                 };
                 ty.count(left)?;
                 let dims = ty.dims.checked_add(self.dims);
-                return Some(dims.map_or(Self::UNKNOWN, |dims| Self { dims, ..ty.clone() }));
+                return Ok(dims.map_or(Self::UNKNOWN, |dims| Self { dims, ..ty.clone() }));
             }
             GenericElement::Class {
                 name,
                 arguments: Some(levels),
             } => {
-                *left = left.checked_sub(1)?;
+                take_work(left)?;
                 let mut produced = Vec::with_capacity(levels.len());
                 for level in levels {
                     let arguments = level.arguments.iter();
@@ -385,7 +430,7 @@ impl GenericType {
                         name_length: level.name_length,
                         arguments: arguments
                             .map(|it| it.produce(substitution, left))
-                            .collect::<Option<_>>()?,
+                            .collect::<Result<_, _>>()?,
                     });
                 }
                 GenericElement::Class {
@@ -404,15 +449,15 @@ impl GenericType {
                 element.clone()
             }
         };
-        Some(Self {
+        Ok(Self {
             element,
             dims: self.dims,
         })
     }
 
     /// Take the number of types and wildcards from `left`.
-    fn count(&self, left: &mut usize) -> Option<()> {
-        *left = left.checked_sub(1)?;
+    fn count(&self, left: &mut usize) -> Result<(), Unknown> {
+        take_work(left)?;
         let levels = match &self.element {
             GenericElement::Class {
                 arguments: Some(levels),
@@ -426,7 +471,7 @@ impl GenericType {
             | GenericElement::Named(_)
             | GenericElement::Variable { .. }
             | GenericElement::OfMethod(_)
-            | GenericElement::Unknown => return Some(()),
+            | GenericElement::Unknown => return Ok(()),
         };
         levels
             .iter()
@@ -435,10 +480,7 @@ impl GenericType {
                 TypeArgument::Exact(ty) | TypeArgument::Extends(ty) | TypeArgument::Super(ty) => {
                     ty.count(left)
                 }
-                TypeArgument::Unbounded => {
-                    *left = left.checked_sub(1)?;
-                    Some(())
-                }
+                TypeArgument::Unbounded => take_work(left),
             })
     }
 
@@ -448,18 +490,18 @@ impl GenericType {
     }
 
     /// Whether the type is an array with `dims` dimensions of an unknown reference type.
-    fn equals_unknown(&self, dims: u8) -> Option<bool> {
+    fn equals_unknown(&self, dims: u8) -> Certain {
         let is_primitive = matches!(self.element, GenericElement::Primitive(_));
-        (self.dims < dims || is_primitive && self.dims == dims).then_some(false)
+        known_if(self.dims < dims || is_primitive && self.dims == dims, false)
     }
 
     /// Whether both are one type, if the known parts decide this.
-    pub(crate) fn equals(&self, other: &Self) -> Option<bool> {
+    pub(crate) fn equals(&self, other: &Self) -> Certain {
         match (&self.element, &other.element) {
-            (GenericElement::Unknown, GenericElement::Unknown) => None,
+            (GenericElement::Unknown, GenericElement::Unknown) => Err(Unknown::TypeArguments),
             (GenericElement::Unknown, _) => other.equals_unknown(self.dims),
             (_, GenericElement::Unknown) => self.equals_unknown(other.dims),
-            _ if self.dims != other.dims => Some(false),
+            _ if self.dims != other.dims => Ok(false),
             (
                 GenericElement::Class { name, arguments },
                 GenericElement::Class {
@@ -468,11 +510,14 @@ impl GenericType {
                 },
             ) => {
                 if name != other {
-                    return Some(false);
+                    return Ok(false);
                 }
-                all_equal(arguments.as_ref()?, others.as_ref()?, |a, b| {
+                let (Some(arguments), Some(others)) = (arguments, others) else {
+                    return Err(Unknown::TypeArguments);
+                };
+                all_equal(arguments, others, |a, b| {
                     if a.name_length != b.name_length {
-                        return Some(false);
+                        return Ok(false);
                     }
                     all_equal(&a.arguments, &b.arguments, TypeArgument::equals)
                 })
@@ -480,8 +525,8 @@ impl GenericType {
             (
                 GenericElement::Variable { name, .. },
                 GenericElement::Variable { name: other, .. },
-            ) => Some(name == other),
-            (a, b) => Some(a == b),
+            ) => Ok(name == other),
+            (a, b) => Ok(a == b),
         }
     }
 }
@@ -519,7 +564,7 @@ impl TypeArgument {
 
     /// Whether it is certain that this argument contains `other` (JLS 25 §4.5.1).
     pub(super) fn certainly_contains(&self, other: &Self) -> bool {
-        matches!(self, Self::Unbounded) || self.equals(other) == Some(true)
+        matches!(self, Self::Unbounded) || self.equals(other) == Ok(true)
     }
 
     pub(super) fn extending(bound: GenericType) -> Self {
@@ -530,19 +575,23 @@ impl TypeArgument {
         }
     }
 
-    pub(super) fn produce(&self, substitution: &Substitution, left: &mut usize) -> Option<Self> {
-        Some(match self {
+    pub(super) fn produce(
+        &self,
+        substitution: &Substitution,
+        left: &mut usize,
+    ) -> Result<Self, Unknown> {
+        Ok(match self {
             Self::Exact(ty) => Self::Exact(ty.produce(substitution, left)?),
             Self::Extends(ty) => Self::extending(ty.produce(substitution, left)?),
             Self::Super(ty) => Self::Super(ty.produce(substitution, left)?),
             Self::Unbounded => {
-                *left = left.checked_sub(1)?;
+                take_work(left)?;
                 Self::Unbounded
             }
         })
     }
 
-    fn equals(&self, other: &Self) -> Option<bool> {
+    fn equals(&self, other: &Self) -> Certain {
         match (self, other) {
             (Self::Exact(a), Self::Exact(b))
             | (Self::Extends(a), Self::Extends(b))
@@ -550,11 +599,11 @@ impl TypeArgument {
             // The unknown bound can be `Object`.
             (Self::Unbounded, Self::Extends(bound)) | (Self::Extends(bound), Self::Unbounded) => {
                 match bound.element {
-                    GenericElement::Unknown if bound.dims == 0 => None,
-                    _ => Some(false),
+                    GenericElement::Unknown if bound.dims == 0 => Err(Unknown::TypeArguments),
+                    _ => Ok(false),
                 }
             }
-            (a, b) => Some(a == b),
+            (a, b) => Ok(a == b),
         }
     }
 }
@@ -592,14 +641,14 @@ impl GenericSignature {
     }
 
     /// Whether the signature is a subsignature of `other` (JLS 25 §8.4.2).
-    pub(super) fn is_subsignature_of(&self, other: &Self) -> Option<bool> {
+    pub(super) fn is_subsignature_of(&self, other: &Self) -> Certain {
         let is_equal = all_hold([
             all_equal(&self.parameters, &other.parameters, GenericType::equals),
             all_equal(&self.bounds, &other.bounds, |a, b| {
                 all_hold([contains_all(a, b), contains_all(b, a)])
             }),
         ]);
-        if is_equal == Some(true) || !self.bounds.is_empty() {
+        if is_equal == Ok(true) || !self.bounds.is_empty() {
             return is_equal;
         }
         let is_erasure = all_equal(&self.parameters, &other.parameters, |own, parameter| {
@@ -612,7 +661,54 @@ impl GenericSignature {
 }
 
 /// Whether `all` contains each of `types`. The order of bounds has no meaning (JLS 25 §4.4).
-fn contains_all(all: &[GenericType], types: &[GenericType]) -> Option<bool> {
+fn contains_all(all: &[GenericType], types: &[GenericType]) -> Certain {
     let is_contained = |ty: &GenericType| any_holds(all.iter().map(|it| it.equals(ty)));
     all_hold(types.iter().map(is_contained))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Unknown::{ClassFile, Limit, LowerBound, Mismatch, TypeArguments};
+    use super::{all_hold, any_holds, both};
+
+    #[test]
+    fn an_answer_that_decides_wins_and_then_the_first_reason() {
+        for (a, b, all, any) in [
+            (Ok(true), Ok(false), Ok(false), Ok(true)),
+            (Ok(true), Err(Limit), Err(Limit), Ok(true)),
+            (Ok(false), Err(Limit), Ok(false), Err(Limit)),
+            (
+                Err(ClassFile),
+                Err(Mismatch),
+                Err(ClassFile),
+                Err(ClassFile),
+            ),
+            (Err(Mismatch), Err(Limit), Err(Mismatch), Err(Mismatch)),
+            (Err(Limit), Err(LowerBound), Err(Limit), Err(Limit)),
+            (
+                Err(LowerBound),
+                Err(TypeArguments),
+                Err(LowerBound),
+                Err(LowerBound),
+            ),
+        ] {
+            for answers in [[a, b], [b, a]] {
+                assert_eq!(
+                    (all_hold(answers), any_holds(answers)),
+                    (all, any),
+                    "{answers:?}"
+                );
+            }
+        }
+        assert_eq!((all_hold([]), any_holds([])), (Ok(true), Ok(false)));
+        for (a, b, expected) in [
+            (Ok(1), Ok(2), Ok((1, 2))),
+            (Ok(1), Err(Limit), Err(Limit)),
+            (Err(Limit), Ok(2), Err(Limit)),
+            (Err(Mismatch), Err(ClassFile), Err(ClassFile)),
+            (Err(ClassFile), Err(Mismatch), Err(ClassFile)),
+        ] {
+            assert_eq!(both(a, b), expected);
+        }
+    }
 }
