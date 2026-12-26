@@ -213,8 +213,8 @@ enum Answer {
 
 use Answer::{No, Refused, Untyped, Yes};
 
-const LOWER_BOUND: &str = "a lower bound that can change the selection";
-const TYPE_ARGUMENT: &str = "a type argument that leaves the selection open";
+const LOWER_BOUND: &str = "a lower bound whose effect is not known";
+const TYPE_ARGUMENT: &str = "a type argument whose effect is not known";
 const CLASS_FILE: &str = "a missing or damaged class file";
 
 /// Check for each row whether a method with a parameter of the type in the middle, which stands
@@ -497,7 +497,7 @@ fn each_selection_of_a_member_has_its_own_type_variables() {
     // The lower bound of the second type variable is below the bound with the first one.
     unsupported(
         &library,
-        "a type argument that leaves the selection open in a call of method",
+        "a type argument whose effect is not known in a call of method",
         &["u.pair().take(u.integers());"],
     );
     // The captured types double with each call.

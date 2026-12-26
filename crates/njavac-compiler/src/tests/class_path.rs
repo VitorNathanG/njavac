@@ -491,8 +491,7 @@ fn a_generic_method_disappears_only_if_it_is_certainly_overridden() {
     let raw_parent = "class X { void f(p.RawParent a, Object o) { a.m(o); } }";
     let expected = [format!("virtual p/RawParent.m:{object}")];
     assert_eq!(references(&library, raw_parent), expected);
-    let undecided =
-        "class files that leave open which methods `m` a class inherits are unsupported";
+    let undecided = "a type whose methods `m` depend on a type argument whose effect is not known is unsupported";
     for (class, message) in [
         (
             "Later",

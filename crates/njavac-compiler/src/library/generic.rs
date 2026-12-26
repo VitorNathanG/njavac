@@ -609,16 +609,29 @@ impl TypeArgument {
 }
 
 /// The types of a method as a member of a class.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug)]
 pub(super) enum MemberTypes {
     /// Those of the descriptor, and no type parameters.
     Erased,
     Generic(Arc<GenericSignature>),
-    /// The signature does not agree with the descriptor or leaves parameters out.
-    Unreadable,
+    /// They are not known, for this reason.
+    Unreadable(Unknown),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+impl PartialEq for MemberTypes {
+    /// Types that are not known count as equal, whatever the reasons are.
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Erased, Self::Erased) | (Self::Unreadable(_), Self::Unreadable(_)) => true,
+            (Self::Generic(a), Self::Generic(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for MemberTypes {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct GenericSignature {
     /// The bounds of each type parameter.
     pub(super) bounds: Vec<Vec<GenericType>>,

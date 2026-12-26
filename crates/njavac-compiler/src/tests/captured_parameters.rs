@@ -339,7 +339,7 @@ fn parameters_with_unknown_bounds_are_refused() {
     refuse(
         &library,
         UnsupportedSemantic,
-        "a lower bound that can change the selection in a call of method",
+        "a lower bound whose effect is not known in a call of method",
         &[
             // The lower bound does not have the type in the descriptor.
             "u.numText().set(\"\")",
@@ -352,7 +352,7 @@ fn parameters_with_unknown_bounds_are_refused() {
     refuse(
         &library,
         UnsupportedSemantic,
-        "a type argument that leaves the selection open in a call of method",
+        "a type argument whose effect is not known in a call of method",
         // The value can have a raw type.
         &["u.strings().set((c ? raws : u.strsArray())[0])"],
     );
@@ -398,7 +398,7 @@ fn a_lower_bound_counts_beside_a_bound_that_mentions_only_its_variable() {
     refuse(
         &library,
         UnsupportedSemantic,
-        "a lower bound that can change the selection in a call of method",
+        "a lower bound whose effect is not known in a call of method",
         &[
             // The argument is a subtype of the type variable, and so of its bounds.
             "u.orderLate().same(u.late())",
@@ -412,7 +412,7 @@ fn a_lower_bound_counts_beside_a_bound_that_mentions_only_its_variable() {
     refuse(
         &library,
         UnsupportedSemantic,
-        "a type argument that leaves the selection open in a call of method",
+        "a type argument whose effect is not known in a call of method",
         // The bound mentions another type parameter.
         &["u.parSup().only(integer)"],
     );

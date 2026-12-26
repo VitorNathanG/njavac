@@ -424,7 +424,7 @@ fn members_without_a_known_type_are_refused() {
         ],
     );
     refused(
-        "a mismatch between class files in a call of method `take` is unsupported",
+        "a mismatch in the class files in a call of method `take` is unsupported",
         &["p.Outside o) { o.¦take(null);"],
     );
     assert!(compile(&library, &[&within("p.OfHidden h) { h.get();")]).is_ok());

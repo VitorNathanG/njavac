@@ -131,9 +131,9 @@ pub(super) fn check_methods(
             for (position, other) in ty.record.methods_named(&own.name) {
                 let named = names.entry(&own.name);
                 let named = &*named.or_insert_with(|| NamedMethods::new(types, &own.name));
-                if !named.is_decided() {
+                if let Err(reason) = named.decided() {
                     check_type_arguments(class, id, classes, types)?;
-                    return Err(undecided_methods(&own.name, span));
+                    return Err(undecided_methods(&own.name, reason, span));
                 }
                 let is_direct = is_overridable(types, owner, other.flags, 0);
                 let member = Member {
@@ -486,7 +486,7 @@ fn check_abstract_methods<'t>(
         supertypes.position(|it| it.record.name == superclass.name)
     };
     let mut checked: FxHashSet<&str> = FxHashSet::default();
-    let mut open: Option<&MethodRecord> = None;
+    let mut open: Option<(&MethodRecord, Unknown)> = None;
     for method in types.iter().flat_map(|ty| &ty.record.methods) {
         if !method.is_abstract() || !checked.insert(&method.name) {
             continue;
@@ -512,8 +512,8 @@ fn check_abstract_methods<'t>(
             match is_missing {
                 Ok(true) => {}
                 Ok(false) => continue,
-                Err(_) => {
-                    open.get_or_insert(member.method);
+                Err(reason) => {
+                    open.get_or_insert((member.method, reason));
                     continue;
                 }
             }
@@ -526,8 +526,8 @@ fn check_abstract_methods<'t>(
             return Err(Diagnostic::semantic(class.name_span, message).into());
         }
     }
-    open.map_or(Ok(()), |it| {
-        Err(undecided_methods(&it.name, class.name_span))
+    open.map_or(Ok(()), |(it, reason)| {
+        Err(undecided_methods(&it.name, reason, class.name_span))
     })
 }
 
@@ -553,9 +553,8 @@ fn add_access_bridges(
             if !is_new || flags != ACC_PUBLIC || method.name == CONSTRUCTOR_NAME {
                 continue;
             }
-            let Some(inherited) = methods(types, &method.name) else {
-                return Err(undecided_methods(&method.name, span));
-            };
+            let inherited = methods(types, &method.name)
+                .map_err(|reason| undecided_methods(&method.name, reason, span))?;
             if inherited
                 .iter()
                 .any(|it| (it.owner, it.position) == (owner, position))

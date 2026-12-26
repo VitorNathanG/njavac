@@ -175,11 +175,11 @@ fn other_type_arguments_are_refused() {
     let (_root, library) = class_path(CLASSES);
     let no_method = "no suitable overload found for";
     let is_ambiguous = "is ambiguous";
-    let lower_bound = "a lower bound that can change the selection in a call of";
-    let type_argument = "a type argument that leaves the selection open in a call of";
-    let mismatch = "a mismatch between class files in a call of";
-    let limit = "a type beyond a limit of the compiler in a call of";
-    let without_support = "a generic method or a type without support in a call of";
+    let lower_bound = "a lower bound whose effect is not known in a call of";
+    let type_argument = "a type argument whose effect is not known in a call of";
+    let mismatch = "a mismatch in the class files in a call of";
+    let limit = "a limit of the compiler on types in a call of";
+    let generic = "a candidate with type parameters in a call of";
     for (body, code, reason) in [
         ("Take.text(u.ints());", SemanticError, no_method),
         ("Take.text(u.any());", SemanticError, no_method),
@@ -257,7 +257,7 @@ fn other_type_arguments_are_refused() {
         (
             "class Own { } Take.genericFirst(u.any());",
             UnsupportedSemantic,
-            without_support,
+            generic,
         ),
     ] {
         let (found, message) = refusal(&library, &format!("{PROGRAM} {body} }} }}"));
@@ -341,7 +341,7 @@ fn the_first_method_without_an_answer_gives_the_reason() {
     root.write("d/gone/C.class", b"damaged");
     let library = root.library(&["d"]);
     for (class, reason) in [
-        ("BoundFirst", "a lower bound that can change the selection"),
+        ("BoundFirst", "a lower bound whose effect is not known"),
         ("FileFirst", "a missing or damaged class file"),
     ] {
         let source = format!("class X {{ void f(Use u) {{ {class}.m(u.lower()); }} }}");

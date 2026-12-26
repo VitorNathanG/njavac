@@ -5,8 +5,10 @@ use crate::diagnostic::DiagnosticCode::{self, SemanticError, UnsupportedSemantic
 use crate::library::Library;
 use crate::test_library::class_files::class_path;
 
-const UNDECIDED: &str =
-    "class files that leave open which methods `m` a class inherits are unsupported";
+const CLASS_FILE: &str = "a missing or damaged class file";
+const MISMATCH: &str = "a mismatch in the class files";
+const LIMIT: &str = "a limit of the compiler on types";
+const TYPE_ARGUMENT: &str = "a type argument whose effect is not known";
 const NOT_INHERITED: &str = "a call of method `m` of an interface beside one of a superclass that is not inherited or accessible is unsupported";
 const ERASED: &str = "has the erased parameters of a method of";
 const OTHER_METHOD: &str = "a call of method `m` for which the JVM finds another method with its descriptor is unsupported";
@@ -25,6 +27,12 @@ pub(super) fn refusal(library: &Library, source: &str) -> (DiagnosticCode, Strin
         Err(CompileError::Source(error)) => (error.diagnostic.code, error.diagnostic.message),
         other => panic!("{source}: {other:?}"),
     }
+}
+
+/// The refusal of a class of which it is not known which methods `m` it has, because of `cause`.
+fn undecided(cause: &str) -> (DiagnosticCode, String) {
+    let message = format!("a type whose methods `m` depend on {cause} is unsupported");
+    (UnsupportedSemantic, message)
 }
 
 const OBJECTS: &str = "([Ljava/lang/Object;)V";
@@ -407,7 +415,7 @@ fn a_name_without_an_answer_is_refused_where_the_answer_matters() {
           n({S})V
         class C : B";
     let (_root, library) = class_path(unreadable);
-    let undecided = (UnsupportedSemantic, UNDECIDED.to_owned());
+    let undecided = undecided(MISMATCH);
     for source in [
         "class X { void f(B b) { b.m(\"\"); } }",
         "class X { void f(C c) { c.m(\"\"); } }",
@@ -474,15 +482,60 @@ fn ways_with_different_types_leave_only_their_name_open() {
     );
     assert_eq!(
         refusal(&library, "class X { void f(E e) { e.m(\"\", \"\"); } }"),
-        (UnsupportedSemantic, UNDECIDED.to_owned())
+        undecided(TYPE_ARGUMENT)
     );
     let references = references(&library, "class X { void f(E e) { e.n(); } }");
     assert_eq!(references, ["virtual E.n:()V"]);
 }
 
 #[test]
+fn the_first_reason_counts_in_each_order_of_the_supertypes() {
+    // `K` has nine types of the method, and `W` gives its supertype too many arguments.
+    let mut classes = "
+        interface Sink = <T:{O}>{O}
+          m({O})V = (TT;)V
+        interface W : - Sink = {O}LSink<{S}{S}>;
+        "
+    .to_owned();
+    let mut all = Vec::new();
+    for dims in 0..9 {
+        let array = "[".repeat(dims);
+        classes += &format!("interface I{dims} : - Sink = {{O}}LSink<{array}{{S}}>;\n");
+        all.push(format!("I{dims}"));
+    }
+    let (eight, all) = (all[..8].join(" "), all.join(" "));
+    classes += &format!("interface K : - {all}\n");
+    for (name, supertypes) in [
+        ("LimitFirst", "K W"),
+        ("LimitLast", "W K"),
+        ("BeforeLimit", &format!("W {all}")),
+        ("AtLimit", &format!("{eight} W")),
+    ] {
+        classes += &format!("interface {name} : - {supertypes}\n  m({{S}})V\n");
+    }
+    // The method of `Other` has no answer beside one with two parameters.
+    classes += "interface Other
+          m({S}I)V = ({S})V
+        interface OneOpen : - K Other\n  m({S})V\n
+        interface OtherFirst : - Other K\n  m({S})V\n  m({S}I)V\n
+        interface KFirst : - K Other\n  m({S})V\n  m({S}I)V\n";
+    let (_root, library) = class_path(&classes);
+    for (name, cause) in [
+        ("LimitFirst", MISMATCH),
+        ("LimitLast", MISMATCH),
+        ("BeforeLimit", MISMATCH),
+        ("AtLimit", MISMATCH),
+        ("OneOpen", LIMIT),
+        ("OtherFirst", MISMATCH),
+        ("KFirst", MISMATCH),
+    ] {
+        let source = format!("class X {{ void f({name} x) {{ x.m(null); }} }}");
+        assert_eq!(refusal(&library, &source), undecided(cause), "{name}");
+    }
+}
+
+#[test]
 fn unknown_types_matter_only_where_they_decide() {
-    let undecided = (UnsupportedSemantic, UNDECIDED.to_owned());
     // The class file of `Gone` is missing.
     let inner = "
         class Gone$In
@@ -498,7 +551,7 @@ fn unknown_types_matter_only_where_they_decide() {
     assert_eq!(called(&library, source), "(Ljava/lang/String;I)V");
     // Both methods have one parameter, and one of them an unknown type.
     let source = "class X extends D implements J { }";
-    assert_eq!(refusal(&library, source), undecided);
+    assert_eq!(refusal(&library, source), undecided(CLASS_FILE));
     let (_root, library) = class_path(
         "interface A
            abstract m({S}I)V = ({S})V
@@ -538,7 +591,7 @@ fn unknown_types_matter_only_where_they_decide() {
     // It is not certain that the arguments differ.
     compile(&library, &["abstract class X implements F, G { }"]).unwrap();
     let source = "class X { void f(D d) { d.m(\"\"); } }";
-    assert_eq!(refusal(&library, source).1, UNDECIDED);
+    assert_eq!(refusal(&library, source), undecided(TYPE_ARGUMENT));
     let source = "class X { void f(E e) { e.m(\"\", 1); } }";
     assert_eq!(called(&library, source), "(Ljava/lang/String;I)V");
 
@@ -551,7 +604,7 @@ fn unknown_types_matter_only_where_they_decide() {
            m({{S}})V"
     ));
     let source = "class X { void f(B b) { b.m(\"\"); } }";
-    assert_eq!(refusal(&library, source), undecided);
+    assert_eq!(refusal(&library, source), undecided(TYPE_ARGUMENT));
 }
 
 #[test]
@@ -578,9 +631,8 @@ fn large_types_and_hierarchies_take_no_long_time() {
     let source = "class X { void f(D d) { d.m(\"\", 1); } }";
     assert_eq!(called(&library, source), "(Ljava/lang/String;I)V");
     // Types that are too large are unknown.
-    let undecided = (UnsupportedSemantic, UNDECIDED.to_owned());
     let source = "class X { void f(E e, p.Pair p) { e.m(p); } }";
-    assert_eq!(refusal(&library, source), undecided);
+    assert_eq!(refusal(&library, source), undecided(TYPE_ARGUMENT));
 
     // The number of types of the method doubles on each level.
     let mut classes = "
@@ -607,7 +659,7 @@ fn large_types_and_hierarchies_take_no_long_time() {
     let source = "class X { void f(P40 p) { p.m(\"\", 1); } }";
     assert_eq!(called(&library, source), "(Ljava/lang/String;I)V");
     let source = "class X { void f(Q q) { q.m(null); } }";
-    assert_eq!(refusal(&library, source), undecided);
+    assert_eq!(refusal(&library, source), undecided(LIMIT));
 
     // Each interface extends both of the level above, so the ways double.
     let mut classes = "
@@ -1005,7 +1057,16 @@ fn an_error_that_needs_an_unknown_signature_is_unsupported() {
             "abstract class X extends p.B implements I { }",
             generic,
         ),
-        (implementing, "class X extends B { }", UNDECIDED),
+        (
+            implementing,
+            "class X extends B { }",
+            &undecided(MISMATCH).1,
+        ),
+        (
+            overriding,
+            "class X extends p.B { }",
+            &undecided(MISMATCH).1,
+        ),
     ] {
         let (_root, library) = class_path(classes);
         let expected = (UnsupportedSemantic, message.to_owned());
@@ -1051,8 +1112,7 @@ fn a_supertype_with_unknown_arguments_is_neither_raw_nor_typed() {
         "class X { void f(Wrong w) { w.m(\"\"); } }",
         "class X extends Below { }",
     ] {
-        let expected = (UnsupportedSemantic, UNDECIDED.to_owned());
-        assert_eq!(refusal(&library, source), expected, "{source}");
+        assert_eq!(refusal(&library, source), undecided(MISMATCH), "{source}");
     }
     for source in [
         "class X { int f(Below b) { return b.size(); } }",
@@ -1189,7 +1249,7 @@ fn the_method_that_runs_is_found_across_packages_and_raw_types() {
         (hidden, "class X extends p.B { }", inherited),
         (taken, "class X extends q.C { }", &of_b),
         (raw, "class X extends R { }", of_interface),
-        (open, "class X extends D { }", UNDECIDED),
+        (open, "class X extends D { }", &undecided(TYPE_ARGUMENT).1),
         (overloaded, "class X extends p.B { }", &of_a),
         (
             overloaded,
@@ -1522,7 +1582,7 @@ fn a_type_parameter_in_an_argument_of_an_enclosing_class_is_unknown() {
     // The source can leave out the argument, which can be a parameter of another class then.
     let interface = "interface I
            varargs m([{S})V";
-    let undecided = (UnsupportedSemantic, UNDECIDED.to_owned());
+    let undecided = undecided(TYPE_ARGUMENT);
     for (name, classes) in [
         (
             "parameter of the inner class",
@@ -1538,7 +1598,7 @@ fn a_type_parameter_in_an_argument_of_an_enclosing_class_is_unknown() {
             "class p/Box = <E:{O}>{O}
              class Outer = <T:{O}>{O}
              class Outer$Base
-               m([Lp/Box;)V = ([TT;)V
+               m([{O})V = ([TT;)V
                varargs m([{C})V
              class Sub : Outer = <U:{O}>LOuter<Lp/Box<TU;>;>;
              class Sub$In : Outer$Base = <U:{O}>LOuter<Lp/Box<TU;>;>.Base;

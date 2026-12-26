@@ -134,7 +134,7 @@ fn a_created_object_has_the_type_arguments_of_its_enclosing_instance() {
         ),
         (
             "new p.Use().texts().new Choice(\"x\");",
-            "a type argument that leaves the selection open in a call of constructor `Choice` is unsupported",
+            "a type argument whose effect is not known in a call of constructor `Choice` is unsupported",
         ),
         // It is not known whether the type is raw.
         (
@@ -143,7 +143,7 @@ fn a_created_object_has_the_type_arguments_of_its_enclosing_instance() {
         ),
         (
             "(this == null ? new p.Use().texts() : new p.Outer()).new Choice(\"x\");",
-            "a type argument that leaves the selection open in a call of constructor `Choice` is unsupported",
+            "a type argument whose effect is not known in a call of constructor `Choice` is unsupported",
         ),
     ] {
         let expected = (UnsupportedSemantic, message.to_owned());
@@ -233,8 +233,8 @@ fn a_constructor_has_the_parameter_types_of_its_signature() {
         let expected = (SemanticError, message);
         assert_eq!(refusal(&library, &program(body)), expected, "{body}");
     }
-    let mismatch = "a mismatch between class files";
-    let type_argument = "a type argument that leaves the selection open";
+    let mismatch = "a mismatch in the class files";
+    let type_argument = "a type argument whose effect is not known";
     for (body, class, reason) in [
         ("o.new Odd(u.strings(), 1);", "Odd", mismatch),
         ("o.new Odd(u.strings());", "Odd", mismatch),

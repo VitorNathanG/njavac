@@ -151,7 +151,7 @@ fn a_generic_part_is_raw_if_every_operand_has_it_raw() {
         ],
     );
     let message =
-        "a type argument that leaves the selection open in a call of method `put` is unsupported";
+        "a type argument whose effect is not known in a call of method `put` is unsupported";
     refuse(&library, &[(UnsupportedSemantic, message, &typed)]);
 }
 
@@ -403,7 +403,7 @@ fn a_reference_names_the_part_that_has_the_member() {
             ),
             (
                 UnsupportedSemantic,
-                "a type argument that leaves the selection open in a call of method `compareTo` is unsupported",
+                "a type argument whose effect is not known in a call of method `compareTo` is unsupported",
                 &["class X { void f(boolean c) { (c ? 1 : \"a\").¦compareTo(null); } }"],
             ),
         ],
@@ -700,8 +700,7 @@ fn unknown_type_arguments_give_no_erased_types() {
     };
     let get = "(c ? a : b).¦get();";
     let message = "the result or declaration of method `get` is unsupported";
-    let put =
-        "a type argument that leaves the selection open in a call of method `put` is unsupported";
+    let put = "a type argument whose effect is not known in a call of method `put` is unsupported";
     for classes in [["Text", "Words"], ["Text", "Number"], ["Text", "Raw"]] {
         for body in ["(c ? a : b).size();", "(c ? a : b).all(null);"] {
             accept(&library, &program(classes, body));
@@ -805,7 +804,7 @@ fn some_valid_calls_are_refused() {
         &library,
         "class X { void f(boolean c, Texts a, Numbers b) { Object[] o = (c ? a : b).to(); boolean d = (c ? a : b).all(a); } }",
     );
-    let message = "class files that leave open which methods `to` a class inherits are unsupported";
+    let message = "a type whose methods `to` depend on a type argument whose effect is not known is unsupported";
     let program = "class X { void f(boolean c, Raw a, Texts b) { (c ? a : b).¦to(); } }";
     refuse(&library, &[(UnsupportedSemantic, message, &[program])]);
 }

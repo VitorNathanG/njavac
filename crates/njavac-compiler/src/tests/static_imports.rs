@@ -487,7 +487,7 @@ fn methods_of_several_imports_take_part_in_overload_selection() {
         ),
         (
             UnsupportedSemantic,
-            "a generic method or a type without support in a call of method `calc` is unsupported",
+            "a candidate with type parameters in a call of method `calc` is unsupported",
             &[
                 "import static java.util.GregorianCalendar.calc; import static q.F2.*; \
                  class C { void f(int i) { ¦calc((Integer) i); } }",

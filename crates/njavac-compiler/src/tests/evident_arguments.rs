@@ -88,7 +88,7 @@ fn select(rows: &[(&str, &str)]) {
 fn refuse(calls: &[&str]) {
     let (_root, library) = library();
     for call in calls {
-        let reason = "a generic method or a type without support";
+        let reason = "a candidate with type parameters";
         assert_undecided(&library, &in_method(&format!("{call};")), reason);
     }
 }
@@ -272,8 +272,8 @@ fn the_bound_of_a_type_parameter_of_a_class_proves_nothing() {
     let (_root, library) = library();
     // The class files disagree: `Boolean` is outside the bound.
     for (call, reason) in [
-        ("set(true)", "a mismatch between class files"),
-        ("sub(true)", "a generic method or a type without support"),
+        ("set(true)", "a mismatch in the class files"),
+        ("sub(true)", "a candidate with type parameters"),
     ] {
         let source = format!("class X extends Mid {{ void f() {{ {call}; }} }}");
         assert_undecided(&library, &source, reason);

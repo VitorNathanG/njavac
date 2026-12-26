@@ -624,7 +624,7 @@ fn members_that_cannot_be_selected_are_refused() {
         ),
         (
             UnsupportedSemantic,
-            "a generic method or a type without support in a call of method `tail` is unsupported",
+            "a candidate with type parameters in a call of method `tail` is unsupported",
             &[
                 "void f(Sub s) { s.¦tail(\"a\"); }",
                 "void f(Sub s) { s.¦tail(\"a\", s, s); }",
@@ -652,27 +652,27 @@ fn members_that_cannot_be_selected_are_refused() {
         ),
         (
             UnsupportedSemantic,
-            "a generic method or a type without support in a call of method `mixed` is unsupported",
+            "a candidate with type parameters in a call of method `mixed` is unsupported",
             &["void f(Sub s) { s.¦mixed(\"a\"); }"],
         ),
         (
             UnsupportedSemantic,
-            "a mismatch between class files in a call of method `added` is unsupported",
+            "a mismatch in the class files in a call of method `added` is unsupported",
             &["void f(Sub s) { s.¦added(1, null); }"],
         ),
         (
             UnsupportedSemantic,
-            "a mismatch between class files in a call of method `addedKnown` is unsupported",
+            "a mismatch in the class files in a call of method `addedKnown` is unsupported",
             &["void f(Sub s) { s.¦addedKnown(1, null); }"],
         ),
         (
             UnsupportedSemantic,
-            "class files that leave open which methods `put` a class inherits are unsupported",
+            "a type whose methods `put` depend on a type argument whose effect is not known is unsupported",
             &["void f(Deepest d) { d.¦put(null); }"],
         ),
         (
             UnsupportedSemantic,
-            "a generic method or a type without support in a call of method `secrets` is unsupported",
+            "a type without support in a call of method `secrets` is unsupported",
             &["void f(Sub s) { s.¦secrets(null); }"],
         ),
         (
@@ -812,12 +812,12 @@ fn members_that_cannot_be_selected_are_refused() {
         ),
         (
             UnsupportedSemantic,
-            "a generic method or a type without support in a call of method `secret` is unsupported",
+            "a type without support in a call of method `secret` is unsupported",
             &["void f(Sub s) { s.¦secret(null); }"],
         ),
         (
             UnsupportedSemantic,
-            "a generic method or a type without support in a call of method `generic` is unsupported",
+            "a candidate with type parameters in a call of method `generic` is unsupported",
             &["void f(Sub s) { s.¦generic(s); }"],
         ),
         (

@@ -145,9 +145,7 @@ fn a_method_of_the_class_replaces_one_with_the_same_erased_signature() {
     ] {
         let (code, message) = refusal(&library, &in_method(&format!("u.{call}")));
         assert_eq!(code, UnsupportedSemantic, "{call}: {message}");
-        assert!(
-            message.contains("leave open which methods"),
-            "{call}: {message}"
-        );
+        let cause = "depend on a type argument whose effect is not known is unsupported";
+        assert!(message.ends_with(cause), "{call}: {message}");
     }
 }

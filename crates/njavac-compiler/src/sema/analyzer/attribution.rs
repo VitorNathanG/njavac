@@ -455,7 +455,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     let message = format!("another direct supertype overrides {callee}");
                     return Err(Diagnostic::semantic(name.span, message).into());
                 }
-                Err(_) => return Err(undecided_methods(&name.text, name.span)),
+                Err(reason) => return Err(undecided_methods(&name.text, reason, name.span)),
             }
         }
         Ok(())
@@ -1778,8 +1778,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             self.class
                 .all
                 .find_methods(searched, &name.text, Some(argument_count), access)?;
-        if found.is_undecided {
-            return Err(undecided_methods(&name.text, name.span));
+        if let Some(reason) = found.undecided {
+            return Err(undecided_methods(&name.text, reason, name.span));
         }
         Ok(Candidates {
             usable: self.candidates_of(class, found.usable)?,
@@ -1840,7 +1840,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let access = self.scope.access;
         let class = ClassUse::erased(class);
         let found = self.class.all.find_methods(class, name, None, access)?;
-        Ok(found.is_undecided || !found.usable.is_empty())
+        Ok(found.undecided.is_some() || !found.usable.is_empty())
     }
 
     /// The imported static methods that a call of `name` with `argument_count` arguments
@@ -1911,8 +1911,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let access = Access::outside(self.scope.unit.package());
         let all = self.class.all;
         let found = all.find_methods(ClassUse::erased(owner), &name.text, None, access)?;
-        if found.is_undecided {
-            return Err(undecided_methods(&name.text, name.span));
+        if let Some(reason) = found.undecided {
+            return Err(undecided_methods(&name.text, reason, name.span));
         }
         let mut methods = found.usable;
         methods.retain(|method| method.is_static());
@@ -3344,15 +3344,7 @@ fn unsupported_call(callee: Callee<'_>, reason: &str) -> Diagnostic {
 /// The refusal of a call for which it is not known whether a candidate is applicable or more
 /// specific than another one.
 fn undecided_call(callee: Callee<'_>, reason: NoType) -> Diagnostic {
-    let reason = match reason {
-        NoType::Unsupported => "a generic method or a type without support",
-        NoType::Unknown(Unknown::ClassFile) => "a missing or damaged class file",
-        NoType::Unknown(Unknown::Mismatch) => "a mismatch between class files",
-        NoType::Unknown(Unknown::Limit) => "a type beyond a limit of the compiler",
-        NoType::Unknown(Unknown::LowerBound) => "a lower bound that can change the selection",
-        NoType::Unknown(Unknown::TypeArguments) => "a type argument that leaves the selection open",
-    };
-    unsupported_call(callee, reason)
+    unsupported_call(callee, reason.cause())
 }
 
 fn missing_instance(callee: Callee<'_>, problem: &str) -> Diagnostic {

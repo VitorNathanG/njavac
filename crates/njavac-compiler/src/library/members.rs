@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use super::generic::{
     Certain, GenericSignature, GenericType, MemberTypes, Substitution, Unknown, all_hold,
-    any_holds, known_if,
+    any_holds, both,
 };
 use super::hierarchy::{Link, MAX_WAYS, Scope, SeenSupertype, Supertype, is_inherited, views_of};
 use super::signature::{ErasedType, MethodSignature};
@@ -31,8 +31,8 @@ pub(crate) struct MemberPosition {
     pub(crate) position: usize,
 }
 
-/// The methods with one name that a class has, or nothing if this cannot be decided.
-type KnownMethods = Option<Rc<[MemberPosition]>>;
+/// The methods with one name that a class has, or why this cannot be decided.
+type KnownMethods = Result<Rc<[MemberPosition]>, Unknown>;
 
 /// A class with its supertypes, and its methods with the names that were looked up.
 #[derive(Debug)]
@@ -60,7 +60,7 @@ impl Hierarchy {
     }
 
     /// The methods named `name` that the class has, in the order of the types and then of the
-    /// declarations, or nothing if this cannot be decided.
+    /// declarations, or why this cannot be decided.
     pub(crate) fn methods(&self, name: &str) -> KnownMethods {
         if let Some(known) = self.methods.borrow().get(name) {
             return known.clone();
@@ -129,17 +129,29 @@ impl Ways {
         std::iter::once(&self.first).chain(&self.others)
     }
 
-    /// Too many different types count as unreadable.
+    /// Too many different types count as not known. Types that are not known keep the first of
+    /// their reasons.
     fn add(&mut self, others: Self) {
+        let reasons = self.iter().chain(others.iter()).filter_map(|it| match it {
+            MemberTypes::Unreadable(reason) => Some(*reason),
+            _ => None,
+        });
+        let reason = reasons.min();
         for types in std::iter::once(others.first).chain(others.others) {
             if self.iter().any(|it| *it == types) {
                 continue;
             }
             if self.iter().count() == MAX_WAYS {
-                *self = Self::one(MemberTypes::Unreadable);
+                let reason = reason.map_or(Unknown::Limit, |it| it.min(Unknown::Limit));
+                *self = Self::one(MemberTypes::Unreadable(reason));
                 return;
             }
             self.others.push(types);
+        }
+        for types in std::iter::once(&mut self.first).chain(&mut self.others) {
+            if let (MemberTypes::Unreadable(kept), Some(first)) = (types, reason) {
+                *kept = first;
+            }
         }
     }
 
@@ -174,8 +186,8 @@ pub(crate) struct NamedMethods<'t> {
     types: &'t [Supertype],
     /// The methods that the type at each position sees.
     seen: Vec<Vec<Seen<'t>>>,
-    /// Whether it is known for the type at each position which of them it has.
-    is_decided: Vec<bool>,
+    /// Whether it is known for the type at each position which of them it has, or why it is not.
+    decided: Vec<Result<(), Unknown>>,
     /// For the class at each position, its methods that override one with package access.
     over_package_access: OnceCell<Vec<Vec<Overriding>>>,
 }
@@ -184,20 +196,20 @@ pub(crate) struct NamedMethods<'t> {
 struct Overriding {
     method: MemberPosition,
     other: MemberPosition,
-    /// Whether this is certain, and not only possible.
-    is_certain: bool,
+    /// Whether this is certain, or why it is only possible.
+    certain: Result<(), Unknown>,
 }
 
 /// Whether `method` overrides `other` according to the pairs of a class.
 fn is_pair(pairs: &[Overriding], method: &Member<'_>, other: &Member<'_>) -> Certain {
     let mut pairs = pairs.iter();
     let pair = pairs.find(|it| (it.method, it.other) == (method.place(), other.place()));
-    pair.map_or(Ok(false), |it| known_if(it.is_certain, true))
+    pair.map_or(Ok(false), |it| it.certain.map(|()| true))
 }
 
-/// The methods named `name` that the class at the start of `types` has, or nothing if this
+/// The methods named `name` that the class at the start of `types` has, or why this
 /// cannot be decided. They are in the order of the types and then of the declarations.
-pub(crate) fn methods<'t>(types: &'t [Supertype], name: &str) -> Option<Vec<Member<'t>>> {
+pub(crate) fn methods<'t>(types: &'t [Supertype], name: &str) -> Result<Vec<Member<'t>>, Unknown> {
     let mut declaring = types.iter().enumerate().filter_map(|(owner, ty)| {
         let methods = declared(ty, owner, name);
         methods.clone().next()?;
@@ -210,7 +222,7 @@ pub(crate) fn methods<'t>(types: &'t [Supertype], name: &str) -> Option<Vec<Memb
     // The methods of one class do not replace each other, unless its type arguments make
     // their signatures equal.
     let Some((owner, ty, methods)) = first else {
-        return Some(Vec::new());
+        return Ok(Vec::new());
     };
     if ty.scope.has_raw_type() && methods.clone().any(|it| !it.method.signature.is_erased()) {
         return NamedMethods::new(types, name).members();
@@ -219,7 +231,7 @@ pub(crate) fn methods<'t>(types: &'t [Supertype], name: &str) -> Option<Vec<Memb
         let is_of_interface = ty.record.is_interface() && it.method.is_static();
         owner == 0 || !is_of_interface && is_inherited(types, owner, it.method.flags)
     };
-    Some(methods.filter(is_inherited).collect())
+    Ok(methods.filter(is_inherited).collect())
 }
 
 fn declared<'t>(
@@ -255,7 +267,7 @@ fn declared_types(signature: &MethodSignature, scope: &Scope) -> MemberTypes {
         return MemberTypes::Erased;
     }
     if signature.unmatched.is_some() {
-        return MemberTypes::Unreadable;
+        return MemberTypes::Unreadable(Unknown::Mismatch);
     }
     let of_method = &*signature.type_parameters;
     let all = |types: &[GenericType]| {
@@ -264,16 +276,24 @@ fn declared_types(signature: &MethodSignature, scope: &Scope) -> MemberTypes {
     };
     let parameters = of_method.iter();
     let bounds: Vec<Vec<GenericType>> = parameters.map(|it| all(&it.bounds)).collect();
-    let mut is_readable = true;
+    let mut unreadable: Option<Unknown> = None;
     let mut read = |it: &super::TypeUse| {
         let ty = scope.resolve(&it.to_generic());
-        is_readable &= ty.erasure(&bounds).as_ref() == Some(&it.erased);
+        let erasure = ty.erasure(&bounds);
+        if erasure.as_ref() != Some(&it.erased) {
+            let reason = match erasure {
+                // The missing class can declare the type parameter.
+                None if scope.lacks_class() => Unknown::ClassFile,
+                _ => Unknown::Mismatch,
+            };
+            unreadable = Some(unreadable.map_or(reason, |it| it.min(reason)));
+        }
         ty
     };
     let parameters = signature.parameters.iter().map(&mut read).collect();
     let result = signature.result.as_ref().map(&mut read);
-    if !is_readable {
-        return MemberTypes::Unreadable;
+    if let Some(reason) = unreadable {
+        return MemberTypes::Unreadable(reason);
     }
     MemberTypes::Generic(Arc::new(GenericSignature {
         bounds,
@@ -305,7 +325,8 @@ fn is_subsignature(
         })
     };
     match (own, others) {
-        (MemberTypes::Unreadable, _) | (_, MemberTypes::Unreadable) => Err(Unknown::TypeArguments),
+        (MemberTypes::Unreadable(a), MemberTypes::Unreadable(b)) => Err(*a.min(b)),
+        (MemberTypes::Unreadable(reason), _) | (_, MemberTypes::Unreadable(reason)) => Err(*reason),
         (MemberTypes::Erased, MemberTypes::Erased) => {
             let mut pairs = a.parameters.iter().zip(&b.parameters);
             Ok(pairs.all(|(a, b)| a.erased == b.erased))
@@ -323,7 +344,7 @@ impl<'t> Seen<'t> {
             Link::Raw => self.raw.clone(),
             Link::Typed(substitution) => self.types.substitute(substitution),
             Link::NotKnown(_) if self.types == self.raw => self.types.clone(),
-            Link::NotKnown(_) => Ways::one(MemberTypes::Unreadable),
+            Link::NotKnown(reason) => Ways::one(MemberTypes::Unreadable(*reason)),
         }
     }
 
@@ -331,17 +352,16 @@ impl<'t> Seen<'t> {
     /// known if the ways to the methods give different answers.
     fn is_subsignature_of(&self, other: &Self) -> Certain {
         let (a, b) = (self.member.method, other.member.method);
-        let mut answers = self.types.iter().flat_map(|own| {
+        let answers = self.types.iter().flat_map(|own| {
             let others = other.types.iter();
             others.map(move |others| is_subsignature(a, own, b, others))
         });
         let open = Err(Unknown::TypeArguments);
-        let first = answers.next().unwrap_or(open);
-        if answers.all(|it| it == first) {
-            first
-        } else {
-            open
-        }
+        let answer = answers.reduce(|a, b| match both(a, b)? {
+            (a, b) if a == b => Ok(a),
+            _ => open,
+        });
+        answer.unwrap_or(open)
     }
 
     fn is_of_interface(&self, types: &[Supertype]) -> bool {
@@ -359,7 +379,7 @@ impl<'t> NamedMethods<'t> {
         let mut named = Self {
             types,
             seen: types.iter().map(|_| Vec::new()).collect(),
-            is_decided: vec![true; types.len()],
+            decided: vec![Ok(()); types.len()],
             over_package_access: OnceCell::new(),
         };
         // Each type comes before its supertypes.
@@ -368,7 +388,8 @@ impl<'t> NamedMethods<'t> {
             let own = declared(&types[position], position, name).map(|member| {
                 let types = &types[position];
                 let declared = declared_types(&member.method.signature, &types.scope);
-                let keeps_types = member.method.is_static() || declared == MemberTypes::Unreadable;
+                let keeps_types =
+                    member.method.is_static() || matches!(declared, MemberTypes::Unreadable(_));
                 let raw = if keeps_types {
                     declared.clone()
                 } else {
@@ -384,8 +405,9 @@ impl<'t> NamedMethods<'t> {
             let own: Vec<Seen<'_>> = own.collect();
             named.replace(position, &own, &mut seen);
             let parents = &types[position].parents;
-            named.is_decided[position] = seen.iter().all(|it| it.is_member.is_ok())
-                && parents.iter().all(|&it| named.is_decided[it]);
+            let of_parents = parents.iter().filter_map(|&it| named.decided[it].err());
+            let reasons = seen.iter().filter_map(|it| it.is_member.err());
+            named.decided[position] = reasons.chain(of_parents).min().map_or(Ok(()), Err);
             seen.extend(own);
             named.seen[position] = seen;
         }
@@ -601,7 +623,7 @@ impl<'t> NamedMethods<'t> {
                         pairs.push(Overriding {
                             method,
                             other,
-                            is_certain: answer == Ok(true),
+                            certain: answer.map(|_| ()),
                         });
                         is_changed = true;
                     }
@@ -677,16 +699,16 @@ impl<'t> NamedMethods<'t> {
         other.map_or(Ok(false), |it| it.is_member)
     }
 
-    /// Whether it is known which methods the first type has.
-    pub(crate) fn is_decided(&self) -> bool {
-        self.is_decided[0]
+    /// Whether it is known which methods the first type has, or why it is not.
+    pub(crate) fn decided(&self) -> Result<(), Unknown> {
+        self.decided[0]
     }
 
-    /// The methods that the first type has, or nothing if this cannot be decided.
-    pub(crate) fn members(&self) -> Option<Vec<Member<'t>>> {
-        let seen = self.is_decided[0].then(|| self.seen())?;
-        let members = seen.into_iter().filter(|(_, it)| *it == Ok(true));
-        Some(members.map(|(member, _)| member).collect())
+    /// The methods that the first type has, or why this cannot be decided.
+    pub(crate) fn members(&self) -> Result<Vec<Member<'t>>, Unknown> {
+        self.decided()?;
+        let members = self.seen().into_iter().filter(|(_, it)| *it == Ok(true));
+        Ok(members.map(|(member, _)| member).collect())
     }
 
     /// The methods that the first type and its supertypes declare, and whether it has them.
@@ -723,7 +745,7 @@ impl<'t> NamedMethods<'t> {
             return None;
         }
         match &seen.types.first {
-            MemberTypes::Unreadable => None,
+            MemberTypes::Unreadable(_) => None,
             MemberTypes::Erased => Some(SeenType {
                 erased: declared.erased.clone(),
                 ty: GenericType::of_erased(&declared.erased),

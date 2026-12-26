@@ -1,14 +1,14 @@
 //! The fields and methods that classes have, declared or inherited (JLS 25 §8.2).
 
 use super::capture::{Environment, VisibleVariable};
-use super::library_member::MemberView;
+use super::library_member::{MemberView, NoType};
 use super::scope::Scope;
 use super::{ClassMembers, FieldId, FieldInfo, MethodHeader};
 use crate::ast::Name;
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::library::{
     ACC_PRIVATE, ACC_PROTECTED, ACC_STATIC, Access, CaptureId, ClassFileRecord, FieldRecord,
-    JAVA_LANG_OBJECT, LibraryError, MethodRecord, Origin, Supertype, View, is_inherited,
+    JAVA_LANG_OBJECT, LibraryError, MethodRecord, Origin, Supertype, Unknown, View, is_inherited,
 };
 use crate::span::Span;
 use crate::types::{ClassId, ClassTable, ClassType, ClassUse};
@@ -98,8 +98,8 @@ pub(super) struct Found<T> {
     pub(super) usable: Vec<T>,
     /// If there is none, a member that the code cannot use.
     pub(super) denied: Option<Denied>,
-    /// Whether the class has members with the name, but it cannot be decided which ones.
-    pub(super) is_undecided: bool,
+    /// If the class has members with the name, but it cannot be decided which ones, the reason.
+    pub(super) undecided: Option<Unknown>,
 }
 
 impl<T> Found<T> {
@@ -107,7 +107,7 @@ impl<T> Found<T> {
         Self {
             usable: Vec::new(),
             denied: None,
-            is_undecided: false,
+            undecided: None,
         }
     }
 
@@ -132,10 +132,9 @@ impl<T> Found<T> {
 }
 
 /// The refusal of the methods `name` of a class of which it cannot be decided which ones it has.
-pub(super) fn undecided_methods(name: &str, span: Span) -> SemaError {
-    let message = format!(
-        "class files that leave open which methods `{name}` a class inherits are unsupported"
-    );
+pub(super) fn undecided_methods(name: &str, reason: Unknown, span: Span) -> SemaError {
+    let cause = NoType::Unknown(reason).cause();
+    let message = format!("a type whose methods `{name}` depend on {cause} is unsupported");
     Diagnostic::unsupported_semantic(span, message).into()
 }
 
@@ -398,9 +397,12 @@ impl<'a> Members<'a> {
             |method: FoundMethod<'_>| argument_count.is_none_or(|count| method.accepts(count));
         let mut found = Found::nothing();
         let hierarchy = self.classes.hierarchy(class)?;
-        let Some(members) = hierarchy.methods(name) else {
-            found.is_undecided = true;
-            return Ok(found);
+        let members = match hierarchy.methods(name) {
+            Ok(members) => members,
+            Err(reason) => {
+                found.undecided = Some(reason);
+                return Ok(found);
+            }
         };
         found.usable.reserve_exact(members.len());
         for member in members.iter() {
@@ -428,7 +430,7 @@ impl<'a> Members<'a> {
         let class = ClassUse::erased(class);
         let fields = self.find_fields(class, name, access)?;
         let methods = self.find_methods(class, name, None, access)?;
-        Ok(methods.is_undecided
+        Ok(methods.undecided.is_some()
             || fields.usable.into_iter().any(|it| self.is_static(it))
             || methods.usable.into_iter().any(FoundMethod::is_static))
     }

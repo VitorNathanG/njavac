@@ -25,9 +25,26 @@ use crate::types::{ArrayElement, ClassId, ClassTable, ClassType, ClassUse, Type,
 /// Why a member does not have a type that this compiler can use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum NoType {
-    /// The method is generic, or the type is one that this compiler does not support.
+    /// The method or constructor has type parameters.
+    TypeParameters,
+    /// The type is one that this compiler does not support.
     Unsupported,
     Unknown(Unknown),
+}
+
+impl NoType {
+    /// The words for the reason in a diagnostic.
+    pub(super) fn cause(self) -> &'static str {
+        match self {
+            Self::TypeParameters => "a candidate with type parameters",
+            Self::Unsupported => "a type without support",
+            Self::Unknown(Unknown::ClassFile) => "a missing or damaged class file",
+            Self::Unknown(Unknown::Mismatch) => "a mismatch in the class files",
+            Self::Unknown(Unknown::Limit) => "a limit of the compiler on types",
+            Self::Unknown(Unknown::LowerBound) => "a lower bound whose effect is not known",
+            Self::Unknown(Unknown::TypeArguments) => "a type argument whose effect is not known",
+        }
+    }
 }
 
 /// Why the type of a member is missing. An error of the library ends the compilation, so that it
@@ -676,7 +693,7 @@ fn lower_bound_of_variable(
     let lower = match type_or_reason(known_type(classes, declared, Some(&lower), view))? {
         Ok(lower) if is_reference_subtype(classes, lower, upper)? => lower,
         Ok(_) | Err(NoType::Unknown(_)) => return Err(Unknown::LowerBound.into()),
-        Err(NoType::Unsupported) => return Err(NoType::Unsupported.into()),
+        Err(reason) => return Err(reason.into()),
     };
     Ok(LowerBound::Type(lower))
 }
@@ -733,7 +750,7 @@ pub(super) fn parameter_types(
     view: MemberView<'_>,
 ) -> Result<Result<Vec<ParameterType>, NoType>, LibraryError> {
     if !view.is_raw() && !method.signature.type_parameters.is_empty() {
-        return Ok(Err(NoType::Unsupported));
+        return Ok(Err(NoType::TypeParameters));
     }
     let parameters = method.signature.parameters.iter();
     type_or_reason(

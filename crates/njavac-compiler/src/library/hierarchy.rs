@@ -751,6 +751,11 @@ impl Scope {
         !self.levels.is_empty() || self.missing.is_some()
     }
 
+    /// Whether the file of an enclosing class is missing, so that its type parameters are not known.
+    pub(super) fn lacks_class(&self) -> bool {
+        self.missing.is_some()
+    }
+
     /// The type of `class`, which has this scope, with or without type arguments. Those of
     /// enclosing classes are not known.
     fn named(&self, class: &ClassFileRecord, has_arguments: bool) -> Link {

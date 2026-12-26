@@ -12,7 +12,7 @@ use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::library::{
     ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, Access, Certain, ErasedType,
     JAVA_LANG_OBJECT, JvmMethod, LibraryError, Member, NamedMethods, Origin, Selection, Supertype,
-    any_holds, conflicting_supertype, is_supertype, known_if,
+    Unknown, any_holds, conflicting_supertype, is_supertype, known_if,
 };
 use crate::types::{ArrayElement, ClassId, ClassTable, ClassType, Type};
 use std::cell::LazyCell;
@@ -172,14 +172,12 @@ impl<'a> Inheritance<'a> {
         named: &NamedMethods<'_>,
         bridges: &mut Vec<Bridge>,
     ) -> SemaResult<()> {
-        let Some(members) = named.members() else {
+        let members = match named.members() {
+            Ok(members) => members,
             // A class that names no interface has the methods of its superclass. Whether it
             // lacks an implementation, or the JVM runs another method, is checked separately.
-            return if self.types[0].record.interfaces.is_empty() {
-                Ok(())
-            } else {
-                Err(undecided_methods(name, self.class.name_span))
-            };
+            Err(_) if self.types[0].record.interfaces.is_empty() => return Ok(()),
+            Err(reason) => return Err(undecided_methods(name, reason, self.class.name_span)),
         };
         let declared = self.declared_methods(name);
         let of_interfaces = declared.iter().copied();
@@ -226,9 +224,9 @@ impl<'a> Inheritance<'a> {
         let declared = self.declared_methods(name);
         let is_concrete = !matches!(self.class.kind, ClassKind::Abstract | ClassKind::Interface);
         for method in declared.iter().filter(|it| !it.method.is_static()) {
-            let Some(run) = self.dynamic_method(named, method, &declared) else {
-                return Err(undecided_methods(name, self.class.name_span));
-            };
+            let run = self
+                .dynamic_method(named, method, &declared)
+                .map_err(|reason| undecided_methods(name, reason, self.class.name_span))?;
             // A subclass implements an abstract method and is checked itself. Below a class file,
             // also a class that is not abstract can lack an implementation. A bridge of the source
             // may not stand in for it; those of class files are as another compiler wrote them.
@@ -245,13 +243,13 @@ impl<'a> Inheritance<'a> {
     }
 
     /// The method that an object of the class runs for a call of `method` (JLS 25 §15.12.4.4),
-    /// one of `declared`, or nothing if this cannot be decided.
+    /// one of `declared`, or why this cannot be decided.
     fn dynamic_method<'m>(
         &self,
         named: &NamedMethods<'_>,
         method: &Member<'m>,
         declared: &[Member<'m>],
-    ) -> Option<Member<'m>> {
+    ) -> Result<Member<'m>, Unknown> {
         let is_of_interface = self.is_interface(method.owner);
         let others = || {
             let others = declared.iter();
@@ -262,7 +260,7 @@ impl<'a> Inheritance<'a> {
             !self.is_interface(it.owner) && (is_of_interface || it.owner < method.owner)
         });
         for other in of_classes {
-            if self.takes_place(named, other, method).ok()? {
+            if self.takes_place(named, other, method)? {
                 // A class below can override this method and not see that it takes that place.
                 return self.dynamic_method(named, other, declared);
             }
@@ -273,13 +271,13 @@ impl<'a> Inheritance<'a> {
         let mut specific = *method;
         for other in others().filter(|it| self.is_interface(it.owner)) {
             if is_supertype(self.types, specific.owner, other.owner)
-                && self.takes_place(named, other, method).ok()?
+                && self.takes_place(named, other, method)?
             {
                 specific = *other;
             }
         }
         if specific.is_same(method) {
-            return Some(specific);
+            return Ok(specific);
         }
         self.dynamic_method(named, &specific, declared)
     }
@@ -291,9 +289,9 @@ impl<'a> Inheritance<'a> {
         named: &NamedMethods<'_>,
         method: &Member<'m>,
         declared: &[Member<'m>],
-    ) -> Option<Member<'m>> {
+    ) -> Result<Member<'m>, Unknown> {
         if !method.method.is_abstract() {
-            return Some(*method);
+            return Ok(*method);
         }
         let of_classes = || {
             let declared = declared.iter();
@@ -303,13 +301,12 @@ impl<'a> Inheritance<'a> {
             of_classes().filter(|it| it.owner >= method.owner && !it.method.is_abstract());
         for other in concrete {
             let replacing = of_classes().filter(|it| it.owner < other.owner);
-            let is_replaced =
-                any_holds(replacing.map(|it| self.takes_place(named, it, other))).ok()?;
-            if !is_replaced && self.takes_place(named, other, method).ok()? {
-                return Some(*other);
+            let is_replaced = any_holds(replacing.map(|it| self.takes_place(named, it, other)))?;
+            if !is_replaced && self.takes_place(named, other, method)? {
+                return Ok(*other);
             }
         }
-        Some(*method)
+        Ok(*method)
     }
 
     /// Whether an object of the class runs `member` or a method that overrides it for a call of
@@ -330,7 +327,13 @@ impl<'a> Inheritance<'a> {
         let is_equivalent = is_beside.then(|| named.are_equivalent_members(member, other));
         let overrides = std::iter::once_with(|| named.overrides_in_any(member, other));
         let answer = any_holds(overrides.chain(is_equivalent));
-        answer.or_else(|_| known_if(has_equal_erasure(member, other), true))
+        answer.or_else(|reason| {
+            if has_equal_erasure(member, other) {
+                Ok(true)
+            } else {
+                Err(reason)
+            }
+        })
     }
 
     /// Refuse the class because its objects run another method than `member` for a call of

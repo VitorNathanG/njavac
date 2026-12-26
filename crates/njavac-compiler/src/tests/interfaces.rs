@@ -733,7 +733,7 @@ fn a_method_with_the_erased_parameters_of_an_interface_method_must_override_it()
             ),
             (
                 UnsupportedSemantic,
-                "class files that leave open which methods `put` a class inherits are unsupported",
+                "a type whose methods `put` depend on a mismatch in the class files is unsupported",
                 &["class X implements l.Cycle { public String ¦put(Object o) { return null; } }"],
             ),
             (
