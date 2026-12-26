@@ -2163,7 +2163,10 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 }
 
                 let declared_ty = self.validate_expr_value(*selector, exprs)?;
-                require_no_type_variable(declared_ty, exprs.span(*selector), "a switch over")?;
+                // That over an array is an error.
+                if !declared_ty.is_array() {
+                    require_no_type_variable(declared_ty, exprs.span(*selector), "a switch over")?;
+                }
                 let selector_ty = match boxed_value(self.class.classes, declared_ty) {
                     Some((
                         _,

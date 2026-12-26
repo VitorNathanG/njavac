@@ -237,15 +237,28 @@ fn used_type(
         let has_arguments = ty.generic.is_some() && !view.is_raw();
         (ty.erased.resolve(classes.types()), has_arguments)
     });
+    let arguments = match view.view {
+        _ if !has_arguments => TypeArguments::None,
+        View::Undecided(_) => TypeArguments::Perhaps,
+        View::Raw | View::NotRaw => TypeArguments::Given,
+    };
+    supported_type(classes, erasure, arguments)
+}
+
+/// The type of a value with the erasure `erasure`, if this compiler lets it pass. It has `arguments`
+/// if its class has type parameters.
+#[inline]
+fn supported_type(
+    classes: &ClassTable<'_>,
+    erasure: SourceType,
+    arguments: TypeArguments,
+) -> Result<SourceType, TypeError> {
     let upper = classes.upper(erasure);
     require_supported(classes, upper)?;
-    let class = class_of(upper).filter(|_| has_arguments);
+    let class = class_of(upper).filter(|_| arguments != TypeArguments::None);
     let can_have_arguments = class.map(|it| classes.has_raw_type(it)).transpose()?;
     Ok(if can_have_arguments == Some(true) {
-        erasure.with_arguments(match view.view {
-            View::Undecided(_) => TypeArguments::Perhaps,
-            View::Raw | View::NotRaw => TypeArguments::Given,
-        })
+        erasure.with_arguments(arguments)
     } else {
         erasure
     })
@@ -310,10 +323,7 @@ fn value_type(
     if let Some(given) = given
         && let Some((capture, position)) = classes.types().captured_variable(given)
     {
-        if given.is_array() {
-            return Err(NoType::Unsupported.into());
-        }
-        let bounds = bounds_of_variable(classes, ty, 0, &capture, position)?;
+        let bounds = bounds_of_variable(classes, ty, given.dims(), &capture, position)?;
         let upper = type_of_bounds(classes, bounds)?;
         classes.types().set_upper_type(given, upper);
         return Ok(given);
@@ -378,18 +388,8 @@ fn bound_type(classes: &ClassTable<'_>, bound: SourceType) -> Result<ClassUse, T
         SourceType::Class(_, arguments) if arguments != TypeArguments::Given => arguments,
         _ => return Err(Unknown::TypeArguments.into()),
     };
-    require_supported(classes, erased)?;
-    let ty = erased.as_class();
-    let ty = ty.expect("a bound is a class or interface");
-    let has_arguments = arguments != TypeArguments::None && classes.has_raw_type(ty.class)?;
-    Ok(ClassUse {
-        class: ty.class,
-        arguments: if has_arguments {
-            arguments
-        } else {
-            TypeArguments::None
-        },
-    })
+    let ty = supported_type(classes, erased.ty(), arguments)?.own_class();
+    Ok(ty.expect("a bound is a class or interface"))
 }
 
 /// A field that an expression selects. `owner` is the class that the reference in
@@ -614,16 +614,12 @@ impl Parameter {
     }
 }
 
-/// The lower bound of `ty`, a captured type variable or an array of one, with the upper bounds
-/// `upper`. A member with the declared type `declared` has the type `ty`. The bound can be another
-/// type variable or an array of one, and values within it need not have the type `upper` if the
-/// class files are of different versions. It is then not known what is below the variable.
+/// The lower bound of `ty`, a captured type variable or an array of one, whose upper bounds are
+/// recorded. The bound can be another type variable or an array of one, and need not be within the
+/// upper bounds. It is then not known what is below the variable.
 fn lower_bound_of_variable(
     classes: &ClassTable<'_>,
-    declared: &TypeUse,
     ty: SourceType,
-    upper: UpperType,
-    view: MemberView<'_>,
 ) -> Result<Option<SourceType>, TypeError> {
     let captured = classes.types().captured_variable(ty);
     let (capture, position) = captured.expect("the type is a captured type variable");
@@ -631,25 +627,29 @@ fn lower_bound_of_variable(
         return Ok(None);
     };
     let lower = lower.array(ty.dims())?;
-    let is_within_upper = |lower| is_reference_subtype(classes, classes.upper(lower), upper);
-    let lower = match type_or_reason(known_type(classes, declared, Some(lower), view))? {
-        Ok(lower) if is_within_upper(lower)? => lower,
-        Ok(_) | Err(NoType::Unknown(_)) => return Err(Unknown::LowerBound.into()),
-        Err(reason) => return Err(reason.into()),
+    let erasure = classes.types().erasure(lower, &[]);
+    let erasure = erasure.ok_or(Unknown::LowerBound)?;
+    let arguments = match lower.arguments() {
+        known @ (TypeArguments::None | TypeArguments::Known(_)) => known,
+        TypeArguments::Given | TypeArguments::Perhaps => TypeArguments::Given,
     };
-    Ok(Some(lower))
+    let is_within_upper =
+        |lower| is_reference_subtype(classes, classes.upper(lower), classes.upper(ty));
+    match type_or_reason(supported_type(classes, erasure, arguments))? {
+        Ok(lower) if is_within_upper(lower)? => Ok(Some(lower)),
+        Ok(_) | Err(NoType::Unknown(_)) => Err(Unknown::LowerBound.into()),
+        Err(reason) => Err(reason.into()),
+    }
 }
 
-/// Record the lower bound of the type `ty` of `field`, a captured type variable, if it is known.
+/// Record the lower bound of the type `ty` of a variable that is assigned, a captured type variable
+/// or an array of one, if the bound is known.
 #[inline(never)]
 pub(super) fn find_lower_bound(
     classes: &ClassTable<'_>,
-    field: &FieldRecord,
     ty: SourceType,
-    view: MemberView<'_>,
 ) -> Result<(), LibraryError> {
-    let lower = lower_bound_of_variable(classes, &field.ty, ty, classes.upper(ty), view);
-    if let Ok(lower) = type_or_reason(lower)? {
+    if let Ok(lower) = type_or_reason(lower_bound_of_variable(classes, ty))? {
         classes.types().set_lower_type(ty, lower);
     }
     Ok(())
@@ -662,7 +662,6 @@ fn variable_parameter(
     classes: &ClassTable<'_>,
     declared: &TypeUse,
     ty: SourceType,
-    view: MemberView<'_>,
 ) -> Result<Parameter, TypeError> {
     let captured = classes.types().captured_variable(ty);
     let (capture, position) = captured.expect("the type is a captured type variable");
@@ -671,8 +670,8 @@ fn variable_parameter(
     let declared_ty = classes.upper(declared_type(classes, &declared.erased)?);
     let target = erasure_of_variable(classes, declared_ty, dims, &capture, position)?;
     let upper = type_of_bounds(classes, bounds)?;
-    let lower = lower_bound_of_variable(classes, declared, ty, upper.array(dims)?, view)?;
     classes.types().set_upper_type(ty, upper);
+    let lower = lower_bound_of_variable(classes, ty)?;
     classes.types().set_lower_type(ty, lower);
     Ok(Parameter { ty, target })
 }
@@ -716,7 +715,7 @@ fn parameter_type(
     }
     let given = match type_of_parameter(classes, ty, view)? {
         Some(given) if classes.types().captured_variable(given).is_some() => {
-            return variable_parameter(classes, ty, given, view);
+            return variable_parameter(classes, ty, given);
         }
         given => given,
     };

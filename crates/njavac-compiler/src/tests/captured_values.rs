@@ -1,6 +1,6 @@
 //! Values whose type is a type variable of a capture (JLS 25 §4.4, §4.10.2, §5.1.10) or has one.
 
-use super::class_path::references;
+use super::class_path::{library_failure, references};
 use super::inheritance::accept;
 use super::library_members::refusal;
 use crate::diagnostic::DiagnosticCode::{SemanticError, UnsupportedSemantic};
@@ -23,6 +23,8 @@ const CLASSES: &str = "
       field v {O} = TT;
       final field last {O} = TT;
       field items LList; = LList<TT;>;
+      field arr [{O} = [TT;
+      array(LList;)[{O} = (LList<{S}>;)[TT;
       get(){O} = ()TT;
       get(LList;){O} = (LList<{S}>;)TT;
       pick(LList;){O} = (LList<*>;)TT;
@@ -64,6 +66,7 @@ const CLASSES: &str = "
     class NumBox : Box = <T:Ljava/lang/Number;>LBox<TT;>;
     class Whole = <T:{I}>{O}
       field v {I} = TT;
+      array()[{I} = ()[TT;
     class Small = <T:Ljava/lang/Short;>{O}
       field v Ljava/lang/Short; = TT;
     class Flag = <T:Ljava/lang/Boolean;>{O}
@@ -81,6 +84,7 @@ const CLASSES: &str = "
       get()LLeft; = ()TT;
     class Both = <T::LLeft;:LRight;>{O}
       get()LLeft; = ()TT;
+      array()[LLeft; = ()[TT;
     class Self = <T::LLeft;:LColl<TT;>;>{O}
       get()LLeft; = ()TT;
     interface OneColl : - Coll = <E:{O}>{O}LColl<TE;>;
@@ -127,6 +131,15 @@ const CLASSES: &str = "
     interface Below : - AlsoOf GetOf = <A:Ljava/lang/Number;:LCmp<*>;B:TA;>{O}LAlsoOf<TB;>;LGetOf<TA;>;
     interface Above : - GetOf AlsoOf = <A:Ljava/lang/Number;:LCmp<*>;B:TA;>{O}LGetOf<TA;>;LAlsoOf<TB;>;
     interface Halves : - GetOf AlsoOf = <A::LCmp<+LGone;>;B::LCmp<+LLostToo;>;>{O}LGetOf<TA;>;LAlsoOf<TB;>;
+    interface GetArray = <T:{O}>{O}
+      abstract a()[{O} = ()[TT;
+    interface AlsoArray = <T:{O}>{O}
+      abstract a()[{O} = ()[TT;
+    interface GetIntegers
+      abstract a()[{I}
+    interface TwoArrays : - GetArray AlsoArray = <T:{O}>{O}LGetArray<TT;>;LAlsoArray<TT;>;
+    interface BelowArrays : - GetArray AlsoArray = <A:Ljava/lang/Number;B:TA;>{O}LGetArray<TA;>;LAlsoArray<TB;>;
+    interface MixedArrays : - GetArray GetIntegers = <T:{O}>{O}LGetArray<TT;>;LGetIntegers;
     interface Mixed : - GetOf GetText = <T:{O}>{O}LGetOf<TT;>;LGetText;
     class Use
       any()LBox; = ()LBox<*>;
@@ -142,6 +155,9 @@ const CLASSES: &str = "
       twice()LTwice; = ()LTwice<+{I}>;
       below()LBelow; = ()LBelow<*+LCmp<{S}>;>;
       halves()LHalves; = ()LHalves<**>;
+      twoArrays()LTwoArrays; = ()LTwoArrays<+{I}>;
+      belowArrays()LBelowArrays; = ()LBelowArrays<**>;
+      mixedArrays()LMixedArrays; = ()LMixedArrays<+{I}>;
       above()LAbove; = ()LAbove<*+LCmp<{S}>;>;
       ownLeft()LLefts; = ()LLefts<+LX;>;
       resource()LBox; = ()LBox<+LR;>;
@@ -200,7 +216,8 @@ const CLASSES: &str = "
       integers()LList; = ()LList<{I}>;
       strings()LList; = ()LList<{S}>;
     class Take
-      static integer({I})V";
+      static integer({I})V
+      varargs static all([{O})V";
 
 /// Whether a method with a parameter of some type accepts an argument.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -517,13 +534,8 @@ fn a_value_without_one_type_is_refused() {
             "u.numText().get();",
             "u.recInt().get();",
             "u.arrays().get();",
-            // An element of a list of arrays of a type variable.
-            "u.ints().arrays().get();",
             // One of several bounds is a wrapper class.
             "u.wrapped().get();",
-            // An array of a type variable.
-            "u.ints().array();",
-            "u.grid().get();",
         ],
     );
     // The class files are of different versions.
@@ -556,8 +568,18 @@ fn a_value_without_one_type_is_refused() {
     );
     unsupported(
         &library,
+        "several methods with equivalent signatures in a call of method `a` is unsupported",
+        &["Object o = u.mixedArrays().a();"],
+    );
+    unsupported(
+        &library,
         "the result of an unchecked call of method `get` is unsupported",
         &["u.ints().get(raw);"],
+    );
+    unsupported(
+        &library,
+        "the result of an unchecked call of method `array` is unsupported",
+        &["u.ints().array(raw);"],
     );
     // The argument can be raw.
     unsupported(
@@ -572,6 +594,7 @@ fn a_value_without_one_type_is_refused() {
 fn a_value_is_cast_to_its_type() {
     let (_root, library) = library();
     let integer = "java/lang/Integer";
+    let integers = "[Ljava/lang/Integer;";
     for (code, expected) in [
         ("u.ints().get();", &[][..]),
         ("Object o = u.ints().get();", &[]),
@@ -604,6 +627,31 @@ fn a_value_is_cast_to_its_type() {
         ("Object o = c ? (u.numInt().get()) : 'a';", &[]),
         // A wildcard in the type does not keep the value from being unboxed.
         ("int i = (int) u.comparable();", &[integer]),
+        // Uses of an array that need no class.
+        ("u.ints().array();", &[]),
+        ("Object o = u.ints().array();", &[]),
+        ("Object[] o = u.ints().array();", &[]),
+        ("boolean b = u.ints().array() == null;", &[]),
+        ("boolean b = u.ints().array() instanceof Integer[];", &[]),
+        ("String s = \"a\" + u.ints().array();", &[]),
+        ("Take.all(u.ints().array());", &[]),
+        // Uses that need its class.
+        ("Integer[] n = u.ints().array();", &[integers]),
+        ("Number[] n = u.ints().array();", &["[Ljava/lang/Number;"]),
+        ("Integer[] n = u.ints().arr;", &[integers]),
+        ("int i = u.ints().array().length;", &[integers]),
+        ("int i = u.ints().array()[0];", &[integers]),
+        ("Object o = u.ints().array()[0];", &[integers]),
+        // The method in the class file returns an `Object`, so that its result has a cast, too.
+        (
+            "Object o = u.ints().array().clone();",
+            &[integers, integers],
+        ),
+        ("int i = u.ints().array().hashCode();", &[integers]),
+        ("for (Object o : u.ints().array()) { }", &[integers]),
+        ("synchronized (u.ints().array()) { }", &[integers]),
+        // The class of several interfaces is `Object`.
+        ("int i = u.both().array().length;", &[]),
     ] {
         assert_eq!(casts(&library, code), expected, "{code}");
     }
@@ -814,12 +862,101 @@ fn an_update_stores_only_values_within_the_lower_bound() {
 }
 
 #[test]
+fn an_array_has_the_type_variable_as_the_type_of_its_elements() {
+    let (_root, library) = library();
+    accepted(
+        &library,
+        &[
+            "Number n = u.ints().arrays().get()[0];",
+            "int n = u.grid().get()[0].length();",
+            "u.both().array()[0].left();",
+            "Integer[] a = u.twoArrays().a();",
+            "Number[] a = u.belowArrays().a();",
+            "Integer[] a = (Integer[]) u.any().array();",
+            "Object o = (c ? u.ints().array() : null)[0];",
+            "Integer[] a = (c ? u.ints().array() : u.ints().array());",
+            "Object o = u.supGone().array()[0];",
+            // Assignments.
+            "u.sup().array()[0] = integer;",
+            "u.sup().array()[0] = 5;",
+            "u.ints().array()[0] = null;",
+            "u.ints().array().clone()[0] = null;",
+            "u.sup().arr = new Integer[1];",
+            "u.ints().arr = c ? null : null;",
+            "u.whole().array()[0] += 1;",
+            "u.whole().array()[0]++;",
+            "u.texts().array()[0] += \"a\";",
+            "u.supGone().array()[0] += \"a\";",
+        ],
+    );
+    let element = "to an array element whose type is a type variable of a wildcard";
+    let array = "to a field whose type is an array of a type variable of a wildcard";
+    for (code, message) in [
+        ("u.ints().array()[0] = integer;", element),
+        ("u.ints().array()[0] = u.ints().array()[0];", element),
+        ("u.ints().array().clone()[0] = integer;", element),
+        ("(c ? u.ints().array() : null)[0] = integer;", element),
+        ("u.sup().array()[0] = u.num().get();", element),
+        // A constant is not narrowed.
+        ("u.supByte().array()[0] = 1;", element),
+        // It is open whether the first operand is raw, but the second one does not fit.
+        (
+            "u.supList().array()[0] = c ? (d ? raws : u.all())[0] : integer;",
+            element,
+        ),
+        ("u.ints().array()[0] += 1;", element),
+        ("u.ints().array()[0]++;", element),
+        ("u.ints().array()[0] += \"a\";", "incompatible types"),
+        ("u.ints().arr = new Integer[1];", array),
+        ("u.ints().arr = u.ints().arr;", array),
+        ("u.ints().arr += \"a\";", "incompatible types"),
+        ("Object o = u.ints().array() + 1;", "arithmetic operator"),
+        ("Integer[] a = u.both().array();", "`(Left & Right)[]`"),
+    ] {
+        let found = refusal(&library, &in_method(code));
+        assert_eq!(found.0, SemanticError, "{code}: {}", found.1);
+        assert!(found.1.contains(message), "{code}: {}", found.1);
+    }
+    unsupported(
+        &library,
+        "an assignment to an array element whose type is a type variable is unsupported",
+        &["u.supList().array()[0] = (d ? raws : u.all())[0];"],
+    );
+    unsupported(
+        &library,
+        "an addition of a value whose type is a type variable is unsupported",
+        &[
+            "u.strs().array()[0] += 1;",
+            "Object o = u.strs().array()[0] + 1;",
+        ],
+    );
+}
+
+#[test]
+fn a_lower_bound_is_read_before_the_assigned_value() {
+    let (_root, library) = library();
+    for code in [
+        "u.supGone().v = null;",
+        "u.supGone().v = unknown;",
+        "u.supGone().array()[0] = null;",
+        "u.supGone().array()[0] = unknown;",
+    ] {
+        let (_, reason) = library_failure(&library, &in_method(code));
+        assert_eq!(reason, "Gone: the class is missing", "{code}");
+    }
+    let (code, message) = refusal(&library, &in_method("u.supGone().array()[unknown] = 1;"));
+    assert_eq!(code, SemanticError, "{message}");
+    assert!(message.contains("`unknown`"), "{message}");
+}
+
+#[test]
 fn the_targets_of_a_nested_conditional_are_not_its_type() {
     let (_root, library) = library();
     // The inner conditional is no numeric operand, so its value is not promoted.
     for code in [
         "Object o = c ? (d ? u.ints().get() : integer) : 2.5;",
         "Object o = c ? (d ? u.ints().get() : 1) : 2.5;",
+        "Object o = c ? u.ints().array()[0] : 2.5;",
     ] {
         let found = references(&library, &in_method(code));
         assert!(

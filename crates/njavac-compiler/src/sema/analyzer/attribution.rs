@@ -29,7 +29,7 @@ use super::super::library_member::{
     find_lower_bound, is_abstract, is_permitted, is_signature_polymorphic, parameter_types,
     result_type, thrown_exceptions,
 };
-use super::super::member::{Denied, Found, FoundField, FoundMethod, undecided_methods};
+use super::super::member::{Denied, Found, FoundMethod, undecided_methods};
 use super::super::overriding::invocation;
 use super::super::relation::{CallTypes, Phase, Relation, relation};
 use super::super::subtyping::{
@@ -40,12 +40,11 @@ use super::super::subtyping::{
 use super::super::{
     Arguments, ArrayType, CONSTRUCTOR_NAME, CallReceiver, ConditionalKind, ConstructorId,
     Conversion, DirectAttribution, EnclosingInstance, ExprFacts, FieldAccess, Implementation,
-    LibraryFieldId, MemberValue, MethodHeader, ResolvedCall, ResolvedInvocation, ResolvedVar,
-    UseConversion, binary_promote, conditional_numeric_type, erasures,
-    is_implicit_constant_narrowing, is_integral, is_numeric, primitive_widens_to, resolve_type,
-    select_chain_root, unary_promote,
+    MemberValue, MethodHeader, ResolvedCall, ResolvedInvocation, ResolvedVar, UseConversion,
+    binary_promote, conditional_numeric_type, erasures, is_implicit_constant_narrowing,
+    is_integral, is_numeric, primitive_widens_to, resolve_type, select_chain_root, unary_promote,
 };
-use super::type_variables::{MemberKind, require_no_type_variable};
+use super::type_variables::{MemberKind, kind_of_variable, require_no_type_variable};
 use super::{
     ActiveTarget, BoolFlowState, ConstructorCaller, DaDuState, MethodAnalyzer, NamedVariable,
     OuterTarget, intersect, object_takes_no_arguments, unknown_symbol,
@@ -201,6 +200,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             ExprKind::Index { array, index } => {
                 let array_ty = self.validate_expr_value(*array, exprs)?;
                 let element = self.apply_index(inner, array_ty, *index, exprs)?;
+                self.find_lower_bound(element, usage)?;
                 Ok(ActiveTarget::ArrayElement(element))
             }
             _ => Err(
@@ -333,23 +333,28 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
         let host = self.field_host(class, field, name, access, permission)?;
         let target = self.record_field(expr, field, class, access, name, is_qualified)?;
-        if let ActiveTarget::LibraryField(_, ty) = target
-            && ty.is_type_variable()
-            && let FoundField::Library { field, view } = field
+        self.find_lower_bound(self.target_type(target), usage)?;
+        if let Some(host) = host {
+            self.use_field_accessors(host, expr, usage)?;
+        }
+        Ok(target)
+    }
+
+    /// Find the lower bound of the type `ty` of a variable, if that is a type variable or an array
+    /// of one and `usage` depends on the bound.
+    fn find_lower_bound(&self, ty: SourceType, usage: FieldUse) -> Result<(), LibraryError> {
+        let is_needed = ty.is_of_type_variable()
             && match usage {
                 FieldUse::Read => false,
                 FieldUse::Assign => true,
                 // A numeric or boolean result must be within the lower bound. That of a
                 // concatenation is cast to the upper bounds instead.
                 FieldUse::Update => boxed_value(self.class.classes, ty).is_some(),
-            }
-        {
-            find_lower_bound(self.class.classes, field, ty, view)?;
+            };
+        if is_needed {
+            find_lower_bound(self.class.classes, ty)?;
         }
-        if let Some(host) = host {
-            self.use_field_accessors(host, expr, usage)?;
-        }
-        Ok(target)
+        Ok(())
     }
 
     /// Resolve `name` in `expr`, which is `super.name` or `qualifier.super.name`, as a field of
@@ -1479,7 +1484,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
         Ok(match arms.map(|(_, ty)| ty) {
             [variable, SourceType::Null] | [SourceType::Null, variable]
-                if variable.is_type_variable() =>
+                if variable.is_of_type_variable() =>
             {
                 variable
             }
@@ -1499,10 +1504,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let var = self.resolve_target(target, exprs, FieldUse::Assign)?;
         self.require_target_writable(var, span)?;
         let target_ty = self.target_type(var);
-        if let ActiveTarget::LibraryField(id, ty) = var
-            && ty.is_type_variable()
-        {
-            self.validate_assigned_to_variable(value, id, ty, exprs)?;
+        if target_ty.is_of_type_variable() {
+            self.validate_assigned_to_variable(value, var, exprs)?;
         } else {
             self.validate_assigned(value, target_ty, exprs)?;
         }
@@ -1517,17 +1520,17 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Ok(self.finish_leaf_expr(target_ty, constant))
     }
 
-    /// Validate and convert `value`, which is assigned to `field`, whose type is the type variable
-    /// `ty` (JLS 25 §5.2). The conversions are those of an argument: constants are narrowed only
-    /// for a primitive type or a wrapper class.
+    /// Validate and convert `value`, which is assigned to `target`, whose type is a type variable or
+    /// an array of one (JLS 25 §5.2). The conversions are those of an argument: constants are
+    /// narrowed only for a primitive type or a wrapper class.
     #[inline(never)]
     fn validate_assigned_to_variable(
         &mut self,
         value: ExprId,
-        field: LibraryFieldId,
-        ty: SourceType,
+        target: ActiveTarget,
         exprs: &ExprArena,
     ) -> SemaResult<()> {
+        let ty = self.target_type(target);
         self.validate_argument(value, exprs)?;
         let mut operands = Vec::new();
         self.add_operands(0, value, exprs, &mut operands);
@@ -1539,13 +1542,15 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 Ok(true) => {}
                 Ok(false) => {
                     let span = exprs.span(operand.expr);
-                    return Err(self.not_within_variable(operand.ty, span).into());
+                    return Err(self.not_within_variable(operand.ty, target, span).into());
                 }
                 Err(_) => is_decided = false,
             }
         }
         if !is_decided {
-            return Err(self.unsupported_assignment(field, exprs.span(value)).into());
+            return Err(self
+                .unsupported_assignment(target, exprs.span(value))
+                .into());
         }
         let upper = self.class.classes.upper(ty).ty();
         for operand in &operands {
@@ -1559,7 +1564,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Ok(())
     }
 
-    /// Whether a `String` can be cast to the type variable `ty` (JLS 25 §5.1.6.1).
+    /// Whether a `String` can be cast to `ty`, a type variable or an array of one (JLS 25 §5.1.6.1).
     fn is_string_castable(&self, ty: SourceType) -> Result<Certain, LibraryError> {
         let classes = self.class.classes;
         let string = UpperType::erased(ClassType::String);
@@ -1578,9 +1583,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     /// of it, can store its boxed result (JLS 25 §5.5, §15.15.1). If the type of `target` is a type
     /// variable, the result has the wrapper class that bounds it.
     fn require_storable_result(&self, target: ActiveTarget, span: Span) -> SemaResult<()> {
-        let ActiveTarget::LibraryField(id, ty) = target else {
-            return Ok(());
-        };
+        let ty = self.target_type(target);
         if !ty.is_type_variable() {
             return Ok(());
         }
@@ -1588,21 +1591,33 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let types = CallTypes::outside_call(self.class.classes);
         match types.relation(upper, ty)?.is_subtype() {
             Ok(true) => Ok(()),
-            Ok(false) => Err(self.not_within_variable(upper, span).into()),
-            Err(_) => Err(self.unsupported_assignment(id, span).into()),
+            Ok(false) => Err(self.not_within_variable(upper, target, span).into()),
+            Err(_) => Err(self.unsupported_assignment(target, span).into()),
         }
     }
 
-    fn not_within_variable(&self, ty: SourceType, span: Span) -> Diagnostic {
+    /// That a value of the type `ty` does not convert to the type of `target`, a type variable or an
+    /// array of one.
+    fn not_within_variable(&self, ty: SourceType, target: ActiveTarget, span: Span) -> Diagnostic {
         let ty = ty.source_name(self.class.classes);
+        let kind = kind_of_variable(self.target_type(target));
+        let target = match target {
+            ActiveTarget::ArrayElement(_) => "an array element",
+            _ => "a field",
+        };
         let message =
-            format!("cannot assign `{ty}` to a field whose type is a type variable of a wildcard");
+            format!("cannot assign `{ty}` to {target} whose type is {kind} of a wildcard");
         Diagnostic::semantic(span, message)
     }
 
-    fn unsupported_assignment(&self, field: LibraryFieldId, span: Span) -> Diagnostic {
-        let name = &self.expr_facts.library_field(field).name;
-        let message = format!("an assignment to field `{name}` is unsupported");
+    fn unsupported_assignment(&self, target: ActiveTarget, span: Span) -> Diagnostic {
+        let target = if let ActiveTarget::LibraryField(id, _) = target {
+            format!("field `{}`", self.expr_facts.library_field(id).name)
+        } else {
+            let kind = kind_of_variable(self.target_type(target));
+            format!("an array element whose type is {kind}")
+        };
+        let message = format!("an assignment to {target} is unsupported");
         Diagnostic::unsupported_semantic(span, message)
     }
 
@@ -1621,17 +1636,15 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let target_ty = self.target_type(var);
         let source_ty = self.validate_expr_value(value, exprs)?;
         let is_string = op == BinOp::Add && source_ty == SourceType::string();
-        let is_concat = if let ActiveTarget::LibraryField(id, ty) = var
-            && ty.is_type_variable()
-        {
+        let is_concat = if target_ty.is_of_type_variable() {
             if is_string {
-                match self.is_string_castable(ty)? {
+                match self.is_string_castable(target_ty)? {
                     Ok(true) => {}
                     Ok(false) => {
                         let span = exprs.span(value);
-                        return Err(self.incompatible(source_ty, ty, span).into());
+                        return Err(self.incompatible(source_ty, target_ty, span).into());
                     }
-                    Err(_) => return Err(self.unsupported_assignment(id, span).into()),
+                    Err(_) => return Err(self.unsupported_assignment(var, span).into()),
                 }
             }
             is_string
@@ -2617,7 +2630,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 let result = library_result.expect("the result of a library method is known");
                 let mut result = call_type.unwrap_or(result);
                 let is_erased = matches!(conversion, Relation::Unchecked | Relation::Either(_));
-                if result.is_type_variable() && is_erased {
+                if result.is_of_type_variable() && is_erased {
                     return Err(Diagnostic::unsupported_semantic(
                         name.span,
                         format!("the result of an unchecked call of {callee} is unsupported"),
@@ -3986,7 +3999,7 @@ fn preferred_candidate(
         let Some(result) = result.filter(|_| !candidate.is_static()) else {
             return Ok(Err(NotPreferred::Undecided));
         };
-        variables += usize::from(result.is_type_variable());
+        variables += usize::from(result.is_of_type_variable());
         results.push(result);
     }
     if variables > 0 && variables < results.len() {
@@ -4040,7 +4053,7 @@ fn preferred_candidate(
     }
     // No type covers different type variables, or intersection types with different type arguments.
     let has_no_cover = |&it: &usize| {
-        results[it].is_type_variable() || classes.upper(results[it]).intersection().is_some()
+        results[it].is_of_type_variable() || classes.upper(results[it]).intersection().is_some()
     };
     if possible.iter().any(has_no_cover) {
         return Ok(Err(NotPreferred::Undecided));

@@ -28,7 +28,9 @@ static LIBRARY: LazyLock<Library> = LazyLock::new(|| {
             .method(PUBLIC | STATIC, "any", "()Ljava/lang/Kept;")
             .signed("()Ljava/lang/Kept<+Ljava/lang/Integer;>;")
             .method(PUBLIC, "get", "()Ljava/lang/Object;")
-            .signed("()TT;"),
+            .signed("()TT;")
+            .method(PUBLIC, "all", "()[Ljava/lang/Object;")
+            .signed("()[TT;"),
         // The type variable of `B` is above `Below` and below an array.
         ClassSpec::new(PUBLIC, "java/lang/Below")
             .signed("<A:Ljava/lang/Object;B:TA;>Ljava/lang/Object;")
@@ -239,6 +241,11 @@ fn other_calls_follow_the_ordinary_rules() {
                 UnsupportedSemantic,
                 "this call with a value whose type is a type variable is unsupported",
                 &[&row("v.set(1, Kept.any().get¦());")],
+            ),
+            (
+                UnsupportedSemantic,
+                "this call with a value whose type is an array of a type variable is unsupported",
+                &[&row("v.set(1, Kept.any().all¦());")],
             ),
             (
                 UnsupportedSemantic,

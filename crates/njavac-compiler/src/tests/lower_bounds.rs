@@ -34,6 +34,7 @@ const CLASSES: &str = "
       only({N})V
       list()LList; = ()LList<TT;>;
       get(){N} = ()TT;
+      array()[{N} = ()[TT;
     class Cell
       over(LCell;)V
       over({O})V
@@ -272,6 +273,7 @@ fn a_call_that_a_lower_bound_can_change_is_refused() {
         "u.num().narrow(\"x\")",
         // An argument or the receiver has the type variable as its type.
         "u.both(u.num().get(), \"x\")",
+        "u.both(u.num().array(), \"x\")",
         "u.cell().get().over(\"x\")",
     ] {
         refuse(&library, &in_method(&format!("{call};")));
@@ -287,6 +289,10 @@ fn a_call_that_no_lower_bound_can_change_selects_a_method() {
         ("u.num().over(runs)", OBJECT),
         ("u.num().arr(new Object[0])", OBJECT),
         ("u.bothText().m(5)", NUMBER),
+        (
+            "u.both(u.num().array(), 5)",
+            "Ljava/lang/Object;Ljava/lang/Number;",
+        ),
         (
             "u.both(u.num().get(), 5)",
             "Ljava/lang/Object;Ljava/lang/Number;",

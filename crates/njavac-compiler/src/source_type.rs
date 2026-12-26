@@ -661,6 +661,18 @@ impl SourceType {
         }
     }
 
+    /// Whether the type is a type variable or an array of one.
+    pub(crate) fn is_of_type_variable(self) -> bool {
+        matches!(
+            self,
+            SourceType::Variable(_)
+                | SourceType::Array(SourceArray {
+                    element: SourceElement::Variable(_),
+                    ..
+                })
+        )
+    }
+
     /// Whether the type is a type variable. An expression has only one of a capture.
     pub(crate) fn is_type_variable(self) -> bool {
         matches!(self, SourceType::Variable(_))

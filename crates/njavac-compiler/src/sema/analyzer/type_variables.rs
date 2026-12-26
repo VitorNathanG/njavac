@@ -17,12 +17,22 @@ pub(super) enum MemberKind {
     Class,
 }
 
-/// Refuse `use_` of the value at `span` if its type `ty` is a type variable.
+/// The words in a diagnostic for `ty`, a type variable or an array of one.
+pub(super) fn kind_of_variable(ty: SourceType) -> &'static str {
+    if ty.is_array() {
+        "an array of a type variable"
+    } else {
+        "a type variable"
+    }
+}
+
+/// Refuse `use_` of the value at `span` if its type `ty` is a type variable or an array of one.
 pub(super) fn require_no_type_variable(ty: SourceType, span: Span, use_: &str) -> SemaResult<()> {
-    if !ty.is_type_variable() {
+    if !ty.is_of_type_variable() {
         return Ok(());
     }
-    let message = format!("{use_} a value whose type is a type variable is unsupported");
+    let kind = kind_of_variable(ty);
+    let message = format!("{use_} a value whose type is {kind} is unsupported");
     Err(Diagnostic::unsupported_semantic(span, message).into())
 }
 
