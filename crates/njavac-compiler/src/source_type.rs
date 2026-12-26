@@ -1,6 +1,7 @@
 //! The identifiers of classes, the types of the source language over them, and what is known about
 //! these types.
 
+use std::cell::{Cell, OnceCell, RefCell};
 use std::num::NonZeroU8;
 use std::sync::Arc;
 
@@ -10,13 +11,13 @@ use crate::primitive::PrimitiveType;
 pub(crate) const JAVA_LANG_OBJECT: &str = "java/lang/Object";
 pub(crate) const JAVA_LANG_STRING: &str = "java/lang/String";
 
-/// Index of a class declared in source, valid in the `ClassTable` that issued it.
+/// Index of a class declared in source, valid in the `TypeTable` that issued it.
 /// Stored as bytes so that it does not raise the alignment of `Type`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct ClassId([u8; 2]);
 
 impl ClassId {
-    pub(crate) fn new(index: u16) -> Self {
+    fn new(index: u16) -> Self {
         Self(index.to_ne_bytes())
     }
 
@@ -25,13 +26,13 @@ impl ClassId {
     }
 }
 
-/// A class of the library, valid in the `UsedClasses` that issued it. Stored as
+/// A class of the library, valid in the `TypeTable` that issued it. Stored as
 /// bytes so that it does not raise the alignment of the types that hold it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct LibraryClassId([u8; 2]);
 
 impl LibraryClassId {
-    pub(crate) fn new(index: u16) -> Self {
+    fn new(index: u16) -> Self {
         Self(index.to_ne_bytes())
     }
 
@@ -150,13 +151,163 @@ impl<T: Eq + std::hash::Hash> Interned<T> {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct InternedId([u8; 2]);
 
-/// Identity of an intersection type in the `ClassTable` that issued it.
+/// Identity of an intersection type in the `TypeTable` that issued it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) struct IntersectionId(pub(crate) InternedId);
+pub(crate) struct IntersectionId(InternedId);
 
 /// Identity of a list of type arguments in the `ClassTable` that issued it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct ArgumentsId(pub(crate) InternedId);
+
+const FIRST_BLOCK_BITS: u32 = 3;
+/// Blocks of 8, 16, 32, and so on hold every index of 16 bits.
+const BLOCK_COUNT: usize = (u16::BITS - FIRST_BLOCK_BITS + 1) as usize;
+
+/// Values that have an index of 16 bits. A value never moves, so that it can be borrowed while more
+/// are added.
+#[derive(Debug)]
+pub(crate) struct Blocks<T>([OnceCell<Box<[OnceCell<T>]>>; BLOCK_COUNT]);
+
+impl<T> Default for Blocks<T> {
+    fn default() -> Self {
+        Self(Default::default())
+    }
+}
+
+/// The block of an index, and the position in it.
+fn locate(index: usize) -> (usize, usize) {
+    let shifted = index + (1 << FIRST_BLOCK_BITS);
+    let bits = shifted.ilog2();
+    ((bits - FIRST_BLOCK_BITS) as usize, shifted - (1 << bits))
+}
+
+impl<T> Blocks<T> {
+    pub(crate) fn get(&self, index: usize) -> Option<&T> {
+        let (block, position) = locate(index);
+        self.0[block].get()?[position].get()
+    }
+
+    /// Give an index that has no value yet the value `value`.
+    pub(crate) fn set(&self, index: usize, value: T) {
+        let (block, position) = locate(index);
+        let values = self.0[block].get_or_init(|| {
+            (0..1usize << (block as u32 + FIRST_BLOCK_BITS))
+                .map(|_| OnceCell::new())
+                .collect()
+        });
+        let is_new = values[position].set(value).is_ok();
+        assert!(is_new, "each index is used once");
+    }
+
+    /// The values in the order of their indices.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
+        let blocks = self.0.iter().filter_map(OnceCell::get);
+        blocks.flatten().filter_map(OnceCell::get)
+    }
+
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        let blocks = self.0.iter_mut().filter_map(OnceCell::get_mut);
+        blocks.flatten().filter_map(OnceCell::get_mut)
+    }
+}
+
+/// Issues the identifiers of classes and intersection types in one analysis, and holds the number of
+/// the next capture. Binary names, which have slashes, find all classes but those that intersection
+/// types induce. No function reads a class file.
+#[derive(Debug, Default)]
+pub(crate) struct TypeTable {
+    source_names: Vec<Arc<str>>,
+    source_classes: FxHashMap<Arc<str>, ClassId>,
+    library_names: Blocks<Arc<str>>,
+    library_classes: RefCell<FxHashMap<Arc<str>, LibraryClassId>>,
+    library_count: Cell<u16>,
+    intersections: RefCell<Interned<Intersection>>,
+    /// The number of the next capture of an expression.
+    next_capture: Cell<u32>,
+}
+
+impl TypeTable {
+    /// The identifier of a new source class, of which there can be 65,536.
+    pub(crate) fn add_source_class(&mut self, name: &str) -> ClassId {
+        let index = u16::try_from(self.source_names.len());
+        let id = ClassId::new(index.expect("the table has a place for the class"));
+        let name: Arc<str> = name.into();
+        self.source_names.push(Arc::clone(&name));
+        let known = self.source_classes.insert(name, id);
+        assert!(known.is_none(), "each source class is added once");
+        id
+    }
+
+    /// The source class with the name `name`.
+    pub(crate) fn source_class(&self, name: &str) -> Option<ClassId> {
+        self.source_classes.get(name).copied()
+    }
+
+    /// The source class that was added as the one at `position`.
+    pub(crate) fn source_class_at(&self, position: usize) -> ClassId {
+        assert!(position < self.source_names.len(), "the class is declared");
+        ClassId::new(u16::try_from(position).expect("the table has no more classes"))
+    }
+
+    pub(crate) fn source_class_name(&self, id: ClassId) -> &str {
+        &self.source_names[id.index()]
+    }
+
+    /// The class of the library with the name `name`, if it has an identifier. The source can have
+    /// one with the same name.
+    pub(crate) fn library_class(&self, name: &str) -> Option<LibraryClassId> {
+        self.library_classes.borrow().get(name).copied()
+    }
+
+    /// Issue the identifier of a class of the library that has none yet. Nothing if there are too
+    /// many.
+    pub(crate) fn add_library_class(&self, name: &str) -> Option<LibraryClassId> {
+        let name: Arc<str> = name.into();
+        let id = self.next_library_class(Arc::clone(&name))?;
+        let known = self.library_classes.borrow_mut().insert(name, id);
+        assert!(known.is_none(), "each class of the library is added once");
+        Some(id)
+    }
+
+    /// Issue the identifier of a class that `library_class` does not find by its name `name`.
+    /// Nothing if there are too many.
+    pub(crate) fn add_unnamed_class(&self, name: &str) -> Option<LibraryClassId> {
+        self.next_library_class(name.into())
+    }
+
+    fn next_library_class(&self, name: Arc<str>) -> Option<LibraryClassId> {
+        let index = self.library_count.get();
+        self.library_count.set(index.checked_add(1)?);
+        let id = LibraryClassId::new(index);
+        self.library_names.set(id.index(), name);
+        Some(id)
+    }
+
+    pub(crate) fn library_class_name(&self, id: LibraryClassId) -> &str {
+        let name = self.library_names.get(id.index());
+        name.expect("the identifier is from this table")
+    }
+
+    pub(crate) fn intersection(&self, id: IntersectionId) -> Arc<Intersection> {
+        self.intersections.borrow().get(id.0)
+    }
+
+    /// The identifier of an intersection type, which is the same for equal ones. Nothing for a new
+    /// one if there are too many.
+    pub(crate) fn add_intersection(&self, intersection: Intersection) -> Option<IntersectionId> {
+        let id = self.intersections.borrow_mut().add(intersection);
+        id.map(IntersectionId)
+    }
+
+    pub(crate) fn next_capture(&self) -> u32 {
+        self.next_capture.get()
+    }
+
+    /// Make `number` that of the next capture of an expression, and return the one that it replaces.
+    pub(crate) fn replace_next_capture(&self, number: u32) -> u32 {
+        self.next_capture.replace(number)
+    }
+}
 
 /// The type of a variable, member, or expression (JLS 25 §4.1). Descriptors, frames, and
 /// instructions use its erasure.

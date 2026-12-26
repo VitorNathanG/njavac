@@ -1,12 +1,11 @@
 //! The classes of the library that one compilation uses.
 
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use super::{ClassFileRecord, Hierarchy, InnerClassRecord, Library, LibraryError, SourceClasses};
-use crate::fxhash::FxHashMap;
-use crate::source_type::LibraryClassId;
+use crate::source_type::{Blocks, LibraryClassId, TypeTable};
 
 #[derive(Debug)]
 struct UsedClass {
@@ -14,105 +13,81 @@ struct UsedClass {
     hierarchy: OnceCell<Hierarchy>,
 }
 
-const FIRST_BLOCK_BITS: u32 = 3;
-/// Blocks of 8, 16, 32, and so on hold every index of 16 bits.
-const BLOCK_COUNT: usize = (u16::BITS - FIRST_BLOCK_BITS + 1) as usize;
-
-/// The classes in the order of their first use. An entry never moves, so that names
-/// can be borrowed while more classes are added. The types that intersection types induce are also
-/// here, but no name finds them.
+/// The classes by their identifiers, which a [`TypeTable`] issues in the order of their first use.
+/// The types that intersection types induce are also here, but no name finds them.
 #[derive(Debug)]
 pub(crate) struct UsedClasses<'l> {
     library: &'l Library,
-    blocks: [OnceCell<Box<[OnceCell<UsedClass>]>>; BLOCK_COUNT],
-    len: Cell<u16>,
-    by_name: RefCell<FxHashMap<String, LibraryClassId>>,
-}
-
-/// The block of an index, and the position in it.
-fn locate(index: usize) -> (usize, usize) {
-    let shifted = index + (1 << FIRST_BLOCK_BITS);
-    let bits = shifted.ilog2();
-    ((bits - FIRST_BLOCK_BITS) as usize, shifted - (1 << bits))
+    classes: Blocks<UsedClass>,
 }
 
 impl<'l> UsedClasses<'l> {
     pub(crate) fn new(library: &'l Library) -> Self {
         Self {
             library,
-            blocks: Default::default(),
-            len: Cell::new(0),
-            by_name: RefCell::default(),
+            classes: Blocks::default(),
         }
     }
 
-    /// The class with the binary name `name`, or `None` if the library has none.
-    pub(crate) fn find(&self, name: &str) -> Result<Option<LibraryClassId>, LibraryError> {
-        if let Some(&id) = self.by_name.borrow().get(name) {
+    /// The class with the binary name `name`, or `None` if the library has none. Only one that the
+    /// library has gets an identifier.
+    pub(crate) fn find(
+        &self,
+        types: &TypeTable,
+        name: &str,
+    ) -> Result<Option<LibraryClassId>, LibraryError> {
+        if let Some(id) = types.library_class(name) {
             return Ok(Some(id));
         }
-        let record = self.library.find(name)?;
-        record
-            .map(|record| {
-                let name = record.name.clone();
-                let id = self.add(record, OnceCell::new())?;
-                self.by_name.borrow_mut().insert(name, id);
-                Ok(id)
-            })
-            .transpose()
+        let Some(record) = self.library.find(name)? else {
+            return Ok(None);
+        };
+        let id = types.add_library_class(&record.name);
+        self.add(id, record, OnceCell::new()).map(Some)
     }
 
     /// Add a class that no name finds, with its hierarchy.
     pub(crate) fn add_unnamed(
         &self,
+        types: &TypeTable,
         record: Arc<ClassFileRecord>,
         hierarchy: Hierarchy,
     ) -> Result<LibraryClassId, LibraryError> {
-        self.add(record, OnceCell::from(hierarchy))
+        let id = types.add_unnamed_class(&record.name);
+        self.add(id, record, OnceCell::from(hierarchy))
     }
 
     /// The class with the binary name `name` if it is on the class path.
     pub(crate) fn find_on_class_path(
         &self,
+        types: &TypeTable,
         name: &str,
     ) -> Result<Option<LibraryClassId>, LibraryError> {
         if !self.library.is_on_class_path(name)? {
             return Ok(None);
         }
-        self.find(name)
+        self.find(types, name)
     }
 
+    /// Add a class with the identifier `id`, if it has a place.
     fn add(
         &self,
+        id: Option<LibraryClassId>,
         record: Arc<ClassFileRecord>,
         hierarchy: OnceCell<Hierarchy>,
     ) -> Result<LibraryClassId, LibraryError> {
-        let index = self.len.get();
-        let Some(next) = index.checked_add(1) else {
-            return Err(self
-                .library
-                .error("the program uses too many classes".to_owned()));
-        };
-        self.len.set(next);
-        let id = LibraryClassId::new(index);
-        let (block, position) = locate(id.index());
-        let entries = self.blocks[block].get_or_init(|| {
-            (0..1usize << (block as u32 + FIRST_BLOCK_BITS))
-                .map(|_| OnceCell::new())
-                .collect()
-        });
-        entries[position]
-            .set(UsedClass { record, hierarchy })
-            .expect("each index is used once");
+        let id = id.ok_or_else(|| {
+            let reason = "the program uses too many classes";
+            self.library.error(reason.to_owned())
+        })?;
+        self.classes
+            .set(id.index(), UsedClass { record, hierarchy });
         Ok(id)
     }
 
     fn get(&self, id: LibraryClassId) -> &UsedClass {
-        let (block, position) = locate(id.index());
-        self.blocks[block]
-            .get()
-            .and_then(|entries| entries[position].get())
-            .expect("the identifier is from this table")
+        let class = self.classes.get(id.index());
+        class.expect("the analysis has read the class")
     }
 
     pub(crate) fn record(&self, id: LibraryClassId) -> &ClassFileRecord {
@@ -135,15 +110,18 @@ impl<'l> UsedClasses<'l> {
 
     /// Forget the hierarchies that were found, which hold records of source classes.
     pub(crate) fn clear_hierarchies(&mut self) {
-        let blocks = self.blocks.iter_mut().filter_map(OnceCell::get_mut);
-        for class in blocks.flatten().filter_map(OnceCell::get_mut) {
+        for class in self.classes.iter_mut() {
             class.hierarchy.take();
         }
     }
 
     /// A class that a class file names, so that its absence is a failure.
-    pub(crate) fn require(&self, name: &str) -> Result<LibraryClassId, LibraryError> {
-        self.find(name)?
+    pub(crate) fn require(
+        &self,
+        types: &TypeTable,
+        name: &str,
+    ) -> Result<LibraryClassId, LibraryError> {
+        self.find(types, name)?
             .ok_or_else(|| self.library.missing_class(name))
     }
 
@@ -153,8 +131,7 @@ impl<'l> UsedClasses<'l> {
     pub(crate) fn nested_classes(&self) -> Vec<&InnerClassRecord> {
         // Each key has the names of the enclosing classes and then that of the class.
         let mut found: BTreeMap<Vec<&str>, &InnerClassRecord> = BTreeMap::new();
-        for index in 0..self.len.get() {
-            let record = self.record(LibraryClassId::new(index));
+        for UsedClass { record, .. } in self.classes.iter() {
             let mut chain: Vec<&InnerClassRecord> = Vec::new();
             let mut next = record.own_inner_class();
             while let Some(entry) =
@@ -191,12 +168,16 @@ mod tests {
 
     #[test]
     fn a_full_table_is_a_library_failure() {
-        let classes = UsedClasses::new(standard());
-        classes.len.set(u16::MAX - 1);
-        let last = classes.find("java/lang/Math").unwrap().unwrap();
+        let (classes, types) = (UsedClasses::new(standard()), TypeTable::default());
+        for _ in 1..u16::MAX {
+            assert!(types.add_unnamed_class("A").is_some());
+        }
+        assert_eq!(classes.find(&types, "java/lang/Missing"), Ok(None));
+        let last = classes.find(&types, "java/lang/Math").unwrap().unwrap();
         assert_eq!(classes.record(last).name, "java/lang/Math");
-        let error = classes.find("java/lang/Throwable").unwrap_err();
+        assert_eq!(types.library_class_name(last), "java/lang/Math");
+        let error = classes.find(&types, "java/lang/Throwable").unwrap_err();
         assert_eq!(error.reason, "the program uses too many classes");
-        assert_eq!(classes.find("java/lang/Math"), Ok(Some(last)));
+        assert_eq!(classes.find(&types, "java/lang/Math"), Ok(Some(last)));
     }
 }

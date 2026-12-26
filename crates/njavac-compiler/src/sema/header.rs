@@ -404,7 +404,7 @@ impl Headers<'_> {
             None => library.require(name)?,
         };
         let source = SourceClasses {
-            has: &|name| self.classes.find(name).is_some(),
+            table: self.classes.types(),
             record_of: &record_of,
             is_in_local: &|name| {
                 let class = self.classes.find(name);
@@ -623,10 +623,11 @@ impl Headers<'_> {
             return refuse("is sealed and does not permit this type");
         }
         let library = self.classes.library().library();
-        let is_source = |name: &str| self.classes.find(name).is_some();
         let property = if is_permitted {
             "sealed"
-        } else if record.is_generic() || library.is_in_generic_class(record, &is_source)? {
+        } else if record.is_generic()
+            || library.is_in_generic_class(record, self.classes.types())?
+        {
             "generic"
         } else {
             return Ok(kind);

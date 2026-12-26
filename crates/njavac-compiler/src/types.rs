@@ -27,7 +27,7 @@ impl ClassType {
         match self {
             ClassType::String => JAVA_LANG_STRING,
             ClassType::Source(id) => classes.internal_name(id),
-            ClassType::Library(id) => &classes.library().record(id).name,
+            ClassType::Library(id) => classes.types().library_class_name(id),
             ClassType::Object => JAVA_LANG_OBJECT,
         }
     }
@@ -39,7 +39,7 @@ impl ClassType {
             ClassType::String => "String".to_owned(),
             ClassType::Source(id) => classes.source_name(id),
             ClassType::Library(id) => {
-                let name = &classes.library().record(id).name;
+                let name = classes.types().library_class_name(id);
                 let name = name.strip_prefix("java/lang/").unwrap_or(name);
                 name.replace(['/', '$'], ".")
             }

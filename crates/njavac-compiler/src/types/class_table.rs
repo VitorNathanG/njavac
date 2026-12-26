@@ -1,7 +1,6 @@
 //! The classes of one compilation.
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use super::InducedClass;
@@ -14,32 +13,28 @@ use crate::library::{
 };
 use crate::source_type::{
     ArgumentsId, ClassId, ClassType, ClassUse, Interned, Intersection, IntersectionId,
-    JAVA_LANG_OBJECT, JAVA_LANG_STRING, TypeArguments, Unknown,
+    JAVA_LANG_OBJECT, JAVA_LANG_STRING, TypeArguments, TypeTable, Unknown,
 };
 
 /// The classes of one compilation: those declared in source, in the order of the
 /// program, and those it uses from the library.
 #[derive(Debug)]
 pub struct ClassTable<'l> {
+    types: TypeTable,
+    /// The source classes by the indices of their identifiers.
     entries: Vec<ClassEntry>,
-    by_name: FxHashMap<String, ClassId>,
     /// The packages of the source units, and those that contain them.
     packages: FxHashMap<String, PackageKind>,
     library: UsedClasses<'l>,
     /// The class `Object` alone.
     object: OnceCell<Hierarchy>,
-    intersections: RefCell<Interned<Intersection>>,
     /// The class or interface that an intersection type induces in a package.
     induced: RefCell<FxHashMap<(IntersectionId, String), Arc<InducedClass>>>,
     arguments: RefCell<Interned<Vec<LevelArguments>>>,
-    /// The number of the next capture.
-    next_capture: Cell<u32>,
 }
 
 #[derive(Debug)]
 struct ClassEntry {
-    /// The binary name with slashes.
-    name: String,
     /// The name with the package and the enclosing classes, as in source.
     source_name: String,
     /// Those of the class file.
@@ -60,15 +55,6 @@ struct ClassEntry {
     record: OnceCell<Arc<ClassFileRecord>>,
     hierarchy: OnceCell<Hierarchy>,
     is_left_out: Cell<bool>,
-}
-
-impl ClassEntry {
-    /// The entry for the class itself and its position, if it is a nested class.
-    fn own_inner_class(&self) -> Option<(usize, &InnerClassRecord)> {
-        self.outer?;
-        let mut entries = self.inner_classes.iter().enumerate();
-        entries.find(|(_, it)| it.class == self.name)
-    }
 }
 
 /// The place of a local or anonymous class.
@@ -151,16 +137,18 @@ pub enum ClassTableError {
 impl<'l> ClassTable<'l> {
     pub fn new(library: &'l Library) -> Self {
         Self {
+            types: TypeTable::default(),
             entries: Vec::new(),
-            by_name: FxHashMap::default(),
             packages: FxHashMap::default(),
             library: UsedClasses::new(library),
             object: OnceCell::new(),
-            intersections: RefCell::default(),
             induced: RefCell::default(),
             arguments: RefCell::default(),
-            next_capture: Cell::new(0),
         }
+    }
+
+    pub(crate) fn types(&self) -> &TypeTable {
+        &self.types
     }
 
     pub(crate) fn library(&self) -> &UsedClasses<'l> {
@@ -168,7 +156,7 @@ impl<'l> ClassTable<'l> {
     }
 
     pub(crate) fn intersection(&self, id: IntersectionId) -> Arc<Intersection> {
-        self.intersections.borrow().get(id.0)
+        self.types.intersection(id)
     }
 
     /// The identifier of an intersection type, which is the same for equal ones.
@@ -176,8 +164,8 @@ impl<'l> ClassTable<'l> {
         &self,
         intersection: Intersection,
     ) -> Result<IntersectionId, LibraryError> {
-        let id = self.intersections.borrow_mut().add(intersection);
-        id.map(IntersectionId).ok_or_else(|| {
+        let id = self.types.add_intersection(intersection);
+        id.ok_or_else(|| {
             let reason = "the program uses too many intersection types";
             self.library.library().error(reason.to_owned())
         })
@@ -218,7 +206,9 @@ impl<'l> ClassTable<'l> {
         let library = self.library.library();
         let links = &induced.links;
         let types = self.with_sources(|it| library.supertypes_of_induced(&record, it, links))?;
-        let class = self.library.add_unnamed(record, Hierarchy::new(types))?;
+        let class = self
+            .library
+            .add_unnamed(&self.types, record, Hierarchy::new(types))?;
         let class = Arc::new(InducedClass {
             class: ClassType::Library(class),
             captured: induced.captured,
@@ -285,20 +275,11 @@ impl<'l> ClassTable<'l> {
     /// The identity of the capture of `ty`, a type in which an expression selects members. Without
     /// known type arguments it has no type variables, and any identity will do.
     pub(crate) fn new_capture(&self, ty: ClassUse) -> CaptureId {
-        let number = self.next_capture.get();
+        let number = self.types.next_capture();
         if let TypeArguments::Known(_) = ty.arguments {
-            self.next_capture.set(number + 1);
+            self.types.replace_next_capture(number + 1);
         }
         CaptureId::Selection(number)
-    }
-
-    pub(crate) fn next_capture(&self) -> u32 {
-        self.next_capture.get()
-    }
-
-    /// Make `number` that of the next capture, and return the one that it replaces.
-    pub(crate) fn replace_next_capture(&self, number: u32) -> u32 {
-        self.next_capture.replace(number)
     }
 
     /// Whether a type of `class` can be raw or have type arguments (JLS 25 §4.8). Its supertypes
@@ -314,8 +295,7 @@ impl<'l> ClassTable<'l> {
             TypeArguments::Perhaps => View::Undecided(Unknown::TypeArguments),
             TypeArguments::None => {
                 let library = self.library.library();
-                let is_source = |name: &str| self.find(name).is_some();
-                library.view_without_arguments(self.record(ty.class)?, &is_source)?
+                library.view_without_arguments(self.record(ty.class)?, &self.types)?
             }
         })
     }
@@ -347,7 +327,7 @@ impl<'l> ClassTable<'l> {
     /// What `search` gives for the source classes.
     fn with_sources<T>(&self, search: impl FnOnce(SourceClasses<'_>) -> T) -> T {
         search(SourceClasses {
-            has: &|name| self.find(name).is_some(),
+            table: &self.types,
             record_of: &|name| {
                 let class = self.find(name)?;
                 Some(Arc::clone(self.source_record(class)))
@@ -361,7 +341,7 @@ impl<'l> ClassTable<'l> {
         match class {
             ClassType::Library(class) => self.with_sources(|it| self.library.hierarchy(class, it)),
             ClassType::String => {
-                let class = self.library.require(JAVA_LANG_STRING)?;
+                let class = self.library.require(&self.types, JAVA_LANG_STRING)?;
                 self.with_sources(|it| self.library.hierarchy(class, it))
             }
             ClassType::Source(class) => {
@@ -391,7 +371,7 @@ impl<'l> ClassTable<'l> {
         let library = &self.library;
         Ok(match class {
             ClassType::Library(class) => library.record(class),
-            ClassType::String => library.record(library.require(JAVA_LANG_STRING)?),
+            ClassType::String => library.record(library.require(&self.types, JAVA_LANG_STRING)?),
             ClassType::Source(class) => self.source_record(class),
             ClassType::Object => library.library().object()?,
         })
@@ -404,7 +384,7 @@ impl<'l> ClassTable<'l> {
             JAVA_LANG_STRING => ClassType::String,
             _ => match self.find(name) {
                 Some(class) => ClassType::Source(class),
-                None => ClassType::Library(self.library.require(name)?),
+                None => ClassType::Library(self.library.require(&self.types, name)?),
             },
         })
     }
@@ -455,7 +435,7 @@ impl<'l> ClassTable<'l> {
             let name_of = |class: &ClassType| class.internal_name(self).to_owned();
             let parents = self.parents(class);
             Arc::new(ClassFileRecord::declared(
-                entry.name.clone(),
+                self.internal_name(class).to_owned(),
                 entry.flags,
                 name_of(&parents.superclass),
                 parents.interfaces.iter().map(name_of).collect(),
@@ -556,7 +536,7 @@ impl<'l> ClassTable<'l> {
             return Err(ClassTableError::Package);
         }
         let source_name = name.replace('/', ".");
-        self.add(name, source_name, flags)
+        self.add(&name, source_name, flags)
     }
 
     /// Declare a member class of `outer`. `flags` are those of the declaration.
@@ -569,12 +549,12 @@ impl<'l> ClassTable<'l> {
         if self.is_enclosing_name(outer, simple_name) {
             return Err(ClassTableError::Duplicate);
         }
-        let outer_entry = &self.entries[outer.index()];
-        let name = format!("{}${simple_name}", outer_entry.name);
-        let source_name = format!("{}.{simple_name}", outer_entry.source_name);
+        let outer_name = self.internal_name(outer).to_owned();
+        let name = format!("{outer_name}${simple_name}");
+        let source_name = format!("{}.{simple_name}", self.entries[outer.index()].source_name);
         let entry = InnerClassRecord {
             class: name,
-            outer: Some(outer_entry.name.clone()),
+            outer: Some(outer_name),
             name: Some(simple_name.to_owned()),
             flags,
         };
@@ -607,7 +587,7 @@ impl<'l> ClassTable<'l> {
         let suffix = simple_name.unwrap_or_default();
         // JLS 25 §13.1 leaves the number open.
         let mut names = (1..).map(|number: u32| format!("{outer_name}${number}{suffix}"));
-        let name = names.find(|it| !self.by_name.contains_key(it) && !taken.contains(it));
+        let name = names.find(|it| self.find(it).is_none() && !taken.contains(it));
         let entry = InnerClassRecord {
             class: name.expect("there are more numbers than classes"),
             outer: None,
@@ -641,10 +621,10 @@ impl<'l> ClassTable<'l> {
         entry: InnerClassRecord,
     ) -> Result<ClassId, ClassTableError> {
         let flags = entry.flags;
-        let outer_entry = &self.entries[outer.index()];
         let mut inner_classes = Vec::new();
-        if let Some((position, _)) = outer_entry.own_inner_class() {
-            inner_classes.extend_from_slice(&outer_entry.inner_classes[..=position]);
+        if let Some((position, _)) = self.own_inner_class(outer) {
+            let outer_classes = &self.entries[outer.index()].inner_classes;
+            inner_classes.extend_from_slice(&outer_classes[..=position]);
         }
         // The class file has no other access, and no flag for a static class (JVMS 25 §4.1).
         let access = if flags & (ACC_PUBLIC | ACC_PROTECTED) != 0 {
@@ -653,11 +633,7 @@ impl<'l> ClassTable<'l> {
             0
         };
         let access_flags = ACC_PUBLIC | ACC_PROTECTED | ACC_PRIVATE | ACC_STATIC;
-        let class = self.add(
-            entry.class.clone(),
-            source_name,
-            flags & !access_flags | access,
-        )?;
+        let class = self.add(&entry.class, source_name, flags & !access_flags | access)?;
         inner_classes.push(entry);
         let own = &mut self.entries[class.index()];
         own.outer = Some(outer);
@@ -667,17 +643,18 @@ impl<'l> ClassTable<'l> {
 
     fn add(
         &mut self,
-        name: String,
+        name: &str,
         source_name: String,
         flags: u16,
     ) -> Result<ClassId, ClassTableError> {
-        let index = u16::try_from(self.entries.len()).map_err(|_| ClassTableError::Full)?;
-        let Entry::Vacant(entry) = self.by_name.entry(name.clone()) else {
+        if self.entries.len() > usize::from(u16::MAX) {
+            return Err(ClassTableError::Full);
+        }
+        if self.find(name).is_some() {
             return Err(ClassTableError::Duplicate);
-        };
-        let id = *entry.insert(ClassId::new(index));
+        }
+        let id = self.types.add_source_class(name);
         self.entries.push(ClassEntry {
-            name,
             source_name,
             flags,
             outer: None,
@@ -694,7 +671,7 @@ impl<'l> ClassTable<'l> {
 
     /// The source class with the binary name `name`, which has slashes.
     pub fn find(&self, name: &str) -> Option<ClassId> {
-        self.by_name.get(name).copied()
+        self.types.source_class(name)
     }
 
     /// The top-level source class with the binary name `name`, which has slashes.
@@ -713,9 +690,7 @@ impl<'l> ClassTable<'l> {
 
     /// The class at `position` of the program, whose classes are declared in its order.
     pub(crate) fn at(&self, position: usize) -> ClassId {
-        assert!(position < self.entries.len(), "the class is declared");
-        let index = u16::try_from(position).expect("the table has no more classes");
-        ClassId::new(index)
+        self.types.source_class_at(position)
     }
 
     /// The class whose body declares `class`, if it is a nested class.
@@ -833,8 +808,9 @@ impl<'l> ClassTable<'l> {
     pub(crate) fn nested_classes(&self) -> Vec<(&InnerClassRecord, ClassId)> {
         let entries = self.entries.iter().enumerate();
         let nested = entries.filter_map(|(position, entry)| {
-            let (_, own) = entry.own_inner_class()?;
-            Some((self.outermost(self.at(position)), (own, entry.outer?)))
+            let class = self.at(position);
+            let (_, own) = self.own_inner_class(class)?;
+            Some((self.outermost(class), (own, entry.outer?)))
         });
         let mut nested: Vec<_> = nested.collect();
         nested.sort_by_key(|(outermost, _)| self.internal_name(*outermost));
@@ -842,9 +818,8 @@ impl<'l> ClassTable<'l> {
     }
 
     pub(crate) fn has_member_classes(&self, class: ClassId) -> bool {
-        let entry = &self.entries[class.index()];
-        let last = entry.inner_classes.last();
-        last.is_some_and(|it| it.class != entry.name)
+        let last = self.entries[class.index()].inner_classes.last();
+        last.is_some_and(|it| it.class != self.internal_name(class))
     }
 
     /// The member class `name` that `class` declares.
@@ -853,18 +828,23 @@ impl<'l> ClassTable<'l> {
             return None;
         }
         let member = self.find(&format!("{}${name}", self.internal_name(class)))?;
-        let member = &self.entries[member.index()];
-        let (_, own) = member
-            .own_inner_class()
-            .filter(|_| member.outer == Some(class))?;
+        let own = self.own_inner_class(member);
+        let (_, own) = own.filter(|_| self.outer(member) == Some(class))?;
         Some(own)
+    }
+
+    /// The entry for `class` itself and its position, if it is a nested class.
+    fn own_inner_class(&self, class: ClassId) -> Option<(usize, &InnerClassRecord)> {
+        self.outer(class)?;
+        let mut entries = self.entries[class.index()].inner_classes.iter().enumerate();
+        entries.find(|(_, it)| it.class == self.internal_name(class))
     }
 
     /// Whether code with `access` can use the members of a value of a source class (JLS 25
     /// §6.6.1).
     pub(crate) fn is_accessible(&self, class: ClassId, access: Access<'_>) -> bool {
         let entry = &self.entries[class.index()];
-        match entry.own_inner_class().zip(entry.outer) {
+        match self.own_inner_class(class).zip(entry.outer) {
             Some(((_, own), outer)) => {
                 let top_level = self.internal_name(self.outermost(class));
                 let outer = self.internal_name(outer);
@@ -876,7 +856,7 @@ impl<'l> ClassTable<'l> {
 
     /// The binary name with slashes.
     pub fn internal_name(&self, id: ClassId) -> &str {
-        &self.entries[id.index()].name
+        self.types.source_class_name(id)
     }
 
     /// The name with the package, as in source.

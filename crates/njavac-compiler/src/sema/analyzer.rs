@@ -468,7 +468,7 @@ pub(super) fn analyze_constructor(
         Some((ConstructorCallee::This, _, args, span)) => {
             let around = analyzer.start_captures();
             let (target, call) = analyzer.validate_alternate_call(args, span, exprs)?;
-            class.classes.replace_next_capture(around);
+            class.classes.types().replace_next_capture(around);
             (ConstructorCall::This(call), Some((target, span)))
         }
         _ => {
@@ -479,7 +479,7 @@ pub(super) fn analyze_constructor(
             let unassigned = analyzer.flow.du.clone();
             let around = analyzer.start_captures();
             let call = analyzer.validate_super_call(qualifier, args, span, exprs)?;
-            class.classes.replace_next_capture(around);
+            class.classes.types().replace_next_capture(around);
             assigns_in_arguments = analyzer.assigns_blank_field(&unassigned);
             analyzer.finish_super_call(instance_init);
             (ConstructorCall::Super(call), None)
@@ -711,7 +711,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             permitted,
             has_this,
             early_construction: false,
-            first_capture: class.classes.next_capture(),
+            first_capture: class.classes.types().next_capture(),
             has_outer_parameter: false,
             is_omitted: false,
             cast_operand: None,
@@ -858,7 +858,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                         };
                         let around = self.start_captures();
                         self.validate_var_init(init, field.source_type, exprs)?;
-                        self.class.classes.replace_next_capture(around);
+                        self.class.classes.types().replace_next_capture(around);
                     }
                 }
                 ClassMember::StaticInit(block) | ClassMember::InstanceInit(block) => {
@@ -1830,7 +1830,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     ) -> SemaResult<bool> {
         let around = self.start_captures();
         let result = self.validate_stmt_with_label(stmt, exprs, jls_reachable, None);
-        self.class.classes.replace_next_capture(around);
+        self.class.classes.types().replace_next_capture(around);
         result
     }
 
@@ -1838,7 +1838,10 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     /// one. The types of its values get into no other one, and the types with a number stay few
     /// this way. Return the number with which the code around goes on.
     fn start_captures(&self) -> u32 {
-        self.class.classes.replace_next_capture(self.first_capture)
+        self.class
+            .classes
+            .types()
+            .replace_next_capture(self.first_capture)
     }
 
     /// Validate the statements of a scope. Return whether the last one can complete normally.

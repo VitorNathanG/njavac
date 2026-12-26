@@ -103,7 +103,7 @@ fn is_array_supertype(class: ClassType, classes: &ClassTable<'_>) -> bool {
     match class {
         ClassType::Object => true,
         ClassType::Library(class) => matches!(
-            classes.library().record(class).name.as_str(),
+            classes.types().library_class_name(class),
             CLONEABLE | SERIALIZABLE
         ),
         _ => false,

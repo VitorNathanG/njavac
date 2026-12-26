@@ -579,7 +579,7 @@ impl<'a> Scope<'a> {
             return Err(Diagnostic::unsupported_semantic(span, message).into());
         }
         let library = self.classes.library();
-        let class = library.require(&member.class)?;
+        let class = library.require(self.classes.types(), &member.class)?;
         let record = library.record(class);
         let own = record.own_inner_class();
         if !own.is_some_and(|own| own.outer == member.outer && own.name == member.name) {
@@ -636,9 +636,9 @@ impl<'a> Scope<'a> {
         // The source class is a member or local class, which no package has.
         let is_replaced = source_class.is_some();
         let found = if is_class_path_only {
-            library.find_on_class_path(&binary_name)?
+            library.find_on_class_path(self.classes.types(), &binary_name)?
         } else {
-            library.find(&binary_name)?
+            library.find(self.classes.types(), &binary_name)?
         };
         let Some(class) = found else {
             return Ok(PackageMember::Missing);

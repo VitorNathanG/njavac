@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use class_path::{ClassPath, FoundClass};
 use image::Image;
 
-use crate::source_type::JAVA_LANG_OBJECT;
+use crate::source_type::{JAVA_LANG_OBJECT, TypeTable};
 
 pub(crate) use access::{Access, Body, Selection};
 pub(crate) use class_file::{
@@ -366,24 +366,23 @@ impl Library {
 
     /// How a type of `class` without type arguments sees its class (JLS 25 §4.8): as raw if the
     /// class or one of its enclosing instances has type parameters. It is not decided if none is
-    /// known to have some and the class file of one is missing. `is_source` knows the binary names
-    /// of the source classes.
+    /// known to have some and the class file of one is missing. `table` knows the source classes.
     pub(crate) fn view_without_arguments(
         &self,
         class: &ClassFileRecord,
-        is_source: &dyn Fn(&str) -> bool,
+        table: &TypeTable,
     ) -> Result<View, LibraryError> {
-        hierarchy::view_without_arguments(self, class, is_source)
+        hierarchy::view_without_arguments(self, class, table)
     }
 
     /// Whether an inner class is a member of a class with type parameters, directly or through
-    /// other inner classes. `is_source` knows the binary names of the source classes.
+    /// other inner classes. `table` knows the source classes.
     pub(crate) fn is_in_generic_class(
         &self,
         class: &ClassFileRecord,
-        is_source: &dyn Fn(&str) -> bool,
+        table: &TypeTable,
     ) -> Result<bool, LibraryError> {
-        hierarchy::is_in_generic_class(self, class, is_source)
+        hierarchy::is_in_generic_class(self, class, table)
     }
 
     /// A class that another class names, so that its absence is a failure.

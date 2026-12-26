@@ -51,7 +51,7 @@ fn is_array_supertype(classes: &ClassTable<'_>, sup: ClassType) -> bool {
         ClassType::Object => true,
         ClassType::Library(sup) => {
             matches!(
-                classes.library().record(sup).name.as_str(),
+                classes.types().library_class_name(sup),
                 SERIALIZABLE | CLONEABLE
             )
         }
@@ -178,9 +178,9 @@ pub(super) fn view(
     if own_class == ClassType::Library(class) {
         return classes.own_view(ty);
     }
-    let name = &classes.library().record(class).name;
+    let name = classes.types().library_class_name(class);
     let mut supertypes = classes.supertypes(own_class)?.iter();
-    let position = supertypes.position(|it| it.record.name == *name);
+    let position = supertypes.position(|it| it.record.name == name);
     let view = position.map(|it| classes.seen(ty, it)).transpose()?;
     Ok(view.map_or(View::NotRaw, |(view, _)| view))
 }
@@ -341,7 +341,7 @@ impl Disjointness<'_, '_> {
             if self.classes.find(name).is_some() {
                 return Ok(false);
             }
-            let Some(class) = self.classes.library().find(name)? else {
+            let Some(class) = self.classes.library().find(self.classes.types(), name)? else {
                 return Ok(false);
             };
             if !self.are_disjoint(ClassType::Library(class), other)? {
@@ -419,7 +419,7 @@ pub(super) fn unboxed_type(classes: &ClassTable<'_>, ty: SourceType) -> Option<P
     let ClassType::Library(class) = ty.as_class()?.class else {
         return None;
     };
-    let name = classes.library().record(class).name.as_str();
+    let name = classes.types().library_class_name(class);
     let mut types = PRIMITIVE_TYPES.into_iter();
     types.find(|it| it.wrapper_name() == name)
 }

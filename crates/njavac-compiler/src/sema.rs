@@ -2112,7 +2112,7 @@ impl<'a> ClassContext<'a> {
                 Ok(self.classes.is_accessible(class, self.scope.access))
             }
             Some(ClassType::Library(class)) => {
-                let name = &self.classes.library().record(class).name;
+                let name = self.classes.types().library_class_name(class);
                 let library = self.classes.library().library();
                 library.is_accessible(name, self.scope.access)
             }

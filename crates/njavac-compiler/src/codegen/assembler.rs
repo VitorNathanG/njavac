@@ -3493,7 +3493,7 @@ mod tests {
     fn exceptions() -> (&'static ClassTable<'static>, [StackValue; 2]) {
         let classes: &ClassTable<'_> = Box::leak(Box::new(ClassTable::new(standard())));
         let values = ["java/lang/RuntimeException", "java/lang/Exception"].map(|name| {
-            let class = classes.library().require(name).unwrap();
+            let class = classes.library().require(classes.types(), name).unwrap();
             StackValue::Class(ClassType::Library(class))
         });
         (classes, values)
