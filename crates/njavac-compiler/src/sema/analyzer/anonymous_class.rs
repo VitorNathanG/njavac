@@ -49,9 +49,12 @@ impl MethodAnalyzer<'_, '_, '_> {
         }
         let args = &new_object.args;
         let mut qualifier_type = None;
+        let mut outer_type = None;
         if let Some(qualifier) = new_object.qualifier {
             let unknown_before = self.expr_facts.superclasses.unknown_count();
-            let superclass = self.resolve_inner_class(qualifier, name, exprs)?.class;
+            let (ty, superclass) = self.resolve_inner_class(qualifier, name, exprs)?;
+            let superclass = superclass.class;
+            qualifier_type = Some(ty);
             if classes.is_left_out(class) {
                 let found = &mut self.expr_facts.superclasses;
                 found.add(position, superclass.internal_name(classes), unknown_before);
@@ -65,9 +68,10 @@ impl MethodAnalyzer<'_, '_, '_> {
             assert_eq!(classes.superclass(class), superclass);
             let outer = classes.enclosing_instance(superclass)?;
             let outer = outer.expect("the superclass is an inner class");
-            qualifier_type = Some(SourceType::class(outer));
+            outer_type = Some(SourceType::class(outer));
         }
-        let selected = self.select_anonymous_superclass(class, name, args, exprs)?;
+        let selected =
+            self.select_anonymous_superclass(class, name, args, qualifier_type, exprs)?;
         let SuperclassConstructor {
             params,
             erased_params,
@@ -92,7 +96,7 @@ impl MethodAnalyzer<'_, '_, '_> {
         }
 
         let mut params = creation.params;
-        if let Some(ty) = qualifier_type {
+        if let Some(ty) = outer_type {
             params.insert(0, ty);
             arguments.count += 1;
         }
@@ -120,12 +124,13 @@ impl MethodAnalyzer<'_, '_, '_> {
     }
 
     /// Select the superclass constructor that the constructor of the anonymous class `class`
-    /// calls.
+    /// calls. The expression that gives the enclosing instance has the type `qualifier`.
     fn select_anonymous_superclass(
         &mut self,
         class: ClassId,
         name: &Name,
         args: &[ExprId],
+        qualifier: Option<SourceType>,
         exprs: &ExprArena,
     ) -> SemaResult<SuperclassConstructor> {
         let classes = self.class.classes;
@@ -151,7 +156,8 @@ impl MethodAnalyzer<'_, '_, '_> {
                 };
             }
             ClassType::Source(source) => {
-                let (id, call) = self.select_constructor(source, name, args, caller, exprs)?;
+                let (id, call) =
+                    self.select_constructor(source, name, args, caller, qualifier, exprs)?;
                 let headers = &self.class.all.of(source).constructor_headers;
                 let selected = &headers[id.0];
                 let params = selected.source_params.clone();
@@ -168,8 +174,14 @@ impl MethodAnalyzer<'_, '_, '_> {
             }
             _ => {
                 let superclass_type = ClassUse::named(superclass);
-                let (selected, params, call) =
-                    self.select_library_constructor(superclass_type, name, args, caller, exprs)?;
+                let (selected, params, call) = self.select_library_constructor(
+                    superclass_type,
+                    name,
+                    args,
+                    caller,
+                    qualifier,
+                    exprs,
+                )?;
                 (
                     call,
                     params,

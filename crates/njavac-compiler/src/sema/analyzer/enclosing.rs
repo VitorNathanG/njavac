@@ -132,14 +132,15 @@ impl MethodAnalyzer<'_, '_, '_> {
         self.require_accessible_type(ty, name)
     }
 
-    /// The type of the object that `qualifier.new name()` creates (JLS 25 §15.9.1).
+    /// The type of `qualifier`, and that of the object that `qualifier.new name()` creates
+    /// (JLS 25 §15.9.1).
     #[inline(never)]
     pub(super) fn resolve_inner_class(
         &mut self,
         qualifier: ExprId,
         name: &Name,
         exprs: &ExprArena,
-    ) -> SemaResult<ClassUse> {
+    ) -> SemaResult<(SourceType, ClassUse)> {
         let ty = self.validate_expr_value(qualifier, exprs)?;
         self.require_enclosing_type(ty, name)?;
         self.require_no_private_member(qualifier, ty, name, MemberKind::Class, exprs)?;
@@ -157,7 +158,7 @@ impl MethodAnalyzer<'_, '_, '_> {
             let message = format!("`{}` is static and takes no enclosing instance", name.text);
             return Err(Diagnostic::semantic(name.span, message).into());
         }
-        Ok(member)
+        Ok((ty, member))
     }
 
     /// The enclosing instance for `inner`, called `name`, without a qualifier: that of the
@@ -222,19 +223,20 @@ impl MethodAnalyzer<'_, '_, '_> {
     }
 
     /// The enclosing instance that a constructor passes to one of `superclass`, which
-    /// `qualifier` gives in `qualifier.super()` (JLS 25 §8.8.7.1).
+    /// `qualifier` gives in `qualifier.super()` (JLS 25 §8.8.7.1), and the type of `qualifier`.
     pub(super) fn superclass_instance(
         &mut self,
         superclass: ClassType,
         qualifier: Option<ExprId>,
         span: Span,
         exprs: &ExprArena,
-    ) -> SemaResult<Option<EnclosingInstance>> {
+    ) -> SemaResult<(Option<EnclosingInstance>, Option<SourceType>)> {
         let classes = self.class.classes;
         let Some(qualifier) = qualifier else {
             let name = self.class_name_at(superclass, span);
             let innermost = classes.outer(self.class.this_class());
-            return self.implicit_instance(superclass, innermost, &name);
+            let enclosing = self.implicit_instance(superclass, innermost, &name)?;
+            return Ok((enclosing, None));
         };
         let span = exprs.span(qualifier);
         let ty = self.validate_expr_value(qualifier, exprs)?;
@@ -254,7 +256,7 @@ impl MethodAnalyzer<'_, '_, '_> {
             );
             return Err(Diagnostic::semantic(span, message).into());
         }
-        Ok(Some(EnclosingInstance::Qualifier))
+        Ok((Some(EnclosingInstance::Qualifier), Some(ty)))
     }
 }
 

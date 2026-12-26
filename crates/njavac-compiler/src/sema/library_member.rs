@@ -5,7 +5,7 @@ use std::num::NonZeroU8;
 
 use super::SourceType;
 use super::constants::{CompileConstant, PrimitiveConstant};
-use super::relation::{bounds_of_value, erasure_of_variable, lower_bound, relation};
+use super::relation::{bounds_of_value, erasure_of_variable, lower_bound};
 use super::subtyping::{
     class_of, intersection_of, is_class_subtype, is_erased_subtype, is_interface,
     is_reference_subtype,
@@ -611,21 +611,6 @@ fn component_type(ty: SourceType) -> SourceType {
 pub(super) enum LowerBound {
     Null,
     Type(SourceType),
-}
-
-impl LowerBound {
-    /// Whether the reference type `ty`, which is not the null type, is a subtype of the type
-    /// variable. Nothing if it is not known.
-    pub(super) fn has_subtype(
-        self,
-        classes: &ClassTable<'_>,
-        ty: SourceType,
-    ) -> Result<Option<bool>, LibraryError> {
-        match self {
-            LowerBound::Null => Ok(Some(false)),
-            LowerBound::Type(lower) => Ok(relation(classes, ty, lower)?.is_subtype()),
-        }
-    }
 }
 
 /// A parameter whose type is a type variable of the capture of the receiver, or an array of one.

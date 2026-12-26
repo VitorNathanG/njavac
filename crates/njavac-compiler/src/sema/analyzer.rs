@@ -955,7 +955,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             EnclosingInstance::Current(outer)
         });
         let caller = ConstructorCaller::Constructor;
-        let (id, call) = self.select_constructor(class, &name, args, caller, exprs)?;
+        let (id, call) = self.select_constructor(class, &name, args, caller, None, exprs)?;
         for field in self.class.own_fields() {
             self.require_field_unassigned(field.id, span)?;
         }
@@ -976,7 +976,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     ) -> SemaResult<ResolvedCall> {
         let class = self.class.classes.superclass(self.class.this_class());
         let caller = ConstructorCaller::Constructor;
-        let enclosing = self.superclass_instance(class, qualifier, span, exprs)?;
+        let (enclosing, qualifier) = self.superclass_instance(class, qualifier, span, exprs)?;
         match class {
             ClassType::Object if args.is_empty() => {
                 let constructor = ResolvedInvocation::object_constructor(self.class.classes);
@@ -989,14 +989,15 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             ClassType::Object => Err(object_takes_no_arguments(span).into()),
             ClassType::Source(source) => {
                 let name = self.class_name_at(class, span);
-                let (_, call) = self.select_constructor(source, &name, args, caller, exprs)?;
+                let (_, call) =
+                    self.select_constructor(source, &name, args, caller, qualifier, exprs)?;
                 Ok(call.with_enclosing(enclosing))
             }
             _ => {
                 let name = self.class_name_at(class, span);
                 let class = ClassUse::named(class);
                 let (_, _, call) =
-                    self.select_library_constructor(class, &name, args, caller, exprs)?;
+                    self.select_library_constructor(class, &name, args, caller, qualifier, exprs)?;
                 Ok(call.with_enclosing(enclosing))
             }
         }

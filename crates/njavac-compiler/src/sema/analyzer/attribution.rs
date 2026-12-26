@@ -10,7 +10,7 @@ use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::{
     ACC_PRIVATE, ACC_PROTECTED, ACC_STATIC, Access, CLONEABLE, ClassFileRecord, JAVA_LANG_CLASS,
     JAVA_LANG_OBJECT, JvmMethod, LibraryError, Member, MethodRecord, NamedMethods, Origin,
-    SERIALIZABLE, Selection, Supertype, is_inherited, is_supertype,
+    SERIALIZABLE, Selection, Supertype, all_hold, is_inherited, is_supertype,
 };
 use crate::span::Span;
 
@@ -26,7 +26,7 @@ use super::super::library_member::{
 };
 use super::super::member::{Denied, Found, FoundField, FoundMethod, undecided_methods};
 use super::super::overriding::invocation;
-use super::super::relation::{Relation, is_parameter_subtype, relation};
+use super::super::relation::{CallTypes, Phase, Relation, is_parameter_subtype, relation};
 use super::super::subtyping::{
     Support, is_castable, is_erased_subtype, is_interface, is_loosely_applicable,
     is_reference_subtype, is_strict_applicable, least_upper_bound, reference_comparison,
@@ -1523,11 +1523,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.validate_argument(value, exprs)?;
         let mut operands = Vec::new();
         self.add_operands(0, value, exprs, &mut operands);
-        let classes = self.class.classes;
+        let types = CallTypes::outside_call(self.class.classes);
         let mut is_decided = true;
         for operand in &operands {
             let converts = match lower {
-                Some(lower) => converts_to_variable(classes, operand.ty, lower, Phase::Loose)?,
+                Some(lower) => types.converts_to_variable(operand.ty, lower, Phase::Loose)?,
                 None => (operand.ty == SourceType::Null).then_some(true),
             };
             match converts {
@@ -1577,8 +1577,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let ActiveTarget::LibraryField(id, FieldType::Variable { upper, lower }) = target else {
             return Ok(());
         };
-        let classes = self.class.classes;
-        let is_storable = lower.map(|it| it.has_subtype(classes, upper)).transpose()?;
+        let types = CallTypes::outside_call(self.class.classes);
+        let is_storable = lower.map(|it| types.is_below_variable(upper, it));
+        let is_storable = is_storable.transpose()?;
         match is_storable.flatten() {
             Some(true) => self.record_variable_type(update),
             Some(false) => return Err(self.not_within_variable(upper, span).into()),
@@ -1910,11 +1911,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// Validate the arguments, select the most specific applicable candidate that is
-    /// accessible, and convert the arguments for it.
+    /// accessible, and convert the arguments for it. The value or qualifier on which the member is
+    /// used has the type `receiver`.
     fn select_candidate(
         &mut self,
         candidates: Candidates<'c>,
         callee: Callee<'_>,
+        receiver: Option<SourceType>,
         args: &[ExprId],
         exprs: &ExprArena,
     ) -> SemaResult<(Chosen<'c>, ArgumentTypes)> {
@@ -1923,18 +1926,36 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         for &arg in args {
             arg_types.push(self.validate_argument(arg, exprs)?);
         }
-        let mut operands = Vec::with_capacity(args.len());
-        for (position, &arg) in args.iter().enumerate() {
-            self.add_operands(position, arg, exprs, &mut operands);
-        }
-        let mut chosen = self.select_overload(candidates, callee, &operands)?;
-        chosen.conversion =
-            self.convert_arguments(&chosen, args, &operands, &mut arg_types, exprs)?;
+        let chosen = self.select_for(candidates, callee, receiver, args, &mut arg_types, exprs)?;
         let arg_types = ArgumentTypes {
             types: arg_types,
             array: chosen.created_array(self.class.classes),
         };
         Ok((chosen, arg_types))
+    }
+
+    /// Select the candidate for arguments with these `types`, and convert them for it.
+    /// Outside `select_candidate`, whose stack frame repeats for nested calls.
+    #[inline(never)]
+    fn select_for(
+        &mut self,
+        candidates: Vec<MethodCandidate<'c>>,
+        callee: Callee<'_>,
+        receiver: Option<SourceType>,
+        args: &[ExprId],
+        types: &mut [SourceType],
+        exprs: &ExprArena,
+    ) -> SemaResult<Chosen<'c>> {
+        let mut operands = Vec::with_capacity(args.len());
+        for (position, &arg) in args.iter().enumerate() {
+            self.add_operands(position, arg, exprs, &mut operands);
+        }
+        let captured = receiver.into_iter().chain(operands.iter().map(|it| it.ty));
+        let call = CallTypes::of_call(self.class.classes, captured);
+        let mut chosen = self.select_overload(candidates, callee, &call, &operands)?;
+        chosen.conversion =
+            self.convert_arguments(&chosen, &call, args, &operands, types, exprs)?;
+        Ok(chosen)
     }
 
     /// Add the operands of the argument `expr` at `position`: those of a reference conditional
@@ -1964,11 +1985,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
 
     /// Convert the arguments for the chosen method, and tell whether one of the conversions is or
     /// can be unchecked. Reference conditional expressions among them get their type, also in `types`.
-    /// Outside `select_candidate`, whose stack frame repeats for nested calls.
-    #[inline(never)]
     fn convert_arguments(
         &mut self,
         chosen: &Chosen<'_>,
+        call: &CallTypes<'_, '_>,
         args: &[ExprId],
         operands: &[Operand],
         types: &mut [SourceType],
@@ -1992,14 +2012,24 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 // parameter, or of its components in an invocation with variable arity.
                 (true, true) => {
                     let objects = SourceType::with_dims(ClassType::Object.into(), 1);
-                    let mut is_array = args.len() == 1;
+                    let mut is_array = Some(args.len() == 1);
                     for operand in operands {
-                        is_array = is_array && is_strict_applicable(classes, operand.ty, objects)?;
+                        if is_array == Some(false) {
+                            break;
+                        }
+                        let found = call.argument_relation(operand.ty, objects, Phase::Loose)?;
+                        is_array = all_hold([is_array, found.converts()]);
                     }
-                    if is_array {
-                        objects
-                    } else {
-                        SourceType::object()
+                    match is_array {
+                        Some(true) => objects,
+                        Some(false) => SourceType::object(),
+                        None => {
+                            let message = "a conditional expression that perhaps is an array as \
+                                           the argument of a signature polymorphic method is \
+                                           unsupported";
+                            let span = exprs.span(arg);
+                            return Err(Diagnostic::unsupported_semantic(span, message).into());
+                        }
                     }
                 }
             };
@@ -2009,7 +2039,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 if param.arguments() == TypeArguments::None {
                     continue;
                 }
-                match argument_relation(classes, operand.ty, param, chosen.phase)? {
+                match call.argument_relation(operand.ty, param, chosen.phase)? {
                     Relation::Unchecked => strongest = Relation::Unchecked,
                     Relation::Either if strongest == Relation::Subtype => {
                         strongest = Relation::Either;
@@ -2051,12 +2081,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.set_conditional_type(else_expr, ty, exprs);
     }
 
-    /// Outside `select_candidate`, whose stack frame repeats for nested calls.
-    #[inline(never)]
     fn select_overload(
         &self,
         mut candidates: Vec<MethodCandidate<'c>>,
         callee: Callee<'_>,
+        call: &CallTypes<'_, '_>,
         operands: &[Operand],
     ) -> SemaResult<Chosen<'c>> {
         let unsupported = |reason: &str| {
@@ -2080,13 +2109,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             return Ok(Chosen::only(candidates.swap_remove(0), Phase::Strict));
         }
         let mut phase = Phase::Strict;
-        let mut selected = most_specific(classes, &candidates, operands, phase)?;
+        let mut selected = most_specific(classes, call, &candidates, operands, phase)?;
         for next in [Phase::Loose, Phase::VariableArity] {
             if !matches!(selected, Err(OverloadError::NoneApplicable)) {
                 break;
             }
             phase = next;
-            selected = most_specific(classes, &candidates, operands, phase)?;
+            selected = most_specific(classes, call, &candidates, operands, phase)?;
         }
         match selected {
             Ok(chosen) => {
@@ -2120,7 +2149,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 {
                     return Err(ambiguous().into());
                 }
-                match preferred_candidate(classes, &candidates)? {
+                match preferred_candidate(classes, call, &candidates)? {
                     Ok((preferred, result)) => {
                         let method = candidates.swap_remove(preferred);
                         self.require_accessible_component(&method, phase, callee)?;
@@ -2450,11 +2479,16 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         } else {
             self.find_candidates(qualifier, searched, name, args.len())?
         };
+        let receiver = match qualifier {
+            MethodQualifier::Expression(ty) => Some(ty),
+            _ => None,
+        };
         let callee = Callee {
             kind: "method",
             name,
         };
-        let (chosen, arg_types) = self.select_candidate(candidates, callee, args, exprs)?;
+        let (chosen, arg_types) =
+            self.select_candidate(candidates, callee, receiver, args, exprs)?;
         let part = match qualifier {
             MethodQualifier::Expression(SourceType::Intersection(id)) => {
                 let access = self.method_access(qualifier)?;
@@ -2688,7 +2722,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// Select a constructor of the library class of `ty` for `new` or `super(args)`. Return its
-    /// declaration, the types to which arguments convert, and the call.
+    /// declaration, the types to which arguments convert, and the call. The expression that gives
+    /// the enclosing instance has the type `qualifier`.
     /// Outside `validate_new_object`, whose stack frame repeats for nested creations.
     #[inline(never)]
     pub(super) fn select_library_constructor(
@@ -2697,6 +2732,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         name: &Name,
         args: &[ExprId],
         caller: ConstructorCaller,
+        qualifier: Option<SourceType>,
         exprs: &ExprArena,
     ) -> SemaResult<(&'c MethodRecord, Vec<SourceType>, ResolvedCall)> {
         let classes = self.class.classes;
@@ -2737,7 +2773,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             kind: "constructor",
             name,
         };
-        let (chosen, arg_types) = self.select_candidate(candidates, callee, args, exprs)?;
+        let (chosen, arg_types) =
+            self.select_candidate(candidates, callee, qualifier, args, exprs)?;
         self.check_exceptions(&chosen, ty, callee)?;
         let MethodCandidate::Library {
             method,
@@ -2801,6 +2838,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         name: &Name,
         args: &[ExprId],
         caller: ConstructorCaller,
+        qualifier: Option<SourceType>,
         exprs: &ExprArena,
     ) -> SemaResult<(ConstructorId, ResolvedCall)> {
         let headers = &self.class.all.of(class).constructor_headers;
@@ -2823,7 +2861,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             kind: "constructor",
             name,
         };
-        let (chosen, arg_types) = self.select_candidate(candidates, callee, args, exprs)?;
+        let (chosen, arg_types) =
+            self.select_candidate(candidates, callee, qualifier, args, exprs)?;
         self.check_exceptions(&chosen, ClassUse::named(owner), callee)?;
         let user = match caller {
             ConstructorCaller::AnonymousClass(class) => (class, false),
@@ -2856,9 +2895,15 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
         let class = &new_object.class;
         let name = &class.name;
-        let created = match new_object.qualifier {
-            Some(qualifier) => self.resolve_inner_class(qualifier, name, exprs)?,
-            None => ClassUse::named(self.scope.resolve_class(class, class.span())?),
+        let (qualifier, created) = match new_object.qualifier {
+            Some(qualifier) => {
+                let (ty, created) = self.resolve_inner_class(qualifier, name, exprs)?;
+                (Some(ty), created)
+            }
+            None => {
+                let class = self.scope.resolve_class(class, class.span())?;
+                (None, ClassUse::named(class))
+            }
         };
         let class_type = created.class;
         let enclosing = match new_object.qualifier {
@@ -2875,6 +2920,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     name,
                     &new_object.args,
                     ConstructorCaller::Creation,
+                    qualifier,
                     exprs,
                 )?;
                 call
@@ -2888,7 +2934,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 let args = &new_object.args;
                 let caller = ConstructorCaller::Creation;
                 let (_, _, call) =
-                    self.select_library_constructor(created, name, args, caller, exprs)?;
+                    self.select_library_constructor(created, name, args, caller, qualifier, exprs)?;
                 call
             }
         };
@@ -3515,7 +3561,7 @@ impl MethodCandidate<'_> {
     /// it open.
     fn is_applicable(
         &self,
-        classes: &ClassTable<'_>,
+        call: &CallTypes<'_, '_>,
         operands: &[Operand],
         phase: Phase,
     ) -> Result<Option<bool>, LibraryError> {
@@ -3534,10 +3580,10 @@ impl MethodCandidate<'_> {
             let param = self.parameter_type(operand.position, phase);
             let fits = match param {
                 ParameterType::Type(param) => {
-                    argument_relation(classes, operand.ty, param, phase)?.converts()
+                    call.argument_relation(operand.ty, param, phase)?.converts()
                 }
                 ParameterType::Variable(variable) => {
-                    converts_to_variable(classes, operand.ty, variable.lower, phase)?
+                    call.converts_to_variable(operand.ty, variable.lower, phase)?
                 }
             };
             match fits {
@@ -3555,6 +3601,7 @@ impl MethodCandidate<'_> {
     fn is_more_specific(
         &self,
         classes: &ClassTable<'_>,
+        call: &CallTypes<'_, '_>,
         other: &Self,
         mut count: usize,
         phase: Phase,
@@ -3568,16 +3615,16 @@ impl MethodCandidate<'_> {
             let to = other.parameter_type(position, phase);
             let is_as_specific = match (from, to) {
                 (ParameterType::Type(from), ParameterType::Type(to)) => {
-                    self.is_type_as_specific(classes, other, from, to)?
+                    self.is_type_as_specific(classes, call, other, from, to)?
                 }
                 (ParameterType::Variable(from), ParameterType::Variable(to)) => {
-                    is_parameter_subtype(classes, &from, &to)?
+                    is_parameter_subtype(classes, call, &from, &to)?
                 }
                 (ParameterType::Variable(from), ParameterType::Type(to)) if to.is_reference() => {
-                    relation(classes, from.upper, to)?.is_subtype()
+                    call.relation(from.upper, to)?.is_subtype()
                 }
                 (ParameterType::Type(from), ParameterType::Variable(to)) if from.is_reference() => {
-                    to.lower.has_subtype(classes, from)?
+                    call.is_below_variable(from, to.lower)?
                 }
                 _ => Some(false),
             };
@@ -3595,6 +3642,7 @@ impl MethodCandidate<'_> {
     fn is_type_as_specific(
         &self,
         classes: &ClassTable<'_>,
+        call: &CallTypes<'_, '_>,
         other: &Self,
         from: SourceType,
         to: SourceType,
@@ -3610,7 +3658,7 @@ impl MethodCandidate<'_> {
             } else {
                 from
             };
-        Ok(relation(classes, from, to)?.is_subtype())
+        Ok(call.relation(from, to)?.is_subtype())
     }
 
     /// Whether one class declares this method and `other`, and both or none are `static`.
@@ -3698,51 +3746,6 @@ struct Operand {
     ty: SourceType,
 }
 
-/// Whether a value of type `from` converts in `phase` to a type variable with the lower bound
-/// `lower`. No unchecked conversion ends at a type variable (JLS 25 §5.1.9). Nothing if type
-/// arguments leave it open.
-fn converts_to_variable(
-    classes: &ClassTable<'_>,
-    from: SourceType,
-    lower: LowerBound,
-    phase: Phase,
-) -> Result<Option<bool>, LibraryError> {
-    match lower {
-        _ if from == SourceType::Null => Ok(Some(true)),
-        LowerBound::Null => Ok(Some(false)),
-        LowerBound::Type(lower) => Ok(argument_relation(classes, from, lower, phase)?.is_subtype()),
-    }
-}
-
-/// How an argument of type `from` converts to the parameter type `to` in `phase` (JLS 25 §5.3).
-/// Boxing and unboxing do not count as unchecked.
-fn argument_relation(
-    classes: &ClassTable<'_>,
-    from: SourceType,
-    to: SourceType,
-    phase: Phase,
-) -> Result<Relation, LibraryError> {
-    if to.arguments() != TypeArguments::None {
-        let from = match from {
-            SourceType::Primitive(_) if phase == Phase::Strict => return Ok(Relation::No),
-            SourceType::Primitive(value) => {
-                SourceType::class(classes.class_type(value.wrapper_name())?)
-            }
-            _ => from,
-        };
-        return relation(classes, from, to);
-    }
-    let converts = match phase {
-        Phase::Strict => is_strict_applicable(classes, from, to)?,
-        Phase::Loose | Phase::VariableArity => is_loosely_applicable(classes, from, to)?,
-    };
-    Ok(if converts {
-        Relation::Subtype
-    } else {
-        Relation::No
-    })
-}
-
 /// The number of the arguments that have these operands. Each has at least one.
 fn argument_count(operands: &[Operand]) -> usize {
     operands.last().map_or(0, |it| it.position + 1)
@@ -3801,17 +3804,6 @@ struct Chosen<'c> {
     result: Option<ValueType>,
     /// Whether an argument needs an unchecked conversion, or can need one.
     conversion: Relation,
-}
-
-/// How the arguments of a call are matched with the parameters of a method.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Phase {
-    /// One to one, without boxing and unboxing (JLS 25 §15.12.2.2).
-    Strict,
-    /// One to one (§15.12.2.3).
-    Loose,
-    /// The last parameter takes any number of arguments (§15.12.2.4).
-    VariableArity,
 }
 
 /// The types of the arguments of a call.
@@ -3903,9 +3895,11 @@ impl<'c> Chosen<'c> {
 /// whose result can take the place of theirs, and the type of the call (JLS 25 §15.12.2.5). If it
 /// is not known which candidate that is, the type covers the results of all that it can be. The
 /// call is ambiguous if there is none. It is undecided if a candidate is `static`, a result is not
-/// known, or only some are type variables, which can differ from their bounds.
+/// known, only some are type variables, which can differ from their bounds, or a lower bound of the
+/// call can give a result the place of another one.
 fn preferred_candidate(
     classes: &ClassTable<'_>,
+    call: &CallTypes<'_, '_>,
     candidates: &[MethodCandidate<'_>],
 ) -> Result<Result<(usize, ValueType), OverloadError>, LibraryError> {
     let mut variables = 0;
@@ -3926,6 +3920,7 @@ fn preferred_candidate(
         return Ok(Err(OverloadError::Undecided));
     }
     let mut possible = Vec::new();
+    let mut can_change = false;
     'results: for (position, &result) in results.iter().enumerate() {
         let mut is_certain = true;
         for (other_position, &other) in results.iter().enumerate() {
@@ -3944,6 +3939,9 @@ fn preferred_candidate(
                 Relation::No
             };
             if found == Relation::No {
+                can_change |= result.is_reference()
+                    && other.is_reference()
+                    && call.relation(result, other)? != Relation::No;
                 continue 'results;
             }
             // A result that can be raw can have any type arguments.
@@ -3958,6 +3956,9 @@ fn preferred_candidate(
             return Ok(Ok((position, value)));
         }
         possible.push(position);
+    }
+    if can_change {
+        return Ok(Err(OverloadError::Undecided));
     }
     let Some((&first, others)) = possible.split_first() else {
         return Ok(Err(OverloadError::Ambiguous));
@@ -4000,13 +4001,14 @@ enum OverloadError {
 /// specific than all others, as the relation is not transitive for variable arity.
 fn most_specific(
     classes: &ClassTable<'_>,
+    call: &CallTypes<'_, '_>,
     candidates: &[MethodCandidate<'_>],
     operands: &[Operand],
     phase: Phase,
 ) -> Result<Result<usize, OverloadError>, LibraryError> {
     let mut applicable = Vec::new();
     for (position, candidate) in candidates.iter().enumerate() {
-        match candidate.is_applicable(classes, operands, phase)? {
+        match candidate.is_applicable(call, operands, phase)? {
             Some(true) => applicable.push(position),
             Some(false) => {}
             None => return Ok(Err(OverloadError::Undecided)),
@@ -4024,11 +4026,11 @@ fn most_specific(
         let mut is_maximal = true;
         for &other in applicable.iter().filter(|it| **it != position) {
             let other = &candidates[other];
-            let is_as_specific = candidate.is_more_specific(classes, other, count, phase)?;
+            let is_as_specific = candidate.is_more_specific(classes, call, other, count, phase)?;
             if is_as_specific == Some(true) {
                 continue;
             }
-            match other.is_more_specific(classes, candidate, count, phase)? {
+            match other.is_more_specific(classes, call, candidate, count, phase)? {
                 Some(false) => {}
                 Some(true) if is_as_specific.is_some() => is_maximal = false,
                 _ => return Ok(Err(OverloadError::Undecided)),

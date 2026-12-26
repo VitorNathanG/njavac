@@ -1,5 +1,9 @@
 //! How reference types convert to types with type arguments (JLS 25 §4.5.1, §4.10.2, §5.1.9).
 
+mod call_types;
+
+use self::call_types::Pairs;
+pub(super) use self::call_types::{CallTypes, Phase};
 use super::SourceType;
 use super::library_member::{VariableParameter, can_be_in_class_file, declared_type};
 use super::subtyping::{class_of, is_interface, is_reference_subtype, parts, unboxed_type};
@@ -28,7 +32,8 @@ pub(super) enum Relation {
     /// It is a subtype or needs an unchecked conversion.
     Either,
     No,
-    /// The known parts of the types do not tell, or the comparison is too large.
+    /// The known parts of the types do not tell, the comparison is too large, or in a call a lower
+    /// bound can change the answer.
     Undecided,
 }
 
@@ -83,6 +88,16 @@ pub(super) fn relation(
     from: SourceType,
     to: SourceType,
 ) -> Result<Relation, LibraryError> {
+    relation_in(classes, from, to, &|| None)
+}
+
+/// `relation` with the pairs that count for a comparison of type arguments, if it has some.
+fn relation_in(
+    classes: &ClassTable<'_>,
+    from: SourceType,
+    to: SourceType,
+    pairs: &dyn Fn() -> Option<Pairs>,
+) -> Result<Relation, LibraryError> {
     if !is_reference_subtype(classes, from, to)? {
         return Ok(Relation::No);
     }
@@ -96,7 +111,7 @@ pub(super) fn relation(
             None => Ok(Relation::Subtype),
         };
     }
-    relation_to_arguments(classes, from, to)
+    relation_to_arguments(classes, from, to, pairs)
 }
 
 #[inline(never)]
@@ -119,6 +134,7 @@ fn relation_to_arguments(
     classes: &ClassTable<'_>,
     from: SourceType,
     to: SourceType,
+    pairs: &dyn Fn() -> Option<Pairs>,
 ) -> Result<Relation, LibraryError> {
     let known = |arguments| match arguments {
         TypeArguments::Known(id) => Some(classes.arguments(id)),
@@ -128,7 +144,10 @@ fn relation_to_arguments(
     let to_use = Use::of(to, to_list.as_ref().map(|it| it.as_slice()));
     let of_part = |part: SourceType| {
         let list = known(part.arguments());
-        let mut question = Question::new(classes);
+        let mut question = Question {
+            pairs: pairs(),
+            ..Question::new(classes)
+        };
         question.of_classes(Use::of(part, list.as_ref().map(|it| it.as_slice())), to_use)
     };
     let Some(parts) = parts(classes, from) else {
@@ -228,6 +247,7 @@ pub(super) fn lower_bound(
 /// that the methods of one receiver have. Nothing if type arguments leave it open.
 pub(super) fn is_parameter_subtype(
     classes: &ClassTable<'_>,
+    call: &CallTypes<'_, '_>,
     from: &VariableParameter,
     to: &VariableParameter,
 ) -> Result<Option<bool>, LibraryError> {
@@ -246,7 +266,7 @@ pub(super) fn is_parameter_subtype(
             }));
         }
     }
-    to.lower.has_subtype(classes, from.upper)
+    call.is_below_variable(from.upper, to.lower)
 }
 
 /// A class with the type arguments of a type that names it.
@@ -296,6 +316,8 @@ struct Question<'c, 'l> {
     captures: u32,
     work: usize,
     depth: usize,
+    /// The pairs that can change a "no". Nothing outside a call.
+    pairs: Option<Pairs>,
 }
 
 impl<'c, 'l> Question<'c, 'l> {
@@ -305,6 +327,7 @@ impl<'c, 'l> Question<'c, 'l> {
             captures: 0,
             work: MAX_WORK,
             depth: 0,
+            pairs: None,
         }
     }
 
@@ -505,7 +528,8 @@ impl<'c, 'l> Question<'c, 'l> {
         self.are_equal(bound, ty).filter(|it| !*it)
     }
 
-    /// Whether `ty` is a subtype of `other`. It is not known if a class file is missing or damaged.
+    /// Whether `ty` is a subtype of `other`. It is not known if a class file is missing or damaged,
+    /// or if one of the pairs can change a "no".
     fn is_subtype(&mut self, ty: &GenericType, other: &GenericType) -> Option<bool> {
         // This needs no class file.
         if self.are_equal(ty, other) == Some(true) {
@@ -516,11 +540,23 @@ impl<'c, 'l> Question<'c, 'l> {
         }
         self.work = self.work.checked_sub(1)?;
         self.depth += 1;
-        let found = if ty.is_of_captured_variable() || other.is_of_captured_variable() {
+        let mark = self.pairs.as_mut().map(|pairs| {
+            let mark = pairs.mark();
+            pairs.add(self.classes, ty.clone());
+            mark
+        });
+        let mut found = if ty.is_of_captured_variable() || other.is_of_captured_variable() {
             self.is_variable_subtype(ty, other)
         } else {
             self.of_types(ty, other).map_or(None, Relation::is_subtype)
         };
+        if let (Some(mut pairs), Some(mark)) = (self.pairs.take(), mark) {
+            if found == Some(false) && pairs.has_path_between(self, ty, other) {
+                found = None;
+            }
+            pairs.reset(mark);
+            self.pairs = Some(pairs);
+        }
         self.depth -= 1;
         found
     }

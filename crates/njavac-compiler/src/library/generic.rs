@@ -253,6 +253,14 @@ impl GenericType {
         })
     }
 
+    /// Add the captures whose type variables the type has, but not those that they mention in turn.
+    fn add_captures(&self, found: &mut Vec<Arc<Capture>>) {
+        if let GenericElement::Captured(capture, _) = &self.element {
+            found.push(Arc::clone(capture));
+        }
+        found.extend(self.arguments().into_iter().flat_map(captures_in));
+    }
+
     /// Whether each part of the type is known and none is a type parameter or a type variable.
     pub(super) fn is_closed(&self) -> bool {
         self.is_closed_except_for(None)
@@ -475,6 +483,17 @@ impl GenericType {
             (a, b) => Some(a == b),
         }
     }
+}
+
+/// The captures whose type variables are in the type arguments, but not those that they mention in
+/// turn.
+pub(crate) fn captures_in(levels: &[LevelArguments]) -> Vec<Arc<Capture>> {
+    let mut found = Vec::new();
+    let arguments = levels.iter().flat_map(|it| &it.arguments);
+    for bound in arguments.filter_map(TypeArgument::bound) {
+        bound.add_captures(&mut found);
+    }
+    found
 }
 
 /// `GenericType::has_variable_of` for a type in the type arguments.

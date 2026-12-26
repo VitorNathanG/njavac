@@ -213,6 +213,7 @@ mod tests {
     mod lines;
     mod local_classes;
     mod locals;
+    mod lower_bounds;
     mod member_classes;
     mod member_types;
     mod nested_classes;

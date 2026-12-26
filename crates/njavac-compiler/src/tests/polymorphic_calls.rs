@@ -29,6 +29,11 @@ static LIBRARY: LazyLock<Library> = LazyLock::new(|| {
             .signed("()Ljava/lang/Kept<+Ljava/lang/Integer;>;")
             .method(PUBLIC, "get", "()Ljava/lang/Object;")
             .signed("()TT;"),
+        // The type variable of `B` is above `Below` and below an array.
+        ClassSpec::new(PUBLIC, "java/lang/Below")
+            .signed("<A:Ljava/lang/Object;B:TA;>Ljava/lang/Object;")
+            .method(PUBLIC | STATIC, "any", "()Ljava/lang/Below;")
+            .signed("()Ljava/lang/Below<[Ljava/lang/String;-Ljava/lang/Below;>;"),
         ClassSpec::new(PUBLIC, "java/lang/Natives")
             .method(
                 PUBLIC | NATIVE | VARARGS,
@@ -93,6 +98,10 @@ fn argument_types_become_parameter_types() {
         ("c ? t : null, 1", "Ljava/lang/Object;I"),
         ("c ? (Object) t : null", "Ljava/lang/Object;"),
         ("c ? a : a", "Ljava/lang/Object;"),
+        // The first operand can be a subtype of an array type, but the other one is not, or there
+        // is another argument.
+        ("c ? Below.any() : s", "Ljava/lang/Object;"),
+        ("c ? Below.any() : null, 1", "Ljava/lang/Object;I"),
         // The component type of these arrays is a type that no declaration can have.
         (
             "(c ? new int[1][] : new String[1])[0]",
@@ -230,6 +239,11 @@ fn other_calls_follow_the_ordinary_rules() {
                 UnsupportedSemantic,
                 "this call with a value whose type is a type variable is unsupported",
                 &[&row("v.set(1, Kept.any().get¦());")],
+            ),
+            (
+                UnsupportedSemantic,
+                "a conditional expression that perhaps is an array as the argument of a signature polymorphic method is unsupported",
+                &[&row("v.set(c ¦? Below.any() : null);")],
             ),
             (
                 SemanticError,

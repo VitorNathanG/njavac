@@ -1,0 +1,343 @@
+//! Calls that depend on a lower bound outside the bound of its type parameter (JLS 25 §4.10.2,
+//! §5.1.10): the type variable of `Num<? super String>` is above `String` and below `Number`.
+
+use super::class_path::references;
+use super::library_members::refusal;
+use crate::diagnostic::DiagnosticCode::{SemanticError, UnsupportedSemantic};
+use crate::library::Library;
+use crate::test_library::class_files::{Root, class_path};
+
+const CLASSES: &str = "
+    interface Runs
+    interface List = <E:{O}>{O}
+      abstract get(){O} = ()TE;
+    class Names : - List = {O}LList<{S}>;
+    class Ints : - List = {O}LList<{I}>;
+    class Numbers : - List = {O}LList<{N}>;
+    interface G = <A:{O}B:TA;>{O}
+    interface P = <E:{O}>{O}
+    class Q : - P = <T:{N}>{O}LP<{S}>;
+    interface RunsNames : - Runs List = {O}LRuns;LList<{S}>;
+    class Num = <T:{N}>{O}
+      over({N})V
+      over({O})V
+      ext(LList;)V = (LList<+{N}>;)V
+      ext({O})V
+      sup(LList;)V = (LList<-{S}>;)V
+      sup({O})V
+      arr([{N})V
+      arr({O})V
+      narrow({S})V
+      narrow({N})V
+      prim(D)V
+      varargs prim([{O})V
+      only({N})V
+      list()LList; = ()LList<TT;>;
+    class Of = <T:{I}>{O}
+      strict(I)V
+      strict({O})V
+      loose(J)V
+      varargs loose([{O})V
+    class Lists = <T::LList<{S}>;U:{N}>{O}
+      over(LList;)V = (LList<{S}>;)V
+      over({O})V
+      pass(LList;)LList; = (LList<{S}>;)LList<{S}>;
+    class Order = <T::Ljava/lang/Comparable<TT;>;>{O}
+      other(LRuns;)V
+      other({O})V
+    class Two = <A:{N}B:{I}>{O}
+      m({N})V = (TA;)V
+      m({I})V
+    class Both = <A:{N}B:{N}>{O}
+      m({N})V = (TB;)V
+      m({O})V
+    class Three = <A:{N}B:{I}C:{I}>{O}
+      m({N})V = (TA;)V
+      m({I})V = (TB;)V
+    class Loose = <S:{O}T::Ljava/io/Serializable;>{O}
+      m(Ljava/io/Serializable;)V = (TT;)V
+      m(LG;)V = (LG<TT;-TS;>;)V
+    class Links = <A::LRuns;B:{I}>{O}
+      over(LRuns;)V
+      over({O})V
+    class Run = <T::LRuns;>{O}
+      over(LRuns;)V
+      over({O})V
+      varargs va([LRuns;)V
+      varargs va([{O})V
+      own(LRuns;)V = (TT;)V
+      own({O})V
+    class Below = <A:{O}B:TA;>{O}
+      grow([[{S})V
+      grow({O})V
+      longs([J)V
+      longs({O})V
+      runs(LRuns;)V
+      runs({O})V
+    class Par = <A:{I}B:TA;>{O}
+      over({N})V
+      over({O})V
+      loose(I)V
+      varargs loose([{O})V
+    class Hold = <S:{O}>{O}
+      num()LNum; = ()LNum<-TS;>;
+    class Via = <S:{N}>{O}
+      num()LNum; = ()LNum<-TS;>;
+    class Inner = <T:LNum<-{O}>;>{O}
+      over({N})V
+      over({O})V
+    class Multi = <T:{N}:LRuns;>{O}
+      over(LRuns;)V
+      over({O})V
+    class Twice = <A:{O}B:{O}>{O}
+    class Grow = <S:{O}A:{O}T:LGrow<TS;LTwice<TA;TA;>;-TS;>;>{O}
+      over(LRuns;)V
+      over({O})V
+    class Lost = <T:LGone;>{O}
+      over(LRuns;)V
+      over({O})V
+    class Any = <T:{O}>{O}
+      varargs log([{O})V
+      log({O})V
+    class Array : - List = <E:{O}>{O}LList<TE;>;
+    interface GetArray
+      abstract w()LArray;
+    interface GetList
+      abstract w()LList; = ()LList<{S}>;
+    interface GetBoth : - GetArray GetList = <T:LArray<*>;>{O}LGetArray;LGetList;
+    interface GetRuns = <X::LRuns;>{O}
+      abstract w()LRuns; = ()TX;
+    interface GetNumber = <Y:{N}>{O}
+      abstract w(){N} = ()TY;
+    interface GetParts : - GetRuns GetNumber = <T::LRuns;:{C}S:{I}>{O}LGetRuns<TT;>;LGetNumber<TS;>;
+    class Meet = <T:LNum<-{S}>;:LRunsNames;>{O}
+      get()LNum; = ()TT;
+    class Map = <K:{N}V::{C}E:{N}>{O}
+      find({N})V = (TK;)V
+      find({C})V = (TV;)V
+    class Base
+    class Base$In
+      <init>(LBase;{N})V
+      <init>(LBase;{O})V
+    class Sub : Base = <T:{N}>LBase;
+    class SubOfX : X = <T:{N}>LX;
+    class Use
+      num()LNum; = ()LNum<-{S}>;
+      pair(LTwice;)V = (LTwice<+LNum<*>;+{N}>;)V
+      pair({O})V
+      twoNums()LTwice; = ()LTwice<LNum<-{O}>;LNum<-{O}>;>;
+      numObject()LNum; = ()LNum<-{O}>;
+      numArray()LNum; = ()LNum<-[{N}>;
+      of()LOf; = ()LOf<-{S}>;
+      ofObject()LOf; = ()LOf<-{O}>;
+      lists()LLists; = ()LLists<-LInts;*>;
+      rawLists()LLists; = ()LLists<-LList;*>;
+      goodLists()LLists; = ()LLists<-LList<{S}>;-LRuns;>;
+      order()LOrder; = ()LOrder<-{S}>;
+      two()LTwo; = ()LTwo<-{I}-{N}>;
+      bothText()LBoth; = ()LBoth<-{S}-{N}>;
+      bothObject()LBoth; = ()LBoth<-{O}-{N}>;
+      three()LThree; = ()LThree<-{I}-{I}-{N}>;
+      loose()LLoose; = ()LLoose<{O}*>;
+      links()LLinks; = ()LLinks<-{I}-{S}>;
+      run()LRun; = ()LRun<-{I}>;
+      anyRun()LRun; = ()LRun<*>;
+      texts()LBelow; = ()LBelow<[{S}-{S}>;
+      longs()LBelow; = ()LBelow<[J-[I>;
+      par()LPar; = ()LPar<*-{S}>;
+      hold()LHold; = ()LHold<-{S}>;
+      via()LVia; = ()LVia<*>;
+      inner()LInner; = ()LInner<-{S}>;
+      multi()LMulti; = ()LMulti<-{S}>;
+      grow()LGrow; = ()LGrow<{S}{S}-{S}>;
+      lost()LLost; = ()LLost<-{S}>;
+      gone()LAny; = ()LAny<-LGone;>;
+      getBoth()LGetBoth; = ()LGetBoth<-LList<{S}>;>;
+      getAny()LGetBoth; = ()LGetBoth<*>;
+      getParts()LGetParts; = ()LGetParts<-{I}*>;
+      meet()LMeet; = ()LMeet<*>;
+      map()LMap; = ()LMap<-{I}-{S}-{S}>;
+      sub()LSub; = ()LSub<-{S}>;
+      subOfX()LSubOfX; = ()LSubOfX<-{S}>;
+      nums()LList; = ()LList<LNum<-{O}>;>;
+      grid()[[LRun; = ()[[LRun<-{O}>;
+      listOfQ()LList; = ()LList<LQ<-{S}>;>;
+      take(LList;)V = (LList<+{N}>;)V
+      take({O})V
+      nested(LList;)V = (LList<+LP<+{N}>;>;)V
+      nested({O})V
+      grids([[LRuns;)V
+      grids({O})V
+      beside(LList;{N})V = (LList<*>;{N})V
+      beside(LList;{O})V = (LList<*>;{O})V
+      none(LNum;)V = (LNum<-{O}>;)V
+      none({N})V
+      plain({N})V
+      plain({O})V";
+
+const NUMBER: &str = "Ljava/lang/Number;";
+const OBJECT: &str = "Ljava/lang/Object;";
+const OBJECTS: &str = "[Ljava/lang/Object;";
+
+fn library() -> (Root, Library) {
+    class_path(&CLASSES.replace("{N}", NUMBER))
+}
+
+fn in_method(code: &str) -> String {
+    format!(
+        "class X {{ void f(Use u, List raw, Names names, Ints ints, Numbers numbers, Runs runs) {{ {code} }} }}"
+    )
+}
+
+/// Check that the source is refused because the selection is not known.
+fn refuse(library: &Library, source: &str) {
+    let (code, message) = refusal(library, source);
+    assert_eq!(code, UnsupportedSemantic, "{source}: {message}");
+    let expected = "a generic or inaccessible type in a call of";
+    assert!(message.contains(expected), "{source}: {message}");
+}
+
+#[test]
+fn a_call_that_a_lower_bound_can_change_is_refused() {
+    let (_root, library) = library();
+    for call in [
+        "u.num().over(\"x\")",
+        "u.num().ext(names)",
+        "u.num().sup(numbers)",
+        "u.num().arr(new String[0])",
+        "u.lists().over(ints)",
+        // Unboxing of what is above the text.
+        "u.of().loose(\"x\")",
+        // Applicable without the lower bound, but it decides which method is more specific: of two
+        // types, of a type and a type variable, of a type variable and a type, and of two type
+        // variables.
+        "u.numObject().over(5)",
+        "u.bothObject().m(5)",
+        "u.two().m(null)",
+        "u.three().m(null)",
+        // A type variable without a lower bound beside a type with a wildcard.
+        "u.loose().m(null)",
+        // The argument for a type variable.
+        "u.bothText().m(\"x\")",
+        // The argument has the type with the wildcard, or an array or list of it.
+        "u.plain(u.numObject())",
+        "u.take(u.nums())",
+        "u.grids(u.grid())",
+        "u.nested(u.listOfQ())",
+        // The same type twice, of which only the second one decides.
+        "u.pair(u.twoNums())",
+        // Only the type of a parameter has a wildcard.
+        "u.none(null)",
+        // The path begins at one type variable and ends at another one.
+        "u.links().over(\"x\")",
+        // Arrays as lower bounds and as declared ones.
+        "u.numArray().over(new Integer[0][0])",
+        "u.texts().grow(\"x\")",
+        "u.longs().longs(new int[0])",
+        // The lower bound or the declared one is a type variable.
+        "u.hold().num().over(\"x\")",
+        "u.par().over(\"x\")",
+        "u.par().loose(\"x\")",
+        // The type of the argument mentions the type variable.
+        "u.beside(u.num().list(), \"x\")",
+        // The declared bound has a wildcard itself.
+        "u.inner().over(\"x\")",
+        // The type variable has a second bound.
+        "u.multi().over(\"x\")",
+        // The argument is boxed.
+        "u.run().over(5)",
+        "u.run().va(5, 5)",
+        // The type of the receiver or argument has several parts. One has the wildcard, and for the
+        // argument another one has the type arguments.
+        "u.meet().get().over(\"x\")",
+        "u.take(u.meet().get())",
+        // The bounds have ever larger types, or their class file is missing.
+        "u.grow().over(5)",
+        "u.lost().over(\"x\")",
+        // Another method is applicable without the lower bound.
+        "u.num().narrow(\"x\")",
+    ] {
+        refuse(&library, &in_method(&format!("{call};")));
+    }
+}
+
+#[test]
+fn a_call_that_no_lower_bound_can_change_selects_a_method() {
+    let (_root, library) = library();
+    for (call, parameters) in [
+        // The argument is not below the lower bound.
+        ("u.num().over(5)", NUMBER),
+        ("u.num().over(runs)", OBJECT),
+        ("u.num().arr(new Object[0])", OBJECT),
+        ("u.bothText().m(5)", NUMBER),
+        // The declared bound is not below the parameter.
+        ("u.num().prim(\"x\")", OBJECTS),
+        ("u.order().other(\"x\")", OBJECT),
+        ("u.texts().runs(\"x\")", OBJECT),
+        // No conversion unboxes in the first phase, or after boxing.
+        ("u.of().strict(\"x\")", OBJECT),
+        ("u.ofObject().loose(true)", OBJECTS),
+        // Each type variable counts by its own lower bound.
+        ("u.map().find(\"x\")", "Ljava/lang/CharSequence;"),
+        // The lower bound is within the declared bound, or the argument is not below the other one.
+        ("u.goodLists().over(names)", "LList;"),
+        ("u.goodLists().over(ints)", OBJECT),
+        ("u.via().num().over(\"x\")", OBJECT),
+        // Nothing but a bound that names the type variable is below it.
+        ("u.anyRun().own(u.numObject())", OBJECT),
+        // Each type is below `Object`, also without its class file.
+        ("u.gone().log(new int[0])", OBJECT),
+        // The type with the wildcard is that of the receiver of another call.
+        ("u.plain(u.num().toString())", OBJECT),
+        // A raw type converts in each case, perhaps without an unchecked conversion.
+        ("u.rawLists().over(raw)", "LList;"),
+    ] {
+        let found = references(&library, &in_method(&format!("{call};")));
+        let last = found.last().unwrap();
+        assert!(last.contains(&format!("({parameters})")), "{call}: {last}");
+    }
+    let (code, message) = refusal(&library, &in_method("u.num().only(runs);"));
+    assert_eq!(code, SemanticError, "{message}");
+    let (code, message) = refusal(&library, &in_method("u.rawLists().pass(raw).get();"));
+    assert_eq!(code, UnsupportedSemantic, "{message}");
+    let expected = "the result or declaration of method `get`";
+    assert!(message.contains(expected), "{message}");
+}
+
+#[test]
+fn a_lower_bound_can_change_which_result_takes_the_place_of_others() {
+    let (_root, library) = library();
+    let found = references(&library, &in_method("u.getAny().w();"));
+    let last = found.last().unwrap();
+    assert!(last.contains("w:()LArray;"), "{last}");
+    // `List<String>` is a subtype of the raw `Array` here, and not the other way round.
+    // An `Integer` is one of `Runs & CharSequence` there.
+    for call in ["u.getBoth().w();", "u.getParts().w();"] {
+        let (code, message) = refusal(&library, &in_method(call));
+        assert_eq!(code, UnsupportedSemantic, "{call}: {message}");
+        let expected = "several methods with equivalent signatures";
+        assert!(message.contains(expected), "{call}: {message}");
+    }
+}
+
+#[test]
+fn a_constructor_depends_on_the_type_of_the_enclosing_instance() {
+    let (_root, library) = library();
+    for creation in ["u.sub().new In(\"x\");", "u.sub().new In(\"x\") { };"] {
+        refuse(&library, &in_method(creation));
+    }
+    refuse(
+        &library,
+        "class Y extends Base.In { Y(Use u) { u.sub().super(\"x\"); } }",
+    );
+    let found = references(&library, &in_method("u.sub().new In(5);"));
+    assert!(found.last().unwrap().contains(NUMBER), "{found:?}");
+    let inner = "class In { In(Number n) { } In(Object o) { } }";
+    let in_source = |code: &str| format!("class X {{ {inner} void f(Use u) {{ {code} }} }}");
+    refuse(&library, &in_source("u.subOfX().new In(\"x\");"));
+    refuse(&library, &in_source("u.subOfX().new In(\"x\") { };"));
+    let subclass = "class Y extends X.In { Y(Use u) { u.subOfX().super(\"x\"); } }";
+    refuse(&library, &format!("{} {subclass}", in_source("")));
+    let found = references(&library, &in_source("u.subOfX().new In(5);"));
+    assert!(found.last().unwrap().contains(NUMBER), "{found:?}");
+}
