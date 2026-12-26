@@ -68,9 +68,9 @@ impl Relation {
         }
     }
 
-    /// That to an intersection type, if the type converts to two of its parts like this. It must
-    /// convert to both.
-    fn and(self, other: Self) -> Self {
+    /// That of two conversions together, both of which are needed: to two parts of an intersection
+    /// type, or of two arguments.
+    pub(super) fn and(self, other: Self) -> Self {
         use Relation::{Either, No, Subtype, Unchecked, Undecided};
         match (self, other) {
             (No, _) | (_, No) => No,

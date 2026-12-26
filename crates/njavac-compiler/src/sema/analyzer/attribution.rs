@@ -1960,9 +1960,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
         let captured = receiver.into_iter().chain(operands.iter().map(|it| it.ty));
         let call = CallTypes::of_call(self.class.classes, captured);
-        let mut chosen = self.select_overload(candidates, callee, &call, &operands)?;
-        chosen.conversion =
-            self.convert_arguments(&chosen, &call, args, &operands, types, exprs)?;
+        let chosen = self.select_overload(candidates, callee, &call, &operands)?;
+        self.convert_arguments(&chosen, &call, args, &operands, types, exprs)?;
         Ok(chosen)
     }
 
@@ -1991,8 +1990,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         operands.push(Operand { position, expr, ty });
     }
 
-    /// Convert the arguments for the chosen method, and tell whether one of the conversions is or
-    /// can be unchecked. Reference conditional expressions among them get their type, also in `types`.
+    /// Convert the arguments for the chosen method. Reference conditional expressions among them
+    /// get their type, also in `types`.
     fn convert_arguments(
         &mut self,
         chosen: &Chosen<'_>,
@@ -2001,9 +2000,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         operands: &[Operand],
         types: &mut [SourceType],
         exprs: &ExprArena,
-    ) -> SemaResult<Relation> {
+    ) -> SemaResult<()> {
         let classes = self.class.classes;
-        let mut strongest = Relation::Subtype;
         let is_polymorphic = chosen.method.is_signature_polymorphic(classes)?;
         for operands in operands.chunk_by(|a, b| a.position == b.position) {
             let position = operands[0].position;
@@ -2044,26 +2042,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             for operand in operands {
                 let is_converted = self.convert_loosely(param, operand.ty, operand.expr, exprs)?;
                 assert!(is_converted, "the argument converts to the parameter");
-                if param.arguments() == TypeArguments::None {
-                    continue;
-                }
-                match call.argument_relation(operand.ty, param, chosen.phase)? {
-                    Relation::Unchecked => strongest = Relation::Unchecked,
-                    Relation::Either if strongest == Relation::Subtype => {
-                        strongest = Relation::Either;
-                    }
-                    Relation::Subtype | Relation::Either => {}
-                    Relation::No | Relation::Undecided => {
-                        unreachable!("the chosen method is applicable")
-                    }
-                }
             }
             if is_conditional {
                 self.set_conditional_type(arg, param, exprs);
                 types[position] = param;
             }
         }
-        Ok(strongest)
+        Ok(())
     }
 
     /// Give a reference conditional expression, the parentheses around it, and those among its
@@ -2105,7 +2090,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         if let [candidate] = &candidates[..]
             && candidate.is_signature_polymorphic(classes)?
         {
-            return Ok(Chosen::only(candidates.swap_remove(0), Phase::Strict));
+            let method = candidates.swap_remove(0);
+            return Ok(Chosen::only(method, Phase::Strict, Relation::Subtype));
         }
         let mut phase = Phase::Strict;
         let mut selected = most_specific(classes, call, &candidates, operands, phase)?;
@@ -2117,10 +2103,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             selected = most_specific(classes, call, &candidates, operands, phase)?;
         }
         match selected {
-            Ok(chosen) => {
+            Ok((chosen, conversion)) => {
                 let method = candidates.swap_remove(chosen);
                 self.require_accessible_component(&method, phase, callee)?;
-                Ok(Chosen::only(method, phase))
+                Ok(Chosen::only(method, phase, conversion))
             }
             Err(OverloadError::NoneApplicable) => Err(Diagnostic::semantic(
                 callee.name.span,
@@ -2128,18 +2114,17 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             )
             .into()),
             Err(OverloadError::OverrideEquivalent(best)) => {
-                let best = candidates
-                    .into_iter()
-                    .enumerate()
-                    .filter(|(it, _)| best.contains(it));
-                let mut candidates: Vec<_> = best.map(|(_, candidate)| candidate).collect();
+                let is_best = |position| best.iter().any(|&(it, _)| it == position);
+                let kept = candidates.into_iter().enumerate();
+                let kept = kept.filter(|&(position, _)| is_best(position));
+                let mut candidates: Vec<_> = kept.map(|(_, candidate)| candidate).collect();
                 // Type arguments can make different signatures equivalent. Without exactly one
                 // concrete method, one is the most specific only if the declared parameters have
                 // equal erasures (JLS 25 §15.12.2.5).
                 if let Some(concrete) = self.only_concrete(&candidates)? {
                     let method = candidates.swap_remove(concrete);
                     self.require_accessible_component(&method, phase, callee)?;
-                    return Ok(Chosen::only(method, phase));
+                    return Ok(Chosen::only(method, phase, best[concrete].1));
                 }
                 let erased = candidates[0].parameter_descriptors();
                 if candidates
@@ -2157,7 +2142,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                             others: candidates,
                             phase,
                             result: Some(result),
-                            conversion: Relation::Subtype,
+                            conversion: best[preferred].1,
                         })
                     }
                     Err(OverloadError::Undecided) => {
@@ -3588,15 +3573,15 @@ impl MethodCandidate<'_> {
         }
     }
 
-    /// Whether this candidate is applicable to the arguments in `phase`. Nothing if the types leave
-    /// it open.
-    fn is_applicable(
+    /// How the arguments convert to the parameters of this candidate in `phase`, all together. The
+    /// candidate is applicable if they convert.
+    fn applicability(
         &self,
         classes: &ClassTable<'_>,
         call: &CallTypes<'_, '_>,
         operands: &[Operand],
         phase: Phase,
-    ) -> Result<Option<bool>, LibraryError> {
+    ) -> Result<Relation, LibraryError> {
         if let MethodCandidate::Library {
             method,
             params: None,
@@ -3604,7 +3589,11 @@ impl MethodCandidate<'_> {
         } = self
         {
             let is_excluded = is_excluded_by_erasure(classes, method, call, operands, phase);
-            return Ok(is_excluded.then_some(false));
+            return Ok(if is_excluded {
+                Relation::No
+            } else {
+                Relation::Undecided
+            });
         }
         let count = argument_count(operands);
         let fits = match phase {
@@ -3614,26 +3603,26 @@ impl MethodCandidate<'_> {
             }
         };
         if !fits {
-            return Ok(Some(false));
+            return Ok(Relation::No);
         }
-        let mut is_decided = true;
+        let mut all = Relation::Subtype;
         for operand in operands {
-            let param = self.parameter_type(operand.position, phase);
-            let fits = match param {
-                ParameterType::Type(param) => {
-                    call.argument_relation(operand.ty, param, phase)?.converts()
-                }
+            let found = match self.parameter_type(operand.position, phase) {
+                ParameterType::Type(param) => call.argument_relation(operand.ty, param, phase)?,
                 ParameterType::Variable(variable) => {
-                    call.converts_to_variable(operand.ty, variable.lower, phase)?
+                    match call.converts_to_variable(operand.ty, variable.lower, phase)? {
+                        Some(true) => Relation::Subtype,
+                        Some(false) => Relation::No,
+                        None => Relation::Undecided,
+                    }
                 }
             };
-            match fits {
-                Some(true) => {}
-                Some(false) => return Ok(Some(false)),
-                None => is_decided = false,
+            all = all.and(found);
+            if all == Relation::No {
+                break;
             }
         }
-        Ok(is_decided.then_some(true))
+        Ok(all)
     }
 
     /// Whether this candidate is more specific than `other`, or as specific, for `count`
@@ -3916,13 +3905,13 @@ fn right_operand_type(op: BinOp, promoted: PrimitiveType) -> PrimitiveType {
 }
 
 impl<'c> Chosen<'c> {
-    fn only(method: MethodCandidate<'c>, phase: Phase) -> Self {
+    fn only(method: MethodCandidate<'c>, phase: Phase, conversion: Relation) -> Self {
         Self {
             method,
             others: Vec::new(),
             phase,
             result: None,
-            conversion: Relation::Subtype,
+            conversion,
         }
     }
 
@@ -4072,9 +4061,10 @@ fn preferred_candidate(
 
 enum OverloadError {
     NoneApplicable,
-    /// The candidates at these positions are the most specific ones. One class has them, and their
-    /// signatures are override-equivalent.
-    OverrideEquivalent(Vec<usize>),
+    /// The candidates at these positions, in ascending order, are the most specific ones, and the
+    /// arguments convert to their parameters like this. One class has them, and their signatures
+    /// are override-equivalent.
+    OverrideEquivalent(Vec<(usize, Relation)>),
     Ambiguous,
     /// The class files leave open which candidate is the most specific one.
     Undecided,
@@ -4082,18 +4072,20 @@ enum OverloadError {
 
 /// The position of the most specific candidate that is applicable in `phase`, the only one
 /// than which no other is strictly more specific (JLS 25 §15.12.2.5). It need not be more
-/// specific than all others, as the relation is not transitive for variable arity.
+/// specific than all others, as the relation is not transitive for variable arity. It comes with
+/// how the arguments convert to its parameters.
 fn most_specific(
     classes: &ClassTable<'_>,
     call: &CallTypes<'_, '_>,
     candidates: &[MethodCandidate<'_>],
     operands: &[Operand],
     phase: Phase,
-) -> Result<Result<usize, OverloadError>, LibraryError> {
+) -> Result<Result<(usize, Relation), OverloadError>, LibraryError> {
     let mut applicable = Vec::new();
     for (position, candidate) in candidates.iter().enumerate() {
-        match candidate.is_applicable(classes, call, operands, phase)? {
-            Some(true) => applicable.push(position),
+        let conversion = candidate.applicability(classes, call, operands, phase)?;
+        match conversion.converts() {
+            Some(true) => applicable.push((position, conversion)),
             Some(false) => {}
             None => return Ok(Err(OverloadError::Undecided)),
         }
@@ -4105,10 +4097,10 @@ fn most_specific(
     }
     let count = argument_count(operands);
     let mut best = Vec::new();
-    for &position in &applicable {
+    for &(position, conversion) in &applicable {
         let candidate = &candidates[position];
         let mut is_maximal = true;
-        for &other in applicable.iter().filter(|it| **it != position) {
+        for &(other, _) in applicable.iter().filter(|it| it.0 != position) {
             let other = &candidates[other];
             let is_as_specific = candidate.is_more_specific(classes, call, other, count, phase)?;
             if is_as_specific == Some(true) {
@@ -4121,16 +4113,16 @@ fn most_specific(
             }
         }
         if is_maximal {
-            best.push(position);
+            best.push((position, conversion));
         }
     }
-    if let [position] = best[..] {
-        return Ok(Ok(position));
+    if let [only] = best[..] {
+        return Ok(Ok(only));
     }
     let are_equivalent = !best.is_empty()
-        && best.iter().enumerate().all(|(count, &it)| {
+        && best.iter().enumerate().all(|(count, &(it, _))| {
             let candidate = &candidates[it];
-            best[..count].iter().all(|&other| {
+            best[..count].iter().all(|&(other, _)| {
                 let other = &candidates[other];
                 // Imports can give equal signatures of different classes.
                 candidate.owner() == other.owner() && candidate.is_override_equivalent(other)

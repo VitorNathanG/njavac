@@ -40,7 +40,11 @@ const CLASSES: &str = "
     interface OneOf
       abstract r()LList; = ()LList<{S}>;
     interface Ofs : - AnyOf OneOf = <T:{O}>{O}LAnyOf<TT;>;LOneOf;
+    abstract class Half = <T:{O}>{O}
+      m(LList;{O})LList; = (LList<{S}>;TT;)LList<{S}>;
+      abstract m(LList;{S})LList; = (LList<{S}>;{S})LList<{S}>;
     class Use
+      half()LHalf; = ()LHalf<{S}>;
       ofs()LOfs; = ()LOfs<{S}>;
       lower()LList; = ()LList<-{S}>;
       strings()LList; = ()LList<{S}>;
@@ -142,6 +146,9 @@ fn type_arguments_select_the_method() {
         // Two methods have the signature, and one result is preferred.
         ("o(b.m(u.strings()).get());", text),
         ("o(b.m(raw).get());", object),
+        // Only one of two methods with the signature is concrete.
+        ("o(u.half().m(u.strings(), \"\").get());", text),
+        ("o(u.half().m(raw, \"\").get());", object),
     ] {
         let found = references(&library, &format!("{PROGRAM} {body} }} }}"));
         let (_, descriptor) = found.last().unwrap().split_once(':').unwrap();
