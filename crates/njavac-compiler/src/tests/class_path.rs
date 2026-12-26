@@ -1,4 +1,4 @@
-use crate::test_library::class_files::Root;
+use crate::test_library::class_files::{Root, class_path};
 use std::path::PathBuf;
 
 use super::decode_full_class;
@@ -382,6 +382,23 @@ fn a_library_type_can_be_a_source_class() {
             "getfield p/Made.size:I",
         ]
     );
+}
+
+#[test]
+fn a_source_class_replaces_the_generic_one_that_encloses_a_supertype() {
+    let (_root, library) = class_path(
+        "class p/Box = <T:{O}>{O}
+           get(){O} = ()TT;
+         class p/Outer = <T:{O}>{O}
+         class p/Outer$In
+           box()Lp/Box; = ()Lp/Box<{S}>;
+         class p/Lib : p/Outer$In",
+    );
+    let user = "class X { String f(p.Lib lib) { return lib.box().get(); } }";
+    let outer = "package p; public class Outer { }";
+    compile(&library, &[user, outer]).unwrap();
+    // The supertype is raw if its enclosing class has type parameters.
+    assert_refused(&library, user);
 }
 
 #[test]

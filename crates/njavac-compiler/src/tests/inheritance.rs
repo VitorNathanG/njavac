@@ -1149,6 +1149,24 @@ fn a_source_class_is_no_supertype_of_the_jdk() {
 }
 
 #[test]
+fn a_source_class_encloses_no_class_of_the_jdk() {
+    let inner = |class| nest_in("hidden/Outer", class, PUBLIC, "In");
+    let mut classes = standard_classes();
+    classes.push(ClassSpec::new(PUBLIC, "java/lang/Event").extends("hidden/Outer$In"));
+    classes.push(
+        inner(ClassSpec::new(PUBLIC, "hidden/Outer"))
+            .signed("<T:Ljava/lang/Object;>Ljava/lang/Object;"),
+    );
+    classes.push(
+        inner(ClassSpec::new(PUBLIC, "hidden/Outer$In"))
+            .method(PUBLIC, "get", "()Ljava/lang/Object;")
+            .signed("()TT;"),
+    );
+    let program = "class A { Object f(Event event) { return event.get(); } } | package hidden; public class Outer { }";
+    accept(&library_of(&classes), program);
+}
+
+#[test]
 fn generic_methods_of_library_superclasses_are_inherited_once() {
     const PICK: &str = "(Ljava/lang/Object;)Ljava/lang/Object;";
     let open = |name| ClassSpec::new(0, name).method(PUBLIC, "<init>", "()V");
