@@ -312,8 +312,10 @@ fn known_type(
         substituted = view.substitute(classes, generic)?;
         &substituted
     };
-    let arguments = known.arguments().map(<[_]>::to_vec);
-    Ok(arguments.map_or(used, |it| used.with_arguments(classes.add_arguments(it))))
+    Ok(match known.arguments() {
+        Some(arguments) => used.with_arguments(classes.add_arguments(arguments.to_vec())?),
+        None => used,
+    })
 }
 
 /// The type of the value of a member.
@@ -412,7 +414,7 @@ fn bound_type(classes: &ClassTable<'_>, bound: &GenericType) -> Result<ClassUse,
     Ok(ClassUse {
         class: ty.class,
         arguments: if has_arguments {
-            classes.add_arguments(arguments.to_vec())
+            classes.add_arguments(arguments.to_vec())?
         } else {
             TypeArguments::None
         },
@@ -797,7 +799,7 @@ fn parameter_type(
     if ty.has_type_argument || generic.is_of_parameter() {
         return Err(Unknown::TypeArguments.into());
     }
-    // There is no room for the list with `?`, which the type has if it is not raw.
+    // The list with `?`, which the type has if it is not raw, is too long.
     Ok(ParameterType::Type(
         value.with_arguments(TypeArguments::Perhaps),
     ))

@@ -1,6 +1,6 @@
 //! Values whose type is a type variable of a capture (JLS 25 §4.4, §4.10.2, §5.1.10) or has one.
 
-use super::class_path::references;
+use super::class_path::{library_failure, references};
 use super::inheritance::accept;
 use super::library_members::refusal;
 use crate::diagnostic::DiagnosticCode::{SemanticError, UnsupportedSemantic};
@@ -534,9 +534,8 @@ fn the_captures_of_a_statement_do_not_count_for_the_next_one() {
         "class X {{ int[] f() {{ return new int[] {{ {} }}; }} }}",
         { each(&format!("{call}, ")) }
     );
-    let message = format!("{TYPE_ARGUMENT} in a call of method `m` is unsupported");
-    let expected = (UnsupportedSemantic, message);
-    assert_eq!(refusal(&library, &one_statement), expected);
+    let too_many = "the program uses too many type arguments";
+    assert_eq!(library_failure(&library, &one_statement).1, too_many);
 
     for program in [
         each(&format!("class X# {{ void f() {{ {call}; }} }} ")),

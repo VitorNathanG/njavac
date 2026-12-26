@@ -249,7 +249,7 @@ impl<'l> ClassTable<'l> {
         };
         Ok(ClassUse {
             class: induced.class,
-            arguments: self.add_arguments(vec![level]),
+            arguments: self.add_arguments(vec![level])?,
         })
     }
 
@@ -268,12 +268,18 @@ impl<'l> ClassTable<'l> {
         self.arguments.borrow().get(id.0)
     }
 
-    /// The type arguments `arguments`. Too many different ones count as not known.
-    pub(crate) fn add_arguments(&self, arguments: Vec<LevelArguments>) -> TypeArguments {
+    /// The type arguments `arguments`, which have the same identifier as equal ones. Too many
+    /// different ones are an error, because a call could select another method without them.
+    pub(crate) fn add_arguments(
+        &self,
+        arguments: Vec<LevelArguments>,
+    ) -> Result<TypeArguments, LibraryError> {
         let id = self.arguments.borrow_mut().add(arguments);
-        id.map_or(TypeArguments::Given, |id| {
-            TypeArguments::Known(ArgumentsId(id))
-        })
+        id.map(|id| TypeArguments::Known(ArgumentsId(id)))
+            .ok_or_else(|| {
+                let reason = "the program uses too many type arguments";
+                self.library.library().error(reason.to_owned())
+            })
     }
 
     /// The identity of the capture of `ty`, a type in which an expression selects members. Without
