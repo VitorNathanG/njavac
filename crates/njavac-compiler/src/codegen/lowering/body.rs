@@ -950,8 +950,8 @@ impl<'a, 'm> Gen<'a, 'm> {
         }
     }
 
-    /// Cast the reference on top of the stack, which the call or field `expr` gives, as `expr`
-    /// and its use require it.
+    /// Cast the reference on top of the stack, which `expr` gives, as `expr` and its use require
+    /// it.
     fn emit_member_cast(&mut self, expr: ExprId) -> Result<(), CodegenError> {
         match self.analysis.member_cast(expr) {
             Some(ty) => self.emit_check_cast(ty),

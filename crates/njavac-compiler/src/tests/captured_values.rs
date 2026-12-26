@@ -16,6 +16,7 @@ const CLASSES: &str = "
     interface Left
       abstract left()I
     interface Right
+      abstract right()I
     class Thing
       own()I
     package class p/Hidden
@@ -86,6 +87,7 @@ const CLASSES: &str = "
     class Both = <T::LLeft;:LRight;>{O}
       get()LLeft; = ()TT;
       array()[LLeft; = ()[TT;
+    class ThingBox : Box = <T:LThing;:LRight;>LBox<TT;>;
     class Self = <T::LLeft;:LColl<TT;>;>{O}
       get()LLeft; = ()TT;
     interface OneColl : - Coll = <E:{O}>{O}LColl<TE;>;
@@ -197,6 +199,7 @@ const CLASSES: &str = "
       numSame()LNum; = ()LNum<+Ljava/lang/Number;>;
       numSup()LNum; = ()LNum<-{I}>;
       numAboveText()LNum; = ()LNum<-{S}>;
+      bothBox()LThingBox; = ()LThingBox<*>;
       numTop()LNum; = ()LNum<-Ljava/lang/Number;>;
       numCmp()LNum; = ()LNum<+LCmp<{I}>;>;
       numText()LNum; = ()LNum<+{S}>;
@@ -655,6 +658,17 @@ fn a_value_is_cast_to_its_type() {
         ("synchronized (u.ints().array()) { }", &[integers]),
         // The class of several interfaces is `Object`.
         ("int i = u.both().array().length;", &[]),
+        // The class of the intersection is `Object`, and a use can need another part of it.
+        ("Left l = u.both().get();", &[]),
+        ("Right r = u.both().get();", &["Right"]),
+        ("Object o = (Right) u.both().get();", &["Right"]),
+        ("int i = u.both().get().left();", &[]),
+        ("int i = u.both().get().right();", &["Right"]),
+        ("int i = (u.bothBox().get()).right();", &["Thing", "Right"]),
+        ("Right r = u.both().array()[0];", &["Right"]),
+        ("Left l = u.both().array()[0];", &[]),
+        ("int i = u.both().array()[0].right();", &["Right"]),
+        ("Right r = c ? u.both().array()[0] : null;", &["Right"]),
     ] {
         assert_eq!(casts(&library, code), expected, "{code}");
     }

@@ -922,7 +922,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     self.record_expr_facts(step, exprs, length, DirectAttribution::ArrayLength);
                     length
                 }
-                ExprKind::Index { index, .. } => self.apply_index(step, ty, *index, exprs)?,
+                ExprKind::Index { array, index } => {
+                    let element = self.apply_index(step, ty, *index, exprs)?;
+                    self.record_element_value(step, *array, element, exprs)?;
+                    element
+                }
                 _ => unreachable!("chain steps are selections and array accesses"),
             };
         }
@@ -2959,6 +2963,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             exprs,
             result,
         )?;
+        if self.class.classes.upper(receiver).intersection().is_some() {
+            let owner = Type::Class(call.invocation().owner());
+            self.convert_receiver(qualifier, receiver, owner, exprs)?;
+        }
         self.record_method_call(expr, value, call, method_name.span, result, exprs)
     }
 
@@ -3124,9 +3132,29 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Ok(())
     }
 
-    /// Record that `expr` has the type `ty`, but gives a value of the type `declared`, which is
-    /// in a descriptor. It is cast to its type where no use accepts a wider one, so that each
-    /// use can rely on the type.
+    /// Record the type of the element `expr` of `array`, if it has the type `ty` with several bounds.
+    fn record_element_value(
+        &mut self,
+        expr: ExprId,
+        array: ExprId,
+        ty: SourceType,
+        exprs: &ExprArena,
+    ) -> SemaResult<()> {
+        let classes = self.class.classes;
+        if classes.upper(ty).intersection().is_none() {
+            return Ok(());
+        }
+        let array = self
+            .expr_facts
+            .member_values
+            .get(&exprs.unwrap_parens(array));
+        let array = array.and_then(|it| it.cast.unwrap_or(it.declared).as_array());
+        let declared = array.map_or_else(|| ty.erasure(classes), ArrayType::component_type);
+        self.record_member_value(expr, declared, ty, exprs.span(expr))
+    }
+
+    /// Record that `expr` has the type `ty`, but gives a value of the erased type `declared`. It is
+    /// cast to its type where no use accepts a wider one, so that each use can rely on the type.
     fn record_member_value(
         &mut self,
         expr: ExprId,
@@ -3136,23 +3164,27 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     ) -> SemaResult<()> {
         let classes = self.class.classes;
         let own = ty.erasure(classes);
-        if own == declared || !own.is_reference() || is_erased_subtype(classes, declared, own)? {
+        if !own.is_reference() {
             return Ok(());
         }
-        if !self.class.is_accessible_type(ty)? {
+        let has_class = own == declared || is_erased_subtype(classes, declared, own)?;
+        // A use can need another part of an intersection.
+        if has_class && classes.upper(ty).intersection().is_none() {
+            return Ok(());
+        }
+        if !has_class && !self.class.is_accessible_type(ty)? {
             let ty = ty.source_name(classes);
             let message = format!("a value of the inaccessible type `{ty}` is unsupported here");
             return Err(Diagnostic::unsupported_semantic(span, message).into());
         }
-        let cast = Some(own);
+        let cast = (!has_class).then_some(own);
         let value = MemberValue { declared, cast };
         self.expr_facts.member_values.insert(expr, value);
         Ok(())
     }
 
-    /// Reduce the cast of the value of `expr` for a use that accepts all values of the type
-    /// `target`. The last such use decides. A cast to a class that the code cannot access would
-    /// fail.
+    /// Adapt the cast of the value of `expr` to a use that accepts all values of the type `target`.
+    /// The last such use decides. A cast to a class that the code cannot access would fail.
     fn accept_wider(
         &mut self,
         expr: ExprId,
@@ -3170,6 +3202,29 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             value.cast = None;
         } else if self.class.is_accessible_erasure(target)? {
             value.cast = Some(target);
+        }
+        Ok(())
+    }
+
+    /// Cast the value of `expr`, which has an intersection type, to `owner`, which has the method
+    /// that is called on it, unless its cast or its declaration has that type.
+    fn convert_receiver(
+        &mut self,
+        expr: ExprId,
+        ty: SourceType,
+        owner: Type,
+        exprs: &ExprArena,
+    ) -> Result<(), LibraryError> {
+        let classes = self.class.classes;
+        let inner = exprs.unwrap_parens(expr);
+        let Some(value) = self.expr_facts.member_values.get(&inner) else {
+            return Ok(());
+        };
+        if !is_erased_subtype(classes, ty.erasure(classes), owner)?
+            && !is_erased_subtype(classes, value.declared, owner)?
+        {
+            let cast = UseConversion::Cast(owner);
+            self.expr_facts.record_use_conversion(expr, cast);
         }
         Ok(())
     }

@@ -395,13 +395,14 @@ impl UseConversion {
     }
 }
 
-/// The reference that a call or a field with a type variable in its declaration gives (JLS 25
-/// §15.5).
+/// The reference that a call, a field, an array element or an assignment with a type variable in its
+/// declaration gives (JLS 25 §15.5).
 #[derive(Clone, Copy)]
 struct MemberValue {
-    /// Its type in the descriptor.
+    /// The erased type that it certainly has: that in the descriptor, or of the assigned value.
     declared: Type,
-    /// The type to which it is cast. The type of the expression, unless a use needs less.
+    /// The type to which it is cast, unless it has that. The type of the expression, or what a use
+    /// needs: less, or another one of several bounds.
     cast: Option<Type>,
 }
 
@@ -452,8 +453,8 @@ struct ExprFacts {
     attributions: Vec<ExpressionAttribution>,
     constants: Vec<Option<ConstantFact>>,
     boolean_flows: Vec<Option<BooleanFlow>>,
-    /// The values of members whose type is not that of the descriptor, by the expression without
-    /// parentheses. Their cast comes before the conversion of the use.
+    /// The values of members whose type is not that of the descriptor, or has several bounds, by the
+    /// expression without parentheses. Their cast comes before the conversion of the use.
     member_values: FxHashMap<ExprId, MemberValue>,
     /// The conversion of each value that does not stay as it is, by the expression.
     use_conversions: FxHashMap<ExprId, UseConversion>,
