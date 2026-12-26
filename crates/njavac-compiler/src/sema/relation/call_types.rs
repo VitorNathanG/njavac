@@ -53,12 +53,7 @@ impl<'c, 'l> CallTypes<'c, 'l> {
     ) -> Self {
         Self {
             classes,
-            captured: Some(
-                types
-                    .map(|it| classes.upper(it).ty())
-                    .filter(|&it| can_have_wildcards(it))
-                    .collect(),
-            ),
+            captured: Some(types.filter(|&it| can_have_wildcards(it)).collect()),
             pairs: OnceCell::new(),
         }
     }
@@ -90,9 +85,8 @@ impl<'c, 'l> CallTypes<'c, 'l> {
             }
             return Ok(found);
         }
-        let from = self.classes.upper(from);
         let pairs = || self.pairs_for(from);
-        let found = relation_in(self.classes, from, to_upper, &pairs)?;
+        let found = relation_in(self.classes, self.classes.upper(from), to_upper, &pairs)?;
         Ok(self.with_paths(found, from, to_upper))
     }
 
@@ -110,10 +104,10 @@ impl<'c, 'l> CallTypes<'c, 'l> {
         let is_below_lower_bound = match self.classes.types().lower_type(to) {
             Ok(Some(lower)) => self.relation(from, lower)?.is_subtype(),
             Ok(None) => {
-                let from = self.classes.upper(from);
                 let pairs = self.pairs_for(from);
-                let has_path = pairs
-                    .is_some_and(|it| it.has_path(self.classes, End::Type(from), End::Variable));
+                let from = End::Type(self.classes.upper(from));
+                let has_path =
+                    pairs.is_some_and(|it| it.has_path(self.classes, from, End::Variable));
                 if has_path {
                     Err(Unknown::LowerBound)
                 } else {
@@ -147,16 +141,16 @@ impl<'c, 'l> CallTypes<'c, 'l> {
                 None => Ok(Relation::No),
             };
         };
-        let from_upper = classes.upper(from);
+        let upper = classes.upper(from);
         let converts = match phase {
-            Phase::Strict => is_strict_applicable(classes, from_upper, to)?,
-            Phase::Loose | Phase::VariableArity => is_loosely_applicable(classes, from_upper, to)?,
+            Phase::Strict => is_strict_applicable(classes, upper, to)?,
+            Phase::Loose | Phase::VariableArity => is_loosely_applicable(classes, upper, to)?,
         };
         if converts {
             return Ok(Relation::Subtype);
         }
         // This saves the search for the wrapper class.
-        if !self.can_have_path(from_upper) {
+        if !self.can_have_path(from) {
             return Ok(Relation::No);
         }
         // No conversion unboxes after boxing.
@@ -165,7 +159,7 @@ impl<'c, 'l> CallTypes<'c, 'l> {
             return Ok(Relation::No);
         }
         Ok(match self.boxed(from, phase)? {
-            Some(from) => self.with_paths(Relation::No, classes.upper(from), to),
+            Some(from) => self.with_paths(Relation::No, from, to),
             None => Relation::No,
         })
     }
@@ -184,17 +178,17 @@ impl<'c, 'l> CallTypes<'c, 'l> {
     }
 
     /// The answer `found` for `from` and `to`, or a weaker one if a path between them can change it.
-    fn with_paths(&self, found: Relation, from: UpperType, to: UpperType) -> Relation {
+    fn with_paths(&self, found: Relation, from: SourceType, to: UpperType) -> Relation {
         let changed = match found {
             Relation::No => Relation::Undecided(Unknown::LowerBound),
             Relation::Unchecked => Relation::Either(Unknown::LowerBound),
             Relation::Subtype | Relation::Either(_) | Relation::Undecided(_) => return found,
         };
-        if from == UpperType::NULL || !self.can_have_path(from) {
+        if from == SourceType::Null || !self.can_have_path(from) {
             return found;
         }
         let pairs = self.pairs_for(from);
-        let (from, to) = (End::Type(from), End::Type(to));
+        let (from, to) = (End::Type(self.classes.upper(from)), End::Type(to));
         if pairs.is_some_and(|it| it.has_path(self.classes, from, to)) {
             changed
         } else {
@@ -203,14 +197,13 @@ impl<'c, 'l> CallTypes<'c, 'l> {
     }
 
     /// Whether there can be a pair for a question with `from` on the left. Most calls have none.
-    fn can_have_path(&self, from: UpperType) -> bool {
+    fn can_have_path(&self, from: SourceType) -> bool {
         let captured = self.captured.as_ref();
-        captured.is_some_and(|it| !it.is_empty() || can_have_wildcards(from.ty()))
+        captured.is_some_and(|it| !it.is_empty() || can_have_wildcards(from))
     }
 
     /// The pairs for a question with `from` on the left. Nothing outside a call.
-    fn pairs_for(&self, from: UpperType) -> Option<Pairs> {
-        let from = from.ty();
+    fn pairs_for(&self, from: SourceType) -> Option<Pairs> {
         let captured = self.captured.as_ref()?;
         let of_call = self.pairs.get_or_init(|| {
             let mut pairs = Pairs::new(Vec::new());
@@ -372,9 +365,16 @@ impl Pairs {
         self.has_path(classes, from, to)
     }
 
-    /// Add the pairs of the classes with type arguments that `ty` is or has as array element.
+    /// Add the pairs of the classes with type arguments that `ty` is or has as array element. For a
+    /// type variable these are the pairs of its capture and of its bounds.
     fn add_type(&mut self, classes: &ClassTable<'_>, ty: SourceType) {
-        if let Some(parts) = UpperType::of(ty).and_then(|it| parts(classes, it)) {
+        let upper = UpperType::of(ty);
+        if upper.is_none() {
+            self.add(classes, ty);
+            self.add_type(classes, classes.upper(ty).ty());
+            return;
+        }
+        if let Some(parts) = upper.and_then(|it| parts(classes, it)) {
             for part in parts {
                 self.add_type(classes, part.ty());
             }
@@ -507,9 +507,11 @@ impl Pairs {
     }
 }
 
+/// Whether there can be a wildcard in the type `ty` of an expression or a parameter, or behind it.
+/// A type variable comes from one.
 fn can_have_wildcards(ty: SourceType) -> bool {
-    let intersection = UpperType::of(ty).and_then(UpperType::intersection);
-    intersection.is_some() || matches!(ty.arguments(), TypeArguments::Known(_))
+    UpperType::of(ty).is_none_or(|it| it.intersection().is_some())
+        || matches!(ty.arguments(), TypeArguments::Known(_))
 }
 
 /// The erasure of `ty`. Nothing for a type variable of a capture, and if a class file is missing

@@ -323,6 +323,9 @@ fn a_call_with_variable_arity_creates_an_array_of_the_erased_type_variable() {
 #[test]
 fn a_value_is_checked_against_the_erased_type_variable() {
     let (_root, library) = library();
+    // `Number` is in the descriptor, and the leftmost bound is none.
+    let number = "Ljava/lang/Number;";
+    select(&library, &[("u.numCmp().set(c ? null : null)", number)]);
     for call in ["set", "any"] {
         let found = references(
             &library,

@@ -33,6 +33,12 @@ const CLASSES: &str = "
       varargs prim([{O})V
       only({N})V
       list()LList; = ()LList<TT;>;
+      get(){N} = ()TT;
+    class Cell
+      over(LCell;)V
+      over({O})V
+    class OfCell = <T:LCell;>{O}
+      get()LCell; = ()TT;
     class Of = <T:{I}>{O}
       strict(I)V
       strict({O})V
@@ -127,6 +133,9 @@ const CLASSES: &str = "
     class SubOfX : X = <T:{N}>LX;
     class Use
       num()LNum; = ()LNum<-{S}>;
+      cell()LOfCell; = ()LOfCell<-{S}>;
+      both({O}{N})V
+      both({O}{O})V
       pair(LTwice;)V = (LTwice<+LNum<*>;+{N}>;)V
       pair({O})V
       twoNums()LTwice; = ()LTwice<LNum<-{O}>;LNum<-{O}>;>;
@@ -261,6 +270,9 @@ fn a_call_that_a_lower_bound_can_change_is_refused() {
         "u.lost().over(\"x\")",
         // Another method is applicable without the lower bound.
         "u.num().narrow(\"x\")",
+        // An argument or the receiver has the type variable as its type.
+        "u.both(u.num().get(), \"x\")",
+        "u.cell().get().over(\"x\")",
     ] {
         refuse(&library, &in_method(&format!("{call};")));
     }
@@ -275,6 +287,10 @@ fn a_call_that_no_lower_bound_can_change_selects_a_method() {
         ("u.num().over(runs)", OBJECT),
         ("u.num().arr(new Object[0])", OBJECT),
         ("u.bothText().m(5)", NUMBER),
+        (
+            "u.both(u.num().get(), 5)",
+            "Ljava/lang/Object;Ljava/lang/Number;",
+        ),
         // The declared bound is not below the parameter.
         ("u.num().prim(\"x\")", OBJECTS),
         ("u.order().other(\"x\")", OBJECT),
