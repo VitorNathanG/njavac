@@ -29,7 +29,7 @@ pub(crate) enum GenericElement {
     Named(Arc<str>),
     /// A type parameter of a class.
     Variable {
-        name: Arc<str>,
+        parameter: Arc<TypeParameterId>,
         erased: ErasedType,
     },
     /// The type parameter at this position of the method.
@@ -38,6 +38,17 @@ pub(crate) enum GenericElement {
     /// scope in the class (JLS 25 §5.1.10).
     Captured(Arc<Capture>, usize),
     Unknown,
+}
+
+/// A type parameter of a class (JLS 25 §8.1.2, §9.1.2). An inner class can have another one with
+/// the same name (JLS 25 §6.4.1).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct TypeParameterId {
+    /// The binary name of the class with slashes.
+    pub(super) class: Arc<str>,
+    /// The position among the type parameters that the class declares itself.
+    pub(super) position: usize,
+    pub(super) name: Arc<str>,
 }
 
 /// Tells the type variables of different capture conversions apart (JLS 25 §5.1.10).
@@ -79,8 +90,238 @@ pub(crate) enum TypeArgument {
     Super(GenericType),
 }
 
-/// The type for each type parameter in scope, the innermost first.
-pub(crate) type Substitution = Vec<(Arc<str>, GenericType)>;
+/// The type for each type parameter in scope in a class, the innermost first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Substitution(Vec<(Arc<TypeParameterId>, GenericType)>);
+
+/// The form of the types that a substitution takes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Form {
+    /// As a class file has them, with the names of type parameters.
+    Declared,
+    /// With the type parameters that the names mean.
+    Resolved,
+}
+
+impl FromIterator<(Arc<TypeParameterId>, GenericType)> for Substitution {
+    fn from_iter<I: IntoIterator<Item = (Arc<TypeParameterId>, GenericType)>>(types: I) -> Self {
+        Self(types.into_iter().collect())
+    }
+}
+
+impl Substitution {
+    pub(crate) const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(super) fn parameters(&self) -> impl Iterator<Item = &Arc<TypeParameterId>> {
+        self.0.iter().map(|(parameter, _)| parameter)
+    }
+
+    pub(crate) fn types(&self) -> impl Iterator<Item = &GenericType> {
+        self.0.iter().map(|(_, ty)| ty)
+    }
+
+    pub(crate) fn at(&self, position: usize) -> &GenericType {
+        &self.0[position].1
+    }
+
+    pub(super) fn types_mut(&mut self) -> impl Iterator<Item = &mut GenericType> {
+        self.0.iter_mut().map(|(_, ty)| ty)
+    }
+
+    pub(crate) fn into_types(self) -> impl Iterator<Item = GenericType> {
+        self.0.into_iter().map(|(_, ty)| ty)
+    }
+
+    /// The same type parameters with other types.
+    pub(crate) fn try_map(
+        &self,
+        mut change: impl FnMut(&GenericType) -> Result<GenericType, Unknown>,
+    ) -> Result<Self, Unknown> {
+        let types = self.0.iter();
+        types
+            .map(|(parameter, ty)| Ok((Arc::clone(parameter), change(ty)?)))
+            .collect()
+    }
+
+    /// The same type parameters, where those of `types` are replaced in their types.
+    pub(super) fn replaced_by(&self, types: &Self) -> Self {
+        let own = self.0.iter();
+        own.map(|(parameter, ty)| (Arc::clone(parameter), types.replace(ty)))
+            .collect()
+    }
+
+    /// Whether both have the same types, if the known parts decide this.
+    pub(super) fn equals(&self, other: &Self) -> Certain {
+        all_equal(&self.0, &other.0, |(_, a), (_, b)| a.equals(b))
+    }
+
+    /// Without the types of the first `count` type parameters.
+    pub(super) fn without_first(mut self, count: usize) -> Self {
+        self.0.drain(..count);
+        self
+    }
+
+    /// The type `ty` of a class file with the types in place of the names. A name means the
+    /// innermost declaration (JLS 25 §6.4.1). One without a declaration here gives an unknown type.
+    ///
+    /// A type argument of an enclosing class is unknown if it has a type variable. A class file has
+    /// these arguments also where the source does not write them, and then the `T` in
+    /// `Outer<T>.Base` can belong to any class. Nothing tells it from a `T` in scope.
+    pub(crate) fn resolve(&self, ty: &GenericType) -> GenericType {
+        self.resolve_argument(ty, false)
+    }
+
+    /// Like `resolve`, but without a type if this takes more than `left`.
+    pub(super) fn resolve_within(
+        &self,
+        ty: &GenericType,
+        left: &mut usize,
+    ) -> Result<GenericType, Unknown> {
+        self.produce(ty, Form::Declared, false, left)
+    }
+
+    /// `resolve` for a type argument, which is one of an enclosing class if `is_outer`.
+    pub(super) fn resolve_argument(&self, ty: &GenericType, is_outer: bool) -> GenericType {
+        self.apply(ty, Form::Declared, is_outer)
+    }
+
+    /// The type with the types in place of the type parameters, all at the same time. A type
+    /// parameter without a type here gives an unknown type.
+    pub(crate) fn replace(&self, ty: &GenericType) -> GenericType {
+        self.apply(ty, Form::Resolved, false)
+    }
+
+    /// Like `replace`, but without a type if this takes more than `left`.
+    pub(crate) fn replace_within(
+        &self,
+        ty: &GenericType,
+        left: &mut usize,
+    ) -> Result<GenericType, Unknown> {
+        self.produce(ty, Form::Resolved, false, left)
+    }
+
+    /// `replace_within` for a type argument.
+    pub(super) fn replace_argument_within(
+        &self,
+        argument: &TypeArgument,
+        left: &mut usize,
+    ) -> Result<TypeArgument, Unknown> {
+        self.produce_argument(argument, Form::Resolved, false, left)
+    }
+
+    fn apply(&self, ty: &GenericType, form: Form, is_outer: bool) -> GenericType {
+        let mut left = MAX_PRODUCED;
+        self.produce(ty, form, is_outer, &mut left)
+            .unwrap_or_else(|_| match &ty.element {
+                GenericElement::Class { name, .. } => GenericType {
+                    element: GenericElement::Class {
+                        name: Arc::clone(name),
+                        arguments: None,
+                    },
+                    dims: ty.dims,
+                },
+                _ => GenericType::UNKNOWN,
+            })
+    }
+
+    /// The type is a type argument of an enclosing class if `is_outer`.
+    fn produce(
+        &self,
+        ty: &GenericType,
+        form: Form,
+        is_outer: bool,
+        left: &mut usize,
+    ) -> Result<GenericType, Unknown> {
+        if form == Form::Declared && is_outer && ty.has_type_parameter() {
+            take_work(left)?;
+            return Ok(GenericType::UNKNOWN);
+        }
+        let mut types = self.0.iter();
+        let element = match &ty.element {
+            element @ (GenericElement::Named(_) | GenericElement::Variable { .. }) => {
+                let found = match (form, element) {
+                    (Form::Declared, GenericElement::Named(name)) => {
+                        types.find(|(it, _)| it.name == *name)
+                    }
+                    (Form::Resolved, GenericElement::Variable { parameter, .. }) => {
+                        types.find(|(it, _)| it == parameter)
+                    }
+                    _ => None,
+                };
+                let Some((_, found)) = found else {
+                    return Ok(GenericType::unknown(ty.dims));
+                };
+                found.count(left)?;
+                let dims = found.dims.checked_add(ty.dims);
+                return Ok(dims.map_or(GenericType::UNKNOWN, |dims| GenericType {
+                    dims,
+                    ..found.clone()
+                }));
+            }
+            GenericElement::Class {
+                name,
+                arguments: Some(levels),
+            } => {
+                take_work(left)?;
+                let mut produced = Vec::with_capacity(levels.len());
+                for level in levels {
+                    let is_outer = level.name_length != name.len();
+                    let arguments = level.arguments.iter();
+                    produced.push(LevelArguments {
+                        name_length: level.name_length,
+                        arguments: arguments
+                            .map(|it| self.produce_argument(it, form, is_outer, left))
+                            .collect::<Result<_, _>>()?,
+                    });
+                }
+                GenericElement::Class {
+                    name: Arc::clone(name),
+                    arguments: Some(produced),
+                }
+            }
+            element @ (GenericElement::Class {
+                arguments: None, ..
+            }
+            | GenericElement::Primitive(_)
+            | GenericElement::OfMethod(_)
+            | GenericElement::Captured(..)
+            | GenericElement::Unknown) => {
+                ty.count(left)?;
+                element.clone()
+            }
+        };
+        Ok(GenericType {
+            element,
+            dims: ty.dims,
+        })
+    }
+
+    /// `produce` for a type argument, which is one of an enclosing class if `is_outer`.
+    fn produce_argument(
+        &self,
+        argument: &TypeArgument,
+        form: Form,
+        is_outer: bool,
+        left: &mut usize,
+    ) -> Result<TypeArgument, Unknown> {
+        let mut produce = |ty: &GenericType| self.produce(ty, form, is_outer, left);
+        Ok(match argument {
+            TypeArgument::Exact(ty) => TypeArgument::Exact(produce(ty)?),
+            TypeArgument::Extends(ty) => TypeArgument::extending(produce(ty)?),
+            TypeArgument::Super(ty) => TypeArgument::Super(produce(ty)?),
+            TypeArgument::Unbounded => {
+                take_work(left)?;
+                TypeArgument::Unbounded
+            }
+        })
+    }
+}
 
 /// Why there is no answer. If there are several reasons, the first one in this order counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -287,15 +528,14 @@ impl GenericType {
         self.is_closed_except_for(None)
     }
 
-    /// `is_closed`, but the type parameter `name` can be in the type.
+    /// `is_closed`, but a type parameter that is not looked up can be in the type as `name`.
     pub(super) fn is_closed_except_for(&self, name: Option<&str>) -> bool {
         !self.has_element(&|it| match it {
             GenericElement::Primitive(_) => false,
             GenericElement::Class { arguments, .. } => arguments.is_none(),
-            GenericElement::Named(it) | GenericElement::Variable { name: it, .. } => {
-                Some(&**it) != name
-            }
-            GenericElement::OfMethod(_)
+            GenericElement::Named(it) => Some(&**it) != name,
+            GenericElement::Variable { .. }
+            | GenericElement::OfMethod(_)
             | GenericElement::Captured(..)
             | GenericElement::Unknown => true,
         })
@@ -308,35 +548,6 @@ impl GenericType {
                 let mut arguments = levels.iter().flat_map(|it| &it.arguments);
                 arguments.any(|it| it.bound().is_some_and(|it| it.has_element(test)))
             })
-    }
-
-    /// Make each type argument of an enclosing class unknown that has a type parameter. The
-    /// class file also has the arguments that the source leaves out, as in `Outer<T>.Base` for
-    /// `Base`. Such a `T` can belong to another class than the one that names the type, and
-    /// nothing tells it from a `T` in scope.
-    pub(crate) fn forget_outer_parameters(&mut self) {
-        let GenericElement::Class {
-            name,
-            arguments: Some(levels),
-        } = &mut self.element
-        else {
-            return;
-        };
-        for level in levels {
-            let is_outer = level.name_length != name.len();
-            for argument in &mut level.arguments {
-                let (TypeArgument::Exact(ty) | TypeArgument::Extends(ty) | TypeArgument::Super(ty)) =
-                    argument
-                else {
-                    continue;
-                };
-                if is_outer && ty.has_type_parameter() {
-                    *ty = Self::UNKNOWN;
-                } else {
-                    ty.forget_outer_parameters();
-                }
-            }
-        }
     }
 
     /// Put a position in place of each name that is in `parameters`, those of a method.
@@ -362,76 +573,6 @@ impl GenericType {
             }
             _ => {}
         }
-    }
-
-    /// The type after the types of `substitution` are put in place of the type parameters, all
-    /// at the same time.
-    pub(crate) fn substitute(&self, substitution: &Substitution) -> Self {
-        let mut left = MAX_PRODUCED;
-        self.produce(substitution, &mut left)
-            .unwrap_or_else(|_| match &self.element {
-                GenericElement::Class { name, .. } => Self {
-                    element: GenericElement::Class {
-                        name: Arc::clone(name),
-                        arguments: None,
-                    },
-                    dims: self.dims,
-                },
-                _ => Self::UNKNOWN,
-            })
-    }
-
-    /// Like `substitute`, but without a type if this takes more than `left`.
-    pub(crate) fn produce(
-        &self,
-        substitution: &Substitution,
-        left: &mut usize,
-    ) -> Result<Self, Unknown> {
-        let element = match &self.element {
-            GenericElement::Named(name) | GenericElement::Variable { name, .. } => {
-                let found = substitution.iter().find(|(it, _)| it == name);
-                let Some((_, ty)) = found else {
-                    return Ok(Self::unknown(self.dims));
-                };
-                ty.count(left)?;
-                let dims = ty.dims.checked_add(self.dims);
-                return Ok(dims.map_or(Self::UNKNOWN, |dims| Self { dims, ..ty.clone() }));
-            }
-            GenericElement::Class {
-                name,
-                arguments: Some(levels),
-            } => {
-                take_work(left)?;
-                let mut produced = Vec::with_capacity(levels.len());
-                for level in levels {
-                    let arguments = level.arguments.iter();
-                    produced.push(LevelArguments {
-                        name_length: level.name_length,
-                        arguments: arguments
-                            .map(|it| it.produce(substitution, left))
-                            .collect::<Result<_, _>>()?,
-                    });
-                }
-                GenericElement::Class {
-                    name: Arc::clone(name),
-                    arguments: Some(produced),
-                }
-            }
-            element @ (GenericElement::Class {
-                arguments: None, ..
-            }
-            | GenericElement::Primitive(_)
-            | GenericElement::OfMethod(_)
-            | GenericElement::Captured(..)
-            | GenericElement::Unknown) => {
-                self.count(left)?;
-                element.clone()
-            }
-        };
-        Ok(Self {
-            element,
-            dims: self.dims,
-        })
     }
 
     /// Take the number of types and wildcards from `left`.
@@ -502,9 +643,11 @@ impl GenericType {
                 })
             }
             (
-                GenericElement::Variable { name, .. },
-                GenericElement::Variable { name: other, .. },
-            ) => Ok(name == other),
+                GenericElement::Variable { parameter, .. },
+                GenericElement::Variable {
+                    parameter: other, ..
+                },
+            ) => Ok(parameter == other),
             (a, b) => Ok(a == b),
         }
     }
@@ -547,22 +690,6 @@ impl TypeArgument {
         } else {
             Self::Extends(bound)
         }
-    }
-
-    pub(super) fn produce(
-        &self,
-        substitution: &Substitution,
-        left: &mut usize,
-    ) -> Result<Self, Unknown> {
-        Ok(match self {
-            Self::Exact(ty) => Self::Exact(ty.produce(substitution, left)?),
-            Self::Extends(ty) => Self::extending(ty.produce(substitution, left)?),
-            Self::Super(ty) => Self::Super(ty.produce(substitution, left)?),
-            Self::Unbounded => {
-                take_work(left)?;
-                Self::Unbounded
-            }
-        })
     }
 
     fn equals(&self, other: &Self) -> Certain {
@@ -618,12 +745,12 @@ impl GenericSignature {
     pub(super) fn substitute(&self, substitution: &Substitution) -> Self {
         let all = |types: &[GenericType]| {
             let types = types.iter();
-            types.map(|it| it.substitute(substitution)).collect()
+            types.map(|it| substitution.replace(it)).collect()
         };
         Self {
             bounds: self.bounds.iter().map(|it| all(it)).collect(),
             parameters: all(&self.parameters),
-            result: self.result.as_ref().map(|it| it.substitute(substitution)),
+            result: self.result.as_ref().map(|it| substitution.replace(it)),
         }
     }
 

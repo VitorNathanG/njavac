@@ -261,11 +261,19 @@ Affected scope and observable limit: `njavac` follows JLS 25 in the cases below 
 - `while (b && false) { y = 3; } y = 7;` with a blank `final int y`: `javac` accepts the second assignment. The catalog entry on dead-branch assignments in loops records only the `if (false)` form (Impact 2, Frequency 1).
 - A class that inherits a method with type parameters and a `default` method of an interface with the same erasure: `javac` accepts it if only the bounds of the type parameters differ (§8.4.8.3). It also accepts it if only the inherited method has type parameters, whether that method is `static` or not (§8.4.8.3, §8.4.8.4). `njavac` finds both only among methods of class files, because source methods have no type parameters (Impact 2, Frequency 1).
 - A class file `D` that inherits `m(List<Integer>[])` from a superclass and gets the `default` method `m(List...)` in an interface that was compiled later: `javac` accepts `d.m(a, a)`, selects the `default` method, and the method of the superclass runs. `njavac` returns `NJS1001` (Impact 2, Frequency 1).
-- `class P<T> extends K<Outer.Nested.Q>`, where `Nested` is a `static` class of `Outer<T>` that extends an inner class `Base` of `Outer` with the member class `Q`: the class file names the argument `Outer<T>.Base.Q` and does not tell that this `T` is not that of `P`. `javac` takes it for that of `P`, so it can select another method than when it compiles the classes together. `njavac` returns `NJS1001` where this matters (Impact 2, Frequency 1).
+- `class P<T> extends K<Outer.Nested.Q>`, where `Nested` is a `static` class of `Outer<T>` that extends an inner class `Base` of `Outer` with the member class `Q`: the class file names the argument `Outer<T>.Base.Q` and does not tell that this `T` is not that of `P`. `javac` takes it for that of `P`, so it can select another method than when it compiles the classes together. The same holds for `class Hides<T> extends Base` in `Outer<T>`: the class file names `Outer<T>.Base` with the `T` of `Outer`, which `javac` takes for that of `Hides`. It also holds without a shadowed name: `class Free extends K<Leak.Nested3.Q>` in `D<T>` has the argument `D<T>.Q` with the `T` of `Leak`, if `Nested3` is a `static` class in `Leak<T>` below an inner class that extends `D<T>`, and `Q` is an inner class of `D`. `javac` takes this `T` for that of `D`. `njavac` returns `NJS1001` where this matters (Impact 2, Frequency 1).
 
 Evidence: each case reproduced against pinned GraalVM CE `25.0.2`. Frequencies are estimates over supported programs.
 
 Mitigation: no case gives a wrong result. Revisit when a differential run reports one of these shapes. Remove each item once the catalog records it with its reproducer.
+
+## Long chains of type parameters as bounds
+
+Affected scope and observable limit: the erasure of each type parameter of a class file follows its bounds from one type parameter to the next and searches each by its name. For a chain such as `class Chain<T0, T1 extends T0, T2 extends T1, ...>` the work grows with the third power of its length. A use of a class with 1,000 of them takes about 0.2 s, and one with 2,000 about 1.2 s (Impact 5, Frequency 1).
+
+Evidence: measured with class files of the reference compiler, which takes about 0.15 s for each length. The frequency is an estimate over supported compilations.
+
+Mitigation: the work always ends, and a chain of 250 takes 4 ms. Revisit if a library has such a class, or when the names in bounds are resolved only once.
 
 ## Field scan at every `return`
 
@@ -381,7 +389,7 @@ Affected scope and observable limit: these valid calls return `NJS1001`:
 
 Evidence: compiler tests, but an execution for the order of the type arguments, and a static trace for a damaged file, for a type with too many types as arguments, and for the `default` method. Frequencies are estimates over supported compilations.
 
-Mitigation: no wrong class file is written. Except for the limits on lists and types as arguments and for the `default` method, an argument of the raw type is accepted. If the required parameter has a wider type than `L`, a cast of the argument to it, as in `c((Object) "x")`, is accepted. Otherwise a variable of the raw type for the value of the call is. Remove the item on `? super L` when the comparison uses the lower bounds of all type variables of a capture, those on `? super X` and on a wildcard inside a type argument when it is decided whether such types are equal, that on missing files when a class without a readable file can be compared, those on the limits when these are gone, and the last when the comparison of signatures covers the type arguments of enclosing classes.
+Mitigation: no wrong class file is written. Except for the limits on lists and types as arguments and for the `default` method, an argument of the raw type is accepted. If the required parameter has a wider type than `L`, a cast of the argument to it, as in `c((Object) "x")`, is accepted. Otherwise a variable of the raw type for the value of the call is. Remove the item on `? super L` when the comparison uses the lower bounds of all type variables of a capture, those on `? super X` and on a wildcard inside a type argument when it is decided whether such types are equal, that on missing files when a class without a readable file can be compared, and those on the limits when these are gone. The item on the `default` method stays for an argument with a type variable, because a class file does not tell to which declaration it belongs.
 
 ## Conversions of raw types that JLS 25 leaves out
 

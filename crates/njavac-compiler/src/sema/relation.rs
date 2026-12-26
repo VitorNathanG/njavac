@@ -554,7 +554,7 @@ impl<'c, 'l> Question<'c, 'l> {
                 .any(|it| it.name_length == other_name.len());
             return Ok(known_if(is_generic, false));
         };
-        let seen: Vec<_> = seen.into_iter().map(|(_, ty)| ty).zip(arguments).collect();
+        let seen: Vec<_> = seen.into_types().zip(arguments).collect();
         if is_raw {
             return Ok(self.can_be_contained(&types[0], &seen));
         }
@@ -583,7 +583,7 @@ impl<'c, 'l> Question<'c, 'l> {
                 }));
             }
             // The type parameters in it become unknown types.
-            let ty = Exact(ty.produce(&Substitution::new(), &mut self.work)?);
+            let ty = Exact(Substitution::new().replace_within(ty, &mut self.work)?);
             self.contains(argument, &ty, &|_| Err(Unknown::TypeArguments))
         }))
     }
@@ -880,7 +880,7 @@ impl<'c, 'l> Question<'c, 'l> {
                 Ok(both) => both,
                 Err(reason) => return Ok(Err(reason)),
             };
-            for ((_, a), (_, b)) in own.iter().zip(&others) {
+            for (a, b) in own.types().zip(others.types()) {
                 let is_equal = self.are_equal(a, b);
                 if is_equal != Ok(true) {
                     return Ok(is_equal);
@@ -909,12 +909,8 @@ impl<'c, 'l> Question<'c, 'l> {
         }
         let mut types = || {
             let own = types_of_parameters(class, from.list.ok_or(Unknown::TypeArguments)?, id)?;
-            let seen = seen.substitution.as_ref().map_err(|it| *it)?.iter();
-            let types = seen.map(|(name, ty)| {
-                let ty = ty.produce(&own, &mut self.work)?;
-                Ok((name.clone(), ty))
-            });
-            types.collect()
+            let seen = seen.substitution.as_ref().map_err(|it| *it)?;
+            seen.try_map(|ty| own.replace_within(ty, &mut self.work))
         };
         Ok(types())
     }
@@ -1434,6 +1430,7 @@ mod tests {
             ("LList<{S}>;", "LList<*>;"),
             ("LFixed<{S}>;", "LColl<{S}>;"),
             ("LFixed<{S}>;", "LColl<{I}>;"),
+            ("LList<{S}>;", "LColl<{S}>;"),
         ];
         with_types(&pairs, |classes, types| {
             for (at, own, other, expected) in [
@@ -1453,6 +1450,8 @@ mod tests {
                 (2, Perhaps, None, Either(Arguments)),
                 (3, Given, None, No),
                 (3, Perhaps, None, Undecided(Arguments)),
+                // The class passes on an argument that is not known.
+                (4, Given, None, Undecided(Arguments)),
             ] {
                 let (from, to) = types[at];
                 let to = other.map_or(to, |it| to.with_arguments(it));

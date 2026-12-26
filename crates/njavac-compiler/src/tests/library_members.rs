@@ -1628,6 +1628,18 @@ fn a_type_parameter_in_an_argument_of_an_enclosing_class_is_unknown() {
              interface J
                varargs m([LOuter$Base$In;)V = ([LOuter<{S}>.Base.In;)V",
         ),
+        (
+            "class inside the class that the argument names",
+            "class K = <X:{O}>{O}
+               m([{O})V = ([TX;)V
+               varargs m([{C})V
+             class Outer = <T:{O}>{O}
+             class Outer$Q
+             class Outer$Free : K = LK<LOuter<TT;>.Q;>;
+             class D : Outer$Free J = LOuter<{S}>.Free;LJ;
+             interface J
+               varargs m([LOuter$Q;)V = ([LOuter<{S}>.Q;)V",
+        ),
     ] {
         let (_root, library) = class_path(&format!("{interface}\n{classes}"));
         let source = "class X { void f(D d) { d.m(\"\", \"\"); } }";

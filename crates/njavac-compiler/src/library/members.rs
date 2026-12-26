@@ -272,13 +272,13 @@ fn declared_types(signature: &MethodSignature, scope: &Scope) -> MemberTypes {
     let of_method = &*signature.type_parameters;
     let all = |types: &[GenericType]| {
         let types = types.iter();
-        types.map(|it| scope.resolve(it)).collect()
+        types.map(|it| scope.types.resolve(it)).collect()
     };
     let parameters = of_method.iter();
     let bounds: Vec<Vec<GenericType>> = parameters.map(|it| all(&it.bounds)).collect();
     let mut unreadable: Option<Unknown> = None;
     let mut read = |it: &super::TypeUse| {
-        let ty = scope.resolve(&it.to_generic());
+        let ty = scope.types.resolve(&it.to_generic());
         let erasure = ty.erasure(&bounds);
         if erasure.as_ref() != Some(&it.erased) {
             let reason = match erasure {

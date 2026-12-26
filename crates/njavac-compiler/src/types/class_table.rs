@@ -199,9 +199,9 @@ impl<'l> ClassTable<'l> {
         let intersection = self.intersection(id);
         let parts = intersection.parts().map(|it| self.induced_part(it));
         let parts = parts.collect::<Result<Vec<_>, _>>()?;
-        let induced = InducedTypes::of(&parts, is_subtype);
         // No class has such a name (JVMS 25 §4.2.2).
         let name = join_package(package, ";");
+        let induced = InducedTypes::of(&name, &parts, is_subtype);
         let name_of = |part: &ClassUse| part.class.internal_name(self).to_owned();
         let is_interface = intersection.class.class == ClassType::Object;
         let record = ClassFileRecord::declared(
@@ -242,7 +242,7 @@ impl<'l> ClassTable<'l> {
         let types = intersection.parts().map(capture);
         let types = types.collect::<Result<Vec<_>, LibraryError>>()?;
         let captured = induced.captured.iter();
-        let arguments = captured.map(|it| types[it.part][it.position].1.clone());
+        let arguments = captured.map(|it| types[it.part].at(it.position).clone());
         let level = LevelArguments {
             name_length: induced.class.internal_name(self).len(),
             arguments: arguments.map(TypeArgument::Exact).collect(),

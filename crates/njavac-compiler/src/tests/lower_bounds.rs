@@ -349,3 +349,18 @@ fn a_constructor_depends_on_the_type_of_the_enclosing_instance() {
     let found = references(&library, &in_source("u.subOfX().new In(5);"));
     assert!(found.last().unwrap().contains(NUMBER), "{found:?}");
 }
+
+#[test]
+fn a_bound_can_name_its_type_parameter_in_an_argument_of_an_enclosing_class() {
+    let (_root, library) = class_path(
+        "class Outer = <T:{O}>{O}
+         class Outer$In
+         class Foo : Outer$In = LOuter<LFoo;>.In;
+         class Rec = <T:LOuter<TT;>.In;>{O}
+           get()LOuter$In; = ()TT;
+           static make()LRec; = ()LRec<-LFoo;>;",
+    );
+    let source = "class X { void f() { Rec.make().get(); } }";
+    let expected = ["static Rec.make:()LRec;", "virtual Rec.get:()LOuter$In;"];
+    assert_eq!(references(&library, source), expected);
+}

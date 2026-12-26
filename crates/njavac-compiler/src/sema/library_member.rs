@@ -166,9 +166,7 @@ impl MemberView<'_> {
         classes: &ClassTable<'_>,
         ty: &GenericType,
     ) -> Result<GenericType, LibraryError> {
-        let mut ty = ty.clone();
-        ty.forget_outer_parameters();
-        let ty = ty.substitute(self.substitution.unwrap_or(NO_TYPES));
+        let ty = self.substitution.unwrap_or(NO_TYPES).resolve(ty);
         if !ty.has_type_parameter() {
             return Ok(ty);
         }
@@ -180,7 +178,7 @@ impl MemberView<'_> {
         } else {
             Substitution::new()
         };
-        Ok(ty.substitute(&own_types))
+        Ok(own_types.replace(&ty))
     }
 
     /// Why the type of a type parameter is not known.
