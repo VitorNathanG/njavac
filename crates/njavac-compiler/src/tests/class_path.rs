@@ -282,6 +282,20 @@ fn a_damaged_or_unsupported_class_file_is_named() {
 }
 
 #[test]
+fn a_class_name_with_a_leading_slash_means_no_class() {
+    let root = Root::new();
+    let file = root.write("d/Y.class", &ClassSpec::new(PUBLIC, "Y").encode());
+    let path = file.with_extension("");
+    for name in ["/Y", path.to_str().unwrap()] {
+        let class = ClassSpec::new(PUBLIC, "A").field(PUBLIC | STATIC, "f", &format!("L{name};"));
+        root.write("d/A.class", &class.encode());
+        let source = "class X { Y y; void m() { Object a = A.f; } }";
+        let expected = (None, format!("{name}: the class is missing"));
+        assert_eq!(library_failure(&root.library(&["d"]), source), expected);
+    }
+}
+
+#[test]
 fn old_class_files_mark_synthetic_members_and_interfaces_differently() {
     let mut class = ClassSpec::new(PUBLIC, "p/A")
         .field(PUBLIC | SYNTHETIC, "x", "I")

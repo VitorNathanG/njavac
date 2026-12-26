@@ -279,6 +279,11 @@ impl Library {
     /// loader of an application takes the classes in a package of the JDK from the JDK
     /// alone, so the class path has none there. This asks the JDK only if there is a file.
     fn on_class_path<'a>(&'a self, name: &'a str) -> Result<Option<FoundClass<'a>>, LibraryError> {
+        // A damaged class file can have such a name. It would find a class of the unnamed package,
+        // or lead out of the directories.
+        if name.starts_with('/') {
+            return Ok(None);
+        }
         let (package, base) = name.rsplit_once('/').unwrap_or(("", name));
         let found = self.class_path.find(package, base)?;
         Ok(match found {
