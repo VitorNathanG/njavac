@@ -47,6 +47,8 @@ pub(crate) enum CaptureId {
     Selection(u32),
     /// That of a type in a comparison, by its number there.
     Comparison(u32),
+    /// That of a type from which the search for lower bounds goes on, by its number there.
+    Search(u32),
 }
 
 /// A type whose wildcards are captured.

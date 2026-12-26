@@ -41,6 +41,15 @@ pub(super) enum Relation {
 }
 
 impl Relation {
+    /// The relation if only a subtype converts, and `is_subtype` tells whether it is one.
+    fn of_subtype(is_subtype: Certain) -> Self {
+        match is_subtype {
+            Ok(true) => Relation::Subtype,
+            Ok(false) => Relation::No,
+            Err(reason) => Relation::Undecided(reason),
+        }
+    }
+
     /// Whether the type is a subtype.
     pub(super) fn is_subtype(self) -> Certain {
         match self {
@@ -353,11 +362,7 @@ impl<'c, 'l> Question<'c, 'l> {
                 Relation::Either(Unknown::TypeArguments)
             }
             View::Raw => Relation::Unchecked,
-            View::NotRaw => match self.has_contained_arguments(from, position, to)? {
-                Ok(true) => Relation::Subtype,
-                Ok(false) => Relation::No,
-                Err(reason) => Relation::Undecided(reason),
-            },
+            View::NotRaw => Relation::of_subtype(self.has_contained_arguments(from, position, to)?),
             View::Undecided(reason) => match self.has_contained_arguments(from, position, to)? {
                 Ok(true) => Relation::Either(reason),
                 Ok(false) => Relation::Undecided(reason),
@@ -365,7 +370,7 @@ impl<'c, 'l> Question<'c, 'l> {
             },
         };
         Ok(match relation {
-            Relation::No if self.can_be_below_variable(from, to) => {
+            Relation::No if self.can_be_below_variable(from, to) || self.has_captured(from, to) => {
                 Relation::Undecided(Unknown::LowerBound)
             }
             _ => relation,
@@ -389,6 +394,21 @@ impl<'c, 'l> Question<'c, 'l> {
                 })
         };
         table.has_variable_of(arguments, &is_above)
+    }
+
+    /// Whether `to` has a type variable of the capture that the search for lower bounds has made of
+    /// `from`. The supertypes of `from` are those of its capture (JLS 25 §4.10.2), but the comparison
+    /// takes each wildcard as another type variable.
+    fn has_captured(&self, from: ClassUse, to: ClassUse) -> bool {
+        let TypeArguments::Known(arguments) = to.arguments else {
+            return false;
+        };
+        let captures = self.classes.types().captures_in(arguments);
+        captures.iter().any(|it| {
+            matches!(it.id, CaptureId::Search(_))
+                && it.class == from.class
+                && TypeArguments::Known(it.arguments) == from.arguments
+        })
     }
 
     /// Whether `class` is a subclass of the class of `ty`, or this is not known.
@@ -660,7 +680,9 @@ impl<'c, 'l> Question<'c, 'l> {
         self.depth += 1;
         let mark = self.pairs.as_mut().map(|pairs| {
             let mark = pairs.mark();
+            pairs.comparisons = self.captures;
             pairs.add(self.classes, ty);
+            self.captures = pairs.comparisons;
             mark
         });
         let mut found = if self.variable(ty).is_some() || self.variable(other).is_some() {
@@ -887,6 +909,30 @@ impl<'c, 'l> Question<'c, 'l> {
             seen.try_map(|ty| table.replace_within(&own, ty, &mut self.work))
         };
         Ok(types())
+    }
+
+    /// How `from` converts to `to`, or a part of `from` if it is an intersection type. A path between
+    /// both does not count, but one that a type argument or a bound of `from` needs leaves the answer
+    /// open.
+    fn step(&mut self, from: SourceType, to: SourceType) -> Relation {
+        if self.work == 0 {
+            return Relation::Undecided(Unknown::Limit);
+        }
+        if let Some(parts) = UpperType::of(from).and_then(|it| parts(self.classes, it)) {
+            let mut found = Relation::No;
+            for part in parts {
+                found = found.or(self.step(part.ty(), to));
+            }
+            return found;
+        }
+        if self.are_equal(from, to) == Ok(true) {
+            return Relation::Subtype;
+        }
+        if self.variable(from).is_some() || self.variable(to).is_some() {
+            return Relation::of_subtype(self.is_variable_subtype(from, to));
+        }
+        let found = self.of_types(from, to);
+        found.unwrap_or(Relation::Undecided(Unknown::ClassFile))
     }
 
     fn of_types(&mut self, from: SourceType, to: SourceType) -> Result<Relation, LibraryError> {

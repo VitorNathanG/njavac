@@ -4,8 +4,8 @@ use crate::ast::{
 };
 use crate::primitive::PrimitiveType;
 use crate::source_type::{
-    Certain, ClassId, ClassType, ClassUse, Hidden, IntersectionId, JAVA_LANG_OBJECT, SourceType,
-    TypeArguments, Unknown, UpperType, all_hold,
+    Capture, Certain, ClassId, ClassType, ClassUse, Hidden, IntersectionId, JAVA_LANG_OBJECT,
+    SourceType, TypeArguments, Unknown, UpperType, all_hold,
 };
 use crate::types::{ClassTable, Type};
 use std::borrow::Cow;
@@ -249,7 +249,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.require_no_private_member(receiver, name, MemberKind::Field)?;
         if upper.is_class_or_intersection() {
             let access = FieldAccess::Expression;
-            let target = self.resolve_member_field(expr, upper, name, access, !is_this, usage)?;
+            let mut target =
+                self.resolve_member_field(expr, upper, name, access, !is_this, usage)?;
+            if let ActiveTarget::LibraryField { object, .. } = &mut target {
+                *object = Some(receiver);
+            }
             if is_own
                 && self.early_construction
                 && let Some(NamedVariable::Field(_, field)) = self.class.variable_in_scope(name)?
@@ -1464,7 +1468,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let mut operands = Vec::new();
         self.add_operands(0, value, exprs, &mut operands);
         let captured = operands.iter().map(|it| it.ty).chain([ty]);
-        let types = CallTypes::new(self.class.classes, captured);
+        let types = types_of_assignment(self.class.classes, target, captured);
         let mut is_decided = true;
         for operand in &operands {
             let found = argument_relation(&types, operand.ty, ty, Phase::Loose)?;
@@ -1520,7 +1524,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             return Ok(());
         }
         let upper = self.class.classes.upper(ty).ty();
-        let types = CallTypes::new(self.class.classes, [upper, ty].into_iter());
+        let types = types_of_assignment(self.class.classes, target, [upper, ty].into_iter());
         match types.relation(upper, ty)?.is_subtype() {
             Ok(true) => Ok(()),
             Ok(false) => Err(self.not_within_variable(upper, target, span).into()),
@@ -1543,7 +1547,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     fn unsupported_assignment(&self, target: ActiveTarget, span: Span) -> Diagnostic {
-        let target = if let ActiveTarget::LibraryField(id, _) = target {
+        let target = if let ActiveTarget::LibraryField { id, .. } = target {
             format!("field `{}`", self.expr_facts.library_field(id).name)
         } else {
             let kind = kind_of_variable(self.target_type(target));
@@ -1914,8 +1918,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         for (position, &arg) in args.iter().enumerate() {
             self.add_operands(position, arg, exprs, &mut operands);
         }
-        let captured = receiver.into_iter().chain(operands.iter().map(|it| it.ty));
-        let call = CallTypes::new(self.class.classes, captured);
+        let types_of_operands = operands.iter().map(|it| it.ty);
+        let of_receiver = captures_of_receiver(&candidates);
+        let classes = self.class.classes;
+        let call = CallTypes::new(classes, receiver, of_receiver, types_of_operands);
         let chosen = self.select_overload(candidates, callee, &call, &operands)?;
         self.convert_arguments(&chosen, &call, args, &operands, types, exprs)?;
         Ok(chosen)
@@ -3179,7 +3185,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
 
     /// The type of the field `target` in its descriptor.
     fn declared_field_type(&self, target: ActiveTarget) -> Option<Type> {
-        let ActiveTarget::LibraryField(id, _) = target else {
+        let ActiveTarget::LibraryField { id, .. } = target else {
             return None;
         };
         Some(self.expr_facts.library_field(id).ty)
@@ -3192,7 +3198,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         target: ActiveTarget,
         span: Span,
     ) -> SemaResult<()> {
-        if let ActiveTarget::LibraryField(id, ty) = target {
+        if let ActiveTarget::LibraryField { id, ty, .. } = target {
             let declared = self.expr_facts.library_field(id).ty;
             self.record_member_value(expr, declared, ty, span)?;
         }
@@ -3464,6 +3470,40 @@ pub(super) struct Candidates<'c> {
     pub(super) usable: Vec<MethodCandidate<'c>>,
     /// If there is none, a method or constructor that the code cannot use.
     pub(super) denied: Option<Denied>,
+}
+
+/// The types that an assignment to `target` captures: those of `types`, and that of the object of a
+/// field.
+fn types_of_assignment<'c, 'l>(
+    classes: &'c ClassTable<'l>,
+    target: ActiveTarget,
+    types: impl Iterator<Item = SourceType>,
+) -> CallTypes<'c, 'l> {
+    let (object, capture) = match target {
+        ActiveTarget::LibraryField {
+            object, capture, ..
+        } => (object, capture),
+        ActiveTarget::Local(_) | ActiveTarget::Field { .. } | ActiveTarget::ArrayElement(_) => {
+            (None, None)
+        }
+    };
+    CallTypes::new(classes, object, capture.into_iter().collect(), types)
+}
+
+/// The captures of the type in which the `candidates` were found, whose type variables their types
+/// name.
+#[inline(never)]
+fn captures_of_receiver(candidates: &[MethodCandidate<'_>]) -> Vec<Capture> {
+    let mut found = Vec::new();
+    for candidate in candidates {
+        if let MethodCandidate::Library { view, .. } = candidate
+            && let Some(capture) = view.capture()
+            && !found.contains(&capture)
+        {
+            found.push(capture);
+        }
+    }
+    found
 }
 
 /// Outside `select_candidate`, whose stack frame repeats for nested calls.

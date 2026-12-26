@@ -27,7 +27,7 @@ use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::java_string::JavaString;
 use crate::primitive::PrimitiveType;
-use crate::source_type::{ClassId, ClassType, SourceType, UpperType};
+use crate::source_type::{Capture, ClassId, ClassType, SourceType, UpperType};
 use crate::span::Span;
 use crate::types::Type;
 
@@ -74,8 +74,16 @@ enum ActiveTarget {
         /// Whether anything but `this` qualifies the field, or another class declares it.
         qualified: bool,
     },
-    /// A field of a library class with its type here. It is always initialized.
-    LibraryField(LibraryFieldId, SourceType),
+    /// A field of a library class. It is always initialized.
+    LibraryField {
+        id: LibraryFieldId,
+        /// The type here, which can name type variables of `capture`.
+        ty: SourceType,
+        /// The type of the value before the dot, if the field is a member of one.
+        object: Option<SourceType>,
+        /// The capture of the type of the object.
+        capture: Option<Capture>,
+    },
     /// An array element of this type: never `final` and always initialized.
     ArrayElement(SourceType),
 }
@@ -1135,7 +1143,12 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 let classes = self.class.classes;
                 let (field, ty) = library_field(classes, owner, record, view, name.span)?;
                 let id = self.expr_facts.library_field_id(field);
-                let target = ActiveTarget::LibraryField(id, ty);
+                let target = ActiveTarget::LibraryField {
+                    id,
+                    ty,
+                    object: None,
+                    capture: view.capture(),
+                };
                 let own = self.class.classes.record(owner)?;
                 let is_inherited = !own.fields.iter().any(|it| std::ptr::eq(it, record));
                 (
@@ -1340,7 +1353,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         match target {
             ActiveTarget::Local(local) => self.local_type(local.id),
             ActiveTarget::Field { id, .. } => self.class.fields[id.index()].source_type,
-            ActiveTarget::LibraryField(_, ty) | ActiveTarget::ArrayElement(ty) => ty,
+            ActiveTarget::LibraryField { ty, .. } | ActiveTarget::ArrayElement(ty) => ty,
         }
     }
 
@@ -1389,7 +1402,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             ActiveTarget::Field {
                 qualified: true, ..
             }
-            | ActiveTarget::LibraryField(..)
+            | ActiveTarget::LibraryField { .. }
             | ActiveTarget::ArrayElement(_) => {}
         }
     }
@@ -1419,7 +1432,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             ActiveTarget::Field {
                 qualified: true, ..
             }
-            | ActiveTarget::LibraryField(..)
+            | ActiveTarget::LibraryField { .. }
             | ActiveTarget::ArrayElement(_) => return,
         };
         let Some(&loop_idx) = self.active_loops.last() else {
@@ -1468,7 +1481,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 }
                 Ok(())
             }
-            ActiveTarget::LibraryField(id, _) => {
+            ActiveTarget::LibraryField { id, .. } => {
                 let field = self.expr_facts.library_field(id);
                 if field.is_final {
                     return Err(Diagnostic::semantic(
@@ -1507,7 +1520,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             ActiveTarget::Field {
                 qualified: true, ..
             }
-            | ActiveTarget::LibraryField(..)
+            | ActiveTarget::LibraryField { .. }
             | ActiveTarget::ArrayElement(_) => Ok(()),
         }
     }
@@ -1540,7 +1553,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             ActiveTarget::Field {
                 qualified: true, ..
             }
-            | ActiveTarget::LibraryField(..)
+            | ActiveTarget::LibraryField { .. }
             | ActiveTarget::ArrayElement(_) => Ok(()),
         }
     }

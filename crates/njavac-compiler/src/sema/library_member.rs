@@ -138,6 +138,19 @@ impl MemberView<'_> {
         receiver: None,
     };
 
+    /// The capture of the receiver whose type variables the types of the member can name.
+    pub(super) fn capture(self) -> Option<Capture> {
+        let (ClassUse { class, arguments }, id) = self.receiver?;
+        let TypeArguments::Known(arguments) = arguments else {
+            return None;
+        };
+        Some(Capture {
+            id,
+            class,
+            arguments,
+        })
+    }
+
     /// Whether the member has erased types and no type parameters (JLS 25 §4.8).
     fn is_raw(self) -> bool {
         self.view == View::Raw

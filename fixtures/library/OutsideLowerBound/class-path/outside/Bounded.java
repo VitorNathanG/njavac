@@ -5,6 +5,10 @@ public class Bounded<S> {
         return new Bounded<>();
     }
 
+    public static Bounded<?> unknown() {
+        return new Bounded<>();
+    }
+
     public static Bounded<Long> big() {
         return new Bounded<>();
     }
@@ -22,5 +26,10 @@ public class Bounded<S> {
     @SuppressWarnings({"unchecked", "rawtypes"})
     public Marked<? super S> marked() {
         return new Marked();
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    public Ordered<? super S> ordered() {
+        return new Ordered();
     }
 }

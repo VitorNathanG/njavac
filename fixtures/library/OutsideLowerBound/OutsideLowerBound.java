@@ -9,6 +9,10 @@ public class OutsideLowerBound {
         Bounded.text().quantity().all();
         Bounded.text().quantity().all((String) null);
 
+        // No lower bound leads to a parameter other than the required one.
+        Bounded.unknown().quantity().add(1);
+        Bounded.text().ordered().order("a");
+
         // The declaration of the member has a wider type than the bound of the class.
         Bounded.big().amount().set(1L);
         System.out.println(Bounded.big().amount().value = 2L);

@@ -74,7 +74,7 @@ impl MethodAnalyzer<'_, '_, '_> {
     pub(super) fn use_field_instance(&mut self, class: ClassId, field: ActiveTarget) {
         let constant = match field {
             ActiveTarget::Field { id, .. } => self.class.fields[id.index()].constant_value(),
-            ActiveTarget::LibraryField(id, _) => {
+            ActiveTarget::LibraryField { id, .. } => {
                 self.expr_facts.library_field(id).constant.as_ref()
             }
             ActiveTarget::Local(_) | ActiveTarget::ArrayElement(_) => {

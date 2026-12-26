@@ -32,6 +32,8 @@ const CLASSES: &str = "
       prim(D)V
       varargs prim([{O})V
       only({N})V
+      own(LNum;)V = (LNum<TT;>;)V
+      own({O})V
       list()LList; = ()LList<TT;>;
       get(){N} = ()TT;
       array()[{N} = ()[TT;
@@ -88,11 +90,37 @@ const CLASSES: &str = "
       varargs loose([{O})V
     class Hold = <S:{O}>{O}
       num()LNum; = ()LNum<-TS;>;
+    class Item : - Runs = <A:{O}B::LRuns;>{O}LRuns;
+      field v {O} = TA;
+    class Box = <S:{I}>{O}
+      item()LItem; = ()LItem<TS;-{I}>;
+    class OfItem = <T:LItem<-LRuns;*>;>{O}
+      get()LItem; = ()TT;
     class Via = <S:{N}>{O}
       num()LNum; = ()LNum<-TS;>;
     class Inner = <T:LNum<-{O}>;>{O}
       over({N})V
       over({O})V
+    class Sorted = <T::Ljava/lang/Comparable<TT;>;>{O}
+      over(Ljava/lang/Comparable;)V = (Ljava/lang/Comparable<{I}>;)V
+      over({O})V
+      same(Ljava/lang/Comparable;)V = (Ljava/lang/Comparable<TT;>;)V
+      same({O})V
+    class Raws = <T:LArray;>{O}
+      over(LList;)V = (LList<{S}>;)V
+      over({O})V
+    class Nested = <A:{N}B::LRuns;>{O}
+      over(LRuns;)V
+      over({O})V
+    interface Holds = <U::LRuns;>{O}
+    interface Mark
+    class Self = <T::LHolds<-LSelf<TT;>;>;>{O}
+      over(LRuns;)V
+      over({O})V
+      over(Ljava/lang/Comparable;)V = (Ljava/lang/Comparable<TT;>;)V
+    class SubSelf : Self = <V::LHolds<-LSelf<TV;>;>;>LSelf<TV;>;
+    class OfNum = <T:LNum<-{O}>;>{O}
+      get()LNum; = ()TT;
     class Multi = <T:{N}:LRuns;>{O}
       over(LRuns;)V
       over({O})V
@@ -155,13 +183,28 @@ const CLASSES: &str = "
       loose()LLoose; = ()LLoose<{O}*>;
       links()LLinks; = ()LLinks<-{I}-{S}>;
       run()LRun; = ()LRun<-{I}>;
+      namesRun()LRun; = ()LRun<-LList<{S}>;>;
       anyRun()LRun; = ()LRun<*>;
       texts()LBelow; = ()LBelow<[{S}-{S}>;
       boxed()LBelow; = ()LBelow<[J-{I}>;
       longs()LBelow; = ()LBelow<[J-[I>;
       par()LPar; = ()LPar<*-{S}>;
       hold()LHold; = ()LHold<-{S}>;
+      pick({N}){N}
+      pick({O}){N}
+      box()LBox; = ()LBox<-LRuns;>;
+      ofItem()LOfItem; = ()LOfItem<-{S}>;
+      ofNum()LOfNum; = ()LOfNum<-{S}>;
+      intLists()LLists; = ()LLists<-LList<{I}>;*>;
+      ofMark()LSelf; = ()LSelf<-LMark;>;
+      subOfMark()LSubSelf; = ()LSubSelf<-LMark;>;
+      sortedRuns()LSorted; = ()LSorted<-LRuns;>;
+      namesLinks()LLinks; = ()LLinks<-LNames;-{S}>;
+      anyHold()LHold; = ()LHold<*>;
       via()LVia; = ()LVia<*>;
+      sorted()LSorted; = ()LSorted<-{S}>;
+      raws()LRaws; = ()LRaws<-{S}>;
+      nestedIn()LNested; = ()LNested<-{S}-LList<+{N}>;>;
       inner()LInner; = ()LInner<-{S}>;
       multi()LMulti; = ()LMulti<-{S}>;
       grow()LGrow; = ()LGrow<{S}{S}-{S}>;
@@ -254,11 +297,25 @@ fn a_call_that_a_lower_bound_can_change_is_refused() {
         // The lower bound or the declared one is a type variable.
         "u.hold().num().over(\"x\")",
         "u.par().over(\"x\")",
+        "u.par().over((Object) \"x\")",
         "u.par().loose(\"x\")",
         // The type of the argument mentions the type variable.
         "u.beside(u.num().list(), \"x\")",
+        // The declared bound names the type variable, as the parameter does.
+        "u.sortedRuns().same(runs)",
+        // The lower bound of the last step names the type variable of the argument.
+        // The method with the type `Comparable<T>` names the capture of the receiver, which is not
+        // that of the argument.
+        "u.ofMark().over(u.ofMark())",
+        "u.ofMark().over(u.subOfMark())",
+        // The last step is an unchecked conversion.
+        "u.raws().over(\"x\")",
+        // A type argument in the first step needs the other lower bound.
+        "u.nestedIn().over(names)",
         // The declared bound has a wildcard itself.
         "u.inner().over(\"x\")",
+        // The bound counts although the path of the argument does not reach it.
+        "u.inner().over(5)",
         // The type variable has a second bound.
         "u.multi().over(\"x\")",
         // The argument is boxed.
@@ -312,6 +369,16 @@ fn a_call_that_no_lower_bound_can_change_selects_a_method() {
         ("u.goodLists().over(names)", "LList;"),
         ("u.goodLists().over(ints)", OBJECT),
         ("u.via().num().over(\"x\")", OBJECT),
+        // The lower bound is a type variable that has none itself.
+        ("u.anyHold().num().over(5)", NUMBER),
+        // The type arguments of the declared bound do not fit those of the parameter.
+        ("u.sorted().over(\"x\")", OBJECT),
+        // The bound and the receiver of the call are captured each by itself.
+        ("u.ofNum().get().own(\"x\")", OBJECT),
+        // An unchecked conversion can only be the last step.
+        ("u.namesRun().over(raw)", OBJECT),
+        // The path begins at one type variable, and none leads on to the other one.
+        ("u.namesLinks().over(\"x\")", OBJECT),
         // Nothing but a bound that names the type variable is below it.
         ("u.anyRun().own(u.numObject())", OBJECT),
         // The comparison of the lower bound with the declared one is too deep, and the argument is
@@ -327,6 +394,23 @@ fn a_call_that_no_lower_bound_can_change_selects_a_method() {
         let found = references(&library, &in_method(&format!("{call};")));
         let last = found.last().unwrap();
         assert!(last.contains(&format!("({parameters})")), "{call}: {last}");
+    }
+    // The type of the receiver of the outer call does not count for the inner one.
+    let found = references(&library, &in_method("u.num().only(u.pick(\"x\"));"));
+    let inner = found.iter().find(|it| it.contains("pick")).unwrap();
+    assert!(inner.contains(&format!("({OBJECT})")), "{inner}");
+    // The raw type is no subtype of the lower bound, so only an unchecked conversion is left.
+    references(&library, &in_method("u.intLists().pass(raw).get();"));
+    // The type of the field does not name the lower bound of the object that leads to its own.
+    for assignment in [
+        "u.box().item().v = 5",
+        "u.box().item().v++",
+        "u.ofItem().get().v = \"x\"",
+    ] {
+        let (code, message) = refusal(&library, &in_method(&format!("{assignment};")));
+        assert_eq!(code, UnsupportedSemantic, "{assignment}: {message}");
+        let expected = "an assignment to field `v` is unsupported";
+        assert!(message.contains(expected), "{assignment}: {message}");
     }
     let (code, message) = refusal(&library, &in_method("u.num().only(runs);"));
     assert_eq!(code, SemanticError, "{message}");
@@ -387,4 +471,33 @@ fn a_bound_can_name_its_type_parameter_in_an_argument_of_an_enclosing_class() {
     let source = "class X { void f() { Rec.make().get(); } }";
     let expected = ["static Rec.make:()LRec;", "virtual Rec.get:()LOuter$In;"];
     assert_eq!(references(&library, source), expected);
+}
+
+#[test]
+fn a_search_that_is_too_long_refuses_the_call() {
+    // Each declared bound is the next lower bound, and the last one has other type arguments than
+    // the parameter.
+    let library = |length: usize| {
+        let mut text = String::from("interface List = <E:{O}>{O}");
+        for position in 0..=length {
+            text += &format!("\n class C{position}");
+        }
+        text += " : - List = {O}LList<{S}>;";
+        let parameters: String = (1..=length).map(|it| format!("T{it}:LC{it};")).collect();
+        let arguments: String = (0..length).map(|it| format!("-LC{it};")).collect();
+        text += &format!(
+            "\n class Chain = <{parameters}>{{O}}
+               over(LList;)V = (LList<{{I}}>;)V
+               over({{O}})V
+             class Use
+               chain()LChain; = ()LChain<{arguments}>;"
+        );
+        class_path(&text)
+    };
+    let source = "class X { void f(Use u, C0 first) { u.chain().over(first); } }";
+    let (_root, short) = library(20);
+    let found = references(&short, source);
+    assert!(found.last().unwrap().contains(OBJECT), "{found:?}");
+    let (_root, long) = library(120);
+    refuse(&long, source);
 }
