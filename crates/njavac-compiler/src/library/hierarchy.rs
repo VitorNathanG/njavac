@@ -675,11 +675,28 @@ pub(crate) fn bounds_of_parameter(
     left: &mut usize,
 ) -> Result<Vec<SourceType>, Unknown> {
     let types = types_of_parameters(table, class, arguments, id)?;
+    bounds_with_types(table, class, &types, position, left)
+}
+
+/// `bounds_of_parameter` with the types that the type parameters in scope have.
+pub(crate) fn bounds_with_types(
+    table: &TypeTable,
+    class: &Supertype,
+    types: &Substitution,
+    position: usize,
+    left: &mut usize,
+) -> Result<Vec<SourceType>, Unknown> {
     let mut inner = 0;
     for Level { parameters, .. } in &class.scope.levels {
         if let Some(parameter) = parameters.get(position - inner) {
             // The bound does not see the type parameters of inner classes.
-            let types = types.without_first(inner);
+            let outer;
+            let types = if inner == 0 {
+                types
+            } else {
+                outer = types.clone().without_first(inner);
+                &outer
+            };
             let bounds = parameter.bounds.iter();
             return bounds
                 .map(|it| types.resolve_within(table, it, left))

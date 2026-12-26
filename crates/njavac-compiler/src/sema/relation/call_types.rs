@@ -11,7 +11,7 @@ use std::cell::OnceCell;
 
 use super::{MAX_WORK, Question, Relation, erased, has_variable_bound, known_class, relation_in};
 use crate::fxhash::FxHashSet;
-use crate::library::{LibraryError, arguments_in_scope, bounds_of_parameter};
+use crate::library::{LibraryError, arguments_in_scope, bounds_with_types, types_of_parameters};
 use crate::sema::primitive_widens_to;
 use crate::sema::subtyping::{class_of, is_reference_subtype, parts, unboxed_type};
 use crate::source_type::{
@@ -485,9 +485,11 @@ impl Pairs {
         let class = known_class(classes, capture.class);
         let in_scope = class.ok().and_then(|class| {
             let arguments = arguments_in_scope(class, &levels).ok()?;
-            Some((class, arguments))
+            let known = TypeArguments::Known(capture.arguments);
+            let types = types_of_parameters(classes.types(), class, known, capture.id).ok()?;
+            Some((class, arguments, types))
         });
-        let Some((class, arguments)) = in_scope else {
+        let Some((class, arguments, types)) = in_scope else {
             self.add_unknown();
             return;
         };
@@ -495,14 +497,8 @@ impl Pairs {
             let TypeArgument::Super(lower) = argument else {
                 continue;
             };
-            let bounds = bounds_of_parameter(
-                classes.types(),
-                class,
-                TypeArguments::Known(capture.arguments),
-                position,
-                capture.id,
-                &mut self.work,
-            );
+            let bounds =
+                bounds_with_types(classes.types(), class, &types, position, &mut self.work);
             let Ok(bounds) = bounds else {
                 // The bounds are too much work, and so are the pairs of their types.
                 self.add_unknown();

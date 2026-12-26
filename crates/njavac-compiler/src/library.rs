@@ -36,9 +36,9 @@ pub(crate) use dispatch::JvmMethod;
 pub(crate) use generic::GenericType;
 pub(crate) use hierarchy::{
     CapturedParameter, InducedPart, InducedTypes, SeenSupertype, SourceClasses, Supertype, View,
-    arguments_in_scope, arguments_of_supertype, bounds_of_parameter, conflicting_supertype,
-    direct_supertypes, is_inherited, is_overridable, is_simple_capture, is_supertype,
-    position_in_scope, types_in_supertype, types_of_parameters, unknown_types,
+    arguments_in_scope, arguments_of_supertype, bounds_of_parameter, bounds_with_types,
+    conflicting_supertype, direct_supertypes, is_inherited, is_overridable, is_simple_capture,
+    is_supertype, position_in_scope, types_in_supertype, types_of_parameters, unknown_types,
 };
 #[cfg(test)]
 pub(crate) use inflate::{checksum, inflate};
