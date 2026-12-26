@@ -83,7 +83,7 @@ non\u200b-sealed class IgnNonSealedSub extends IgnNonSealed {}
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `IgnKw.java` compiles with exit `0` and prints `IgnKw=42`; `IgnKwId.java` fails with `error: <identifier> expected` (rejecting the valid identifier `i\u200Bf`); `IgnNonSealed.java` compiles with exit `0` and emits a non-`final`, non-`sealed` subclass (also reproduced with `non-seal\u200bed`, `non-sealed\u200b`, `nu\u0000ll`, `v\u200Bar`, and `wh\u200ben`, where the contextual-keyword cases represent a lower-impact literal §3.9 divergence alongside the unambiguous `IgnKw`/`IgnKwId` defect).
 - Required `njavac` behavior: classify keywords, literals, `_`, and contextual keywords before ignorable-character normalization (reject `IgnKw.java` and `IgnNonSealed.java`; accept `IgnKwId.java`).
-- Current `njavac` status: implemented for reserved words, `true`, `false`, `null`, and `_`, verified by compiler tests, `corpus/divergences/IgnKw.java`, and `corpus/divergences/IgnKwId.java`. A contextual keyword is still recognized by its name without the ignorable characters, so the type name `v\u200Bar` and the unqualified call `yi\u200Beld()` are refused, as by `javac`, although they do not have the spelling that §3.8 excludes from `TypeIdentifier` and `UnqualifiedMethodIdentifier`. This part follows with the forms that use these words, such as Sealed hierarchies in [Roadmap](ROADMAP.md).
+- Current `njavac` status: implemented for reserved words, `true`, `false`, `null`, and `_`, verified by compiler tests, `corpus/divergences/IgnKw.java`, and `corpus/divergences/IgnKwId.java`. A contextual keyword is still recognized by its name without the ignorable characters, so the type name `v\u200Bar` and the unqualified call `yi\u200Beld()` are refused, as by `javac`, although they do not have the spelling that §3.8 excludes from `TypeIdentifier` and `UnqualifiedMethodIdentifier`. The type name and the call follow with Shared structures, and the other words with their forms, such as Sealed hierarchies, in [Roadmap](ROADMAP.md).
 
 #### Off-by-One Rejection of 65,535-Byte ASCII Constant Strings, Concatenations, and Text Blocks (JVMS 25 §4.4.7, JLS 25 §3.10.5, §3.10.6, §15.29)
 
@@ -832,6 +832,47 @@ public class LowerBoundInCapture {
 - Same behavior with one type variable: for a `Sorted<? super String>` with `class Sorted<T extends Comparable<T>>`, `String` is a subtype of `T` and so of `Comparable<T>`, but `javac` selects `same(Object)` and not `same(Comparable<T>)` for `same("x")`.
 - Required `njavac` behavior: select `take(List<A>)` and `same(Comparable<T>)`, and accept the call of `only`.
 - Current `njavac` status: such a call returns `NJS1001`, verified by compiler tests with classes from class files.
+
+#### Lower Bound of a Capture That No Type Arguments Satisfy Not Used With Its Bounds (JLS 25 §4.10.2, §5.1.10, §5.3)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: the capture of `Lists<? super List<String>>` with `class Lists<T extends List<Integer>>` has a type variable with the lower bound `List<String>` and the upper bound `List<Integer>` (JLS 25 §5.1.10). A type variable is a direct supertype of its lower bound and a subtype of its bound (§4.10.2), so `List<String>` is a subtype of `List<Integer>` there. The text has no exception for bounds that no type arguments satisfy. An argument that is no instance of the erased parameter type causes a `ClassCastException` (§5.3).
+- Minimal reproducer (`LowerBoundOutsideBound.java`):
+
+```java
+import java.util.*;
+
+public class LowerBoundOutsideBound {
+    static class Num<T extends Number> {
+        void set(T t) { }
+        String over(Number n) { return "Number"; }
+        String over(Object o) { return "Object"; }
+    }
+    static class Lists<T extends List<Integer>> {
+        String over(List<Integer> l) { return "List<Integer>"; }
+        String over(Object o) { return "Object"; }
+    }
+    static class Hold<S> {
+        Num<? super S> num() { return new Num(); }
+        Lists<? super S> lists() { return new Lists(); }
+    }
+    static class Over {
+        static void run() { System.out.println(new Hold<String>().num().over("x")); }
+    }
+    static class Set {
+        static void run() { new Hold<String>().num().set("x"); }
+    }
+    public static void main(String[] args) {
+        System.out.println(new Hold<List<String>>().lists().over(new ArrayList<String>()));
+        try { Over.run(); } catch (ClassCastException e) { System.out.println("over"); }
+        try { Set.run(); } catch (ClassCastException e) { System.out.println("set"); }
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and `java -Xverify:all LowerBoundOutsideBound` prints `Object` twice and then fails with a `VerifyError` in `Set.run`, because `set` takes a `Number` and gets a `String` without a cast.
+- Required `njavac` behavior: select `over(List<Integer>)` and `over(Number)`, and accept the call of `set`. The calls of `over(Number)` and `set` throw a `ClassCastException`, so that the program prints `List<Integer>`, `over` and `set`.
+- Current `njavac` status: with classes from class files, both calls of `over` select `over(Object)`, as in the reference compiler, and the call of `set` returns `NJS1001`. Shared structures in [Roadmap](ROADMAP.md) replaces the wrong selections first by `NJS1001` and then by the required ones.
 
 #### Bound of a Wildcard Not Used Beside a Captured Type Variable (JLS 25 §4.10.2, §5.1.10)
 

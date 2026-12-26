@@ -320,9 +320,11 @@ Affected scope and observable limit: for `class A<X extends Exception> { void m(
 
 A `catch` clause around such a call can also be accepted although nothing in the block throws its class (§11.2.3).
 
-Evidence: a compiler test for the wildcard, and static traces for the others. Impact 4: a valid program is refused. Frequency 1 (estimate over supported compilations): few classes have a type parameter for an exception. For the accepted `catch` clause: Impact 2, Frequency 1.
+The clauses of several inherited methods are compared by the names of their classes. With `interface P<X extends Exception> { void m() throws X; }`, `interface Q { void m() throws IOException; }` and `interface R<X extends Exception> extends P<X>, Q { }`, a call of `m()` on an `R<?>` returns `NJS0001` without a handler, although no exception fits both clauses (§15.12.2.5; Impact 4, Frequency 1).
 
-Mitigation: no wrong class file is written, and a call is accepted with a handler for `Exception`. Remove the wildcards when each capture gives a type, the values when their type arguments are known, the inner classes when they have the type arguments of their enclosing instance, and the type parameter of a method when its bounds are those of the class that inherits it.
+Evidence: a compiler test for the wildcard, an execution with both compilers for the clauses of several methods, and static traces for the others. Impact 4: a valid program is refused. Frequency 1 (estimate over supported compilations): few classes have a type parameter for an exception. For the accepted `catch` clause: Impact 2, Frequency 1.
+
+Mitigation: no wrong class file is written, and a call is accepted with a handler for `Exception`. Remove the wildcards when each capture gives a type, the values when their type arguments are known, the inner classes when they have the type arguments of their enclosing instance, the type parameter of a method when its bounds are those of the class that inherits it, and the clauses of several methods when they are intersected as types.
 
 ## Checks of values that do not have their declared type
 
@@ -445,7 +447,7 @@ Three kinds of ambiguous calls (JLS 25 §15.12.2.5) are accepted if several meth
 - The results are different type variables, as for `V w(T)` and `U w(Object)`. They are compared by their bounds.
 - For no method is it certain that its result can take the place of the others, but for one it is not known, as for `List<Object> w(T)` and `List<? super Object> w(Object)`.
 
-Class files of different versions can give a lower bound that is not within the bound of the type parameter. A call with a parameter of that type, and an assignment of a value other than `null` to a field of that type, return `NJS1001`, too. This stays, because the class that the reference compiler writes for such a call fails verification (Impact 1, Frequency 1).
+The lower bound of a wildcard need not be within the bound of the type parameter, as for a `Num<? super String>` with `class Num<T extends Number>`, per `LowerBoundOutsideBound` in [Known `javac` Bugs](JAVAC-BUGS.md). A call with a parameter of the type `T`, and an assignment of a value other than `null` to a field of that type, return `NJS1001`, too (Impact 4, Frequency 1). For a call with another parameter, `njavac` can select a wider overload than JLS 25 §4.10.2 requires, as the reference compiler does (Impact 10, Frequency 1). The same holds if the lower bound is a raw type: the result of the call is erased, and a call with it can select a wider overload.
 
 A call with variable arity creates an array of the leftmost bound of the type variable (JLS 25 §4.6, §15.12.4.2), but not if the descriptor has an array of a class of which that bound is no subtype, as for `? extends Comparable<?>` and `T extends Number`. The virtual machine takes only an array of a subclass there, so the next bound that is one counts, as in the reference compiler. If that class is not accessible, the call returns `NJS0001` in both compilers, although the leftmost bound can be accessible (Impact 2, Frequency 1).
 
@@ -455,11 +457,11 @@ A numeric, equality, or logical operator, an index, an array dimension, and a co
 
 Evidence: executed comparisons with both compilers, and compiler tests, but only a static trace for the three kinds of ambiguous calls, and for bounds that are inaccessible classes of the JDK, too large, or without a class file. The frequencies are estimates over supported compilations.
 
-Mitigation: no wrong class file is written, and a cast to the class, as in `(Integer) ints.get()`, gives the value a type without a type variable where its member is accepted. Remove the first five items when the bounds of a capture are complete, the sixth when casts compare type arguments, the seventh when a value of an inaccessible class can be passed on without a cast, that on a member of a value with several bounds when the leftmost bound is decided in these cases, that on `?:` when a `?:` has the type of JLS 25 §15.25.3, and the others when the source can declare type variables. Remove an item on ambiguous calls when such a call returns `NJS0001`. Remove the paragraph on operators when the specification permits unboxing there, or when both compilers refuse it.
+Mitigation: except for a call that selects a wider overload, as described above, no wrong class file is written, and a cast to the class, as in `(Integer) ints.get()`, gives the value a type without a type variable where its member is accepted. Remove the first five items when the bounds of a capture are complete, the sixth when casts compare type arguments, the seventh when a value of an inaccessible class can be passed on without a cast, that on a member of a value with several bounds when the leftmost bound is decided in these cases, that on a member of a `?:` when a `?:` has the type of JLS 25 §15.25.3, the `switch` without constants when a `switch` over any reference is supported, and the others when the rules of the JLS for type variables apply to values of library types. Remove the paragraph on a lower bound outside the bound when a conversion casts to the type of the descriptor, also in an assignment to a field, and subtyping uses the lower bounds. Remove an item on ambiguous calls when such a call returns `NJS0001`. Remove the paragraph on operators when the specification permits unboxing there, or when both compilers refuse it.
 
 ## Conversions and comparisons between parameterizations not refused
 
-Affected scope and observable limit: the compiler keeps the type arguments of a library value, but does not compare them in casts, `instanceof`, `==`, and assignments, except to a field whose type is a type variable of a capture. JLS 25 §5.5 and §15.21.3 refuse a cast, `instanceof`, or `==` between types with provably distinct parameterizations of one generic class, such as from a value of the type `Comparable<String>` to `Integer`, or `==` of a `List<String>` and a `Set<Integer>`. They are accepted, and the program behaves as after a cast through `Object` (Impact 2, Frequency 1). Also a value can be assigned to another parameterization, such as `Integer.class` to a library field of the type `Class<String>`, or an element of the type `List<Integer>` to a field of the type `List<String>` (§5.2; Impact 2, Frequency 1). `==` is also accepted if one operand has the wider type as a raw type, but type arguments of a common supertype above it are distinct (Impact 2, Frequency 1). `==` with an intersection type is accepted if one operand is a subtype of the other after erasure (Impact 2, Frequency 1). `==` of other types stays refused if one type is a subtype of a generic one that neither operand has as a raw type.
+Affected scope and observable limit: the compiler keeps the type arguments of a library value, but does not compare them in casts, `instanceof`, `==`, and assignments, except to a field whose type is a type variable of a capture. JLS 25 §5.5 and §15.21.3 refuse a cast, `instanceof`, or `==` between types with provably distinct parameterizations of one generic class, such as from a value of the type `Comparable<String>` to `Integer`, or `==` of a `List<String>` and a `Set<Integer>`. They are accepted, and the program behaves as after a cast through `Object` (Impact 2, Frequency 1). Also a value can be assigned to another parameterization, such as `Integer.class` to a library field of the type `Class<String>`, or an element of the type `List<Integer>` to a field of the type `List<String>` (§5.2; Impact 2, Frequency 1). An addition `field += string` to a library field of the type `Comparable<Integer>` is accepted, too, although the cast of the result is not legal (§15.26.2; Impact 2, Frequency 1). `==` is also accepted if one operand has the wider type as a raw type, but type arguments of a common supertype above it are distinct (Impact 2, Frequency 1). `==` with an intersection type is accepted if one operand is a subtype of the other after erasure (Impact 2, Frequency 1). `==` of other types stays refused if one type is a subtype of a generic one that neither operand has as a raw type.
 
 Evidence: `is_castable` and the subtype test in `crates/njavac-compiler/src/sema/subtyping.rs` compare erased types. The frequencies are estimates over supported programs.
 
@@ -538,29 +540,37 @@ Evidence: compared with pinned GraalVM CE `25.0.2`. The harness compares the ent
 
 Mitigation: the order is deterministic and does not depend on the order of the files. Remove when a program needs the order of the reference compiler.
 
-## Assignment in the message of `assert true` refused before a clause that assigns too
+## Assignments in code that never runs refused before a clause that assigns too
 
-Affected scope and observable limit: an assignment in the message of an assertion counts for the clauses of an enclosing `try` statement, because the clause runs after it if the assertion fails. This also holds for the condition `true`, whose message never runs: `final int x; try { assert true : (x = 1); } catch (Error e) { x = 2; }` returns `NJS0001`, although JLS 25 §16.2.8 and §16.2.15 permit it (Impact 4, Frequency 1).
+Affected scope and observable limit: an assignment in the message of an assertion counts for the clauses of an enclosing `try` statement, because the clause runs after it if the assertion fails. This also holds for the condition `true`, whose message never runs: `final int x; try { assert true : (x = 1); } catch (Error e) { x = 2; }` returns `NJS0001`, although JLS 25 §16.2.8 and §16.2.15 permit it (Impact 4, Frequency 1). So does an assignment below `if (false)` before a loop without an end: `final int x; try { if (false) { x = 1; while (true) { } } } catch (RuntimeException e) { x = 2; }` (Impact 5, Frequency 1).
 
-Evidence: compared with pinned GraalVM CE `25.0.2`, which accepts the program. The frequency is an estimate over supported programs.
+Evidence: compared with pinned GraalVM CE `25.0.2`, which accepts both programs. The frequencies are estimates over supported programs.
 
-Mitigation: the refusal is deterministic. Remove when assignments in code that never runs do not count for the clauses.
+Mitigation: the refusals are deterministic. Remove when the state before a clause follows from the conditions of §16.2.15 and from the assignments that a path reaches.
+
+## Assertion field in front of an inherited field
+
+Affected scope and observable limit: a class with an assertion gets the field `$assertionsDisabled` also if it inherits a `boolean` field with this name. A class file below it that was compiled before the class had an assertion then reads the synthetic field and not the inherited one, without an error (Impact 10, Frequency 1). A reference in the source through a class that inherits the field returns `NJS1001`.
+
+Evidence: executed with `-ea` and with `Base`, `A extends Base` and `K extends A`, where only `A` is compiled again: `K` prints `false` instead of `true`. The reference compiler refuses `A`. The frequency is an estimate over supported programs.
+
+Mitigation: rename the inherited field, or compile the classes together, which returns `NJS1001`. Remove when the name of the assertion field avoids the inherited one.
 
 ## Synthetic assertion field without code that reads it
 
-Affected scope and observable limit: an assertion counts as one with code unless its condition needs no code and is true, or an `if` statement excludes it. So a class gets the field `$assertionsDisabled` also if its only assertion is in a clause of a `try` statement whose block has no code, as in `try { } catch (RuntimeException e) { assert false; }`. The reference compiler omits the field there, so reflection and the default `serialVersionUID` differ (Impact 2, Frequency 1). In an instance method of an interface with a field whose value is not constant, such an assertion, or one behind `if (true) return;`, returns `NJS1001` (Impact 5, Frequency 1).
+Affected scope and observable limit: an assertion counts as one with code unless its condition needs no code and is true, or an `if` statement excludes it. So a class gets the field `$assertionsDisabled` also if its only assertion is in a `catch` clause of a `try` statement without resources and with an empty block, as in `try { } catch (RuntimeException e) { assert false; }`. The reference compiler omits the field there, so reflection and the default `serialVersionUID` differ (Impact 2, Frequency 1). In an instance method of an interface with a field whose value is not constant, such an assertion, or one behind `if (true) return;`, returns `NJS1001` (Impact 5, Frequency 1).
 
 Evidence: static trace of `live_assertion` in `crates/njavac-compiler/src/sema/analyzer.rs`, which follows only `if` statements. The frequency is an estimate over supported programs.
 
-Mitigation: accepted programs behave the same otherwise. Remove when the analysis and the code generation share one rule for code that is omitted.
+Mitigation: accepted programs behave the same otherwise. Remove the part on the field when an assertion in a `catch` clause of a `try` statement without resources and with an empty block does not count, and the refusal when an interface reads the status without a field of its own.
 
 ## Synthetic field of an inner class without code that reads it
 
-Affected scope and observable limit: an inner class has a field `this$n` if a method or an initializer uses the enclosing instance. The message of `assert true : x;` and a clause of a `try` statement whose block has no code count too. The reference compiler omits the field there, so reflection differs (Impact 2, Frequency 1).
+Affected scope and observable limit: an inner class has a field `this$n` if a method or an initializer uses the enclosing instance. The message of `assert true : x;` and a `catch` clause of a `try` statement without resources and with an empty block count too. The reference compiler omits the field there, so reflection differs (Impact 2, Frequency 1).
 
 Evidence: compared the fields of 36 programs with pinned GraalVM CE `25.0.2`. The frequency is an estimate over supported programs.
 
-Mitigation: the programs behave the same otherwise. Remove when the analysis and the code generation share one rule for code that is omitted.
+Mitigation: the programs behave the same otherwise. Remove when neither the message of `assert true` nor a `catch` clause of a `try` statement without resources and with an empty block counts.
 
 ## Hidden parameters of local and anonymous classes
 
@@ -578,6 +588,8 @@ A stack trace differs in these cases (Impact 3, Frequency 1):
 - the number in the name of the method;
 - a null object, for which `njavac` has no frame of the method, and the text of the `NullPointerException` names it;
 - an operator that throws in a compound assignment, such as a division by zero, and `C.super.m()` in `C` itself or for a `static` method, where only the reference compiler calls such a method.
+
+A class file that extends the class with the accessor and inherits a `default` method such as `access$0(int)`, and was compiled before the class had the accessor, then finds the `private` accessor. Its call throws an `IllegalAccessError` (Impact 5, Frequency 1), as executed with one such class file; the reference compiler names its accessor `access$000`.
 
 Evidence: compared about 120 programs and the traces of the cases above with pinned GraalVM CE `25.0.2`. The harness does not compare these methods, and ignores the number in a frame. The frequencies are estimates over supported programs.
 
@@ -651,7 +663,7 @@ If a program has such an expression and an error, the search for the superclasse
 
 Evidence: static trace of `analyze` in `crates/njavac-compiler/src/sema.rs`. The frequency is an estimate over supported programs: it needs many of these expressions that depend on each other.
 
-Mitigation: a program without an error has at most one analysis per such expression and one more, one with an error at most twice as many, and a program without these expressions has one. Remove when a program is measured in which the repetition matters.
+Mitigation: a program without an error has at most one analysis per such expression and one more, one with an error at most twice as many, and a program without these expressions has one. Remove when the header of such a class is resolved where its expression is attributed.
 
 ## Parameter for the qualifier not marked as mandated
 
@@ -734,13 +746,13 @@ Mitigation: the harness ignores the parameters of bridge methods. Remove when th
 
 ## Assertion status in a public field of an interface
 
-Affected scope and observable limit: the reference compiler keeps the assertion status of an interface in a helper class such as `I$1`, and `njavac` in a `public` synthetic field of the interface. Reflection shows the field in the interface and as an inherited one in its subtypes (Impact 2, Frequency 1).
+Affected scope and observable limit: the reference compiler keeps the assertion status of an interface in a helper class such as `I$1`, and `njavac` in a `public` synthetic field of the interface. Reflection shows the field in the interface and as an inherited one in its subtypes (Impact 2, Frequency 1). A class file that implements the interface and inherits a `boolean` field `$assertionsDisabled` from a superclass, and was compiled before the interface had an assertion, reads the field of the interface instead, without an error (Impact 10, Frequency 1).
 
-Evidence: `fixtures/exceptions/InterfaceAssertions.java` covers the behavior with assertions enabled and disabled, and a unit test the flags of the field.
+Evidence: executed with `-ea` for `K extends Base implements I`, where only `I` is compiled again: `K` prints `false`, and `true` if the reference compiler compiles `I`. `fixtures/exceptions/InterfaceAssertions.java` covers the behavior with assertions enabled and disabled, and a unit test the flags of the field. The frequencies are estimates over supported programs.
 
 A read of the field initializes the interface, which the helper class avoids. An assertion in an instance method, which can run before that initialization, is therefore refused if the interface has a field whose value is not constant (Impact 5, Frequency 1).
 
-Mitigation: classes and interfaces share the code for the field and the statement. Remove when `desugar` can emit classes of its own, and the status moves to one.
+Mitigation: rename such an inherited field, or compile the classes together, which returns `NJS1001`. Classes and interfaces share the code for the field and the statement. Remove when `desugar` can emit classes of its own, and the status moves to one.
 
 ## Assertion status that changes between two classes
 
