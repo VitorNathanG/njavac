@@ -363,6 +363,8 @@ pub(crate) enum UseConversion {
     Boxing {
         value: Conversion,
         wrapper: ClassType,
+        /// The type to which the object is cast, if the use accepts no `wrapper`.
+        cast: Option<Type>,
     },
     /// Unbox a `wrapper`, and convert its value.
     Unboxing {

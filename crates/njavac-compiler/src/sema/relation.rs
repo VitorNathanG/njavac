@@ -310,7 +310,8 @@ struct Question<'c, 'l> {
     captures: u32,
     work: usize,
     depth: usize,
-    /// The pairs that can change a "no", for a call or the results of two methods.
+    /// The pairs that can change a "no", for a call, an assignment to a type variable or the results
+    /// of two methods.
     pairs: Option<Pairs>,
 }
 

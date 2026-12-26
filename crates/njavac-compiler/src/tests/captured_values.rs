@@ -58,6 +58,7 @@ const CLASSES: &str = "
       field v Ljava/lang/Number; = TT;
       get()Ljava/lang/Number; = ()TT;
       text(){S} = ()TT;
+      set(Ljava/lang/Number;)V = (TT;)V
       array()[Ljava/lang/Number; = ()[TT;
       list()LList; = ()LList<TT;>;
       eat(LList;)V = (LList<TT;>;)V
@@ -85,9 +86,21 @@ const CLASSES: &str = "
     class Lefts = <T::LLeft;>{O}
       get()LLeft; = ()TT;
     class Both = <T::LLeft;:LRight;>{O}
+      field v LLeft; = TT;
       get()LLeft; = ()TT;
+      set(LLeft;)V = (TT;)V
       array()[LLeft; = ()[TT;
+    class OfHidden = <T:Lp/Hidden;>{O}
+      field v Lp/Hidden; = TT;
+      array()[Lp/Hidden; = ()[TT;
+      set(Lp/Hidden;)V = (TT;)V
+    interface Runs
+    class Chained = <A::LRuns;B:{I}>{O}
+      field v {I} = TB;
     class ThingBox : Box = <T:LThing;:LRight;>LBox<TT;>;
+    class Rights = <T::LRight;>{O}
+      right(LRight;)V = (TT;)V
+    class LeftRights : Rights = <T::LLeft;:LRight;>LRights<TT;>;
     class Self = <T::LLeft;:LColl<TT;>;>{O}
       get()LLeft; = ()TT;
     interface OneColl : - Coll = <E:{O}>{O}LColl<TE;>;
@@ -181,6 +194,8 @@ const CLASSES: &str = "
       box()LBox; = ()LBox<{I}>;
       numBox()LNumBox; = ()LNumBox<-{I}>;
       whole()LWhole; = ()LWhole<-{I}>;
+      wholeAboveNumber()LWhole; = ()LWhole<-Ljava/lang/Number;>;
+      wholeAboveText()LWhole; = ()LWhole<-{S}>;
       small()LSmall; = ()LSmall<-Ljava/lang/Short;>;
       flag()LFlag; = ()LFlag<-Ljava/lang/Boolean;>;
       wholeBox()LWholeBox; = ()LWholeBox<-{I}>;
@@ -199,7 +214,14 @@ const CLASSES: &str = "
       numSame()LNum; = ()LNum<+Ljava/lang/Number;>;
       numSup()LNum; = ()LNum<-{I}>;
       numAboveText()LNum; = ()LNum<-{S}>;
+      numBoxAboveText()LNumBox; = ()LNumBox<-{S}>;
+      bothAboveText()LBoth; = ()LBoth<-{S}>;
+      bothAboveInteger()LBoth; = ()LBoth<-{I}>;
+      rightAboveLeft()LLeftRights; = ()LLeftRights<-LLeft;>;
+      left()LLeft;
+      chained()LChained; = ()LChained<-{I}-LRuns;>;
       bothBox()LThingBox; = ()LThingBox<*>;
+      hiddenAboveText()LOfHidden; = ()LOfHidden<-{S}>;
       numTop()LNum; = ()LNum<-Ljava/lang/Number;>;
       numCmp()LNum; = ()LNum<+LCmp<{I}>;>;
       numText()LNum; = ()LNum<+{S}>;
@@ -601,6 +623,7 @@ fn a_value_is_cast_to_its_type() {
     let (_root, library) = library();
     let integer = "java/lang/Integer";
     let integers = "[Ljava/lang/Integer;";
+    let number = "java/lang/Number";
     for (code, expected) in [
         ("u.ints().get();", &[][..]),
         ("Object o = u.ints().get();", &[]),
@@ -619,10 +642,7 @@ fn a_value_is_cast_to_its_type() {
         ("int i = u.wholeBox().v++;", &[integer]),
         ("u.wholeBox().v += 1;", &[integer]),
         ("u.numBox().v = u.box().v;", &[]),
-        (
-            "u.numBox().v = c ? u.box().v : null;",
-            &["java/lang/Number"],
-        ),
+        ("u.numBox().v = c ? u.box().v : null;", &[number]),
         ("String s = \"a\" + u.strs().get();", &["java/lang/String"]),
         (
             "String s = \"a\"; s += u.strs().get();",
@@ -658,6 +678,18 @@ fn a_value_is_cast_to_its_type() {
         ("synchronized (u.ints().array()) { }", &[integers]),
         // The class of several interfaces is `Object`.
         ("int i = u.both().array().length;", &[]),
+        // The lower bound is not within the upper one.
+        ("u.numAboveText().v = \"a\";", &[number]),
+        ("u.numAboveText().v = null;", &[]),
+        ("u.numAboveText().v = c ? \"a\" : null;", &[number]),
+        ("u.numAboveText().set(\"a\");", &[number]),
+        ("u.numAboveText().set(null);", &[]),
+        ("u.numAboveText().set(c ? \"a\" : null);", &[number]),
+        // The value has the type `Object` in its class file.
+        ("u.numAboveText().set(u.strs().v);", &[number]),
+        ("u.numSup().set(5);", &[]),
+        // The declaration has the type `Object`.
+        ("u.numBoxAboveText().v = \"a\";", &[]),
         // The class of the intersection is `Object`, and a use can need another part of it.
         ("Left l = u.both().get();", &[]),
         ("Right r = u.both().get();", &["Right"]),
@@ -665,10 +697,23 @@ fn a_value_is_cast_to_its_type() {
         ("int i = u.both().get().left();", &[]),
         ("int i = u.both().get().right();", &["Right"]),
         ("int i = (u.bothBox().get()).right();", &["Thing", "Right"]),
+        ("Right r = u.bothAboveText().v = null;", &["Right"]),
         ("Right r = u.both().array()[0];", &["Right"]),
         ("Left l = u.both().array()[0];", &[]),
         ("int i = u.both().array()[0].right();", &["Right"]),
         ("Right r = c ? u.both().array()[0] : null;", &["Right"]),
+        // The declaration of the parameter has another bound than the first one.
+        ("u.rightAboveLeft().right(u.both().get());", &["Right"]),
+        // The declaration has an interface that is not the first bound.
+        ("u.rightAboveLeft().right(u.left());", &["Right"]),
+        ("u.rightAboveLeft().right(c ? u.left() : null);", &["Right"]),
+        // The first of several interfaces.
+        ("u.bothAboveText().set(\"a\");", &["Left"]),
+        ("u.bothAboveInteger().set(5);", &["Left"]),
+        // The virtual machine checks what is stored in an array.
+        ("u.numAboveText().array()[0] = \"a\";", &[]),
+        ("u.numAboveText().array()[0] = u.strs().v;", &[]),
+        ("Number n = u.numAboveText().array()[0] = \"a\";", &[number]),
     ] {
         assert_eq!(casts(&library, code), expected, "{code}");
     }
@@ -770,6 +815,7 @@ fn a_field_takes_the_values_within_the_lower_bound() {
     );
     for code in [
         "u.ints().v = 1;",
+        "u.numAboveText().v = 1;",
         "u.sup().v = u.sup().v;",
         // A constant is narrowed only for a primitive type or a wrapper class.
         "u.supByte().v = 1;",
@@ -794,6 +840,20 @@ fn a_field_takes_the_values_within_the_lower_bound() {
         "a value of the inaccessible type `p.Hidden` is unsupported",
         &["u.hidden().v = null;"],
     );
+    unsupported(
+        &library,
+        "a cast to the inaccessible type `p.Hidden` is unsupported",
+        &[
+            "u.hiddenAboveText().v = \"a\";",
+            "u.hiddenAboveText().set(\"a\");",
+        ],
+    );
+    // The value of the assignment would be cast.
+    unsupported(
+        &library,
+        "a value of the inaccessible type `p.Hidden` is unsupported",
+        &["u.hiddenAboveText().array()[0] = \"a\";"],
+    );
     // The lower bound is another type variable, or the value can have a raw type.
     unsupported(
         &library,
@@ -801,8 +861,10 @@ fn a_field_takes_the_values_within_the_lower_bound() {
         &[
             "u.ints().sup().v = integer;",
             "u.supList().v = (d ? raws : u.all())[0];",
-            // The lower bound is not within the upper one.
-            "u.numAboveText().v = \"a\";",
+            // Only the bounds of the other type variable permit it.
+            "u.chained().v = 1;",
+            "u.chained().v++;",
+            "u.chained().v += 1;",
         ],
     );
     accepted(
@@ -859,6 +921,8 @@ fn an_update_stores_only_values_within_the_lower_bound() {
             "u.whole().v++;",
             "int i = --u.whole().v;",
             "u.whole().v <<= 1L;",
+            "u.wholeAboveNumber().v++;",
+            "u.wholeAboveNumber().v += 1;",
             "u.small().v++;",
             "u.flag().v &= c;",
         ],
@@ -866,6 +930,11 @@ fn an_update_stores_only_values_within_the_lower_bound() {
     for (code, message) in [
         ("u.ints().v++;", "whose type is a type variable"),
         ("u.ints().v += 1;", "whose type is a type variable"),
+        ("u.wholeAboveText().v++;", "whose type is a type variable"),
+        (
+            "u.wholeAboveText().v += 1;",
+            "whose type is a type variable",
+        ),
         // The result is not narrowed before it is boxed.
         ("u.small().v += 1;", "incompatible types"),
         ("u.whole().v += 1L;", "incompatible types"),
@@ -943,10 +1012,7 @@ fn an_array_has_the_type_variable_as_the_type_of_its_elements() {
     unsupported(
         &library,
         "an assignment to an array element whose type is a type variable is unsupported",
-        &[
-            "u.supList().array()[0] = (d ? raws : u.all())[0];",
-            "u.numAboveText().array()[0] = \"a\";",
-        ],
+        &["u.supList().array()[0] = (d ? raws : u.all())[0];"],
     );
     unsupported(
         &library,

@@ -6,7 +6,7 @@ use super::{Conversion, PrimitiveConstant, UseConversion, primitive_widens_to};
 use crate::library::LibraryError;
 use crate::primitive::PrimitiveType;
 use crate::source_type::{SourceType, UpperType};
-use crate::types::ClassTable;
+use crate::types::{ClassTable, Type};
 
 /// How the arguments of a call are matched with the parameters of a method.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -23,10 +23,10 @@ pub(super) enum Phase {
 #[derive(Clone, Copy)]
 pub(super) enum Context<'a, 'c, 'l> {
     /// An assignment (JLS 25 §5.2) of an expression with this value if it is a constant. Type
-    /// arguments are not compared. Without a constant, the conversions are also those of an
-    /// argument whose method is selected.
+    /// arguments are not compared.
     Assignment(Option<PrimitiveConstant>),
-    /// An argument of a call in a phase of the selection of the method (§5.3).
+    /// An argument of a call in a phase of the selection of the method (§5.3), or an assignment to
+    /// a type variable, as in the loose phase.
     Invocation(&'a CallTypes<'c, 'l>, Phase),
     /// A cast (§5.5). Type arguments are not compared.
     Cast,
@@ -66,7 +66,7 @@ impl Converted {
     }
 }
 
-/// How a value of the type `source` converts to `target` in `context`. Only an invocation can have
+/// How a value of the type `source` converts to `target` in `context`. Only an `Invocation` can have
 /// a type variable or an array of one as its target.
 #[inline]
 pub(super) fn conversion(
@@ -89,6 +89,56 @@ pub(super) fn conversion(
         (Some(primitive), None) => boxing(classes, primitive, target, context),
         (None, Some(primitive)) => unboxing(classes, source, primitive, context),
         (None, None) => of_reference(classes, source, target, context),
+    }
+}
+
+/// What happens to a value of which it is known that it converts.
+#[inline]
+pub(super) fn step_of_permitted(
+    classes: &ClassTable<'_>,
+    source: SourceType,
+    target: SourceType,
+    context: Context<'_, '_, '_>,
+) -> Result<Option<UseConversion>, LibraryError> {
+    if source.is_reference_or_null() && target.is_reference() {
+        return Ok(None);
+    }
+    let found = conversion(classes, source, target, context)?;
+    let converts = found.relation.converts();
+    assert_eq!(converts, Ok(true), "the value converts to the type");
+    Ok(found.step)
+}
+
+/// Whether a value of the type `source` is of the type `target` after `step`, whatever type
+/// arguments it has.
+pub(super) fn fits_after(
+    classes: &ClassTable<'_>,
+    step: Option<UseConversion>,
+    source: SourceType,
+    target: SourceType,
+) -> Result<bool, LibraryError> {
+    let value = match step {
+        Some(UseConversion::Primitive(_) | UseConversion::Unboxing { .. }) => return Ok(true),
+        Some(UseConversion::Cast(_)) => unreachable!("only a cast context has this step"),
+        Some(UseConversion::Boxing { wrapper, .. }) => SourceType::erased(wrapper),
+        None => source,
+    };
+    let target = UpperType::of_target(target);
+    is_reference_subtype(classes, classes.upper(value), target)
+}
+
+/// `step` with a cast of the reference that results to `target`.
+pub(super) fn with_cast(step: Option<UseConversion>, target: Type) -> UseConversion {
+    match step {
+        None => UseConversion::Cast(target),
+        Some(UseConversion::Boxing { value, wrapper, .. }) => UseConversion::Boxing {
+            value,
+            wrapper,
+            cast: Some(target),
+        },
+        Some(
+            UseConversion::Cast(_) | UseConversion::Primitive(_) | UseConversion::Unboxing { .. },
+        ) => unreachable!("the value is a reference without a cast"),
     }
 }
 
@@ -166,6 +216,7 @@ fn boxing(
         step: Some(UseConversion::Boxing {
             value: Conversion::new(source, value),
             wrapper,
+            cast: None,
         }),
     };
     let wrapper = classes.class_type(source.wrapper_name())?;

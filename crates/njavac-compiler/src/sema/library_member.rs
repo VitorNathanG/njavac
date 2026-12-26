@@ -581,10 +581,9 @@ pub(super) fn erased_parameters(
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Parameter {
     pub(super) ty: SourceType,
-    /// The type to which an argument converts, and which the array of a call with variable arity
-    /// has. For a type variable that is its erasure (JLS 25 §5.3, §15.12.4.2), which fits the
-    /// descriptor, without type arguments: the argument is a subtype of the lower bound, so no
-    /// conversion is unchecked.
+    /// The type, or for a type variable its erasure (JLS 25 §4.6) without type arguments. The array
+    /// that a call with variable arity creates has it (§15.12.4.2), so it is that of the first bound
+    /// that fits an array in the descriptor.
     pub(super) target: SourceType,
 }
 
@@ -622,8 +621,8 @@ impl Parameter {
 }
 
 /// The lower bound of the captured type variable that `ty` is or has as array element, whose upper
-/// bounds are recorded. The bound can be another type variable or an array of one, and need not be
-/// within the upper bounds. It is then not known what is below the variable.
+/// bounds are recorded. The lower bound is not known if it is another type variable or an array of
+/// one. It need not be within the upper bounds.
 fn lower_bound_of_variable(
     classes: &ClassTable<'_>,
     ty: SourceType,
@@ -641,12 +640,9 @@ fn lower_bound_of_variable(
             TypeArguments::Given(hidden)
         }
     };
-    let variable = ty.component(ty.dims());
-    let upper = classes.upper(variable.expect("the type has its dimensions"));
-    let is_within_upper = |lower| is_reference_subtype(classes, classes.upper(lower), upper);
     match type_or_reason(supported_type(classes, erasure, arguments))? {
-        Ok(lower) if is_within_upper(lower)? => Ok(Some(lower)),
-        Ok(_) | Err(NoType::Unknown(_)) => Err(Unknown::LowerBound.into()),
+        Ok(lower) => Ok(Some(lower)),
+        Err(NoType::Unknown(_)) => Err(Unknown::LowerBound.into()),
         Err(reason) => Err(reason.into()),
     }
 }

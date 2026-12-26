@@ -24,7 +24,9 @@ use super::super::constants::{
     BooleanFlow, CompileConstant, ConcatFact, ConstantFact, PrimitiveConstant, eval_boolean_flow,
     eval_constant,
 };
-use super::super::conversion::{Context, Phase, argument_relation, conversion};
+use super::super::conversion::{
+    Context, Phase, argument_relation, conversion, fits_after, step_of_permitted, with_cast,
+};
 use super::super::library_member::{
     MemberView, NoType, Parameter, declared_type, declaring_position, erased_parameters,
     is_abstract, is_permitted, is_signature_polymorphic, parameter_types, record_lower_bound,
@@ -747,7 +749,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     fn box_value(&mut self, expr: ExprId, primitive: PrimitiveType) -> Result<(), LibraryError> {
         let wrapper = self.wrapper(primitive)?;
         let value = Conversion::identity(primitive);
-        let conversion = UseConversion::Boxing { value, wrapper };
+        let conversion = UseConversion::Boxing {
+            value,
+            wrapper,
+            cast: None,
+        };
         self.expr_facts.record_use_conversion(expr, conversion);
         Ok(())
     }
@@ -1427,14 +1433,15 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.require_target_writable(var, span)?;
         let target_ty = self.target_type(var);
         if target_ty.is_of_type_variable() {
-            self.validate_assigned_to_variable(value, var, exprs)?;
+            let given = self.validate_assigned_to_variable(value, var, exprs)?;
+            self.record_member_value(expr, given.erasure(self.class.classes), target_ty, span)?;
         } else {
             self.validate_assigned(value, target_ty, exprs)?;
+            if let Some(declared) = self.declared_field_type(var) {
+                self.accept_wider(value, declared, exprs)?;
+            }
+            self.record_field_value(expr, var, span)?;
         }
-        if let Some(declared) = self.declared_field_type(var) {
-            self.accept_wider(value, declared, exprs)?;
-        }
-        self.record_field_value(expr, var, span)?;
         self.require_target_blank_final_unassigned(var, span)?;
         self.record_assignment(var, span);
         self.mark_target_assigned(var);
@@ -1444,19 +1451,20 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
 
     /// Validate and convert `value`, which is assigned to `target`, whose type is a type variable or
     /// an array of one (JLS 25 §5.2). The conversions are those of an argument: constants are
-    /// narrowed only for a primitive type or a wrapper class.
+    /// narrowed only for a primitive type or a wrapper class. Returns the type of the stored value.
     #[inline(never)]
     fn validate_assigned_to_variable(
         &mut self,
         value: ExprId,
         target: ActiveTarget,
         exprs: &ExprArena,
-    ) -> SemaResult<()> {
+    ) -> SemaResult<SourceType> {
         let ty = self.target_type(target);
         self.validate_argument(value, exprs)?;
         let mut operands = Vec::new();
         self.add_operands(0, value, exprs, &mut operands);
-        let types = CallTypes::outside_call(self.class.classes);
+        let captured = operands.iter().map(|it| it.ty).chain([ty]);
+        let types = CallTypes::new(self.class.classes, captured);
         let mut is_decided = true;
         for operand in &operands {
             let found = argument_relation(&types, operand.ty, ty, Phase::Loose)?;
@@ -1475,21 +1483,17 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 .into());
         }
         let upper = self.class.classes.upper(ty).ty();
-        for operand in &operands {
-            let is_converted = self.convert(
-                operand.ty,
-                upper,
-                Context::Assignment(None),
-                operand.expr,
-                exprs,
-            )?;
-            assert!(
-                is_converted,
-                "the lower bound is a subtype of the upper bounds"
-            );
-        }
-        self.set_conditional_type(value, ty, exprs);
-        Ok(())
+        let place = match self.declared_field_type(target) {
+            Some(declared) => {
+                let required = SourceType::from(declared);
+                // The operands of a conditional expression are cast to its type, that of the field.
+                let kept = if operands.len() > 1 { upper } else { required };
+                Place { required, kept }
+            }
+            None => Place::element(upper),
+        };
+        let context = Context::Invocation(&types, Phase::Loose);
+        self.convert_to_place(value, &operands, ty, context, place, exprs)
     }
 
     /// Whether a `String` can be cast to `ty`, a type variable or an array of one (JLS 25 §5.1.6.1).
@@ -1516,7 +1520,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             return Ok(());
         }
         let upper = self.class.classes.upper(ty).ty();
-        let types = CallTypes::outside_call(self.class.classes);
+        let types = CallTypes::new(self.class.classes, [upper, ty].into_iter());
         match types.relation(upper, ty)?.is_subtype() {
             Ok(true) => Ok(()),
             Ok(false) => Err(self.not_within_variable(upper, target, span).into()),
@@ -1662,6 +1666,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             Some((wrapper, value)) => UseConversion::Boxing {
                 value: Conversion::new(promoted, value),
                 wrapper,
+                cast: None,
             },
         };
         self.expr_facts
@@ -1910,7 +1915,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             self.add_operands(position, arg, exprs, &mut operands);
         }
         let captured = receiver.into_iter().chain(operands.iter().map(|it| it.ty));
-        let call = CallTypes::of_call(self.class.classes, captured);
+        let call = CallTypes::new(self.class.classes, captured);
         let chosen = self.select_overload(candidates, callee, &call, &operands)?;
         self.convert_arguments(&chosen, &call, args, &operands, types, exprs)?;
         Ok(chosen)
@@ -1959,7 +1964,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             let arg = args[position];
             let is_conditional = operands.len() > 1;
             let param = match (is_polymorphic, is_conditional) {
-                (false, _) => chosen.method.parameter_for(position, chosen.phase).target,
+                (false, _) => chosen.method.parameter_for(position, chosen.phase),
                 // The parameter has the type of the argument (JLS 25 §15.12.3).
                 (true, false) => continue,
                 // The type of a poly expression is its target type (§15.25.3): that of the
@@ -1975,8 +1980,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                         is_array = all_hold([is_array, found.converts()]);
                     }
                     match is_array {
-                        Ok(true) => objects,
-                        Ok(false) => SourceType::object(),
+                        Ok(true) => objects.into(),
+                        Ok(false) => SourceType::object().into(),
                         Err(_) => {
                             let message = "a conditional expression that perhaps is an array as \
                                            the argument of a signature polymorphic method is \
@@ -1987,22 +1992,84 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     }
                 }
             };
-            for operand in operands {
-                let is_converted = self.convert(
-                    operand.ty,
-                    param,
-                    Context::Assignment(None),
-                    operand.expr,
-                    exprs,
-                )?;
-                assert!(is_converted, "the argument converts to the parameter");
-            }
+            let place = if chosen.method.is_element(position, chosen.phase) {
+                Place::element(param.target)
+            } else {
+                let mut place = Place {
+                    required: param.target,
+                    kept: param.target,
+                };
+                if param.ty.is_of_type_variable() {
+                    place.required = chosen.method.declared_parameter(classes, position)?;
+                    let kept = param.target.erasure(classes);
+                    // The declaration can have another one of several bounds.
+                    if !is_erased_subtype(classes, kept, place.required.erasure(classes))? {
+                        place.kept = place.required;
+                    }
+                }
+                place
+            };
+            let phase = if is_polymorphic {
+                Phase::Loose
+            } else {
+                chosen.phase
+            };
+            let context = Context::Invocation(call, phase);
+            let given = self.convert_to_place(arg, operands, param.ty, context, place, exprs)?;
             if is_conditional {
-                self.set_conditional_type(arg, param, exprs);
-                types[position] = param;
+                types[position] = given;
             }
         }
         Ok(())
+    }
+
+    /// Convert the `operands` of `value`, which can be assigned to the type `ty` in `context`, and
+    /// store or pass them in `place`. Returns the type that the value has there, which a reference
+    /// conditional expression gets.
+    fn convert_to_place(
+        &mut self,
+        value: ExprId,
+        operands: &[Operand],
+        ty: SourceType,
+        context: Context<'_, '_, '_>,
+        place: Place,
+        exprs: &ExprArena,
+    ) -> SemaResult<SourceType> {
+        let classes = self.class.classes;
+        let mut given = place.kept;
+        for operand in operands {
+            let mut step = step_of_permitted(classes, operand.ty, ty, context)?;
+            let mut accepted = place.kept;
+            if !fits_after(classes, step, operand.ty, place.required)? {
+                assert!(ty.is_of_type_variable(), "the value converts to the type");
+                let target = place.required.erasure(classes);
+                if !self.class.is_accessible_erasure(target)? {
+                    let name = place.required.source_name(classes);
+                    let message =
+                        format!("a cast to the inaccessible type `{name}` is unsupported");
+                    let span = exprs.span(operand.expr);
+                    return Err(Diagnostic::unsupported_semantic(span, message).into());
+                }
+                step = Some(with_cast(step, target));
+                given = place.required;
+                accepted = SourceType::object();
+            } else if place.kept != place.required
+                && !fits_after(classes, step, operand.ty, place.kept)?
+            {
+                given = place.required;
+                accepted = place.required;
+            }
+            if accepted.is_reference() {
+                self.accept_wider(operand.expr, accepted.erasure(classes), exprs)?;
+            }
+            if let Some(step) = step {
+                self.expr_facts.record_use_conversion(operand.expr, step);
+            }
+        }
+        if operands.len() > 1 {
+            self.set_conditional_type(value, given, exprs);
+        }
+        Ok(given)
     }
 
     /// Give a reference conditional expression, the parentheses around it, and those among its
@@ -3565,10 +3632,28 @@ impl MethodCandidate<'_> {
         }
     }
 
+    /// The type of the parameter at `position` in the declaration of the method, without type
+    /// arguments. An argument has its erasure (JLS 25 §15.12.4.5).
+    fn declared_parameter(
+        &self,
+        classes: &ClassTable<'_>,
+        position: usize,
+    ) -> Result<SourceType, LibraryError> {
+        let MethodCandidate::Library { method, .. } = self else {
+            unreachable!("only a library method has a type variable as parameter type")
+        };
+        declared_type(classes, &method.signature.parameters[position].erased)
+    }
+
+    /// Whether the argument at `position` is an element of the array that a call with variable arity
+    /// creates, which takes any number of them (JLS 25 §15.12.2.4).
+    fn is_element(&self, position: usize, phase: Phase) -> bool {
+        phase == Phase::VariableArity && position + 1 >= self.parameter_count()
+    }
+
     /// The parameter for the argument at `position`.
     fn parameter_for(&self, position: usize, phase: Phase) -> Parameter {
-        // One with variable arity takes any number of arguments (JLS 25 §15.12.2.4).
-        if phase == Phase::VariableArity && position + 1 >= self.parameter_count() {
+        if self.is_element(position, phase) {
             self.last_parameter().component()
         } else {
             self.parameter(position)
@@ -3740,6 +3825,26 @@ impl MethodCandidate<'_> {
         };
         let owner = classes.record(*owner)?;
         Ok(is_signature_polymorphic(owner, method))
+    }
+}
+
+/// What type a converted value has where it goes.
+#[derive(Clone, Copy)]
+struct Place {
+    /// The type that each value has. Another value is cast to it.
+    required: SourceType,
+    /// The type that a value keeps if it has it.
+    kept: SourceType,
+}
+
+impl Place {
+    /// An element of an array of the type `component`. It takes any object, because the virtual
+    /// machine checks it when it is stored.
+    fn element(component: SourceType) -> Self {
+        Self {
+            required: SourceType::object(),
+            kept: component,
+        }
     }
 }
 

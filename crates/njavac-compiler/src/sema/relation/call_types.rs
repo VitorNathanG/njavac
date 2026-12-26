@@ -1,10 +1,11 @@
-//! The comparisons of types for a call, where the lower bound of a captured type variable counts.
+//! The comparisons of types for a call or an assignment to a type variable, where the lower bound of
+//! a captured type variable counts.
 //!
 //! The type variable of `? super L` is above `L` and below the declared bounds of its type
 //! parameter (JLS 25 §4.10.2, §5.1.10). So `L` is a subtype of these bounds, also if its class
-//! tells otherwise. The comparison of two types does not follow this. For a call, a "no" that can
-//! depend on it becomes a missing answer, so that no other method is selected in its place. The
-//! results of two methods are compared in the same way.
+//! tells otherwise. The comparison of two types does not follow this. For a call or an assignment to
+//! a type variable, a "no" that can depend on it becomes a missing answer, so that no other method is
+//! selected in its place. The results of two methods are compared in the same way.
 
 use std::cell::OnceCell;
 
@@ -23,32 +24,22 @@ use crate::types::ClassTable;
 /// needs the pairs counts from one and can be about types that it has captured.
 const CAPTURES_BEFORE: u32 = 1 << 30;
 
-/// The types that a call captures, with the comparisons for it.
+/// The types that a call or an assignment captures, with the comparisons for it.
 pub(in crate::sema) struct CallTypes<'c, 'l> {
     classes: &'c ClassTable<'l>,
-    /// Nothing outside a call, where each answer stays.
-    captured: Option<Vec<SourceType>>,
+    captured: Vec<SourceType>,
     pairs: OnceCell<Vec<Pair>>,
 }
 
 impl<'c, 'l> CallTypes<'c, 'l> {
-    /// For a call that captures those of `types` with wildcards.
-    pub(in crate::sema) fn of_call(
+    /// For a call or an assignment that captures those of `types` with wildcards.
+    pub(in crate::sema) fn new(
         classes: &'c ClassTable<'l>,
         types: impl Iterator<Item = SourceType>,
     ) -> Self {
         Self {
             classes,
-            captured: Some(types.filter(|&it| can_have_wildcards(it)).collect()),
-            pairs: OnceCell::new(),
-        }
-    }
-
-    /// For a use that selects no method.
-    pub(in crate::sema) fn outside_call(classes: &'c ClassTable<'l>) -> Self {
-        Self {
-            classes,
-            captured: None,
+            captured: types.filter(|&it| can_have_wildcards(it)).collect(),
             pairs: OnceCell::new(),
         }
     }
@@ -75,7 +66,7 @@ impl<'c, 'l> CallTypes<'c, 'l> {
             }
             return Ok(found);
         }
-        let pairs = || self.pairs_for(from);
+        let pairs = || Some(self.pairs_for(from));
         let found = relation_in(self.classes, self.classes.upper(from), to_upper, &pairs)?;
         Ok(if self.can_have_path(from) {
             self.with_paths(found, from, to_upper)
@@ -100,9 +91,7 @@ impl<'c, 'l> CallTypes<'c, 'l> {
             Ok(None) => {
                 let pairs = self.pairs_for(from);
                 let from = End::Type(self.classes.upper(from));
-                let has_path =
-                    pairs.is_some_and(|it| it.has_path(self.classes, from, End::Variable));
-                if has_path {
+                if pairs.has_path(self.classes, from, End::Variable) {
                     Err(Unknown::LowerBound)
                 } else {
                     Ok(false)
@@ -136,7 +125,7 @@ impl<'c, 'l> CallTypes<'c, 'l> {
         }
         let pairs = self.pairs_for(from);
         let (from, to) = (End::Type(self.classes.upper(from)), End::Type(to));
-        if pairs.is_some_and(|it| it.has_path(self.classes, from, to)) {
+        if pairs.has_path(self.classes, from, to) {
             changed
         } else {
             found
@@ -145,21 +134,18 @@ impl<'c, 'l> CallTypes<'c, 'l> {
 
     /// Whether there can be a pair for a question with `from` on the left. Most calls have none.
     pub(in crate::sema) fn can_have_path(&self, from: SourceType) -> bool {
-        let captured = self.captured.as_ref();
-        captured.is_some_and(|it| !it.is_empty() || can_have_wildcards(from))
+        !self.captured.is_empty() || can_have_wildcards(from)
     }
 
-    /// The pairs for a question with `from` on the left. Nothing outside a call.
-    fn pairs_for(&self, from: SourceType) -> Option<Pairs> {
-        let captured = self.captured.as_ref()?;
-        let of_call = self
-            .pairs
-            .get_or_init(|| Pairs::of_types(self.classes, captured.iter().copied()).found);
-        let mut pairs = Pairs::new(of_call.clone());
-        if !captured.contains(&from) {
+    /// The pairs for a question with `from` on the left.
+    fn pairs_for(&self, from: SourceType) -> Pairs {
+        let of_all = || Pairs::of_types(self.classes, self.captured.iter().copied()).found;
+        let found = self.pairs.get_or_init(of_all);
+        let mut pairs = Pairs::new(found.clone());
+        if !self.captured.contains(&from) {
             pairs.add_type(self.classes, from);
         }
-        Some(pairs)
+        pairs
     }
 }
 

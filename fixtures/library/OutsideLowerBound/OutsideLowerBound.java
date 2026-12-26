@@ -1,0 +1,41 @@
+import outside.Bounded;
+
+public class OutsideLowerBound {
+    public static void main(String[] args) {
+        boolean isEmpty = args.length == 0;
+
+        Bounded.text().quantity().set(null);
+        Bounded.text().quantity().value = null;
+        Bounded.text().quantity().all();
+        Bounded.text().quantity().all((String) null);
+
+        // The declaration of the member has a wider type than the bound of the class.
+        Bounded.big().amount().set(1L);
+        System.out.println(Bounded.big().amount().value = 2L);
+        // The first of several bounds is `Object`.
+        Bounded.text().marked().set("a");
+        System.out.println(Bounded.text().marked().value = "b");
+        try {
+            Runnable value = Bounded.text().marked().value = "c";
+            System.out.println("stored " + value);
+        } catch (ClassCastException e) {
+            System.out.println("other bound");
+        }
+
+        try {
+            Bounded.text().quantity().all("a");
+        } catch (ArrayStoreException e) {
+            System.out.println("variable arity");
+        }
+        try {
+            Bounded.text().quantity().array()[0] = isEmpty ? "a" : null;
+        } catch (ArrayStoreException e) {
+            System.out.println("operand");
+        }
+        try {
+            Bounded.text().quantity().array()[0] = "a";
+        } catch (ArrayStoreException e) {
+            System.out.println("element");
+        }
+    }
+}

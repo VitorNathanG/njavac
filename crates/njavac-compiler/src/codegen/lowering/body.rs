@@ -877,10 +877,13 @@ impl<'a, 'm> Gen<'a, 'm> {
         };
         match conversion {
             UseConversion::Primitive(value) => self.gen_primitive(expr, value),
-            UseConversion::Boxing { value, wrapper } => {
+            UseConversion::Boxing {
+                value,
+                wrapper,
+                cast,
+            } => {
                 self.gen_primitive(expr, value)?;
-                self.mark_line(self.exprs.first_line(expr));
-                self.emit_boxing(wrapper, value.target())
+                self.emit_boxed(wrapper, value.target(), cast, self.exprs.first_line(expr))
             }
             UseConversion::Cast(_) | UseConversion::Unboxing { .. } => {
                 self.gen_unconverted(expr)?;
@@ -907,6 +910,19 @@ impl<'a, 'm> Gen<'a, 'm> {
         self.gen_value(expr)
     }
 
+    /// Box the `value` on top of the stack in a call at `line`, and cast the object to `cast`.
+    fn emit_boxed(
+        &mut self,
+        wrapper: ClassType,
+        value: PrimitiveType,
+        cast: Option<Type>,
+        line: u32,
+    ) -> Result<(), CodegenError> {
+        self.mark_line(line);
+        self.emit_boxing(wrapper, value)?;
+        cast.map_or(Ok(()), |it| self.emit_check_cast(it))
+    }
+
     /// Convert the value on top of the stack. The calls that box and unbox are at `line`.
     pub(super) fn emit_use_conversion(
         &mut self,
@@ -916,10 +932,13 @@ impl<'a, 'm> Gen<'a, 'm> {
         match conversion {
             UseConversion::Cast(ty) => self.emit_check_cast(ty),
             UseConversion::Primitive(value) => self.emit_conversion(value),
-            UseConversion::Boxing { value, wrapper } => {
+            UseConversion::Boxing {
+                value,
+                wrapper,
+                cast,
+            } => {
                 self.emit_conversion(value)?;
-                self.mark_line(line);
-                self.emit_boxing(wrapper, value.target())
+                self.emit_boxed(wrapper, value.target(), cast, line)
             }
             UseConversion::Unboxing {
                 wrapper,

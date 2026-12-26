@@ -295,6 +295,19 @@ fn intersection_class(classes: &ClassTable<'_>, id: IntersectionId) -> ClassType
     classes.intersection(id).class.class
 }
 
+impl From<Type> for SourceType {
+    /// The type without type arguments.
+    fn from(value: Type) -> Self {
+        match value {
+            Type::Void => SourceType::Void,
+            Type::Null => SourceType::Null,
+            Type::Primitive(ty) => SourceType::Primitive(ty),
+            Type::Class(class) => SourceType::erased(class),
+            Type::Array(array) => SourceType::with_dims(array.element().into(), array.dims()),
+        }
+    }
+}
+
 impl From<ArrayElement> for SourceElement {
     fn from(value: ArrayElement) -> Self {
         match value {

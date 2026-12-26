@@ -109,7 +109,13 @@ const CLASSES: &str = "
       put({O})V
     class Par = <A:{O}B:TA;>{O}
       only({O})V = (TA;)V
+    class Overloads = <T:Ljava/lang/Number;>{O}
+      text(Ljava/lang/Number;)V = (TT;)V
+      text({S})V
+      object(Ljava/lang/Number;)V = (TT;)V
+      object({O})V
     class Use
+      overloads()LOverloads; = ()LOverloads<-{S}>;
       day()LDay;
       late()LLate;
       order()LOrder; = ()LOrder<-LDay;>;
@@ -197,6 +203,10 @@ fn an_argument_converts_to_the_lower_bound() {
             ("u.ext().set(null)", OBJECT),
             ("u.any().set(null)", OBJECT),
             ("u.numSup().set(integer)", "Ljava/lang/Number;"),
+            // The lower bound `String` is not within the bound `Number`.
+            ("u.numText().set(\"a\")", "Ljava/lang/Number;"),
+            ("u.overloads().text(\"a\")", "Ljava/lang/String;"),
+            ("u.overloads().object(\"a\")", "Ljava/lang/Number;"),
             ("u.strings().set(u.strs())", OBJECT),
             ("u.strings().set(names)", OBJECT),
             ("u.sup().array(new Integer[0])", "[Ljava/lang/Object;"),
@@ -222,6 +232,7 @@ fn an_argument_converts_to_the_lower_bound() {
             "u.sup().set(c ? integer : object)",
             "u.sup().set(small)",
             "u.numSup().set(number)",
+            "u.numText().set(5)",
             "u.ext().set(5)",
             "u.ext().set(u.ext().get())",
             "u.any().set(object)",
@@ -341,9 +352,6 @@ fn parameters_with_unknown_bounds_are_refused() {
         UnsupportedSemantic,
         "a lower bound whose effect is not known in a call of method",
         &[
-            // The lower bound does not have the type in the descriptor.
-            "u.numText().set(\"\")",
-            "u.numText().any(\"\")",
             // The lower bound is a type variable of another capture, or an array of one.
             "u.ext().sup().set(null)",
             "u.ext().supArray().set(null)",
