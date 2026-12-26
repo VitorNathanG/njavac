@@ -93,6 +93,10 @@ const CLASSES: &str = "
     class Grow = <S:{O}A:{O}T:LGrow<TS;LTwice<TA;TA;>;-TS;>;>{O}
       over(LRuns;)V
       over({O})V
+    class Chain : - List = <X:{O}>{O}LList<LList<-LChain<LChain<TX;>;>;>;>;
+    class Low = <T::LList<-LChain<LChain<{S}>;>;>;>{O}
+      over({N})V
+      over({O})V
     class Lost = <T:LGone;>{O}
       over(LRuns;)V
       over({O})V
@@ -150,6 +154,7 @@ const CLASSES: &str = "
       inner()LInner; = ()LInner<-{S}>;
       multi()LMulti; = ()LMulti<-{S}>;
       grow()LGrow; = ()LGrow<{S}{S}-{S}>;
+      low()LLow; = ()LLow<-LChain<{S}>;>;
       lost()LLost; = ()LLost<-{S}>;
       gone()LAny; = ()LAny<-LGone;>;
       getBoth()LGetBoth; = ()LGetBoth<-LList<{S}>;>;
@@ -285,6 +290,9 @@ fn a_call_that_no_lower_bound_can_change_selects_a_method() {
         ("u.via().num().over(\"x\")", OBJECT),
         // Nothing but a bound that names the type variable is below it.
         ("u.anyRun().own(u.numObject())", OBJECT),
+        // The comparison of the lower bound with the declared one is too deep, and the argument is
+        // not below the lower one.
+        ("u.low().over(\"x\")", OBJECT),
         // Each type is below `Object`, also without its class file.
         ("u.gone().log(new int[0])", OBJECT),
         // The type with the wildcard is that of the receiver of another call.

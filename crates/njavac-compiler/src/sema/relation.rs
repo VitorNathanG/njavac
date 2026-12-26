@@ -19,7 +19,8 @@ use crate::types::{ClassTable, ClassType, ClassUse, TypeArguments};
 /// larger type arguments, so that a comparison need not end.
 const MAX_WORK: usize = 4096;
 
-/// How many questions about supertypes can be open inside each other.
+/// How many questions about supertypes can be open inside each other. One more has no answer, and
+/// those beside it still have theirs.
 const MAX_DEPTH: usize = 50;
 
 /// How a reference type converts to another one without a cast (JLS 25 §5.3).
@@ -309,7 +310,8 @@ impl<'a> Use<'a> {
 }
 
 /// The comparison of two types, with the work that is left for it. An answer is missing if the
-/// types do not tell it or the work is too much.
+/// types do not tell it, or if a limit is reached: that on the work ends the whole comparison, and
+/// that on the depth only the part that is too deep.
 struct Question<'c, 'l> {
     classes: &'c ClassTable<'l>,
     /// How many types it has captured.
@@ -536,7 +538,7 @@ impl<'c, 'l> Question<'c, 'l> {
             return Some(true);
         }
         if self.depth == MAX_DEPTH {
-            self.work = 0;
+            return None;
         }
         self.work = self.work.checked_sub(1)?;
         self.depth += 1;
@@ -941,6 +943,7 @@ mod tests {
         class Swap : - N = <A:{O}B:{O}>{O}LN<TB;TA;>;
         class TwoWays : - Coll List = {O}LColl<{I}>;LList<{S}>;
         class Deep : - N = <X:{O}>{O}LN<LN<-LDeep<LDeep<TX;>;>;-LDeep<LDeep<TX;>;>;>;LN<-LDeep<LDeep<TX;>;>;-LDeep<LDeep<TX;>;>;>;>;
+        class Chain : - Coll = <X:{O}>{O}LColl<LColl<-LChain<LChain<TX;>;>;>;>;
         class Num = <T:Ljava/lang/Number;>{O}
         class Two = <T:Ljava/lang/Number;:{C}>{O}
         class Recs : - Coll = <T::Ljava/lang/Comparable<TT;>;>{O}LColl<TT;>;
@@ -1172,6 +1175,13 @@ mod tests {
                 "LDeep<{S}>;",
                 "LN<-LDeep<LDeep<{S}>;>;-LDeep<LDeep<{S}>;>;>;",
                 Undecided,
+            ),
+            // The class has one such supertype. What is beside it still decides.
+            ("LChain<{S}>;", "LColl<-LChain<LChain<{S}>;>;>;", Undecided),
+            (
+                "LN<LChain<{S}>;{I}>;",
+                "LN<+LColl<-LChain<LChain<{S}>;>;>;{S}>;",
+                No,
             ),
         ];
         let pairs = rows.map(|(from, to, _)| (from, to));
