@@ -10,9 +10,6 @@ use super::subtyping::{
     class_of, intersection_of, is_class_subtype, is_erased_subtype, is_interface,
     is_reference_subtype,
 };
-use crate::ast::{
-    ArrayElement, ClassId, ClassTable, ClassType, ClassUse, PrimitiveType, Type, TypeArguments,
-};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::java_string::JavaString;
 use crate::library::{
@@ -22,7 +19,9 @@ use crate::library::{
     MethodRecord, MethodSignature, Origin, Primitive, Substitution, Supertype, TypeUse, View,
     is_inherited, types_of_parameters,
 };
+use crate::primitive::PrimitiveType;
 use crate::span::Span;
+use crate::types::{ArrayElement, ClassId, ClassTable, ClassType, ClassUse, Type, TypeArguments};
 
 /// The type that `erased` describes, also if code cannot use it.
 pub(super) fn to_type(classes: &ClassTable<'_>, erased: &ErasedType) -> Result<Type, LibraryError> {

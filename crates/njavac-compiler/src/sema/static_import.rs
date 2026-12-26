@@ -2,9 +2,10 @@
 
 use super::member::{FoundField, Members};
 use super::scope::Scope;
-use crate::ast::{ClassType, ClassUse, Name};
+use crate::ast::Name;
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::Access;
+use crate::types::{ClassType, ClassUse};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct StaticImport {

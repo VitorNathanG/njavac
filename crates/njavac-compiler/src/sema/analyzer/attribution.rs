@@ -1,8 +1,9 @@
 use crate::ast::{
-    BinOp, ClassId, ClassTable, ClassType, ClassUse, CmpOp, ExprArena, ExprId, ExprKind, LogOp,
-    Name, NewArrayExpr, NewArrayKind, NewObjectExpr, PrimitiveType, QualifiedName,
-    ReturnTypeSyntax, Type, TypeArguments, TypeSyntax, UnaryOp, Visibility,
+    BinOp, CmpOp, ExprArena, ExprId, ExprKind, LogOp, Name, NewArrayExpr, NewArrayKind,
+    NewObjectExpr, QualifiedName, ReturnTypeSyntax, TypeSyntax, UnaryOp, Visibility,
 };
+use crate::primitive::PrimitiveType;
+use crate::types::{ClassId, ClassTable, ClassType, ClassUse, Type, TypeArguments};
 use std::borrow::Cow;
 use std::fmt;
 

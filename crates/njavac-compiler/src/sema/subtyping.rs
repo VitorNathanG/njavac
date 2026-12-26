@@ -4,14 +4,15 @@ use std::cmp::Ordering;
 
 use super::source_type::SourceElement;
 use super::{SourceType, primitive_widens_to};
-use crate::ast::{
-    ArrayElement, ClassTable, ClassType, ClassUse, Intersection, IntersectionId, PrimitiveType,
-    Type, TypeArguments,
-};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::library::{
     ACC_FINAL, Access, CLONEABLE, ClassFileRecord, JAVA_LANG_OBJECT, LibraryClassId, LibraryError,
     Origin, SERIALIZABLE, TypeArgument, View,
+};
+use crate::primitive::PrimitiveType;
+use crate::types::{
+    ArrayElement, ClassTable, ClassType, ClassUse, Intersection, IntersectionId, Type,
+    TypeArguments,
 };
 
 type Answer = Result<bool, LibraryError>;

@@ -1,8 +1,9 @@
 //! Lowering of `try` statements and of the jumps that leave them.
 
-use crate::ast::{CatchClause, ClassType, ExprId, Stmt, Type};
+use crate::ast::{CatchClause, ExprId, Stmt};
 use crate::diagnostic::CompileResult;
 use crate::span::Span;
+use crate::types::{ClassType, Type};
 
 use super::super::CodegenError;
 use super::super::assembler::TryRange;

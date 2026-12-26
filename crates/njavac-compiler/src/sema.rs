@@ -59,11 +59,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::ast::{
-    Annotation, ArrayElement, ArrayInitArena, ArrayInitId, ArrayType, BinOp, Class, ClassId,
-    ClassMember, ClassTable, ClassTableError, ClassType, ClassUse, CmpOp, ExprArena, ExprId,
-    ExprKind, InducedClass, IntersectionId, LocalContext, LocalDeclId, LocalKind, LocalScope,
-    MethodBody, Name, Param, PrimitiveType, Program, QualifiedName, ReturnTypeSyntax,
-    SourceMembers, Type, TypeBase, TypeSyntax, UnaryOp, Unit, VarInit, Visibility, join_package,
+    Annotation, ArrayInitArena, ArrayInitId, BinOp, Class, ClassMember, CmpOp, ExprArena, ExprId,
+    ExprKind, LocalDeclId, LocalKind, MethodBody, Name, Param, Program, QualifiedName,
+    ReturnTypeSyntax, TypeBase, TypeSyntax, UnaryOp, Unit, VarInit, Visibility,
 };
 use crate::diagnostic::{CompileError, Diagnostic, SemaError, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
@@ -73,7 +71,12 @@ use crate::library::{
     ACC_VOLATILE, Access, Body, DeclaredException, FieldRecord, JAVA_LANG_CLASS, Library,
     LibraryError, MethodRecord, Origin, SERIALIZABLE, Selection, Supertype,
 };
+use crate::primitive::PrimitiveType;
 use crate::span::Span;
+use crate::types::{
+    ArrayElement, ArrayType, ClassId, ClassTable, ClassTableError, ClassType, ClassUse,
+    InducedClass, IntersectionId, LocalContext, LocalScope, SourceMembers, Type, join_package,
+};
 use accessor::{Accessors, NAME_PREFIX};
 use analyzer::AnalyzedConstructor;
 use capture::{AnonymousCreation, Captures, Environment, OuterVariable};
@@ -3292,10 +3295,11 @@ fn binary_promote(a: PrimitiveType, b: PrimitiveType) -> PrimitiveType {
 #[cfg(test)]
 mod tests {
     use crate::ast::{
-        ClassMember, ClassTable, ClassType, ExprId, ExprKind, LocalDeclId, LocalDeclarator,
-        MethodBody, MethodDecl, MethodModifiers, PrimitiveType, ReturnTypeSyntax, Stmt, StmtKind,
-        Type, VarInit,
+        ClassMember, ExprId, ExprKind, LocalDeclId, LocalDeclarator, MethodBody, MethodDecl,
+        MethodModifiers, ReturnTypeSyntax, Stmt, StmtKind, VarInit,
     };
+    use crate::primitive::PrimitiveType;
+    use crate::types::{ClassTable, ClassType, Type};
 
     use super::source_type::SourceElement;
     use super::subtyping::{Support, least_upper_bound};

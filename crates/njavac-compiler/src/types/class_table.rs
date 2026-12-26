@@ -1,0 +1,882 @@
+//! The classes of one compilation.
+
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::hash_map::Entry;
+use std::sync::Arc;
+
+use super::{
+    ArgumentsId, ClassId, ClassType, ClassUse, InducedClass, Interned, Intersection,
+    IntersectionId, TypeArguments,
+};
+use crate::fxhash::{FxHashMap, FxHashSet};
+use crate::library::{
+    ACC_FINAL, ACC_INTERFACE, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, Access, Body,
+    CaptureId, ClassFileRecord, ErasedType, FieldRecord, Hierarchy, InducedPart, InducedTypes,
+    InnerClassRecord, JAVA_LANG_OBJECT, JAVA_LANG_STRING, LevelArguments, Library, LibraryError,
+    MethodNames, MethodRecord, Nesting, Origin, SeenSupertype, SourceClasses, Supertype,
+    TypeArgument, UsedClasses, View,
+};
+
+/// The classes of one compilation: those declared in source, in the order of the
+/// program, and those it uses from the library.
+#[derive(Debug)]
+pub struct ClassTable<'l> {
+    entries: Vec<ClassEntry>,
+    by_name: FxHashMap<String, ClassId>,
+    /// The packages of the source units, and those that contain them.
+    packages: FxHashMap<String, PackageKind>,
+    library: UsedClasses<'l>,
+    /// The class `Object` alone.
+    object: OnceCell<Hierarchy>,
+    intersections: RefCell<Interned<Intersection>>,
+    /// The class or interface that an intersection type induces in a package.
+    induced: RefCell<FxHashMap<(IntersectionId, String), Arc<InducedClass>>>,
+    arguments: RefCell<Interned<Vec<LevelArguments>>>,
+    /// The number of the next capture.
+    next_capture: Cell<u32>,
+}
+
+#[derive(Debug)]
+struct ClassEntry {
+    /// The binary name with slashes.
+    name: String,
+    /// The name with the package and the enclosing classes, as in source.
+    source_name: String,
+    /// Those of the class file.
+    flags: u16,
+    /// The class whose body declares it.
+    outer: Option<ClassId>,
+    /// The class of the immediately enclosing instance, if it is an inner class with one (JLS 25
+    /// §8.1.3).
+    instance_outer: Option<ClassId>,
+    /// Present for a local or anonymous class.
+    local: Option<LocalScope>,
+    /// The nested classes among those that enclose it, each after its own enclosing one, the
+    /// class itself if it is nested, and its member classes.
+    inner_classes: Vec<InnerClassRecord>,
+    /// Nothing as long as the class is not resolved, and for one without clauses.
+    parents: OnceCell<Parents>,
+    /// The declarations, made when they are first needed.
+    record: OnceCell<Arc<ClassFileRecord>>,
+    hierarchy: OnceCell<Hierarchy>,
+    is_left_out: Cell<bool>,
+}
+
+impl ClassEntry {
+    /// The entry for the class itself and its position, if it is a nested class.
+    fn own_inner_class(&self) -> Option<(usize, &InnerClassRecord)> {
+        self.outer?;
+        let mut entries = self.inner_classes.iter().enumerate();
+        entries.find(|(_, it)| it.class == self.name)
+    }
+}
+
+/// The place of a local or anonymous class.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LocalScope {
+    /// The next local class outwards that is in scope there in the same member.
+    pub(crate) previous: Option<ClassId>,
+    pub(crate) context: LocalContext,
+}
+
+/// Which objects the code around a local or anonymous class has.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum LocalContext {
+    /// One of the class that contains the declaration.
+    Instance,
+    /// None of that class, but those of the classes around it: in a constructor call, which is
+    /// no static context (JLS 25 §8.1.3, §8.8.7).
+    ConstructorCall,
+    Static,
+}
+
+/// The direct supertypes of a source class.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Parents {
+    pub(crate) superclass: ClassType,
+    /// The direct superinterfaces in textual order.
+    pub(crate) interfaces: Vec<ClassType>,
+}
+
+impl Parents {
+    /// Those of a class without clauses.
+    pub(crate) const NONE: Self = Self {
+        superclass: ClassType::Object,
+        interfaces: Vec::new(),
+    };
+}
+
+/// The fields and the methods without the constructors that a source class declares, in
+/// textual order.
+#[derive(Debug)]
+pub(crate) struct SourceMembers {
+    pub(crate) class: ClassId,
+    pub(crate) fields: Vec<FieldRecord>,
+    pub(crate) methods: Vec<MethodRecord>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PackageKind {
+    Declared,
+    /// Only packages below it are declared.
+    Enclosing,
+}
+
+/// The binary name with slashes of the class or package `name` in `package`.
+pub fn join_package(package: &str, name: &str) -> String {
+    if package.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{package}/{name}")
+    }
+}
+
+#[cfg(test)]
+impl Default for ClassTable<'static> {
+    /// A table with the standard library of the tests.
+    fn default() -> Self {
+        Self::new(crate::test_library::standard())
+    }
+}
+
+/// Why a class cannot be added to a [`ClassTable`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClassTableError {
+    Full,
+    Duplicate,
+    /// A source package has the name of the class (JLS 25 §7.1).
+    Package,
+}
+
+impl<'l> ClassTable<'l> {
+    pub fn new(library: &'l Library) -> Self {
+        Self {
+            entries: Vec::new(),
+            by_name: FxHashMap::default(),
+            packages: FxHashMap::default(),
+            library: UsedClasses::new(library),
+            object: OnceCell::new(),
+            intersections: RefCell::default(),
+            induced: RefCell::default(),
+            arguments: RefCell::default(),
+            next_capture: Cell::new(0),
+        }
+    }
+
+    pub(crate) fn library(&self) -> &UsedClasses<'l> {
+        &self.library
+    }
+
+    pub(crate) fn intersection(&self, id: IntersectionId) -> Arc<Intersection> {
+        self.intersections.borrow().get(id.0)
+    }
+
+    /// The identifier of an intersection type, which is the same for equal ones.
+    pub(crate) fn add_intersection(
+        &self,
+        intersection: Intersection,
+    ) -> Result<IntersectionId, LibraryError> {
+        let id = self.intersections.borrow_mut().add(intersection);
+        id.map(IntersectionId).ok_or_else(|| {
+            let reason = "the program uses too many intersection types";
+            self.library.library().error(reason.to_owned())
+        })
+    }
+
+    /// The class or interface that the intersection type induces in `package` (JLS 25 §4.9). It has
+    /// the parts as its direct supertypes and declares nothing. No name finds it. `is_subtype` tells
+    /// whether it is known that one erased type is a subtype of another one.
+    pub(crate) fn induced_class(
+        &self,
+        id: IntersectionId,
+        package: &str,
+        is_subtype: &dyn Fn(&ErasedType, &ErasedType) -> bool,
+    ) -> Result<Arc<InducedClass>, LibraryError> {
+        let key = (id, package.to_owned());
+        if let Some(known) = self.induced.borrow().get(&key) {
+            return Ok(Arc::clone(known));
+        }
+        let intersection = self.intersection(id);
+        let parts = intersection.parts().map(|it| self.induced_part(it));
+        let parts = parts.collect::<Result<Vec<_>, _>>()?;
+        let induced = InducedTypes::of(&parts, is_subtype);
+        // No class has such a name (JVMS 25 §4.2.2).
+        let name = join_package(package, ";");
+        let name_of = |part: &ClassUse| part.class.internal_name(self).to_owned();
+        let is_interface = intersection.class.class == ClassType::Object;
+        let record = ClassFileRecord::declared(
+            name.clone(),
+            if is_interface { ACC_INTERFACE } else { 0 },
+            name_of(&intersection.class),
+            intersection.interfaces.iter().map(name_of).collect(),
+            Nesting {
+                top_level: name,
+                inner_classes: Vec::new(),
+            },
+        );
+        let record = Arc::new(record.with_parameters(induced.parameters));
+        let library = self.library.library();
+        let links = &induced.links;
+        let types = self.with_sources(|it| library.supertypes_of_induced(&record, it, links))?;
+        let class = self.library.add_unnamed(record, Hierarchy::new(types))?;
+        let class = Arc::new(InducedClass {
+            class: ClassType::Library(class),
+            captured: induced.captured,
+        });
+        self.induced.borrow_mut().insert(key, Arc::clone(&class));
+        Ok(class)
+    }
+
+    /// The type in which an expression of the intersection type selects members: `induced`, the class
+    /// that it induces, with the type variables of a new capture of each part.
+    pub(crate) fn induced_type(
+        &self,
+        id: IntersectionId,
+        induced: &InducedClass,
+    ) -> Result<ClassUse, LibraryError> {
+        if induced.captured.is_empty() {
+            return Ok(ClassUse::named(induced.class));
+        }
+        let capture = |part| Ok(self.induced_part(part)?.types(self.new_capture(part)));
+        let intersection = self.intersection(id);
+        let types = intersection.parts().map(capture);
+        let types = types.collect::<Result<Vec<_>, LibraryError>>()?;
+        let captured = induced.captured.iter();
+        let arguments = captured.map(|it| types[it.part][it.position].1.clone());
+        let level = LevelArguments {
+            name_length: induced.class.internal_name(self).len(),
+            arguments: arguments.map(TypeArgument::Exact).collect(),
+        };
+        Ok(ClassUse {
+            class: induced.class,
+            arguments: self.add_arguments(vec![level]),
+        })
+    }
+
+    fn induced_part(&self, part: ClassUse) -> Result<InducedPart<'_>, LibraryError> {
+        Ok(InducedPart {
+            class: &self.supertypes(part.class)?[0],
+            view: self.own_view(part)?,
+            levels: match part.arguments {
+                TypeArguments::Known(id) => Some(self.arguments(id)),
+                TypeArguments::None | TypeArguments::Given | TypeArguments::Perhaps => None,
+            },
+        })
+    }
+
+    pub(crate) fn arguments(&self, id: ArgumentsId) -> Arc<Vec<LevelArguments>> {
+        self.arguments.borrow().get(id.0)
+    }
+
+    /// The type arguments `arguments`. Too many different ones count as not known.
+    pub(crate) fn add_arguments(&self, arguments: Vec<LevelArguments>) -> TypeArguments {
+        let id = self.arguments.borrow_mut().add(arguments);
+        id.map_or(TypeArguments::Given, |id| {
+            TypeArguments::Known(ArgumentsId(id))
+        })
+    }
+
+    /// The identity of the capture of `ty`, a type in which an expression selects members. Without
+    /// known type arguments it has no type variables, and any identity will do.
+    pub(crate) fn new_capture(&self, ty: ClassUse) -> CaptureId {
+        let number = self.next_capture.get();
+        if let TypeArguments::Known(_) = ty.arguments {
+            self.next_capture.set(number + 1);
+        }
+        CaptureId::Selection(number)
+    }
+
+    pub(crate) fn next_capture(&self) -> u32 {
+        self.next_capture.get()
+    }
+
+    /// Make `number` that of the next capture, and return the one that it replaces.
+    pub(crate) fn replace_next_capture(&self, number: u32) -> u32 {
+        self.next_capture.replace(number)
+    }
+
+    /// Whether a type of `class` can be raw or have type arguments (JLS 25 §4.8). Its supertypes
+    /// are not needed.
+    pub(crate) fn has_raw_type(&self, class: ClassType) -> Result<bool, LibraryError> {
+        Ok(self.own_view(ClassUse::named(class))? != View::NotRaw)
+    }
+
+    /// How the type `ty` sees its own class. The supertypes are not needed.
+    pub(crate) fn own_view(&self, ty: ClassUse) -> Result<View, LibraryError> {
+        Ok(match ty.arguments {
+            TypeArguments::Given | TypeArguments::Known(_) => View::NotRaw,
+            TypeArguments::Perhaps => View::Undecided,
+            TypeArguments::None => {
+                let library = self.library.library();
+                let is_source = |name: &str| self.find(name).is_some();
+                library.view_without_arguments(self.record(ty.class)?, &is_source)?
+            }
+        })
+    }
+
+    /// How the type `ty` sees the one at `position` of the hierarchy of its class (JLS 25 §4.8,
+    /// §4.10.2), and the types that it then gives the type parameters.
+    pub(crate) fn seen(
+        &self,
+        ty: ClassUse,
+        position: usize,
+    ) -> Result<(View, &SeenSupertype), LibraryError> {
+        let hierarchy = self.hierarchy(ty.class)?;
+        let raw = || hierarchy.seen(false, position);
+        let with_arguments = || hierarchy.seen(true, position);
+        Ok(match ty.arguments {
+            TypeArguments::None => (raw().view, raw()),
+            TypeArguments::Given | TypeArguments::Known(_) => {
+                (with_arguments().view, with_arguments())
+            }
+            TypeArguments::Perhaps if raw().view == with_arguments().view => (raw().view, raw()),
+            TypeArguments::Perhaps => (View::Undecided, raw()),
+        })
+    }
+
+    /// The class itself and then each of its supertypes once, of which `Object` is the last one.
+    pub(crate) fn supertypes(&self, class: ClassType) -> Result<&[Supertype], LibraryError> {
+        Ok(&self.hierarchy(class)?.types)
+    }
+
+    /// What `search` gives for the source classes.
+    fn with_sources<T>(&self, search: impl FnOnce(SourceClasses<'_>) -> T) -> T {
+        search(SourceClasses {
+            has: &|name| self.find(name).is_some(),
+            record_of: &|name| {
+                let class = self.find(name)?;
+                Some(Arc::clone(self.source_record(class)))
+            },
+            is_in_local: &|name| self.find(name).is_some_and(|it| self.is_in_local(it)),
+        })
+    }
+
+    /// The class with its supertypes, as `supertypes` gives them.
+    pub(crate) fn hierarchy(&self, class: ClassType) -> Result<&Hierarchy, LibraryError> {
+        match class {
+            ClassType::Library(class) => self.with_sources(|it| self.library.hierarchy(class, it)),
+            ClassType::String => {
+                let class = self.library.require(JAVA_LANG_STRING)?;
+                self.with_sources(|it| self.library.hierarchy(class, it))
+            }
+            ClassType::Source(class) => {
+                let entry = &self.entries[class.index()];
+                if let Some(known) = entry.hierarchy.get() {
+                    return Ok(known);
+                }
+                let library = self.library.library();
+                let record = self.source_record(class);
+                let found = self.with_sources(|it| library.supertypes(record, it))?;
+                Ok(entry.hierarchy.get_or_init(|| Hierarchy::new(found)))
+            }
+            ClassType::Object => {
+                if let Some(known) = self.object.get() {
+                    return Ok(known);
+                }
+                let library = self.library.library();
+                let object = library.object()?;
+                let found = self.with_sources(|it| library.supertypes(object, it))?;
+                Ok(self.object.get_or_init(|| Hierarchy::new(found)))
+            }
+        }
+    }
+
+    /// The declarations of a class.
+    pub(crate) fn record(&self, class: ClassType) -> Result<&ClassFileRecord, LibraryError> {
+        let library = &self.library;
+        Ok(match class {
+            ClassType::Library(class) => library.record(class),
+            ClassType::String => library.record(library.require(JAVA_LANG_STRING)?),
+            ClassType::Source(class) => self.source_record(class),
+            ClassType::Object => library.library().object()?,
+        })
+    }
+
+    /// The class with a binary name that a class file or a record has.
+    pub(crate) fn class_type(&self, name: &str) -> Result<ClassType, LibraryError> {
+        Ok(match name {
+            JAVA_LANG_OBJECT => ClassType::Object,
+            JAVA_LANG_STRING => ClassType::String,
+            _ => match self.find(name) {
+                Some(class) => ClassType::Source(class),
+                None => ClassType::Library(self.library.require(name)?),
+            },
+        })
+    }
+
+    /// The direct supertypes, which are those of a class without clauses until they are set.
+    pub(crate) fn parents(&self, class: ClassId) -> &Parents {
+        static NONE: Parents = Parents::NONE;
+        let parents = self.entries[class.index()].parents.get();
+        parents.unwrap_or(&NONE)
+    }
+
+    pub(crate) fn superclass(&self, class: ClassId) -> ClassType {
+        self.parents(class).superclass
+    }
+
+    /// Set the direct supertypes of a class whose supertypes nobody has asked for.
+    pub(crate) fn set_parents(&self, class: ClassId, parents: Parents) {
+        let entry = &self.entries[class.index()];
+        assert!(
+            entry.record.get().is_none(),
+            "the supertypes are used already"
+        );
+        let parents = entry.parents.set(parents);
+        parents.expect("the supertypes are set once");
+    }
+
+    pub(crate) fn source_record(&self, class: ClassId) -> &Arc<ClassFileRecord> {
+        let entry = &self.entries[class.index()];
+        entry.record.get_or_init(|| {
+            let name_of = |class: &ClassType| class.internal_name(self).to_owned();
+            let parents = self.parents(class);
+            Arc::new(ClassFileRecord::declared(
+                entry.name.clone(),
+                entry.flags,
+                name_of(&parents.superclass),
+                parents.interfaces.iter().map(name_of).collect(),
+                self.nesting(class),
+            ))
+        })
+    }
+
+    /// The top-level class of `class`, and the entries for the member and local classes in it.
+    pub(crate) fn nesting(&self, class: ClassId) -> Nesting {
+        Nesting {
+            top_level: self.internal_name(self.outermost(class)).to_owned(),
+            inner_classes: self.entries[class.index()].inner_classes.clone(),
+        }
+    }
+
+    /// Whether the class has a resolved supertype other than `Object`.
+    pub(crate) fn has_supertypes(&self, class: ClassId) -> bool {
+        *self.parents(class) != Parents::NONE
+    }
+
+    /// Record that the superclass of the anonymous class, or of one around it, is not known.
+    pub(crate) fn leave_out(&self, class: ClassId) {
+        self.entries[class.index()].is_left_out.set(true);
+    }
+
+    /// Whether the analysis takes place without the class, because its superclass is not known.
+    pub(crate) fn is_left_out(&self, class: ClassId) -> bool {
+        self.entries[class.index()].is_left_out.get()
+    }
+
+    /// Add the members to the declarations of source classes. The supertypes that were
+    /// found before are forgotten, because they lack them.
+    pub(crate) fn set_members(&mut self, members: Vec<SourceMembers>) {
+        assert!(
+            self.induced.get_mut().is_empty(),
+            "the hierarchy of an induced type cannot be found again"
+        );
+        self.library.clear_hierarchies();
+        for entry in &mut self.entries {
+            entry.hierarchy.take();
+        }
+        for SourceMembers {
+            class,
+            fields,
+            methods,
+        } in members
+        {
+            self.source_record(class);
+            let record = self.entries[class.index()].record.get_mut();
+            let record = record.and_then(Arc::get_mut);
+            let record = record.expect("the table alone has the record");
+            record.fields = fields;
+            record.methods = methods;
+            record.method_names = MethodNames::default();
+        }
+    }
+
+    /// Declare a named package, whose name has slashes. Return the class that has the
+    /// name of the package or of one that contains it, if there is one (JLS 25 §7.1).
+    pub fn declare_package(&mut self, package: &str) -> Result<(), ClassId> {
+        for (end, _) in package.match_indices('/') {
+            let enclosing = &package[..end];
+            self.check_package_name(enclosing)?;
+            self.packages
+                .entry(enclosing.to_owned())
+                .or_insert(PackageKind::Enclosing);
+        }
+        self.check_package_name(package)?;
+        self.packages
+            .insert(package.to_owned(), PackageKind::Declared);
+        Ok(())
+    }
+
+    /// A class of the unnamed package can have the name of a package.
+    fn check_package_name(&self, package: &str) -> Result<(), ClassId> {
+        match self.find_top_level(package) {
+            Some(class) if package.contains('/') => Err(class),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether a source unit declares `package`, whose name has slashes.
+    pub fn is_source_package(&self, package: &str) -> bool {
+        self.packages.get(package) == Some(&PackageKind::Declared)
+    }
+
+    /// Declare a top-level class of `package`, whose name has slashes and can be empty.
+    /// `flags` are those of the declaration.
+    pub fn declare(
+        &mut self,
+        package: &str,
+        name: &str,
+        flags: u16,
+    ) -> Result<ClassId, ClassTableError> {
+        let name = join_package(package, name);
+        if !package.is_empty() && self.packages.contains_key(&name) {
+            return Err(ClassTableError::Package);
+        }
+        let source_name = name.replace('/', ".");
+        self.add(name, source_name, flags)
+    }
+
+    /// Declare a member class of `outer`. `flags` are those of the declaration.
+    pub fn declare_member(
+        &mut self,
+        outer: ClassId,
+        simple_name: &str,
+        flags: u16,
+    ) -> Result<ClassId, ClassTableError> {
+        if self.is_enclosing_name(outer, simple_name) {
+            return Err(ClassTableError::Duplicate);
+        }
+        let outer_entry = &self.entries[outer.index()];
+        let name = format!("{}${simple_name}", outer_entry.name);
+        let source_name = format!("{}.{simple_name}", outer_entry.source_name);
+        let entry = InnerClassRecord {
+            class: name,
+            outer: Some(outer_entry.name.clone()),
+            name: Some(simple_name.to_owned()),
+            flags,
+        };
+        let class = self.add_nested(outer, source_name, entry.clone())?;
+        self.entries[outer.index()].inner_classes.push(entry);
+        if flags & ACC_STATIC == 0 {
+            self.entries[class.index()].instance_outer = Some(outer);
+        }
+        Ok(class)
+    }
+
+    /// Declare a local class in a member of `outer`. `flags` are those of the declaration, and
+    /// `taken` are the binary names of other classes of the source, which can be declared later.
+    /// An anonymous class has no simple name.
+    pub(crate) fn declare_local(
+        &mut self,
+        outer: ClassId,
+        simple_name: Option<&str>,
+        source_name: &str,
+        flags: u16,
+        scope: LocalScope,
+        taken: &FxHashSet<String>,
+    ) -> Result<ClassId, ClassTableError> {
+        if simple_name.is_some_and(|name| {
+            self.is_enclosing_name(outer, name) || self.find_local(scope.previous, name).is_some()
+        }) {
+            return Err(ClassTableError::Duplicate);
+        }
+        let outer_name = self.internal_name(outer);
+        let suffix = simple_name.unwrap_or_default();
+        // JLS 25 §13.1 leaves the number open.
+        let mut names = (1..).map(|number: u32| format!("{outer_name}${number}{suffix}"));
+        let name = names.find(|it| !self.by_name.contains_key(it) && !taken.contains(it));
+        let entry = InnerClassRecord {
+            class: name.expect("there are more numbers than classes"),
+            outer: None,
+            name: simple_name.map(str::to_owned),
+            flags,
+        };
+        let class = self.add_nested(outer, source_name.to_owned(), entry)?;
+        let instance_outer = match scope.context {
+            _ if flags & ACC_STATIC != 0 => None,
+            LocalContext::Instance => Some(outer),
+            LocalContext::ConstructorCall => self.instance_outer(outer),
+            LocalContext::Static => None,
+        };
+        let own = &mut self.entries[class.index()];
+        own.local = Some(scope);
+        own.instance_outer = instance_outer;
+        Ok(class)
+    }
+
+    /// Whether `outer` or a class that encloses it has the name `simple_name` (JLS 25 §8.1).
+    fn is_enclosing_name(&self, outer: ClassId, simple_name: &str) -> bool {
+        let mut enclosing = std::iter::successors(Some(outer), |&class| self.outer(class));
+        enclosing.any(|class| self.simple_name(class) == simple_name)
+    }
+
+    /// Add the class of `entry`, whose flags are those of the declaration.
+    fn add_nested(
+        &mut self,
+        outer: ClassId,
+        source_name: String,
+        entry: InnerClassRecord,
+    ) -> Result<ClassId, ClassTableError> {
+        let flags = entry.flags;
+        let outer_entry = &self.entries[outer.index()];
+        let mut inner_classes = Vec::new();
+        if let Some((position, _)) = outer_entry.own_inner_class() {
+            inner_classes.extend_from_slice(&outer_entry.inner_classes[..=position]);
+        }
+        // The class file has no other access, and no flag for a static class (JVMS 25 §4.1).
+        let access = if flags & (ACC_PUBLIC | ACC_PROTECTED) != 0 {
+            ACC_PUBLIC
+        } else {
+            0
+        };
+        let access_flags = ACC_PUBLIC | ACC_PROTECTED | ACC_PRIVATE | ACC_STATIC;
+        let class = self.add(
+            entry.class.clone(),
+            source_name,
+            flags & !access_flags | access,
+        )?;
+        inner_classes.push(entry);
+        let own = &mut self.entries[class.index()];
+        own.outer = Some(outer);
+        own.inner_classes = inner_classes;
+        Ok(class)
+    }
+
+    fn add(
+        &mut self,
+        name: String,
+        source_name: String,
+        flags: u16,
+    ) -> Result<ClassId, ClassTableError> {
+        let index = u16::try_from(self.entries.len()).map_err(|_| ClassTableError::Full)?;
+        let Entry::Vacant(entry) = self.by_name.entry(name.clone()) else {
+            return Err(ClassTableError::Duplicate);
+        };
+        let id = *entry.insert(ClassId(index.to_ne_bytes()));
+        self.entries.push(ClassEntry {
+            name,
+            source_name,
+            flags,
+            outer: None,
+            instance_outer: None,
+            local: None,
+            inner_classes: Vec::new(),
+            parents: OnceCell::new(),
+            record: OnceCell::new(),
+            hierarchy: OnceCell::new(),
+            is_left_out: Cell::new(false),
+        });
+        Ok(id)
+    }
+
+    /// The source class with the binary name `name`, which has slashes.
+    pub fn find(&self, name: &str) -> Option<ClassId> {
+        self.by_name.get(name).copied()
+    }
+
+    /// The top-level source class with the binary name `name`, which has slashes.
+    fn find_top_level(&self, name: &str) -> Option<ClassId> {
+        self.find(name).filter(|&class| self.outer(class).is_none())
+    }
+
+    /// The top-level source class `name` of `package`, whose name has slashes.
+    pub fn find_in(&self, package: &str, name: &str) -> Option<ClassId> {
+        if package.is_empty() {
+            self.find_top_level(name)
+        } else {
+            self.find_top_level(&join_package(package, name))
+        }
+    }
+
+    /// The class at `position` of the program, whose classes are declared in its order.
+    pub(crate) fn at(&self, position: usize) -> ClassId {
+        assert!(position < self.entries.len(), "the class is declared");
+        let index = u16::try_from(position).expect("the table has no more classes");
+        ClassId(index.to_ne_bytes())
+    }
+
+    /// The class whose body declares `class`, if it is a nested class.
+    pub(crate) fn outer(&self, class: ClassId) -> Option<ClassId> {
+        self.entries[class.index()].outer
+    }
+
+    /// The class of the immediately enclosing instance of `class`, if `class` is an inner
+    /// class (JLS 25 §8.1.3).
+    pub(crate) fn instance_outer(&self, class: ClassId) -> Option<ClassId> {
+        self.entries[class.index()].instance_outer
+    }
+
+    /// The class of the immediately enclosing instance of an inner class of the source or of a
+    /// class file (JLS 25 §8.1.3).
+    pub(crate) fn enclosing_instance(
+        &self,
+        class: ClassType,
+    ) -> Result<Option<ClassType>, LibraryError> {
+        if let ClassType::Source(class) = class {
+            return Ok(self.instance_outer(class).map(ClassType::Source));
+        }
+        let outer = self.record(class)?.enclosing_instance();
+        outer.map(|it| self.class_type(it)).transpose()
+    }
+
+    /// Whether `class` is a local or anonymous class, or in one.
+    pub(crate) fn is_in_local(&self, class: ClassId) -> bool {
+        self.local_scope(self.unit_of_analysis(class)).is_some()
+    }
+
+    /// The place of `class`, if it is a local or anonymous class.
+    pub(crate) fn local_scope(&self, class: ClassId) -> Option<LocalScope> {
+        self.entries[class.index()].local
+    }
+
+    /// Whether the objects of `class` can use what the code around the class can: no static
+    /// context begins at the class (JLS 25 §8.1.3).
+    pub(crate) fn continues_context(&self, class: ClassId) -> bool {
+        self.instance_outer(class).is_some()
+            || self
+                .local_scope(class)
+                .is_some_and(|it| it.context == LocalContext::ConstructorCall)
+    }
+
+    /// The class `name` among `innermost` and the local classes that are in scope before it in
+    /// the same member.
+    pub(crate) fn find_local(&self, innermost: Option<ClassId>, name: &str) -> Option<ClassId> {
+        let previous = |&class: &ClassId| self.local_scope(class)?.previous;
+        std::iter::successors(innermost, previous).find(|&it| self.simple_name(it) == name)
+    }
+
+    /// The innermost class around `class`, or `class` itself, that is no member class.
+    pub(crate) fn unit_of_analysis(&self, mut class: ClassId) -> ClassId {
+        while self.local_scope(class).is_none()
+            && let Some(outer) = self.outer(class)
+        {
+            class = outer;
+        }
+        class
+    }
+
+    /// `class`, which is no member class, with its member classes and theirs, each after its
+    /// enclosing one.
+    pub(crate) fn with_member_classes(&self, class: ClassId) -> impl Iterator<Item = ClassId> {
+        let inside = self.classes_inside(class);
+        let members = inside.filter(move |&it| self.unit_of_analysis(it) == class);
+        std::iter::once(class).chain(members)
+    }
+
+    /// The name of `class` without its package and the classes that enclose it.
+    pub(crate) fn simple_name(&self, class: ClassId) -> &str {
+        let name = &self.entries[class.index()].source_name;
+        name.rsplit('.').next().expect("a class has a name")
+    }
+
+    /// The top-level class whose body contains `class`, or `class` itself.
+    pub(crate) fn outermost(&self, class: ClassId) -> ClassId {
+        let mut outermost = class;
+        while let Some(outer) = self.outer(outermost) {
+            outermost = outer;
+        }
+        outermost
+    }
+
+    /// The classes that the body of `class` contains, each after its enclosing one.
+    pub(crate) fn classes_inside(&self, class: ClassId) -> impl Iterator<Item = ClassId> {
+        // The program has them directly after the class.
+        let following = class.index() + 1..self.entries.len();
+        let following = following.map(|position| self.at(position));
+        // The next class outside is declared by one before `class`, or by none.
+        following
+            .take_while(move |&it| self.outer(it).is_some_and(|it| it.index() >= class.index()))
+    }
+
+    /// The classes whose bodies contain the body of `class`, each inside the one before it,
+    /// and `class` itself. The supertypes of all of them must be known.
+    pub(crate) fn bodies(&self, class: ClassId) -> Result<Vec<Body<'_>>, LibraryError> {
+        let mut bodies = Vec::with_capacity(1);
+        let mut next = Some(class);
+        while let Some(class) = next {
+            bodies.push(Body {
+                name: self.internal_name(class),
+                is_interface: self.is_interface(class),
+                supertypes: self.supertypes(ClassType::Source(class))?,
+            });
+            next = self.outer(class);
+        }
+        bodies.reverse();
+        Ok(bodies)
+    }
+
+    /// The entry of each nested class of the source, each after the class that encloses it,
+    /// and in an order that does not depend on the order of the files.
+    pub(crate) fn nested_classes(&self) -> Vec<(&InnerClassRecord, ClassId)> {
+        let entries = self.entries.iter().enumerate();
+        let nested = entries.filter_map(|(position, entry)| {
+            let (_, own) = entry.own_inner_class()?;
+            Some((self.outermost(self.at(position)), (own, entry.outer?)))
+        });
+        let mut nested: Vec<_> = nested.collect();
+        nested.sort_by_key(|(outermost, _)| self.internal_name(*outermost));
+        nested.into_iter().map(|(_, own)| own).collect()
+    }
+
+    pub(crate) fn has_member_classes(&self, class: ClassId) -> bool {
+        let entry = &self.entries[class.index()];
+        let last = entry.inner_classes.last();
+        last.is_some_and(|it| it.class != entry.name)
+    }
+
+    /// The member class `name` that `class` declares.
+    pub(crate) fn declared_member(&self, class: ClassId, name: &str) -> Option<&InnerClassRecord> {
+        if !self.has_member_classes(class) {
+            return None;
+        }
+        let member = self.find(&format!("{}${name}", self.internal_name(class)))?;
+        let member = &self.entries[member.index()];
+        let (_, own) = member
+            .own_inner_class()
+            .filter(|_| member.outer == Some(class))?;
+        Some(own)
+    }
+
+    /// Whether code with `access` can use the members of a value of a source class (JLS 25
+    /// §6.6.1).
+    pub(crate) fn is_accessible(&self, class: ClassId, access: Access<'_>) -> bool {
+        let entry = &self.entries[class.index()];
+        match entry.own_inner_class().zip(entry.outer) {
+            Some(((_, own), outer)) => {
+                let top_level = self.internal_name(self.outermost(class));
+                let outer = self.internal_name(outer);
+                access.permits_class(Origin::Source, Some(top_level), outer, own.flags)
+            }
+            None => entry.flags & ACC_PUBLIC != 0 || self.package(class) == access.package,
+        }
+    }
+
+    /// The binary name with slashes.
+    pub fn internal_name(&self, id: ClassId) -> &str {
+        &self.entries[id.index()].name
+    }
+
+    /// The name with the package, as in source.
+    pub fn source_name(&self, id: ClassId) -> String {
+        self.entries[id.index()].source_name.clone()
+    }
+
+    /// The name of the package with slashes, empty for the unnamed one.
+    pub fn package(&self, id: ClassId) -> &str {
+        let name = self.internal_name(id);
+        name.rsplit_once('/').map_or("", |(package, _)| package)
+    }
+
+    /// The flags of the class file.
+    pub(crate) fn access_flags(&self, id: ClassId) -> u16 {
+        self.entries[id.index()].flags
+    }
+
+    pub(crate) fn is_final(&self, id: ClassId) -> bool {
+        self.entries[id.index()].flags & ACC_FINAL != 0
+    }
+
+    pub(crate) fn is_interface(&self, id: ClassId) -> bool {
+        self.entries[id.index()].flags & ACC_INTERFACE != 0
+    }
+}

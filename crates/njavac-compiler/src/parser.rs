@@ -25,12 +25,13 @@ use crate::ast::{
     Annotation, ArrayInit, ArrayInitArena, ArrayInitId, Class, ClassKind, ClassMember,
     ClassModifiers, ClassPlace, ConstructorDecl, ExprArena, ExprId, ExprKind, FieldDecl,
     FieldDeclarator, FieldModifiers, Import, InitializerBlock, LocalKind, LocalPlace, MethodBody,
-    MethodDecl, MethodKind, MethodModifiers, Modifier, ModifierKind, Name, Param, PrimitiveType,
-    Program, QualifiedName, ReturnTypeSyntax, TypeBase, TypeSyntax, Unit, VarInit, Visibility,
+    MethodDecl, MethodKind, MethodModifiers, Modifier, ModifierKind, Name, Param, Program,
+    QualifiedName, ReturnTypeSyntax, TypeBase, TypeSyntax, Unit, VarInit, Visibility,
     validate_constructor_modifiers, validate_no_duplicate_or_conflicting_access,
 };
 use crate::diagnostic::{CompileResult, Diagnostic, DiagnosticCode, UnitDiagnostic};
 use crate::lexer::{Token, TokenKind};
+use crate::primitive::PrimitiveType;
 use crate::span::{Anchor, Span};
 
 const UNSUPPORTED_MODIFIER: &str = "`sealed`, `non-sealed`, and `strictfp` types are unsupported";

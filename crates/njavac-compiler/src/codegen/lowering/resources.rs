@@ -1,7 +1,8 @@
 //! Lowering of `try` statements with a resource (JLS 25 §14.20.3.1).
 
-use crate::ast::{Resource, TryResource, Type};
+use crate::ast::{Resource, TryResource};
 use crate::diagnostic::CompileResult;
+use crate::types::Type;
 
 use super::super::CodegenError;
 use super::super::instruction::{IFNULL, INVOKEINTERFACE, INVOKEVIRTUAL, Label};

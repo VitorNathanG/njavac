@@ -1,9 +1,10 @@
 //! Exceptions that the analyzed code throws and catches (JLS 25 §11.2, §14.18, §14.20).
 
-use crate::ast::{CatchClause, ClassType, ExprArena, ExprId, ExprKind, Stmt, Synchronized};
+use crate::ast::{CatchClause, ExprArena, ExprId, ExprKind, Stmt, Synchronized};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::JAVA_LANG_THROWABLE;
 use crate::span::Span;
+use crate::types::ClassType;
 
 use super::super::library_member::{is_checked, is_permitted, is_throwable};
 use super::super::subtyping::{is_class_subtype, least_upper_bound};

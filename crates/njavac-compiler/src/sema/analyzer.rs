@@ -18,15 +18,16 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use crate::ast::{
-    ArrayInitId, Class, ClassId, ClassMember, ClassType, ClassUse, ConstructorCallee,
-    ConstructorDecl, ExprArena, ExprId, ExprKind, ForInit, LocalDecl, LocalDeclId, MethodBody,
-    MethodDecl, Name, Param, PrimitiveType, Stmt, StmtKind, SwitchForm, SwitchGroup, SwitchLabel,
-    Type, VarInit,
+    ArrayInitId, Class, ClassMember, ConstructorCallee, ConstructorDecl, ExprArena, ExprId,
+    ExprKind, ForInit, LocalDecl, LocalDeclId, MethodBody, MethodDecl, Name, Param, Stmt, StmtKind,
+    SwitchForm, SwitchGroup, SwitchLabel, VarInit,
 };
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::java_string::JavaString;
+use crate::primitive::PrimitiveType;
 use crate::span::Span;
+use crate::types::{ClassId, ClassType, ClassUse, Type};
 
 use super::accessor::FieldUse;
 use super::capture::{AnonymousCreation, Environment, OuterVariable, VariableId, VisibleVariable};
@@ -2462,11 +2463,13 @@ mod tests {
     use std::sync::LazyLock;
 
     use super::{ActiveIndex, LocalBitSet, MethodAnalyzer};
-    use crate::ast::{ArrayInitArena, ClassTable, ClassType, Name, PrimitiveType};
+    use crate::ast::{ArrayInitArena, Name};
+    use crate::primitive::PrimitiveType;
     use crate::sema::member::Members;
     use crate::sema::scope::{Scope, UnitScope};
     use crate::sema::{ClassContext, ClassMembers, ExprFacts, Finality, SourceType};
     use crate::span::Span;
+    use crate::types::{ClassTable, ClassType};
 
     fn string_array() -> SourceType {
         SourceType::with_dims(ClassType::String.into(), 1)

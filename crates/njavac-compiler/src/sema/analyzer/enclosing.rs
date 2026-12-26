@@ -3,13 +3,14 @@
 
 use super::type_variables::MemberKind;
 use super::{ActiveTarget, MethodAnalyzer, unknown_symbol};
-use crate::ast::{ClassId, ClassType, ClassUse, ExprArena, ExprId, ExprKind, Name, QualifiedName};
+use crate::ast::{ExprArena, ExprId, ExprKind, Name, QualifiedName};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::InnerClassRecord;
 use crate::sema::library_member::member_classes;
 use crate::sema::subtyping::is_reference_subtype;
 use crate::sema::{EnclosingInstance, SourceType};
 use crate::span::Span;
+use crate::types::{ClassId, ClassType, ClassUse};
 
 impl MethodAnalyzer<'_, '_, '_> {
     /// Whether the code has an instance of the class `target`, which encloses it. The instance

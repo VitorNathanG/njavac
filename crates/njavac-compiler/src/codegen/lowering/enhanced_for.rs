@@ -4,9 +4,11 @@ use super::super::CodegenError;
 use super::super::instruction::*;
 use super::super::ops::array_load_op;
 use super::{ControlScope, Gen};
-use crate::ast::{EnhancedFor, PrimitiveType, Type};
+use crate::ast::EnhancedFor;
 use crate::diagnostic::CompileResult;
+use crate::primitive::PrimitiveType;
 use crate::span::Span;
+use crate::types::Type;
 
 impl<'m> Gen<'_, 'm> {
     /// Emit a loop over the elements of an array. The array, its length, and the index are in

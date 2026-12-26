@@ -8,7 +8,6 @@
 use std::cell::OnceCell;
 
 use super::{MAX_WORK, Question, Relation, erased, relation_in};
-use crate::ast::{ClassTable, TypeArguments};
 use crate::fxhash::FxHashSet;
 use crate::library::{
     Capture, CaptureId, GenericElement, GenericType, LibraryError, TypeArgument,
@@ -20,6 +19,7 @@ use crate::sema::subtyping::{
     unboxed_type,
 };
 use crate::sema::{SourceType, primitive_widens_to};
+use crate::types::{ClassTable, TypeArguments};
 
 /// The numbers of the types that a search for pairs captures are above this one. The comparison that
 /// needs the pairs counts from one and can be about types that it has captured.

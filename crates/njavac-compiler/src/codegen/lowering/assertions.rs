@@ -3,8 +3,9 @@
 use super::super::CodegenError;
 use super::super::instruction::*;
 use super::Gen;
-use crate::ast::{ExprId, Type};
+use crate::ast::ExprId;
 use crate::sema::{ASSERTIONS_DISABLED, BooleanFlow};
+use crate::types::Type;
 
 impl Gen<'_, '_> {
     pub(super) fn gen_assert(

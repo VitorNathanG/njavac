@@ -14,7 +14,7 @@ mod variable;
 #[cfg(test)]
 pub(super) use concat::concat_operand_spec;
 
-use crate::ast::{ArrayInitArena, ClassType, ExprArena, LocalDeclId, Program, Stmt, Type, VarInit};
+use crate::ast::{ArrayInitArena, ExprArena, LocalDeclId, Program, Stmt, VarInit};
 use crate::classfile::{
     Attribute, BootstrapMethod, ClassfileError, CodeAttribute, ConstantPool, Method as CfMethod,
     TableKind,
@@ -29,6 +29,7 @@ use crate::sema::{
     Analysis, EnclosingInstance, FieldInfo, MethodInfo, ResolvedInvocation, all_parameter_types,
 };
 use crate::span::Span;
+use crate::types::{ClassType, Type};
 
 use self::variable::SelectedField;
 use super::CodegenError;

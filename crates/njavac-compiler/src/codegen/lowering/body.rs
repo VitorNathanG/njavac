@@ -1,14 +1,16 @@
 use crate::ast::{
-    BinOp, ClassType, ExprId, ExprKind, ForExpr, ForInit, LocalDecl, NewObjectExpr, PrimitiveType,
-    Stmt, StmtKind, SwitchForm, SwitchGroup, Type, UnaryOp, UpdateForm, UpdateOp,
+    BinOp, ExprId, ExprKind, ForExpr, ForInit, LocalDecl, NewObjectExpr, Stmt, StmtKind,
+    SwitchForm, SwitchGroup, UnaryOp, UpdateForm, UpdateOp,
 };
 use crate::diagnostic::CompileResult;
 use crate::library::JAVA_LANG_STRING;
+use crate::primitive::PrimitiveType;
 use crate::sema::{
     BooleanFlow, CallReceiver, CompileConstant, Conversion, EnclosingInstance, LocalId,
     PrimitiveConstant, ResolvedCall, ResolvedInvocation, SwitchDispatch, UseConversion,
 };
 use crate::span::Span;
+use crate::types::{ClassType, Type};
 
 use super::super::CodegenError;
 use super::super::instruction::*;

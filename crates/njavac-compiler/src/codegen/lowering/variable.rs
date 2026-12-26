@@ -1,8 +1,9 @@
-use crate::ast::{ClassId, ClassType, ExprId, ExprKind, Type};
+use crate::ast::{ExprId, ExprKind};
 use crate::sema::{
     AccessedFieldId, CompileConstant, FieldAccess, FieldId, LibraryFieldId, LocalId, ResolvedVar,
     VariableId,
 };
+use crate::types::{ClassId, ClassType, Type};
 
 use super::super::CodegenError;
 use super::super::instruction::*;

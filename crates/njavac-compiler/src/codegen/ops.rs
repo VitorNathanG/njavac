@@ -1,5 +1,7 @@
 use super::stack::StackTy;
-use crate::ast::{BinOp, CmpOp, PrimitiveType, Type};
+use crate::ast::{BinOp, CmpOp};
+use crate::primitive::PrimitiveType;
+use crate::types::Type;
 
 use super::instruction::*;
 

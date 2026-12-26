@@ -19,8 +19,8 @@ pub(crate) use generated::{Field, GeneratedField, Operation, Parameter, Target, 
 use std::ops::Range;
 
 use crate::ast::{
-    Class, ClassId, ClassMember, ConstructorDecl, ExprId, FieldDecl, InitializerBlock, MethodBody,
-    MethodDecl, Program, Stmt, StmtKind, Type, VarInit, Visibility,
+    Class, ClassMember, ConstructorDecl, ExprId, FieldDecl, InitializerBlock, MethodBody,
+    MethodDecl, Program, Stmt, StmtKind, VarInit, Visibility,
 };
 use crate::library::{ACC_BRIDGE, ACC_FINAL, ACC_MANDATED, ACC_PRIVATE, ACC_STATIC, ACC_SYNTHETIC};
 use crate::sema::{
@@ -28,6 +28,7 @@ use crate::sema::{
     FieldInfo, MethodHeader, MethodInfo, ResolvedCall, ResolvedInvocation,
 };
 use crate::span::Span;
+use crate::types::{ClassId, Type};
 
 /// A class with the methods of its class file.
 pub struct LoweredClass<'a> {

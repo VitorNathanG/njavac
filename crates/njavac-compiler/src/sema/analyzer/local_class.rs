@@ -4,10 +4,11 @@
 use super::{
     AnonymousCreation, Assignments, Environment, MethodAnalyzer, OuterVariable, VisibleVariable,
 };
-use crate::ast::{ClassId, ExprArena, ExprId, LocalContext, Name};
+use crate::ast::{ExprArena, ExprId, Name};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::sema::{ResolvedVar, SourceType};
 use crate::span::Span;
+use crate::types::{ClassId, LocalContext};
 
 impl<'c> MethodAnalyzer<'_, 'c, '_> {
     /// Analyze the local class at `position` of the program, which is in scope from here on.

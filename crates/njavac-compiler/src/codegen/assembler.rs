@@ -1,11 +1,12 @@
 use std::rc::Rc;
 
-use crate::ast::{ClassTable, ClassType, PrimitiveType, Type};
 use crate::classfile::{
     ClassfileError, ExceptionHandler, LocalsId, StackFrame, StackId, StackMapTable, TableKind,
     VerificationType,
 };
 use crate::fxhash::FxHashMap;
+use crate::primitive::PrimitiveType;
+use crate::types::{ClassTable, ClassType, Type};
 
 use super::CodegenError;
 use super::instruction::{
@@ -1618,7 +1619,6 @@ mod tests {
     use std::num::NonZeroU8;
 
     use super::*;
-    use crate::ast::{ArrayElement, ArrayType};
     use crate::codegen::instruction::{
         AALOAD, AASTORE, ACONST_NULL, ARRAYLENGTH, BALOAD, BASTORE, CALOAD, CASTORE, DALOAD,
         DASTORE, DCONST_0, DRETURN, DUP, DUP_X2, DUP2, DUP2_X2, FALOAD, FASTORE, FCONST_0, FRETURN,
@@ -1629,6 +1629,7 @@ mod tests {
     use crate::sema::SourceType;
     use crate::sema::subtyping::least_upper_bound;
     use crate::test_library::standard;
+    use crate::types::{ArrayElement, ArrayType};
 
     fn new_emitter() -> Emitter<'static> {
         Emitter::new(

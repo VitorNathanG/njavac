@@ -5,7 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use super::scope::{Scope, UnitScope};
-use crate::ast::{Class, ClassId, ClassTable, ClassType, Parents, QualifiedName};
+use crate::ast::{Class, QualifiedName};
 use crate::diagnostic::{CompileError, Diagnostic, SemaError, SemaResult};
 use crate::fxhash::FxHashSet;
 use crate::library::{
@@ -14,6 +14,7 @@ use crate::library::{
 };
 use crate::sema::qualified::QualifiedSuperclasses;
 use crate::span::Span;
+use crate::types::{ClassId, ClassTable, ClassType, Parents};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {

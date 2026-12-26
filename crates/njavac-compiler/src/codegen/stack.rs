@@ -1,7 +1,8 @@
 use std::cmp::Ordering;
 
-use crate::ast::{ArrayElement, ArrayType, ClassTable, ClassType, PrimitiveType, Type};
 use crate::library::{CLONEABLE, SERIALIZABLE};
+use crate::primitive::PrimitiveType;
+use crate::types::{ArrayElement, ArrayType, ClassTable, ClassType, Type};
 
 use super::instruction::InstructionAnchor;
 

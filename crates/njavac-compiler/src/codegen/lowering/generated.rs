@@ -5,9 +5,9 @@ use super::super::instruction::*;
 use super::super::stack::StackValue;
 use super::Gen;
 use super::variable::{FieldReference, SelectedField};
-use crate::ast::{ClassType, Type};
 use crate::desugar::{Body, Field, GeneratedField, Operation, Parameter, Target, Value};
 use crate::library::{ACC_STATIC, JAVA_LANG_CLASS};
+use crate::types::{ClassType, Type};
 
 impl<'m> Gen<'_, 'm> {
     /// Emit an operation of `body`.

@@ -2,9 +2,9 @@
 
 use std::num::NonZeroU8;
 
-use crate::ast::{
-    ArrayElement, ArrayType, ClassTable, ClassType, ClassUse, IntersectionId, PrimitiveType, Type,
-    TypeArguments,
+use crate::primitive::PrimitiveType;
+use crate::types::{
+    ArrayElement, ArrayType, ClassTable, ClassType, ClassUse, IntersectionId, Type, TypeArguments,
 };
 
 /// The type of a variable, member, or expression (JLS 25 §4.1). Descriptors, frames, and

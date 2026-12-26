@@ -2,11 +2,12 @@
 
 use super::MethodAnalyzer;
 use super::attribution::{Candidates, MethodCandidate};
-use crate::ast::{ClassType, ClassUse, IntersectionId, Name};
+use crate::ast::Name;
 use crate::diagnostic::SemaResult;
 use crate::library::{Access, LibraryError};
 use crate::sema::SourceType;
 use crate::sema::member::{Denied, Found, FoundField, undecided_methods};
+use crate::types::{ClassType, ClassUse, IntersectionId};
 
 /// The class or interface of an intersection type that has a member.
 struct Part {

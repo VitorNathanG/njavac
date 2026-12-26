@@ -6,10 +6,11 @@ use std::collections::BTreeSet;
 
 use super::SourceType;
 use super::constants::CompileConstant;
-use crate::ast::{Class, ClassId, ClassTable, ClassType, Name, Type};
+use crate::ast::{Class, Name};
 use crate::diagnostic::{CompileError, Diagnostic, SemaError};
 use crate::fxhash::FxHashMap;
 use crate::span::Span;
+use crate::types::{ClassId, ClassTable, ClassType, Type};
 
 /// Identity of a local variable or parameter that is in scope at a local or anonymous class. The
 /// order is that of the declarations, among the variables whose values one class keeps.

@@ -717,7 +717,7 @@ Mitigation: both compilers agree. Remove when the text of §16 settles the case.
 
 Affected scope and observable limit: four steps repeat work for each local or anonymous class. The search for the number in the binary name tries all smaller numbers, the search for a name walks the local classes in scope, each local class copies the names of the variables in scope, and the search for the captured variables visits all object creations again for each step in a chain of classes (Impact 2, Frequency 1).
 
-Evidence: 4,000 local classes with one name in one class take 420 ms, and 1,000 take 35 ms. The other steps are a static trace of `find_local` in `crates/njavac-compiler/src/ast.rs`, and of `sema/analyzer/local_class.rs` and `sema/capture.rs`. The frequency is an estimate over supported programs: only generated classes have thousands of local classes.
+Evidence: 4,000 local classes with one name in one class take 420 ms, and 1,000 take 35 ms. The other steps are a static trace of `find_local` in `crates/njavac-compiler/src/types/class_table.rs`, and of `sema/analyzer/local_class.rs` and `sema/capture.rs`. The frequency is an estimate over supported programs: only generated classes have thousands of local classes.
 
 Mitigation: each visit is one lookup or comparison. Remove when each step visits a local class once.
 

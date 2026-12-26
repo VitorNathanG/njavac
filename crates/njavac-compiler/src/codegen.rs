@@ -1440,11 +1440,13 @@ mod tests {
     fn out_of_order_expr_ids_compile_without_stack_map() {
         use crate::ast::{
             Class, ClassMember, ExprArena, ExprKind, LocalDecl, LocalDeclId, LocalDeclarator,
-            MethodBody, MethodDecl, MethodModifiers, Name, Param, PrimitiveType, QualifiedName,
-            ReturnTypeSyntax, Stmt, StmtKind, Type, TypeBase, TypeSyntax,
+            MethodBody, MethodDecl, MethodModifiers, Name, Param, QualifiedName, ReturnTypeSyntax,
+            Stmt, StmtKind, TypeBase, TypeSyntax,
         };
+        use crate::primitive::PrimitiveType;
         use crate::sema::PrimitiveConstant;
         use crate::span::{Anchor, Span};
+        use crate::types::Type;
 
         // Allocate statement 2's call expression before statement 1's initializer.
         let mut exprs = ExprArena::default();
@@ -1847,9 +1849,10 @@ public class X {
         use super::stack::StackValue;
         use std::num::NonZeroU8;
 
-        use crate::ast::{ArrayElement, ClassType, PrimitiveType, Type};
         use crate::classfile::{BootstrapArg, ConstantValueEntry, Cursor, DecodedPool};
         use crate::java_string::JavaString;
+        use crate::primitive::PrimitiveType;
+        use crate::types::{ArrayElement, ClassType, Type};
 
         // Decoder rejects non-zero invokedynamic trailing bytes in either position.
         for bad_indy in [
@@ -1867,7 +1870,7 @@ public class X {
             Type::object(),
             Type::string(),
             Type::Class(ClassType::Source(
-                crate::ast::ClassTable::default()
+                crate::types::ClassTable::default()
                     .declare("", "C", 0)
                     .unwrap(),
             )),

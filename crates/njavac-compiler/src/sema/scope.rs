@@ -5,14 +5,12 @@ use super::header::Header;
 use super::library_member::{declared_member, member_classes, member_classes_among};
 use super::member::{Members, has_recorded_field};
 use super::static_import::StaticImport;
-use crate::ast::{
-    Class, ClassId, ClassTable, ClassType, ClassUse, ExprArena, ExprId, ExprKind, Import, Name,
-    QualifiedName, TypeArguments, Unit, join_package,
-};
+use crate::ast::{Class, ExprArena, ExprId, ExprKind, Import, Name, QualifiedName, Unit};
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::fxhash::FxHashMap;
 use crate::library::{ACC_STATIC, Access, Body, InnerClassRecord, Library, Selection, View};
 use crate::span::Span;
+use crate::types::{ClassId, ClassTable, ClassType, ClassUse, TypeArguments, join_package};
 
 const JAVA_LANG: &str = "java/lang";
 

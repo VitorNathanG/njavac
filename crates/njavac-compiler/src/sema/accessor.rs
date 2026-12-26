@@ -2,9 +2,10 @@
 //! around it can use. The nest gives access only to `private` members (JVMS 25 §5.4.4).
 
 use super::{FieldAccess, LibraryField, ResolvedCall, ResolvedInvocation, ResolvedVar};
-use crate::ast::{ClassId, ClassTable, ClassType, ExprId, Type};
+use crate::ast::ExprId;
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::library::LibraryError;
+use crate::types::{ClassId, ClassTable, ClassType, Type};
 
 use super::subtyping::is_class_subtype;
 

@@ -1,6 +1,5 @@
-use crate::ast::{
-    ArrayInitId, ArrayType, ExprId, ExprKind, NewArrayExpr, NewArrayKind, Type, VarInit,
-};
+use crate::ast::{ArrayInitId, ExprId, ExprKind, NewArrayExpr, NewArrayKind, VarInit};
+use crate::types::{ArrayType, Type};
 
 use super::super::CodegenError;
 use super::super::instruction::*;

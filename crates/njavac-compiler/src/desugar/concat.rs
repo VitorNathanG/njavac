@@ -1,8 +1,9 @@
 //! The split of a string concatenation into calls of `StringConcatFactory`.
 
-use crate::ast::{BinOp, ExprArena, ExprId, ExprKind, Type};
+use crate::ast::{BinOp, ExprArena, ExprId, ExprKind};
 use crate::java_string::JavaString;
 use crate::sema::{Analysis, compile_constant_to_utf16};
+use crate::types::Type;
 
 /// The limit of the factory for the slots of the operands of one call.
 const MAX_OPERAND_SLOTS: u16 = 200;

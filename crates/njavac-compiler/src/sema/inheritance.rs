@@ -6,7 +6,7 @@ use super::library_member::{has_unpermitted_exception, thrown_exceptions};
 use super::member::undecided_methods;
 use super::overriding::{Bridge, erased_exceptions, has_result_for, parameters_of};
 use super::{CONSTRUCTOR_NAME, CallReceiver};
-use crate::ast::{ArrayElement, Class, ClassId, ClassKind, ClassTable, ClassType, ClassUse, Type};
+use crate::ast::{Class, ClassKind};
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::library::{
@@ -14,6 +14,7 @@ use crate::library::{
     JvmMethod, LibraryError, Member, NamedMethods, Origin, Selection, Supertype, any_holds,
     conflicting_supertype, is_supertype,
 };
+use crate::types::{ArrayElement, ClassId, ClassTable, ClassType, ClassUse, Type};
 use std::cell::LazyCell;
 use std::ops::Deref;
 

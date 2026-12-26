@@ -11,7 +11,7 @@ use super::library_member::{
 use super::member::{Members, undecided_methods};
 use super::subtyping::is_erased_subtype;
 use super::{CONSTRUCTOR_NAME, CallReceiver, MethodHeader, ResolvedInvocation};
-use crate::ast::{Class, ClassId, ClassKind, ClassMember, ClassTable, ClassType, Type, Visibility};
+use crate::ast::{Class, ClassKind, ClassMember, Visibility};
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::library::{
@@ -21,6 +21,7 @@ use crate::library::{
     methods,
 };
 use crate::span::Span;
+use crate::types::{ClassId, ClassTable, ClassType, Type};
 
 /// A synthetic method that calls another one, whose parameters or result have other types,
 /// or that a class with less access declares.

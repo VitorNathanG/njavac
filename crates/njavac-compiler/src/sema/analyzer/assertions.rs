@@ -1,11 +1,13 @@
 //! `assert` statements (JLS 25 §14.10).
 
 use super::{MethodAnalyzer, intersect};
-use crate::ast::{ExprArena, ExprId, PrimitiveType, Type};
+use crate::ast::{ExprArena, ExprId};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::{JAVA_LANG_ASSERTION_ERROR, JAVA_LANG_THROWABLE};
+use crate::primitive::PrimitiveType;
 use crate::sema::{ASSERTIONS_DISABLED, ResolvedInvocation, SourceType};
 use crate::span::Span;
+use crate::types::Type;
 
 impl MethodAnalyzer<'_, '_, '_> {
     /// Validate `assert condition : message;`.

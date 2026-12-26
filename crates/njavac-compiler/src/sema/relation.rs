@@ -7,13 +7,13 @@ pub(super) use self::call_types::{CallTypes, Phase};
 use super::SourceType;
 use super::library_member::{VariableParameter, can_be_in_class_file, declared_type};
 use super::subtyping::{class_of, is_interface, is_reference_subtype, parts, unboxed_type};
-use crate::ast::{ClassTable, ClassType, ClassUse, TypeArguments};
 use crate::library::{
     Capture, CaptureId, ErasedType, GenericElement, GenericType, LevelArguments, LibraryError,
     Substitution, Supertype, TypeArgument, View, all_hold, any_holds, arguments_in_scope,
     arguments_of_supertype, bounds_of_parameter, has_variable_of, is_simple_capture,
     position_in_scope, types_of_parameters,
 };
+use crate::types::{ClassTable, ClassType, ClassUse, TypeArguments};
 
 /// How many types one question can compare and produce. The supertypes of a class can have ever
 /// larger type arguments, so that a comparison need not end.
@@ -915,11 +915,11 @@ fn class_file_type(
 mod tests {
     use super::Relation::{self, Either, No, Subtype, Unchecked, Undecided};
     use super::relation;
-    use crate::ast::{ClassTable, ClassUse, Intersection, TypeArguments};
     use crate::library::Library;
     use crate::sema::SourceType;
     use crate::sema::library_member::{MemberView, ParameterType, parameter_types};
     use crate::test_library::class_files::{class_path, erased};
+    use crate::types::{ClassTable, ClassUse, Intersection, TypeArguments};
 
     const CLASSES: &str = "
         interface Coll = <E:{O}>{O}

@@ -4,13 +4,14 @@ use super::capture::{Environment, VisibleVariable};
 use super::library_member::MemberView;
 use super::scope::Scope;
 use super::{ClassMembers, FieldId, FieldInfo, MethodHeader};
-use crate::ast::{ClassId, ClassTable, ClassType, ClassUse, Name};
+use crate::ast::Name;
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::library::{
     ACC_PRIVATE, ACC_PROTECTED, ACC_STATIC, Access, CaptureId, ClassFileRecord, FieldRecord,
     JAVA_LANG_OBJECT, LibraryError, MethodRecord, Origin, Supertype, View, is_inherited,
 };
 use crate::span::Span;
+use crate::types::{ClassId, ClassTable, ClassType, ClassUse};
 
 /// The classes of a program and the members that the source declares.
 #[derive(Clone, Copy)]

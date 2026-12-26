@@ -1,14 +1,16 @@
 use super::super::CodegenError;
 use super::super::stack::{StackTy, StackValue};
 use super::variable::{FieldReference, SelectedField};
-use crate::ast::{BinOp, ClassId, ClassType, ExprId, ExprKind, PrimitiveType, Type};
+use crate::ast::{BinOp, ExprId, ExprKind};
 use crate::desugar::{boxing_call, unboxing_call};
 use crate::java_string::JavaString;
 use crate::library::JAVA_LANG_THROWABLE;
+use crate::primitive::PrimitiveType;
 use crate::sema::{
     AccessorId, CapturedVariable, CompileConstant, Conversion, PrimitiveConstant,
     ResolvedInvocation, VariableId,
 };
+use crate::types::{ClassId, ClassType, Type};
 
 use super::super::instruction::*;
 use super::super::ops::*;

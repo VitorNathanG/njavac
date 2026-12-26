@@ -3,10 +3,7 @@
 use std::cell::RefCell;
 
 use super::{AnonymousCreation, ConstructorCaller, MethodAnalyzer, object_takes_no_arguments};
-use crate::ast::{
-    ClassId, ClassType, ClassUse, ExprArena, ExprId, LocalContext, Name, NewObjectExpr, Type,
-    Visibility,
-};
+use crate::ast::{ExprArena, ExprId, Name, NewObjectExpr, Visibility};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::sema::library_member::is_checked;
 use crate::sema::overriding::erased_exceptions;
@@ -15,6 +12,7 @@ use crate::sema::{
     Arguments, CONSTRUCTOR_NAME, CallReceiver, DirectAttribution, EnclosingInstance, ResolvedCall,
     ResolvedInvocation, SourceType, constructor_header,
 };
+use crate::types::{ClassId, ClassType, ClassUse, LocalContext, Type};
 
 /// The constructor that the one of an anonymous class calls.
 struct SuperclassConstructor {

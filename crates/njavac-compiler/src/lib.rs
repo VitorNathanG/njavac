@@ -17,10 +17,12 @@ pub mod java_string;
 pub mod lexer;
 pub mod library;
 pub mod parser;
+pub mod primitive;
 pub mod sema;
 pub mod span;
 #[cfg(test)]
 mod test_library;
+pub mod types;
 
 use codegen::ClassPlan;
 pub use codegen::CompiledClass;
