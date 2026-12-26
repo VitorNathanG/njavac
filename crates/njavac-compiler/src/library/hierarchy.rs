@@ -10,7 +10,7 @@ use super::{
     LibraryError, Origin,
 };
 use crate::source_type::{
-    ArgumentsId, Capture, CaptureId, Certain, ClassType, JAVA_LANG_OBJECT, LevelArguments,
+    Capture, CaptureId, Certain, ClassType, Hidden, JAVA_LANG_OBJECT, LevelArguments,
     LibraryClassId, SourceType, Substitution, TypeArgument, TypeArguments, TypeParameterId,
     TypeTable, Unknown, Variable, arguments_of,
 };
@@ -226,6 +226,8 @@ pub(crate) struct InducedTypes {
     pub(crate) parameters: Vec<(Arc<str>, SourceType)>,
     /// For each type parameter the one of a part whose type variable it stands for.
     pub(crate) captured: Vec<CapturedParameter>,
+    /// What a type parameter of a supertype can hide if the parts do not give its type.
+    pub(crate) hidden: Hidden,
 }
 
 /// A type parameter that is in scope in the class of a part.
@@ -241,20 +243,14 @@ pub(crate) struct InducedPart<'a> {
     pub(crate) class: &'a Supertype,
     /// How the type of the part sees its class.
     pub(crate) view: View,
-    /// The type arguments, if they are known.
-    pub(crate) arguments: Option<ArgumentsId>,
+    pub(crate) arguments: TypeArguments,
 }
 
 impl InducedPart<'_> {
     /// The type for each type parameter in scope after the capture `id` of the part.
     pub(crate) fn types(&self, table: &TypeTable, id: CaptureId) -> Substitution {
-        let types = self.arguments.and_then(|arguments| {
-            types_of_parameters(table, self.class, TypeArguments::Known(arguments), id).ok()
-        });
-        types.unwrap_or_else(|| {
-            let parameters = self.class.scope.types.parameters().cloned();
-            parameters.map(|it| (it, SourceType::Unknown)).collect()
-        })
+        let types = types_of_parameters(table, self.class, self.arguments, id);
+        types.unwrap_or_else(|_| unknown_types(self.class, self.arguments))
     }
 
     /// The erasure of the type variable that the capture has at `position` (JLS 25 §4.6, §5.1.10):
@@ -267,7 +263,7 @@ impl InducedPart<'_> {
         position: usize,
         is_subtype: &dyn Fn(SourceType, SourceType) -> bool,
     ) -> Option<SourceType> {
-        let levels = table.arguments(self.arguments?);
+        let levels = table.levels_of(self.arguments).ok()?;
         let argument = arguments_in_scope(self.class, &levels).ok()?[position];
         let parameter = self.class.scope.parameters().nth(position)?;
         // Another type parameter as the bound can have a type argument.
@@ -298,6 +294,7 @@ impl InducedTypes {
             links: Vec::with_capacity(parts.len()),
             parameters: Vec::new(),
             captured: Vec::new(),
+            hidden: Hidden::Nothing,
         };
         // It is in no type of the class.
         let id = CaptureId::Comparison(0);
@@ -312,7 +309,7 @@ impl InducedTypes {
                             continue;
                         }
                         let erasure = part.erasure_in_class(table, position, is_subtype);
-                        *ty = erasure.map_or(SourceType::Unknown, |it| {
+                        *ty = erasure.map_or(SourceType::Unknown(Hidden::LowerBound), |it| {
                             induced
                                 .captured
                                 .push(CapturedParameter { part: at, position });
@@ -324,6 +321,11 @@ impl InducedTypes {
                 View::NotRaw => Link::NotKnown(Unknown::ClassFile),
                 View::Undecided(reason) => Link::NotKnown(reason),
             };
+            let has_none =
+                part.arguments == TypeArguments::None && !matches!(part.view, View::Undecided(_));
+            if !has_none && part.arguments.hidden() == Hidden::LowerBound {
+                induced.hidden = Hidden::LowerBound;
+            }
             induced.links.push(link);
         }
         induced
@@ -380,7 +382,7 @@ fn link(
             // No supertype has such an argument (JLS 25 §8.1.4, §8.1.5).
             ParsedTypeArgument::Unbounded
             | ParsedTypeArgument::Extends(_)
-            | ParsedTypeArgument::Super(_) => SourceType::Unknown,
+            | ParsedTypeArgument::Super(_) => SourceType::Unknown(Hidden::LowerBound),
         }));
     }
     let parameters = scope.types.parameters().cloned();
@@ -555,10 +557,18 @@ pub(crate) fn types_of_parameters(
             };
             table.type_variable(Variable::Captured(capture, position))
         }
-        _ => SourceType::Unknown,
+        _ => SourceType::Unknown(Hidden::LowerBound),
     });
     let parameters = class.scope.types.parameters().cloned();
     Ok(parameters.zip(types).collect())
+}
+
+/// An unknown type for each type parameter in scope in `class`, for a type of it whose type
+/// arguments `arguments` do not give them.
+pub(crate) fn unknown_types(class: &Supertype, arguments: TypeArguments) -> Substitution {
+    let parameters = class.scope.types.parameters().cloned();
+    let types = parameters.map(|it| (it, SourceType::Unknown(arguments.hidden())));
+    types.collect()
 }
 
 /// Whether the bounds of the type variables tell all that is known of them after the capture of a
@@ -865,7 +875,7 @@ impl Scope {
                         parameter: id.clone(),
                         erased: erased.resolve(table),
                     }),
-                    None => SourceType::Unknown,
+                    None => SourceType::Unknown(Hidden::LowerBound),
                 };
                 types.push((id, ty));
             }
@@ -1023,7 +1033,7 @@ pub(crate) fn is_supertype(types: &[Supertype], supertype: usize, of: usize) -> 
 mod tests {
     use super::Unknown::{ClassFile, Limit, Mismatch};
     use super::{Link, MAX_WAYS, Scope, TypeParameterId, View, add_way};
-    use crate::source_type::{ClassType, SourceElement, SourceType, TypeTable};
+    use crate::source_type::{ClassType, Hidden, SourceElement, SourceType, TypeTable};
     use crate::test_library::class_files::class_path;
 
     #[test]
@@ -1047,7 +1057,8 @@ mod tests {
         let class = library.require("Outer$In").unwrap();
         let table = TypeTable::default();
         let types = Scope::of(&library, &class, &table).unwrap().types;
-        let given = [1, 2].map(|dims| SourceType::with_dims(SourceElement::Unknown, dims));
+        let given =
+            [1, 2].map(|dims| SourceType::with_dims(SourceElement::Unknown(Hidden::Nothing), dims));
         let arguments = types.parameters().cloned().zip(given).collect();
         assert_eq!(types.replaced_by(&table, &arguments), arguments);
         assert_eq!(table.equals(types.at(0), types.at(1)), Ok(false));
@@ -1056,7 +1067,7 @@ mod tests {
     #[test]
     fn too_many_ways_are_a_limit() {
         let way = |dims| {
-            let ty = SourceType::with_dims(SourceElement::Unknown, dims);
+            let ty = SourceType::with_dims(SourceElement::Unknown(Hidden::Nothing), dims);
             let parameter = TypeParameterId {
                 class: ClassType::Object,
                 position: 0,

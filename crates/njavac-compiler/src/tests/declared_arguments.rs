@@ -73,8 +73,7 @@ fn library(classes: &str) -> (Root, Library) {
 fn in_method(code: &str) -> String {
     format!(
         "class X {{
-            static void o(Object x) {{ }} static void o(List x) {{ }}
-            static void o(Outer.Base x) {{ }}
+            static void list(List x) {{ }} static void base(Outer.Base x) {{ }}
             void f(Use u, boolean c) {{ {code} }}
         }}"
     )
@@ -125,9 +124,9 @@ fn a_class_keeps_arguments_that_do_not_fit_its_type_parameters_inside_another_ty
 fn a_conditional_keeps_arguments_with_equal_parts() {
     let (_root, library) = library("");
     // The argument of `Outer` is not known.
-    let inner = "o((c ? u.g().inner() : u.g().inner()).get());";
+    let inner = "base((c ? u.g().inner() : u.g().inner()).get());";
     select(&library, inner, "(LOuter$Base;)V");
-    let nested = "o((c ? u.nested() : u.nested()).get());";
+    let nested = "list((c ? u.nested() : u.nested()).get());";
     select(&library, nested, "(LList;)V");
 }
 
@@ -192,8 +191,8 @@ fn a_class_with_more_than_1024_types_keeps_its_name() {
            twice()LTwice; = ()LTwice<LMap<{arguments}>;>;",
         more = "{S}".repeat(1100),
     ));
-    select(&library, "o(new Large().huge().get());", "(LList;)V");
-    select(&library, "o(new Large().twice().get());", "(LList;)V");
+    select(&library, "list(new Large().huge().get());", "(LList;)V");
+    select(&library, "list(new Large().twice().get());", "(LList;)V");
 }
 
 #[test]

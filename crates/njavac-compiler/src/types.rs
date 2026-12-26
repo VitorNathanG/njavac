@@ -7,7 +7,8 @@ use std::num::NonZeroU8;
 use crate::library::{CapturedParameter, Element, ErasedType};
 use crate::primitive::PrimitiveType;
 use crate::source_type::{
-    ClassType, IntersectionId, JAVA_LANG_OBJECT, JAVA_LANG_STRING, SourceElement, SourceType,
+    ClassType, Hidden, IntersectionId, JAVA_LANG_OBJECT, JAVA_LANG_STRING, SourceElement,
+    SourceType,
 };
 
 pub use class_table::{ClassTable, ClassTableError, join_package};
@@ -19,6 +20,8 @@ pub(crate) struct InducedClass {
     pub(crate) class: ClassType,
     /// For each of its type parameters the one of a part whose type variable it stands for.
     captured: Vec<CapturedParameter>,
+    /// What a type parameter of a supertype can hide if the parts do not give its type.
+    hidden: Hidden,
 }
 
 /// How class files write the type `ty` of a field or parameter.
@@ -249,7 +252,7 @@ impl SourceType {
             SourceType::Primitive(ty) => Type::Primitive(ty),
             SourceType::Class(class, _) => Type::Class(class),
             SourceType::Intersection(id) => Type::Class(intersection_class(classes, id)),
-            SourceType::Variable(_) | SourceType::Unknown => {
+            SourceType::Variable(_) | SourceType::Unknown(_) => {
                 classes.upper(self).ty().erasure(classes)
             }
             SourceType::Array(array) => {
@@ -259,7 +262,7 @@ impl SourceType {
                     SourceElement::Intersection(id) => {
                         ArrayElement::Class(intersection_class(classes, id))
                     }
-                    SourceElement::Variable(_) | SourceElement::Unknown => {
+                    SourceElement::Variable(_) | SourceElement::Unknown(_) => {
                         return classes.upper(self).ty().erasure(classes);
                     }
                 };

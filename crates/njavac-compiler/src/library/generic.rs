@@ -6,9 +6,9 @@ use std::sync::Arc;
 use super::signature::{Element, ErasedType};
 use crate::primitive::PrimitiveType;
 use crate::source_type::{
-    Certain, ClassUse, JAVA_LANG_OBJECT, LevelArguments, MAX_PRODUCED, SourceElement, SourceType,
-    Substitution, TypeArgument, TypeArguments, TypeTable, Unknown, Variable, all_equal, all_hold,
-    any_holds, take_work,
+    Certain, ClassUse, Hidden, JAVA_LANG_OBJECT, LevelArguments, MAX_PRODUCED, SourceElement,
+    SourceType, Substitution, TypeArgument, TypeArguments, TypeTable, Unknown, Variable, all_equal,
+    all_hold, any_holds, take_work,
 };
 
 /// A type as a signature has it, with names.
@@ -179,7 +179,17 @@ impl Substitution {
     /// these arguments also where the source does not write them, and then the `T` in
     /// `Outer<T>.Base` can belong to any class. Nothing tells it from a `T` in scope.
     pub(crate) fn resolve(&self, table: &TypeTable, ty: &GenericType) -> SourceType {
-        self.resolve_argument(table, ty, false)
+        self.resolve_member(table, ty, Hidden::LowerBound)
+    }
+
+    /// `resolve` for the type of a member. An unknown type in place of a name can hide `hidden`.
+    pub(crate) fn resolve_member(
+        &self,
+        table: &TypeTable,
+        ty: &GenericType,
+        hidden: Hidden,
+    ) -> SourceType {
+        self.resolve_part(table, ty, false, hidden)
     }
 
     /// Like `resolve`, but without a type if this takes more than `left`.
@@ -189,7 +199,7 @@ impl Substitution {
         ty: &GenericType,
         left: &mut usize,
     ) -> Result<SourceType, Unknown> {
-        self.translate(table, ty, false, left)
+        self.translate(table, ty, false, Hidden::LowerBound, left)
     }
 
     /// `resolve` for a type argument, which is one of an enclosing class if `is_outer`.
@@ -199,36 +209,52 @@ impl Substitution {
         ty: &GenericType,
         is_outer: bool,
     ) -> SourceType {
-        self.translate(table, ty, is_outer, &mut { MAX_PRODUCED })
+        self.resolve_part(table, ty, is_outer, Hidden::LowerBound)
+    }
+
+    /// `translate`, but without the type arguments if they are beyond the limit.
+    fn resolve_part(
+        &self,
+        table: &TypeTable,
+        ty: &GenericType,
+        is_outer: bool,
+        hidden: Hidden,
+    ) -> SourceType {
+        self.translate(table, ty, is_outer, hidden, &mut { MAX_PRODUCED })
             .unwrap_or_else(|_| match &ty.element {
                 GenericElement::Class { name, .. } => {
                     let class = ClassUse {
                         class: table.class_named(name),
-                        arguments: TypeArguments::Given,
+                        arguments: TypeArguments::Given(Hidden::LowerBound),
                     };
                     SourceType::with_dims(class.into(), ty.dims)
                 }
-                _ => SourceType::Unknown,
+                _ => SourceType::Unknown(Hidden::LowerBound),
             })
     }
 
-    /// The type is a type argument of an enclosing class if `is_outer`.
+    /// The type is a type argument of an enclosing class if `is_outer`. An unknown type in place of
+    /// a name can hide `hidden`.
     fn translate(
         &self,
         table: &TypeTable,
         ty: &GenericType,
         is_outer: bool,
+        hidden: Hidden,
         left: &mut usize,
     ) -> Result<SourceType, Unknown> {
         if is_outer && ty.has_type_parameter() {
             take_work(left)?;
-            return Ok(SourceType::Unknown);
+            return Ok(SourceType::Unknown(Hidden::LowerBound));
         }
         if let GenericElement::Named(name) = &ty.element {
             let position = self.parameters().position(|it| it.name == *name);
             return match position {
                 Some(position) => table.in_place_of(self.at(position), ty.dims, left),
-                None => Ok(SourceType::with_dims(SourceElement::Unknown, ty.dims)),
+                None => Ok(SourceType::with_dims(
+                    SourceElement::Unknown(hidden),
+                    ty.dims,
+                )),
             };
         }
         take_work(left)?;
@@ -248,7 +274,7 @@ impl Substitution {
                     levels.push(LevelArguments {
                         name_length: level.name_length,
                         arguments: arguments
-                            .map(|it| self.translate_argument(table, it, is_outer, left))
+                            .map(|it| self.translate_argument(table, it, is_outer, hidden, left))
                             .collect::<Result<_, _>>()?,
                     });
                 }
@@ -269,9 +295,10 @@ impl Substitution {
         table: &TypeTable,
         argument: &ParsedTypeArgument,
         is_outer: bool,
+        hidden: Hidden,
         left: &mut usize,
     ) -> Result<TypeArgument, Unknown> {
-        let mut translate = |ty: &GenericType| self.translate(table, ty, is_outer, left);
+        let mut translate = |ty: &GenericType| self.translate(table, ty, is_outer, hidden, left);
         Ok(match argument {
             ParsedTypeArgument::Exact(ty) => TypeArgument::Exact(translate(ty)?),
             ParsedTypeArgument::Extends(ty) => TypeArgument::extending(translate(ty)?),
@@ -343,7 +370,8 @@ impl GenericSignature {
         }
         let is_erasure = all_equal(&self.parameters, &other.parameters, |own, parameter| {
             let erasure = table.erasure(*parameter, &other.bounds);
-            let unknown = SourceType::with_dims(SourceElement::Unknown, parameter.dims());
+            let unknown =
+                SourceType::with_dims(SourceElement::Unknown(Hidden::LowerBound), parameter.dims());
             table.equals(*own, erasure.unwrap_or(unknown))
         });
         any_holds([is_equal, is_erasure])

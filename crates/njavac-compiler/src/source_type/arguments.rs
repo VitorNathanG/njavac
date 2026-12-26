@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use super::{
-    ArgumentsId, Certain, ClassType, ClassUse, SourceElement, SourceType, TypeArguments, TypeTable,
-    Unknown, all_equal, known_if, take_work,
+    ArgumentsId, Certain, ClassType, ClassUse, Hidden, SourceElement, SourceType, TypeArguments,
+    TypeTable, Unknown, all_equal, known_if, take_work,
 };
 
 /// How many types and wildcards a substitution can produce for one type.
@@ -101,6 +101,8 @@ impl TypeArgument {
 pub(super) struct Facts {
     /// Whether a part or the type arguments of one are not known.
     pub(super) has_unknown: bool,
+    /// Whether one of these parts can hide a type variable with a lower bound.
+    pub(super) has_hidden_bound: bool,
     pub(super) has_type_parameter: bool,
     pub(super) has_captured_variable: bool,
     /// The number of types and wildcards, with those in the type arguments of captures. It ends at
@@ -111,6 +113,7 @@ pub(super) struct Facts {
 impl Facts {
     pub(super) const NONE: Self = Self {
         has_unknown: false,
+        has_hidden_bound: false,
         has_type_parameter: false,
         has_captured_variable: false,
         count: 0,
@@ -124,6 +127,7 @@ impl Facts {
     fn and(self, other: Self) -> Self {
         Self {
             has_unknown: self.has_unknown || other.has_unknown,
+            has_hidden_bound: self.has_hidden_bound || other.has_hidden_bound,
             has_type_parameter: self.has_type_parameter || other.has_type_parameter,
             has_captured_variable: self.has_captured_variable || other.has_captured_variable,
             count: self.count.saturating_add(other.count).min(MAX_COUNT),
@@ -249,6 +253,12 @@ impl TypeTable {
         self.facts(ty).has_captured_variable
     }
 
+    /// Whether a part of the type arguments that is not known can hide a type variable with a lower
+    /// bound.
+    pub(crate) fn has_hidden_bound(&self, arguments: ArgumentsId) -> bool {
+        self.facts_of_arguments(arguments).has_hidden_bound
+    }
+
     /// The captures whose type variables are in the type arguments, but not those that they mention
     /// in turn.
     pub(crate) fn captures_in(&self, arguments: ArgumentsId) -> Vec<Capture> {
@@ -295,7 +305,7 @@ impl TypeTable {
             let element = match element {
                 SourceElement::Primitive(_) | SourceElement::Intersection(_) => element,
                 SourceElement::Class(class) => class.class.into(),
-                SourceElement::Unknown => return None,
+                SourceElement::Unknown(_) => return None,
                 SourceElement::Variable(id) => match &*self.variable(id) {
                     Variable::OfClass { erased, .. } => {
                         let (element, own_dims) = erased.element();
@@ -321,14 +331,16 @@ impl TypeTable {
         };
         match element {
             SourceElement::Primitive(_) | SourceElement::Intersection(_) => Facts::ONE,
-            SourceElement::Unknown => Facts {
+            SourceElement::Unknown(hidden) => Facts {
                 has_unknown: true,
+                has_hidden_bound: hidden == Hidden::LowerBound,
                 ..Facts::ONE
             },
             SourceElement::Class(ClassUse { arguments, .. }) => match arguments {
                 TypeArguments::None => Facts::ONE,
-                TypeArguments::Given | TypeArguments::Perhaps => Facts {
+                TypeArguments::Given(hidden) | TypeArguments::Perhaps(hidden) => Facts {
                     has_unknown: true,
+                    has_hidden_bound: hidden == Hidden::LowerBound,
                     ..Facts::ONE
                 },
                 TypeArguments::Known(id) => Facts::ONE.and(self.facts_of_arguments(id)),
@@ -376,7 +388,9 @@ impl TypeTable {
         left: &mut usize,
     ) -> Result<SourceType, Unknown> {
         self.facts(ty).take(left)?;
-        Ok(ty.array(dims).unwrap_or(SourceType::Unknown))
+        Ok(ty
+            .array(dims)
+            .unwrap_or(SourceType::Unknown(Hidden::LowerBound)))
     }
 
     /// The type `ty` with the types of `types` in place of the type parameters, all at the same
@@ -403,7 +417,10 @@ impl TypeTable {
             SourceElement::Variable(id) => match &*self.variable(id) {
                 Variable::OfClass { parameter, .. } => match types.of(parameter) {
                     Some(found) => self.in_place_of(found, dims, left),
-                    None => Ok(SourceType::with_dims(SourceElement::Unknown, dims)),
+                    None => Ok(SourceType::with_dims(
+                        SourceElement::Unknown(Hidden::LowerBound),
+                        dims,
+                    )),
                 },
                 Variable::OfMethod(_) | Variable::Captured(..) => {
                     facts.take(left)?;
@@ -435,7 +452,7 @@ impl TypeTable {
             SourceElement::Class(_)
             | SourceElement::Primitive(_)
             | SourceElement::Intersection(_)
-            | SourceElement::Unknown => unreachable!("the type has a type parameter"),
+            | SourceElement::Unknown(_) => unreachable!("the type has a type parameter"),
         }
     }
 
@@ -462,9 +479,9 @@ impl TypeTable {
     pub(crate) fn equals(&self, a: SourceType, b: SourceType) -> Certain {
         let ((element, dims), (other, other_dims)) = (a.element(), b.element());
         match (element, other) {
-            (SourceElement::Unknown, SourceElement::Unknown) => Err(Unknown::TypeArguments),
-            (SourceElement::Unknown, _) => equals_unknown(b, dims),
-            (_, SourceElement::Unknown) => equals_unknown(a, other_dims),
+            (SourceElement::Unknown(_), SourceElement::Unknown(_)) => Err(Unknown::TypeArguments),
+            (SourceElement::Unknown(_), _) => equals_unknown(b, dims),
+            (_, SourceElement::Unknown(_)) => equals_unknown(a, other_dims),
             _ if dims != other_dims => Ok(false),
             (SourceElement::Class(a), SourceElement::Class(b)) => {
                 if a.class != b.class {
@@ -479,8 +496,8 @@ impl TypeTable {
     /// `equals` for the type arguments of two types of one class.
     fn equal_arguments(&self, a: TypeArguments, b: TypeArguments) -> Certain {
         let (a, b) = match (a, b) {
-            (TypeArguments::Given | TypeArguments::Perhaps, _)
-            | (_, TypeArguments::Given | TypeArguments::Perhaps) => {
+            (TypeArguments::Given(_) | TypeArguments::Perhaps(_), _)
+            | (_, TypeArguments::Given(_) | TypeArguments::Perhaps(_)) => {
                 return Err(Unknown::TypeArguments);
             }
             (TypeArguments::None, TypeArguments::None) => return Ok(true),
@@ -508,8 +525,8 @@ impl TypeTable {
                 self.equals(a, b)
             }
             // The unknown bound can be `Object`.
-            (Unbounded, Extends(SourceType::Unknown))
-            | (Extends(SourceType::Unknown), Unbounded) => Err(Unknown::TypeArguments),
+            (Unbounded, Extends(SourceType::Unknown(_)))
+            | (Extends(SourceType::Unknown(_)), Unbounded) => Err(Unknown::TypeArguments),
             (Unbounded, Unbounded) => Ok(true),
             (Exact(_) | Unbounded | Extends(_) | Super(_), _) => Ok(false),
         }
@@ -551,9 +568,9 @@ mod tests {
     fn an_unknown_part_leaves_equality_open() {
         use TypeArgument::{Exact, Extends, Super, Unbounded};
         let table = TypeTable::default();
-        let given = SourceType::Class(ClassType::String, TypeArguments::Given);
+        let given = SourceType::Class(ClassType::String, TypeArguments::Given(Hidden::Nothing));
         let string = SourceType::string();
-        let unknown = |dims| array(SourceElement::Unknown, dims);
+        let unknown = |dims| array(SourceElement::Unknown(Hidden::Nothing), dims);
         let of = |argument| with_argument(&table, argument);
         for (a, b, expected) in [
             // Both have one identifier.

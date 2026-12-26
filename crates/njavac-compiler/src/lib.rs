@@ -205,6 +205,7 @@ mod tests {
     mod evident_arguments;
     mod exceptions;
     mod finally_clauses;
+    mod hidden_bounds;
     mod inheritance;
     mod inner_class_names;
     mod inner_classes;

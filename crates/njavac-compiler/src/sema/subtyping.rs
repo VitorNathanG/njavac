@@ -4,6 +4,7 @@ use std::cmp::Ordering;
 use std::mem::discriminant;
 
 use super::primitive_widens_to;
+use super::relation::hidden_in;
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::library::{
     ACC_FINAL, Access, CLONEABLE, ClassFileRecord, LibraryError, Origin, SERIALIZABLE, View,
@@ -492,12 +493,14 @@ pub(super) fn intersection_of(classes: &ClassTable<'_>, mut parts: Vec<ClassUse>
     }
 }
 
-/// The type of a conditional expression whose operands both have the type `ty` and are not `null`.
+/// The type of a conditional expression whose operands both have the type `ty`.
 /// The type arguments that the capture of `? super` gives are not known (JLS 25 §4.10.4, §15.25.3).
 pub(super) fn type_of_two_values(
     classes: &ClassTable<'_>,
     ty: UpperType,
 ) -> Result<UpperType, LibraryError> {
+    // Two parts with one supertype must hide the same, or its type arguments are lost.
+    let hidden = || hidden_in(classes, [ty.ty()]);
     let without_variables = |ty: UpperType| {
         let TypeArguments::Known(id) = ty.arguments() else {
             return ty;
@@ -506,7 +509,7 @@ pub(super) fn type_of_two_values(
         if arguments_of(&levels).all(|it| !matches!(it, TypeArgument::Super(_))) {
             ty
         } else {
-            ty.with_arguments(TypeArguments::Given)
+            ty.with_arguments(TypeArguments::Given(hidden()))
         }
     };
     let SourceType::Intersection(id) = ty.ty() else {
@@ -542,12 +545,13 @@ fn with_common_arguments(
         views.push(view(classes, it, class)?);
     }
     let all_are = |view: View| views.iter().all(|&it| it == view);
+    let hidden = hidden_in(classes, types.iter().map(|it| it.ty()));
     Ok(ty.with_arguments(if all_are(View::Raw) {
         TypeArguments::None
     } else if all_are(View::NotRaw) {
-        TypeArguments::Given
+        TypeArguments::Given(hidden)
     } else {
-        TypeArguments::Perhaps
+        TypeArguments::Perhaps(hidden)
     }))
 }
 

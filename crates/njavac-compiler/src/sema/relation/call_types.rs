@@ -17,8 +17,8 @@ use crate::sema::subtyping::{
     unboxed_type,
 };
 use crate::source_type::{
-    Capture, CaptureId, SourceType, TypeArgument, TypeArguments, Unknown, UpperType, any_holds,
-    arguments_of,
+    Capture, CaptureId, Hidden, SourceElement, SourceType, TypeArgument, TypeArguments, Unknown,
+    UpperType, any_holds, arguments_of,
 };
 use crate::types::ClassTable;
 
@@ -205,13 +205,9 @@ impl<'c, 'l> CallTypes<'c, 'l> {
     /// The pairs for a question with `from` on the left. Nothing outside a call.
     fn pairs_for(&self, from: SourceType) -> Option<Pairs> {
         let captured = self.captured.as_ref()?;
-        let of_call = self.pairs.get_or_init(|| {
-            let mut pairs = Pairs::new(Vec::new());
-            for &ty in captured {
-                pairs.add_type(self.classes, ty);
-            }
-            pairs.found
-        });
+        let of_call = self
+            .pairs
+            .get_or_init(|| Pairs::of_types(self.classes, captured.iter().copied()).found);
         let mut pairs = Pairs::new(of_call.clone());
         if !captured.contains(&from) {
             pairs.add_type(self.classes, from);
@@ -268,6 +264,15 @@ impl Pairs {
     pub(super) fn of_type(classes: &ClassTable<'_>, ty: SourceType) -> Self {
         let mut pairs = Self::new(Vec::new());
         pairs.add(classes, ty);
+        pairs
+    }
+
+    /// The pairs of the captures of `types`.
+    fn of_types(classes: &ClassTable<'_>, types: impl IntoIterator<Item = SourceType>) -> Self {
+        let mut pairs = Self::new(Vec::new());
+        for ty in types {
+            pairs.add_type(classes, ty);
+        }
         pairs
     }
 
@@ -394,6 +399,12 @@ impl Pairs {
             let capture = match next {
                 Open::Capture(capture) => capture,
                 Open::Type(ty) => match (UpperType::of(ty).and_then(class_of), ty.arguments()) {
+                    (Some(_), TypeArguments::Given(hidden) | TypeArguments::Perhaps(hidden)) => {
+                        if hidden == Hidden::LowerBound {
+                            self.add_unknown();
+                        }
+                        continue;
+                    }
                     (Some(class), TypeArguments::Known(arguments)) => {
                         self.captures += 1;
                         Capture {
@@ -410,6 +421,9 @@ impl Pairs {
             };
             if !seen.insert(capture.id) {
                 continue;
+            }
+            if table.has_hidden_bound(capture.arguments) {
+                self.add_unknown();
             }
             let levels = table.arguments(capture.arguments);
             let has_lower_bound =
@@ -483,6 +497,10 @@ impl Pairs {
                     lower: known_erasure(classes, lower),
                     upper,
                 });
+                // The bounds of an unknown bound are not known.
+                if matches!(bound.element().0, SourceElement::Unknown(_)) {
+                    self.add_unknown();
+                }
                 open.push(Open::Type(bound));
             }
         }
@@ -507,11 +525,23 @@ impl Pairs {
     }
 }
 
+/// What a type can hide that has parts of `types` as type arguments that are not known.
+pub(in crate::sema) fn hidden_in(
+    classes: &ClassTable<'_>,
+    types: impl IntoIterator<Item = SourceType>,
+) -> Hidden {
+    if Pairs::of_types(classes, types).found.is_empty() {
+        Hidden::Nothing
+    } else {
+        Hidden::LowerBound
+    }
+}
+
 /// Whether there can be a wildcard in the type `ty` of an expression or a parameter, or behind it.
 /// A type variable comes from one.
 fn can_have_wildcards(ty: SourceType) -> bool {
     UpperType::of(ty).is_none_or(|it| it.intersection().is_some())
-        || matches!(ty.arguments(), TypeArguments::Known(_))
+        || ty.arguments() != TypeArguments::None
 }
 
 /// The erasure of `ty`. Nothing for a type variable of a capture, and if a class file is missing

@@ -222,6 +222,7 @@ impl<'l> ClassTable<'l> {
         let class = Arc::new(InducedClass {
             class: ClassType::Library(class),
             captured: induced.captured,
+            hidden: induced.hidden,
         });
         self.induced.borrow_mut().insert(key, Arc::clone(&class));
         Ok(class)
@@ -235,7 +236,11 @@ impl<'l> ClassTable<'l> {
         induced: &InducedClass,
     ) -> Result<ClassUse, LibraryError> {
         if induced.captured.is_empty() {
-            return Ok(ClassUse::erased(induced.class));
+            // The class has no type parameters, but those of its supertypes can lack a type.
+            return Ok(ClassUse {
+                class: induced.class,
+                arguments: TypeArguments::Given(induced.hidden),
+            });
         }
         let capture = |part| {
             Ok(self
@@ -261,10 +266,7 @@ impl<'l> ClassTable<'l> {
         Ok(InducedPart {
             class: &self.supertypes(part.class)?[0],
             view: self.own_view(part)?,
-            arguments: match part.arguments {
-                TypeArguments::Known(id) => Some(id),
-                TypeArguments::None | TypeArguments::Given | TypeArguments::Perhaps => None,
-            },
+            arguments: part.arguments,
         })
     }
 
@@ -287,8 +289,8 @@ impl<'l> ClassTable<'l> {
     /// How the type `ty` sees its own class. The supertypes are not needed.
     pub(crate) fn own_view(&self, ty: ClassUse) -> Result<View, LibraryError> {
         Ok(match ty.arguments {
-            TypeArguments::Given | TypeArguments::Known(_) => View::NotRaw,
-            TypeArguments::Perhaps => View::Undecided(Unknown::TypeArguments),
+            TypeArguments::Given(_) | TypeArguments::Known(_) => View::NotRaw,
+            TypeArguments::Perhaps(_) => View::Undecided(Unknown::TypeArguments),
             TypeArguments::None => {
                 let library = self.library.library();
                 library.view_without_arguments(self.record(ty.class)?, &self.types)?
@@ -308,10 +310,10 @@ impl<'l> ClassTable<'l> {
         let with_arguments = || hierarchy.seen(&self.types, true, position);
         Ok(match ty.arguments {
             TypeArguments::None => (raw().view, raw()),
-            TypeArguments::Given | TypeArguments::Known(_) => {
+            TypeArguments::Given(_) | TypeArguments::Known(_) => {
                 (with_arguments().view, with_arguments())
             }
-            TypeArguments::Perhaps => (raw().view.merge(with_arguments().view), raw()),
+            TypeArguments::Perhaps(_) => (raw().view.merge(with_arguments().view), raw()),
         })
     }
 
@@ -895,6 +897,7 @@ impl<'l> ClassTable<'l> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::source_type::Hidden;
     use crate::test_library::class_files::class_path;
 
     #[test]
@@ -926,7 +929,7 @@ mod tests {
             let position = types.iter().position(|it| it.record.name == "p/A");
             let given = ClassUse {
                 class: induced,
-                arguments: TypeArguments::Given,
+                arguments: TypeArguments::Given(Hidden::Nothing),
             };
             let (_, seen) = classes.seen(given, position.unwrap()).unwrap();
             seen.substitution.as_ref().unwrap().at(0)

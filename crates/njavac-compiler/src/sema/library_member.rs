@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::num::NonZeroU8;
 
 use super::constants::{CompileConstant, PrimitiveConstant};
-use super::relation::{bounds_of_value, erasure_of_variable, lower_bound};
+use super::relation::{bounds_of_value, erasure_of_variable, hidden_in, lower_bound};
 use super::subtyping::{
     class_of, intersection_of, is_class_subtype, is_erased_subtype, is_interface,
     is_reference_subtype,
@@ -15,11 +15,11 @@ use crate::library::{
     ACC_ABSTRACT, ACC_FINAL, ACC_NATIVE, ACC_SYNTHETIC, Access, ClassFileRecord, ConstantRecord,
     Element, ErasedType, FieldRecord, GenericType, InnerClassRecord, JAVA_LANG_THROWABLE,
     LibraryError, MethodRecord, MethodSignature, Origin, Supertype, TypeUse, View, is_inherited,
-    types_of_parameters,
+    types_of_parameters, unknown_types,
 };
 use crate::source_type::{
-    Capture, CaptureId, ClassType, ClassUse, SourceType, Substitution, TypeArguments, Unknown,
-    UpperType,
+    Capture, CaptureId, ClassType, ClassUse, Hidden, SourceType, Substitution, TypeArguments,
+    Unknown, UpperType,
 };
 use crate::span::Span;
 use crate::types::{ArrayElement, ClassTable, Type, erased_type};
@@ -151,15 +151,17 @@ impl MemberView<'_> {
         ty: &GenericType,
     ) -> Result<SourceType, LibraryError> {
         let table = classes.types();
-        let ty = self.substitution.unwrap_or(NO_TYPES).resolve(table, ty);
+        let receiver = self.receiver.map(|(class, _)| class.arguments);
+        let hidden = receiver.map_or(Hidden::LowerBound, TypeArguments::hidden);
+        let types = self.substitution.unwrap_or(NO_TYPES);
+        let ty = types.resolve_member(table, ty, hidden);
         if !table.has_type_parameter(ty) {
             return Ok(ty);
         }
-        let own_types = if let Some((receiver, capture)) = self.receiver
-            && let TypeArguments::Known(_) = receiver.arguments
-        {
+        let own_types = if let Some((receiver, capture)) = self.receiver {
             let class = &classes.supertypes(receiver.class)?[0];
-            types_of_parameters(table, class, receiver.arguments, capture).unwrap_or_default()
+            let types = types_of_parameters(table, class, receiver.arguments, capture);
+            types.unwrap_or_else(|_| unknown_types(class, receiver.arguments))
         } else {
             Substitution::new()
         };
@@ -237,10 +239,13 @@ fn used_type(
         let has_arguments = ty.generic.is_some() && !view.is_raw();
         (ty.erased.resolve(classes.types()), has_arguments)
     });
-    let arguments = match view.view {
-        _ if !has_arguments => TypeArguments::None,
-        View::Undecided(_) => TypeArguments::Perhaps,
-        View::Raw | View::NotRaw => TypeArguments::Given,
+    let arguments = match (&ty.generic, view.view) {
+        (Some(generic), View::Undecided(_)) if has_arguments => {
+            let ty = view.substitute(classes, generic)?;
+            TypeArguments::Perhaps(hidden_in(classes, [ty]))
+        }
+        _ if has_arguments => TypeArguments::Given(Hidden::LowerBound),
+        _ => TypeArguments::None,
     };
     supported_type(classes, erasure, arguments)
 }
@@ -298,7 +303,7 @@ fn known_type(
     let Some(generic) = ty
         .generic
         .as_ref()
-        .filter(|_| used.arguments() == TypeArguments::Given)
+        .filter(|_| matches!(used.arguments(), TypeArguments::Given(_)))
     else {
         return Ok(used);
     };
@@ -306,10 +311,10 @@ fn known_type(
         Some(given) => given,
         None => view.substitute(classes, generic)?,
     };
-    // An unknown type has none that are known.
     Ok(match known.arguments() {
-        arguments @ TypeArguments::Known(_) => used.with_arguments(arguments),
-        TypeArguments::None | TypeArguments::Given | TypeArguments::Perhaps => used,
+        // An unknown type has none.
+        TypeArguments::None => used,
+        arguments => used.with_arguments(arguments),
     })
 }
 
@@ -385,7 +390,9 @@ fn bound_type(classes: &ClassTable<'_>, bound: SourceType) -> Result<ClassUse, T
         return Err(NoType::Unsupported.into());
     }
     let arguments = match bound {
-        SourceType::Class(_, arguments) if arguments != TypeArguments::Given => arguments,
+        SourceType::Class(_, arguments) if !matches!(arguments, TypeArguments::Given(_)) => {
+            arguments
+        }
         _ => return Err(Unknown::TypeArguments.into()),
     };
     let ty = supported_type(classes, erased.ty(), arguments)?.own_class();
@@ -630,7 +637,9 @@ fn lower_bound_of_variable(
     let erasure = erasure.ok_or(Unknown::LowerBound)?;
     let arguments = match lower.arguments() {
         known @ (TypeArguments::None | TypeArguments::Known(_)) => known,
-        TypeArguments::Given | TypeArguments::Perhaps => TypeArguments::Given,
+        TypeArguments::Given(hidden) | TypeArguments::Perhaps(hidden) => {
+            TypeArguments::Given(hidden)
+        }
     };
     let variable = ty.component(ty.dims());
     let upper = classes.upper(variable.expect("the type has its dimensions"));
@@ -720,14 +729,16 @@ fn parameter_type(
         given => given,
     };
     let value = known_type(classes, ty, given, view)?;
-    if value.arguments() != TypeArguments::Given {
+    if !matches!(value.arguments(), TypeArguments::Given(_)) {
         return Ok(value.into());
     }
     if ty.has_type_argument || generic.is_of_parameter() {
         return Err(Unknown::TypeArguments.into());
     }
     // The list with `?`, which the type has if it is not raw, is too long.
-    Ok(value.with_arguments(TypeArguments::Perhaps).into())
+    Ok(value
+        .with_arguments(TypeArguments::Perhaps(Hidden::Nothing))
+        .into())
 }
 
 /// Whether the types of a call of `method`, which `owner` declares, come from the call

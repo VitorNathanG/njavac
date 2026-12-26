@@ -3,7 +3,7 @@
 mod call_types;
 
 use self::call_types::Pairs;
-pub(super) use self::call_types::{CallTypes, Phase};
+pub(super) use self::call_types::{CallTypes, Phase, hidden_in};
 use super::library_member::{NoType, TypeError};
 use super::subtyping::{class_of, is_interface, is_reference_subtype, parts, unboxed_type};
 use crate::library::{
@@ -11,8 +11,8 @@ use crate::library::{
     is_simple_capture, position_in_scope, types_in_supertype, types_of_parameters,
 };
 use crate::source_type::{
-    Capture, CaptureId, Certain, ClassType, ClassUse, LevelArguments, SourceElement, SourceType,
-    Substitution, TypeArgument, TypeArguments, Unknown, UpperType, all_hold, any_holds,
+    Capture, CaptureId, Certain, ClassType, ClassUse, Hidden, LevelArguments, SourceElement,
+    SourceType, Substitution, TypeArgument, TypeArguments, Unknown, UpperType, all_hold, any_holds,
     arguments_of, both, known_if, take_work,
 };
 use crate::types::ClassTable;
@@ -294,7 +294,7 @@ fn class_use(class: ClassType, ty: SourceType) -> ClassUse {
         class,
         arguments: match ty.element().0 {
             SourceElement::Class(it) => it.arguments,
-            _ => TypeArguments::Given,
+            _ => TypeArguments::Given(Hidden::LowerBound),
         },
     }
 }
@@ -346,7 +346,7 @@ impl<'c, 'l> Question<'c, 'l> {
             Some(position) => classes.seen(from, position)?.0,
         };
         let relation = match view {
-            View::Raw if to.arguments == TypeArguments::Perhaps => {
+            View::Raw if matches!(to.arguments, TypeArguments::Perhaps(_)) => {
                 Relation::Either(Unknown::TypeArguments)
             }
             View::Raw => Relation::Unchecked,
@@ -407,7 +407,7 @@ impl<'c, 'l> Question<'c, 'l> {
         to: ClassUse,
     ) -> Result<Certain, LibraryError> {
         // The type is raw or has `?` for all type arguments.
-        if to.arguments == TypeArguments::Perhaps {
+        if matches!(to.arguments, TypeArguments::Perhaps(_)) {
             return Ok(Ok(true));
         }
         let table = self.classes.types();
@@ -432,7 +432,7 @@ impl<'c, 'l> Question<'c, 'l> {
         };
         let types = classes.supertypes(from.class)?;
         let given = ClassUse {
-            arguments: TypeArguments::Given,
+            arguments: TypeArguments::Given(Hidden::Nothing),
             ..from
         };
         let (_, seen) = classes.seen(given, position)?;
@@ -729,7 +729,7 @@ impl<'c, 'l> Question<'c, 'l> {
         dims: u8,
     ) -> Certain {
         let is_no_subtype = match ty.element().0 {
-            SourceElement::Unknown => Err(Unknown::TypeArguments),
+            SourceElement::Unknown(_) => Err(Unknown::TypeArguments),
             _ => Ok(false),
         };
         let Some(component) = ty.component(dims) else {
@@ -1085,7 +1085,7 @@ mod tests {
     use crate::source_type::Unknown::{
         ClassFile, Limit, LowerBound, Mismatch, TypeArguments as Arguments,
     };
-    use crate::source_type::{ClassUse, Intersection, SourceType, TypeArguments};
+    use crate::source_type::{ClassUse, Hidden, Intersection, SourceType, TypeArguments};
     use crate::test_library::class_files::{class_path, erased};
     use crate::types::ClassTable;
 
@@ -1402,7 +1402,7 @@ mod tests {
         with_types(&[("LList<{S}>;", "LList;")], |classes, types| {
             let class = ClassUse {
                 class: classes.class_type("Lists").unwrap(),
-                arguments: TypeArguments::Given,
+                arguments: TypeArguments::Given(Hidden::Nothing),
             };
             let (_, seen) = classes.seen(class, 0).unwrap();
             let parameter = seen.substitution.as_ref().unwrap().at(0);
@@ -1416,7 +1416,9 @@ mod tests {
 
     #[test]
     fn types_without_known_arguments_convert_as_far_as_it_is_certain() {
-        use TypeArguments::{Given, None as Raw, Perhaps};
+        const GIVEN: TypeArguments = TypeArguments::Given(Hidden::Nothing);
+        const PERHAPS: TypeArguments = TypeArguments::Perhaps(Hidden::Nothing);
+        const RAW: TypeArguments = TypeArguments::None;
         let pairs = [
             ("LList<{S}>;", "LList<{S}>;"),
             ("LList<{S}>;", "LList<*>;"),
@@ -1426,24 +1428,24 @@ mod tests {
         ];
         with_types(&pairs, |classes, types| {
             for (at, own, other, expected) in [
-                (0, Given, None, Undecided(Arguments)),
-                (0, Given, Some(Perhaps), Subtype),
-                (0, Given, Some(Raw), Subtype),
-                (0, Raw, Some(Perhaps), Either(Arguments)),
-                (0, Raw, Some(Given), Unchecked),
-                (0, Perhaps, None, Undecided(Arguments)),
-                (0, Perhaps, Some(Given), Undecided(Arguments)),
-                (0, Perhaps, Some(Perhaps), Either(Arguments)),
-                (0, Perhaps, Some(Raw), Subtype),
-                (1, Given, None, Subtype),
-                (1, Perhaps, None, Either(Arguments)),
+                (0, GIVEN, None, Undecided(Arguments)),
+                (0, GIVEN, Some(PERHAPS), Subtype),
+                (0, GIVEN, Some(RAW), Subtype),
+                (0, RAW, Some(PERHAPS), Either(Arguments)),
+                (0, RAW, Some(GIVEN), Unchecked),
+                (0, PERHAPS, None, Undecided(Arguments)),
+                (0, PERHAPS, Some(GIVEN), Undecided(Arguments)),
+                (0, PERHAPS, Some(PERHAPS), Either(Arguments)),
+                (0, PERHAPS, Some(RAW), Subtype),
+                (1, GIVEN, None, Subtype),
+                (1, PERHAPS, None, Either(Arguments)),
                 // The raw type sees a raw supertype, and each other one `Coll<String>`.
-                (2, Given, None, Subtype),
-                (2, Perhaps, None, Either(Arguments)),
-                (3, Given, None, No),
-                (3, Perhaps, None, Undecided(Arguments)),
+                (2, GIVEN, None, Subtype),
+                (2, PERHAPS, None, Either(Arguments)),
+                (3, GIVEN, None, No),
+                (3, PERHAPS, None, Undecided(Arguments)),
                 // The class passes on an argument that is not known.
-                (4, Given, None, Undecided(Arguments)),
+                (4, GIVEN, None, Undecided(Arguments)),
             ] {
                 let (from, to) = types[at];
                 let to = other.map_or(to, |it| to.with_arguments(it));

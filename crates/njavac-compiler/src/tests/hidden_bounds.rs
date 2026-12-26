@@ -1,0 +1,154 @@
+//! Types that are not known and can have a type variable with a lower bound outside its declared
+//! bound (JLS 25 §4.10.2, §5.1.10): the variable of `Num<? super String>` is above `String` and
+//! below `Number`.
+
+use super::class_path::references;
+use super::library_members::refusal;
+use crate::diagnostic::DiagnosticCode::UnsupportedSemantic;
+use crate::library::Library;
+use crate::test_library::class_files::{Root, class_path};
+
+/// `{N}` stands for `Number`, and `{many}` for more type arguments than the compiler records.
+const CLASSES: &str = "
+    interface List = <E:{O}>{O}
+    class Num = <T:{N}>{O}
+      in()LNum$In; = ()LNum<TT;>.In;
+      self()LNum; = ()LNum<TT;>;
+      over({N})V
+      over({O})V
+    class Num$In
+      over({N})V
+      over({O})V
+    class Num$Sub : Num$In = LNum<TT;>.In;
+      list()LList; = ()LList<TT;>;
+    class First = <X:{O}Y:{O}>{O}
+      first(){O} = ()TX;
+    class Pair = <A:{N}B:TA;>{O}
+      self()LPair; = ()LPair<TA;TB;>;
+      two()LFirst; = ()LFirst<*TA;>;
+    interface PairOfBoth = <A:{N}B:TA;>{O}
+      abstract r()LPair; = ()LPair<TA;TB;>;
+    interface PairOfInts
+      abstract r()LPair; = ()LPair<{I}{I}>;
+    interface PairOfEither : - PairOfBoth PairOfInts = <A:{N}B:TA;>{O}LPairOfBoth<TA;TB;>;LPairOfInts;
+    class Three = <A:{N}B:TA;C:{O}>{O}
+    class Base = <X:{O}>{O}
+      x(){O} = ()TX;
+    class Large : Base = <T:{O}>LBase<LThree<*-{S}LFirst<{many}>;>;>;
+    class Outer = <T:{O}>{O}
+    class Outer$In
+    interface Runs
+    interface Ys = <X:{O}Y:{O}>{O}
+      abstract ys()LList; = ()LList<TY;>;
+    interface YsOfAny : - Ys = <U:{O}T:{O}>{O}LYs<LOuter<TU;>.In;TT;>;
+    interface YsOfText : - Ys = <T:{O}>{O}LYs<LOuter<{S}>.In;TT;>;
+    interface YsOfEither : - YsOfAny YsOfText = <T:{O}>{O}LYsOfAny<{S}TT;>;LYsOfText<TT;>;
+    class Hub = <S:{N}T::LYsOfEither<TS;>;:LRuns;>{O}
+      get()LYsOfEither; = ()TT;
+    interface OfText = <X:{O}Y:{O}>{O}
+      abstract last(){O} = ()TY;
+    interface Left : - OfText = <A:{O}B:{N}>{O}LOfText<TA;{S}>;
+    interface Right : - OfText = <A:{O}B:{N}>{O}LOfText<TA;{S}>;
+    class Ends = <T::LLeft<{S}-{I}>;:LRight<{S}-{S}>;>{O}
+      get()LLeft; = ()TT;
+    class Chain = <A:LNum<-{O}>;B:TA;>{O}
+    class Use
+      nums()LNum; = ()LNum<-{S}>;
+      num()LNum; = ()LNum<*>;
+      pair()LPair; = ()LPair<*-{S}>;
+      either()LPairOfEither; = ()LPairOfEither<*-{S}>;
+      large()LLarge; = ()LLarge<{S}>;
+      largeInt()LLarge; = ()LLarge<{I}>;
+      hub()LHub; = ()LHub<-{S}*>;
+      ends()LEnds; = ()LEnds<*>;
+      chain()LChain; = ()LChain<*-{I}>;
+      chains()LChain; = ()LChain<**>;
+    class Take
+      static perhaps(LNum;)LNum; = (LNum<*>;)LNum<-{S}>;
+      static harmless(LNum;)LNum; = (LNum<*>;)LNum<*>;
+      static text({O})V
+      static text({S})V
+      static num({O}{O})V
+      static num({O}{N})V";
+
+fn library() -> (Root, Library) {
+    let classes = CLASSES.replace("{many}", &"{S}".repeat(1100));
+    class_path(&classes.replace("{N}", "Ljava/lang/Number;"))
+}
+
+fn in_method(code: &str) -> String {
+    format!("class X {{ void f(Use u, Num raw, boolean c) {{ {code} }} }}")
+}
+
+/// Check that each call is refused with a message that contains the text.
+fn refuse(library: &Library, calls: &[&str], expected: &str) {
+    for call in calls {
+        let (code, message) = refusal(library, &in_method(&format!("{call};")));
+        assert_eq!(code, UnsupportedSemantic, "{call}: {message}");
+        assert!(message.contains(expected), "{call}: {message}");
+    }
+}
+
+/// Check that each call selects the method, given by its class, name and parameters.
+fn select(library: &Library, calls: &[(&str, &str)]) {
+    for (call, expected) in calls {
+        let found = references(library, &in_method(&format!("{call};")));
+        let last = found.last().unwrap();
+        assert!(last.contains(expected), "{call}: {last}");
+    }
+}
+
+/// The type of each value is not known completely, or has a type variable whose declared bound is not
+/// known, so that `String` can be a `Number`.
+#[test]
+fn a_lower_bound_counts_if_the_type_that_has_it_is_not_known() {
+    let (_root, library) = library();
+    let calls = [
+        // The type arguments of a capture that says more than its type variables.
+        "Take.num(u.pair().self(), \"\")",
+        "Take.num(u.pair().two().first(), \"\")",
+        // A member class of a class with type arguments.
+        "u.nums().in().over(\"\")",
+        "u.nums().new In().over(\"\")",
+        "Take.num(u.nums().new Sub().list(), \"\")",
+        // The type of a conditional.
+        "(c ? u.nums() : u.num()).self().over(\"\")",
+        "(c ? u.nums() : u.nums()).self().over(\"\")",
+        "(c ? raw : u.nums()).self().over(\"\")",
+        // A call that is perhaps unchecked, whose result has the bound.
+        "Take.num(Take.perhaps((c ? raw : u.num()).self()), \"\")",
+        // One of several inherited results.
+        "Take.num(u.either().r(), \"\")",
+        // More types than the compiler records.
+        "Take.num((c ? u.large() : u.largeInt()).x(), \"\")",
+        // One part of an intersection type has a type variable of another capture.
+        "Take.num(u.hub().get().ys(), \"\")",
+        // The declared bound is not known.
+        "Take.num(u.chain(), \"\")",
+    ];
+    let expected = "a lower bound whose effect is not known in a call of";
+    refuse(&library, &calls, expected);
+}
+
+#[test]
+fn an_unknown_type_without_a_lower_bound_changes_no_call() {
+    let (_root, library) = library();
+    let object = "Take.num:(Ljava/lang/Object;Ljava/lang/Object;)V";
+    let calls = [
+        ("u.num().new In().over(\"\")", "over:(Ljava/lang/Object;)V"),
+        ("Take.num(String.class, \"\")", object),
+        ("Take.num((c ? raw : u.num()).self(), \"\")", object),
+        ("Take.num((c ? u.num() : u.num()).self(), \"\")", object),
+        (
+            "Take.num(Take.harmless((c ? raw : u.num()).self()), \"\")",
+            object,
+        ),
+        ("Take.num(u.chains(), \"\")", object),
+        // Both parts of the intersection type have one supertype, whose type arguments are known.
+        (
+            "Take.text((c ? u.ends().get() : u.ends().get()).last())",
+            "text:(Ljava/lang/String;)V",
+        ),
+    ];
+    select(&library, &calls);
+}

@@ -74,19 +74,40 @@ impl ClassType {
 }
 
 /// What is certain about the type arguments of a type (JLS 25 §4.5). A class for which
-/// `ClassTable::has_raw_type` does not hold has none.
+/// `ClassTable::has_raw_type` does not hold has none, unless an intersection type induces it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum TypeArguments {
     /// The type is raw (JLS 25 §4.8) or an erasure (§4.6), or neither the class nor one of its
     /// enclosing instances has type parameters. If the class file of one is missing, it is not
     /// known which.
     None,
-    /// The type has type arguments, which are not known.
-    Given,
+    /// The type has type arguments, which are not known. For the class that an intersection type
+    /// induces, those of its supertypes.
+    Given(Hidden),
     /// The type has these type arguments, of which parts can be unknown.
     Known(ArgumentsId),
     /// The type is raw or has type arguments.
-    Perhaps,
+    Perhaps(Hidden),
+}
+
+impl TypeArguments {
+    /// What the types of the type parameters can hide if the type arguments do not give them.
+    pub(crate) fn hidden(self) -> Hidden {
+        match self {
+            Self::Given(hidden) | Self::Perhaps(hidden) => hidden,
+            Self::None | Self::Known(_) => Hidden::LowerBound,
+        }
+    }
+}
+
+/// What can be behind a type or type arguments that are not known.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum Hidden {
+    /// No type variable with a lower bound that could change an answer.
+    Nothing,
+    /// Perhaps the type variable of a capture with a lower bound (JLS 25 §5.1.10), which decides
+    /// what is a subtype of the type (§4.10.2).
+    LowerBound,
 }
 
 /// A class or interface with the type arguments of the type that names it.
@@ -377,7 +398,7 @@ impl TypeTable {
         match arguments {
             TypeArguments::None => Ok(Arc::default()),
             TypeArguments::Known(id) => Ok(self.arguments(id)),
-            TypeArguments::Given | TypeArguments::Perhaps => Err(Unknown::TypeArguments),
+            TypeArguments::Given(_) | TypeArguments::Perhaps(_) => Err(Unknown::TypeArguments),
         }
     }
 
@@ -397,7 +418,7 @@ impl TypeTable {
         }
         let id = self.arguments.borrow_mut().add(levels);
         let Some(id) = self.placed(id).map(ArgumentsId) else {
-            return TypeArguments::Given;
+            return TypeArguments::Given(Hidden::LowerBound);
         };
         let is_new = id.0.index() == self.facts.borrow().len();
         if is_new {
@@ -433,9 +454,10 @@ impl TypeTable {
     /// too many different ones.
     pub(crate) fn type_variable(&self, variable: Variable) -> SourceType {
         let id = self.variables.borrow_mut().add(variable);
-        self.placed(id).map_or(SourceType::Unknown, |id| {
-            SourceType::Variable(TypeVariableId(id))
-        })
+        self.placed(id)
+            .map_or(SourceType::Unknown(Hidden::LowerBound), |id| {
+                SourceType::Variable(TypeVariableId(id))
+            })
     }
 
     /// Record `upper` as the type of the upper bounds of the type variable that `ty` is or has as
@@ -508,7 +530,7 @@ pub(crate) enum SourceType {
     Variable(TypeVariableId),
     Array(SourceArray),
     /// A type that is not known. No expression has it, and it can be an array.
-    Unknown,
+    Unknown(Hidden),
 }
 
 /// The type of the innermost components of an array.
@@ -518,7 +540,7 @@ pub(crate) enum SourceElement {
     Class(ClassUse),
     Intersection(IntersectionId),
     Variable(TypeVariableId),
-    Unknown,
+    Unknown(Hidden),
 }
 
 /// An array type with `1..=255` dimensions.
@@ -552,7 +574,7 @@ impl SourceType {
             SourceType::Class(class, arguments) => (ClassUse { class, arguments }.into(), 0),
             SourceType::Intersection(id) => (SourceElement::Intersection(id), 0),
             SourceType::Variable(id) => (SourceElement::Variable(id), 0),
-            SourceType::Unknown => (SourceElement::Unknown, 0),
+            SourceType::Unknown(hidden) => (SourceElement::Unknown(hidden), 0),
             SourceType::Array(array) => (array.element, array.dims.get()),
             SourceType::Void | SourceType::Null => unreachable!("the type has no values"),
         }
@@ -576,7 +598,7 @@ impl SourceType {
             | SourceType::Primitive(_)
             | SourceType::Intersection(_)
             | SourceType::Variable(_)
-            | SourceType::Unknown
+            | SourceType::Unknown(_)
             | SourceType::Array(_) => self,
         }
     }
@@ -594,7 +616,7 @@ impl SourceType {
             | SourceType::Primitive(_)
             | SourceType::Intersection(_)
             | SourceType::Variable(_)
-            | SourceType::Unknown
+            | SourceType::Unknown(_)
             | SourceType::Array(_) => TypeArguments::None,
         }
     }
@@ -615,7 +637,7 @@ impl SourceType {
             (None, SourceElement::Class(class)) => class.into(),
             (None, SourceElement::Intersection(id)) => SourceType::Intersection(id),
             (None, SourceElement::Variable(id)) => SourceType::Variable(id),
-            (None, SourceElement::Unknown) => SourceType::Unknown,
+            (None, SourceElement::Unknown(hidden)) => SourceType::Unknown(hidden),
         }
     }
 
@@ -639,14 +661,17 @@ impl SourceType {
     /// The type as it is known if its type arguments are beyond a limit.
     pub(crate) fn without_known_arguments(self) -> Self {
         match self.element().0 {
-            SourceElement::Class(_) => self.with_arguments(TypeArguments::Given),
-            _ => SourceType::Unknown,
+            SourceElement::Class(_) => {
+                self.with_arguments(TypeArguments::Given(Hidden::LowerBound))
+            }
+            _ => SourceType::Unknown(Hidden::LowerBound),
         }
     }
 
     /// Whether the type has type arguments or could have some.
     pub(crate) fn has_arguments(self) -> bool {
-        self.element().0 == SourceElement::Unknown || self.arguments() != TypeArguments::None
+        matches!(self.element().0, SourceElement::Unknown(_))
+            || self.arguments() != TypeArguments::None
     }
 
     /// The type variable that the type is or has as array element.
@@ -691,7 +716,7 @@ impl SourceType {
             | SourceType::Intersection(_)
             | SourceType::Array(_)
             | SourceType::Variable(_)
-            | SourceType::Unknown
+            | SourceType::Unknown(_)
             | SourceType::Null => None,
         }
     }
@@ -704,7 +729,7 @@ impl SourceType {
             | SourceType::Primitive(_)
             | SourceType::Class(_, _)
             | SourceType::Variable(_)
-            | SourceType::Unknown
+            | SourceType::Unknown(_)
             | SourceType::Intersection(_) => None,
         }
     }
@@ -731,7 +756,7 @@ impl SourceType {
             SourceType::Class(_, _)
             | SourceType::Intersection(_)
             | SourceType::Variable(_)
-            | SourceType::Unknown
+            | SourceType::Unknown(_)
             | SourceType::Array(_) => true,
             SourceType::Void | SourceType::Null | SourceType::Primitive(_) => false,
         }
@@ -758,10 +783,10 @@ impl UpperType {
     #[inline]
     pub(crate) fn of(ty: SourceType) -> Option<Self> {
         let is_open = match ty {
-            SourceType::Variable(_) | SourceType::Unknown => true,
+            SourceType::Variable(_) | SourceType::Unknown(_) => true,
             SourceType::Array(array) => matches!(
                 array.element,
-                SourceElement::Variable(_) | SourceElement::Unknown
+                SourceElement::Variable(_) | SourceElement::Unknown(_)
             ),
             SourceType::Void
             | SourceType::Null

@@ -247,6 +247,7 @@ impl<'a> Members<'a> {
         {
             return Ok(MemberView {
                 view,
+                receiver: Some((class, capture)),
                 ..MemberView::DECLARED
             });
         }

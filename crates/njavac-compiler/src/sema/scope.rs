@@ -3,6 +3,7 @@
 use super::header::Header;
 use super::library_member::{declared_member, member_classes, member_classes_among};
 use super::member::{Members, has_recorded_field};
+use super::relation::hidden_in;
 use super::static_import::StaticImport;
 use crate::ast::{Class, ExprArena, ExprId, ExprKind, Import, Name, QualifiedName, Unit};
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
@@ -499,7 +500,7 @@ impl<'a> Scope<'a> {
             View::Raw => raw,
             View::NotRaw | View::Undecided(_) => ClassUse {
                 class,
-                arguments: TypeArguments::Perhaps,
+                arguments: TypeArguments::Perhaps(hidden_in(self.classes, [owner.into()])),
             },
         })
     }

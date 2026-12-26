@@ -4,7 +4,7 @@ use crate::ast::{
 };
 use crate::primitive::PrimitiveType;
 use crate::source_type::{
-    Certain, ClassId, ClassType, ClassUse, IntersectionId, JAVA_LANG_OBJECT, SourceType,
+    Certain, ClassId, ClassType, ClassUse, Hidden, IntersectionId, JAVA_LANG_OBJECT, SourceType,
     TypeArguments, Unknown, UpperType, all_hold,
 };
 use crate::types::{ClassTable, Type};
@@ -31,7 +31,7 @@ use super::super::library_member::{
 };
 use super::super::member::{Denied, Found, FoundMethod, undecided_methods};
 use super::super::overriding::invocation;
-use super::super::relation::{CallTypes, Phase, Relation, relation};
+use super::super::relation::{CallTypes, Phase, Relation, hidden_in, relation};
 use super::super::subtyping::{
     Support, boxed_value, is_castable, is_erased_subtype, is_interface, is_loosely_applicable,
     is_reference_subtype, is_strict_applicable, least_upper_bound, reference_comparison,
@@ -658,7 +658,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             ReturnTypeSyntax::Type(ty) => resolve_type(&ty.base, ty.dims, ty.span, self.scope)?,
         };
         let class = self.class.classes.class_type(JAVA_LANG_CLASS)?;
-        let class = SourceType::Class(class, TypeArguments::Given);
+        let class = SourceType::Class(class, TypeArguments::Given(Hidden::Nothing));
         self.record_expr_facts(
             expr,
             exprs,
@@ -2643,7 +2643,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 } else if matches!(conversion, Relation::Either(_))
                     && result.arguments() != TypeArguments::None
                 {
-                    result = result.with_arguments(TypeArguments::Perhaps);
+                    let hidden = hidden_in(classes, [result]);
+                    result = result.with_arguments(TypeArguments::Perhaps(hidden));
                 }
                 if is_polymorphic {
                     // The descriptor has the erasure of the type variable, which is that of its
@@ -3691,13 +3692,14 @@ impl MethodCandidate<'_> {
             return is_strict_applicable(classes, classes.upper(from), to).map(Ok);
         }
         // Both parameters of one class are raw, or none is.
-        let is_perhaps = |ty: SourceType| ty.arguments() == TypeArguments::Perhaps;
-        let from =
-            if is_perhaps(from) && is_perhaps(to) && self.is_declared_beside(classes, other)? {
-                from.with_arguments(TypeArguments::Given)
-            } else {
-                from
-            };
+        let from = match (from.arguments(), to.arguments()) {
+            (TypeArguments::Perhaps(hidden), TypeArguments::Perhaps(_))
+                if self.is_declared_beside(classes, other)? =>
+            {
+                from.with_arguments(TypeArguments::Given(hidden))
+            }
+            _ => from,
+        };
         Ok(call.relation(from, to)?.is_subtype())
     }
 
@@ -4032,7 +4034,7 @@ fn preferred_candidate(
                 continue 'results;
             }
             // A result that can be raw can have any type arguments.
-            let is_known = to.arguments() != TypeArguments::Perhaps;
+            let is_known = !matches!(to.arguments(), TypeArguments::Perhaps(_));
             is_certain &= found == Relation::Subtype && is_known;
         }
         if is_certain {
@@ -4060,12 +4062,13 @@ fn preferred_candidate(
     }
     let has_arguments = |&it: &usize| {
         let arguments = results[it].arguments();
-        matches!(arguments, TypeArguments::Given | TypeArguments::Known(_))
+        matches!(arguments, TypeArguments::Given(_) | TypeArguments::Known(_))
     };
+    let hidden = hidden_in(classes, possible.iter().map(|&it| results[it]));
     let arguments = if possible.iter().all(has_arguments) {
-        TypeArguments::Given
+        TypeArguments::Given(hidden)
     } else {
-        TypeArguments::Perhaps
+        TypeArguments::Perhaps(hidden)
     };
     Ok(Ok((first, result.with_arguments(arguments))))
 }
