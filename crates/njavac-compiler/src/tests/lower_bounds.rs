@@ -91,6 +91,10 @@ const CLASSES: &str = "
       runs({O})V
       number({N})V
       number({O})V
+      lists([LList;)V = ([LList<{S}>;)V
+      lists({O})V
+      grids([[Ljava/io/Serializable;)V
+      grids({O})V
     class Par = <A:{I}B:TA;>{O}
       over({N})V
       over({O})V
@@ -161,6 +165,9 @@ const CLASSES: &str = "
     class RunsOf5 : RunsOf = LRunsOf<{I}>;
     class TwoWays : RunsOf Runs = LRunsOf<{I}>;LRuns;
     class NumLists : - List = {O}LList<LNum<-{O}>;>;
+    class Growing = <A:{O}B:TA;C:{I}>{O}
+      over({I})V
+      over({O})V
     class Crossed = <A::LList;B::LRuns;>{O}
       over(LList;)V = (LList<+{N}>;)V
       over({O})V
@@ -302,6 +309,7 @@ const CLASSES: &str = "
       twoNums()LTwice; = ()LTwice<LNum<-{O}>;LNum<-{O}>;>;
       numObject()LNum; = ()LNum<-{O}>;
       numArray()LNum; = ()LNum<-[{N}>;
+      growing()LGrowing; = ()LGrowing<[{N}-{O}-LRuns;>;
       of()LOf; = ()LOf<-{S}>;
       ofObject()LOf; = ()LOf<-{O}>;
       lists()LLists; = ()LLists<-LInts;*>;
@@ -319,6 +327,8 @@ const CLASSES: &str = "
       namesRun()LRun; = ()LRun<-LList<{S}>;>;
       anyRun()LRun; = ()LRun<*>;
       texts()LBelow; = ()LBelow<[{S}-{S}>;
+      listArrays()LBelow; = ()LBelow<[LList<{I}>;-{S}>;
+      numGrids()LBelow; = ()LBelow<[[{N}-LRuns;>;
       numsBelow()LBelow; = ()LBelow<[LNum<-{O}>;-{S}>;
       objectArrays()LRawArrays; = ()LRawArrays<-{O}>;
       wider()LWider; = ()LWider<-LList<LNum<-{O}>;>;>;
@@ -476,20 +486,17 @@ fn refuse(library: &Library, source: &str) {
 fn a_call_that_a_lower_bound_can_change_is_refused() {
     let (_root, library) = library();
     for call in [
-        // A type argument, or the component of an array, needs the lower bound.
+        // A type argument needs the lower bound.
         "u.num().ext(names)",
         "u.num().sup(numbers)",
-        "u.num().arr(new String[0])",
         "u.take(u.nums())",
-        "u.grids(u.grid())",
         "u.nested(u.listOfQ())",
         // The same type twice, of which only the second one decides.
         "u.pair(u.twoNums())",
         // A type argument in the first step needs the other lower bound.
         "u.nestedIn().over(names)",
-        // Arrays as lower bounds and as declared ones.
-        "u.numArray().over(new Integer[0][0])",
-        "u.texts().grow(\"x\")",
+        // The path could lead to ever more dimensions, and the last step to another type.
+        "u.growing().over(\"x\")",
         // The declared bound is a type variable.
         "u.par().over(\"x\")",
         "u.par().over((Object) \"x\")",
@@ -509,9 +516,8 @@ fn a_call_that_a_lower_bound_can_change_is_refused() {
         // The bound is a type variable itself, and one of its bounds has the wildcard.
         "u.takeRuns(u.source().runBox())",
         "u.takeV(u.boxV())",
-        // The wildcard is in the component of an array.
-        "u.plain(u.objectNums())",
-        "u.numsBelow().number(\"x\")",
+        // An array of the raw type can be on the way.
+        "u.listArrays().lists(\"x\")",
         // One part of the argument has the wildcard, and another one the type arguments.
         "u.take(u.meet().get())",
         // The bound is reached, but a type argument in the last step needs the lower bound.
@@ -661,6 +667,19 @@ fn a_lower_bound_makes_a_value_a_subtype() {
         ("u.of().loose(\"x\")", "J"),
         ("u.of().loose(raw == null ? \"x\" : 5)", "J"),
         ("u.of().any(\"x\", 5)", "[J"),
+        // The path leads from component to component, and from an array to another type.
+        ("u.num().arr(new String[0])", "[Ljava/lang/Number;"),
+        ("u.numArray().over(new Integer[0][0])", NUMBER),
+        ("u.texts().grow(\"x\")", "[[Ljava/lang/String;"),
+        // The array on the way has more dimensions than the others.
+        (
+            "u.numGrids().grids(new Runs[0][0])",
+            "[[Ljava/io/Serializable;",
+        ),
+        // The supertypes of an array are those of its component.
+        ("u.plain(u.objectNums())", NUMBER),
+        ("u.grids(u.grid())", "[[LRuns;"),
+        ("u.numsBelow().number(\"x\")", NUMBER),
         // The declared bound is an array.
         ("u.boxed().longs(5)", "[J"),
         ("u.longs().longs(new int[0])", "[J"),
@@ -767,6 +786,9 @@ fn a_call_that_no_lower_bound_can_change_selects_a_method() {
         ("u.both(u.bounded().get(), \"x\")", OBJECT_AND_OBJECT),
         ("u.inner().over(5)", NUMBER),
         ("u.ofMark().over(u.ofMark())", OBJECT),
+        // A path leads to the bound, but not to an array of it, or only to one.
+        ("u.numObject().arr(new int[0])", OBJECT),
+        ("u.num().over(new String[0])", OBJECT),
         // An array is not captured.
         ("u.both(u.textNums(), \"x\")", OBJECT_AND_OBJECT),
         // The path begins at one type variable, and none leads on to the other one.
@@ -818,14 +840,12 @@ fn a_call_that_no_lower_bound_can_change_selects_a_method() {
         let (code, message) = refusal(&library, &in_method(&use_of_result));
         assert_eq!(code, SemanticError, "{message}");
     }
-    // A path to the array is not decided.
+    // The raw type is no subtype of the array, so only an unchecked conversion is left here, too.
     let (code, message) = refusal(
         &library,
         &in_method("u.crossedObjects().pass(raw).get().length();"),
     );
-    assert_eq!(code, UnsupportedSemantic, "{message}");
-    let expected = "a type argument whose effect is not known in the result of method `get`";
-    assert!(message.contains(expected), "{message}");
+    assert_eq!(code, SemanticError, "{message}");
 }
 
 #[test]

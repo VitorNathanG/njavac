@@ -247,11 +247,9 @@ impl<'c, 'l> CallTypes<'c, 'l> {
         };
         let mut direct = self.direct.get_or_init(of_all).clone();
         direct.work = MAX_WORK;
-        // The supertypes of this type are asked for. For an array that can also need the pairs of
-        // its component, and the answer is then open.
-        if !from.is_array() {
-            direct.add(self.classes, from);
-        }
+        // The supertypes of this type are asked for, and for an array those of its component (JLS 25
+        // §4.10.3).
+        direct.add(self.classes, from);
         Search::new(self.classes, pairs, direct, from)
     }
 
@@ -311,6 +309,18 @@ fn is_possible(step: Certain) -> bool {
     step != Ok(false)
 }
 
+/// A pair that a path can use between the components of arrays (JLS 25 §4.10.3), or between two
+/// types themselves.
+struct Step {
+    /// The position among the pairs.
+    pair: usize,
+    /// The dimensions around the components.
+    depth: u8,
+    /// How many of the types that a path has reached do not lead to it. Nothing once a path has
+    /// used it.
+    compared: Option<usize>,
+}
+
 /// What a path makes of the type at its start.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Use {
@@ -340,16 +350,10 @@ impl<'c, 'l> Search<'c, 'l> {
         }
         // The pairs are here those of the bounds that a path certainly reaches.
         let converts = self.is_unchecked(to) || self.follow(to, Use::Conversion, is_certain);
-        // A step to an array can need a path between the components.
-        let is_open = |pair: &Pair| match pair {
-            Pair::Known { lower, upper, .. } => lower.is_array() || upper.is_array(),
-            Pair::Unknown => true,
-        };
-        let can_be_subtype = self.from.is_array()
-            || to.is_array()
-            || self.pairs.found.iter().any(is_open)
+        let is_unknown = |pair: &Pair| matches!(pair, Pair::Unknown);
+        let can_be_subtype = self.pairs.found.iter().any(is_unknown)
             || self.follow(to, Use::Subtype, is_possible)
-            || self.pairs.found.iter().any(is_open);
+            || self.pairs.found.iter().any(is_unknown);
         let open_if = |is_open| {
             if is_open {
                 Err(Unknown::LowerBound)
@@ -363,7 +367,7 @@ impl<'c, 'l> Search<'c, 'l> {
                 Ok(true)
             } else {
                 self.add_to_chains(self.from, to, true);
-                open_if(can_be_subtype || self.can_have_chain(to))
+                open_if(can_be_subtype || self.has_array_before(to) || self.can_have_chain(to))
             },
         }
     }
@@ -379,52 +383,93 @@ impl<'c, 'l> Search<'c, 'l> {
                 _ => return false,
             },
         };
-        // For each pair, how many of `reached` do not lead to it. Nothing once a path has used it.
-        let mut compared: Vec<Option<usize>> = Vec::new();
+        let mut steps: Vec<Step> = Vec::new();
         // The type at the start, and the declared bounds that a path has reached.
         let mut reached = vec![self.from];
         let mut has_changed = true;
         while has_changed {
             has_changed = false;
-            compared.resize(self.pairs.found.len(), Some(0));
-            for (position, compared) in compared.iter_mut().enumerate() {
-                let pair = self.pairs.found[position];
+            // No unchecked conversion leads through the components yet.
+            let deepest = match used_as {
+                Use::Subtype => reached.iter().map(|it| it.dims()).max().unwrap_or(0),
+                Use::Conversion => 0,
+            };
+            for depth in 0..=deepest {
+                let known = steps.iter().filter(|it| it.depth == depth).count();
+                let new = known..self.pairs.found.len();
+                steps.extend(new.map(|pair| Step {
+                    pair,
+                    depth,
+                    compared: Some(0),
+                }));
+            }
+            for step in &mut steps {
+                let pair = self.pairs.found[step.pair];
                 let Pair::Known { lower, upper, .. } = pair else {
                     continue;
                 };
-                let Some(count) = *compared else {
+                let Some(count) = step.compared else {
                     continue;
                 };
                 let mut types = reached.iter().enumerate().skip(count).rev();
                 let is_step = types.any(|(nth, &ty)| match raw_type {
                     Some(_) => self.has_chain(ty, lower, to, nth == 0),
-                    None => connects(self.question.step(ty, lower).is_subtype()),
+                    None => ty
+                        .component(step.depth)
+                        .filter(|it| !matches!(it, SourceType::Primitive(_)))
+                        .is_some_and(|it| connects(self.question.step(it, lower).is_subtype())),
                 });
                 if !is_step {
-                    *compared = Some(reached.len());
+                    step.compared = Some(reached.len());
                     continue;
                 }
-                *compared = None;
-                reached.push(upper);
+                step.compared = None;
+                let Some(above) = self.within_limit(upper, step.depth, to) else {
+                    self.pairs.add_unknown();
+                    continue;
+                };
+                reached.push(above);
                 has_changed = true;
                 if let Some(raw_type) = raw_type {
-                    if self.has_chain(upper, raw_type, to, false) {
+                    if self.has_chain(above, raw_type, to, false) {
                         return true;
                     }
                     continue;
                 }
-                if connects(self.question.step(upper, to).is_subtype()) {
+                if connects(self.question.step(above, to).is_subtype()) {
                     return true;
                 }
-                self.add_to_chains(upper, to, false);
-                // The pairs of a component leave the answer open, as at the start. A bound that the
-                // class of the lower bound has, too, adds none.
-                if !upper.is_array() && !pair.is_within() {
+                self.add_to_chains(above, to, false);
+                // A bound that the class of the lower bound has, too, adds none.
+                if !pair.is_within() {
                     self.add_reached(upper);
                 }
             }
         }
         false
+    }
+
+    /// The array of `upper` with `depth` dimensions more. Nothing if it has many more dimensions
+    /// than the types of the question and of the pairs: a path could lead to ever larger arrays.
+    fn within_limit(&self, upper: SourceType, depth: u8, to: SourceType) -> Option<SourceType> {
+        let dims = self.pairs.found.iter().map(|pair| match pair {
+            Pair::Known { lower, upper, .. } => lower.dims().max(upper.dims()),
+            Pair::Unknown => 0,
+        });
+        let most = dims.fold(to.dims(), u8::max);
+        let most = most.saturating_add(self.from.dims()).saturating_add(1);
+        upper.array(depth).ok().filter(|it| it.dims() <= most)
+    }
+
+    /// Whether an array of a raw type can be before an unchecked conversion to `to`, which is not
+    /// decided.
+    fn has_array_before(&self, to: SourceType) -> bool {
+        let is_array = |pair: &Pair| match pair {
+            Pair::Known { lower, upper, .. } => lower.is_array() || upper.is_array(),
+            Pair::Unknown => false,
+        };
+        to.has_arguments()
+            && (self.from.is_array() || to.is_array() || self.pairs.found.iter().any(is_array))
     }
 
     /// Add the pairs of the declared bound `ty`, which a path has reached. Its captures get numbers

@@ -39,7 +39,9 @@ static LIBRARY: LazyLock<Library> = LazyLock::new(|| {
                 "()Ljava/lang/Below<[Ljava/lang/String;-Ljava/lang/Below<Ljava/lang/Object;*>;>;",
             )
             .method(PUBLIC | STATIC, "object", "()Ljava/lang/Below;")
-            .signed("()Ljava/lang/Below<[Ljava/lang/String;-Ljava/lang/Object;>;"),
+            .signed("()Ljava/lang/Below<[Ljava/lang/String;-Ljava/lang/Object;>;")
+            .method(PUBLIC | STATIC, "gone", "()Ljava/lang/Below;")
+            .signed("()Ljava/lang/Below<[Ljava/lang/String;-Ljava/lang/Gone;>;"),
         ClassSpec::new(PUBLIC, "java/lang/Natives")
             .method(
                 PUBLIC | NATIVE | VARARGS,
@@ -104,10 +106,11 @@ fn argument_types_become_parameter_types() {
         ("c ? t : null, 1", "Ljava/lang/Object;I"),
         ("c ? (Object) t : null", "Ljava/lang/Object;"),
         ("c ? a : a", "Ljava/lang/Object;"),
-        // The first operand can be a subtype of an array type, but the other one is not, or there
-        // is another argument.
+        // The first operand has a type variable below an array type, but is no subtype of it.
+        ("c ? Below.any() : null", "Ljava/lang/Object;"),
+        // The other operand is no array, or there is another argument.
         ("c ? Below.any() : s", "Ljava/lang/Object;"),
-        ("c ? Below.any() : null, 1", "Ljava/lang/Object;I"),
+        ("c ? Below.gone() : null, 1", "Ljava/lang/Object;I"),
         // The first operand is a subtype of an array type through its wildcard.
         ("c ? Below.object() : null", "[Ljava/lang/Object;"),
         // The component type of these arrays is a type that no declaration can have.
@@ -256,7 +259,7 @@ fn other_calls_follow_the_ordinary_rules() {
             (
                 UnsupportedSemantic,
                 "a conditional expression that perhaps is an array as the argument of a signature polymorphic method is unsupported",
-                &[&row("v.set(c ¦? Below.any() : null);")],
+                &[&row("v.set(c ¦? Below.gone() : null);")],
             ),
             (
                 SemanticError,

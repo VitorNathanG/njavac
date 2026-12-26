@@ -31,8 +31,8 @@ impl Search<'_, '_> {
         target: SourceType,
         is_value: bool,
     ) -> bool {
-        // An array of a type with type arguments has none itself, but no path leads through the
-        // components yet.
+        // An array of a type with type arguments has none itself, so a chain can lead through the
+        // array of the raw type. That is not followed.
         if from.is_array()
             || to.is_array()
             || take_work(&mut self.question.work).is_err()

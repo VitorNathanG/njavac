@@ -19,6 +19,10 @@ public class Source<R, S> {
         return 5;
     }
 
+    public static Comparable<Integer>[] fives() {
+        return new Integer[] {5, 5};
+    }
+
     public static List<String> words() {
         return List.of("a");
     }

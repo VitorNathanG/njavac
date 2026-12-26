@@ -4,6 +4,8 @@ Number
 two wildcards
 boxed
 operand
+array
+Number[] 2
 unboxed text
 unboxed null
 long 5

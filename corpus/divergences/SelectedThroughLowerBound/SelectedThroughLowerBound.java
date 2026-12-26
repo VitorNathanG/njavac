@@ -31,6 +31,13 @@ public class SelectedThroughLowerBound {
         } catch (ClassCastException e) {
             System.out.println("operand");
         }
+        // A `String[]` is a subtype of `Number[]` in the call, as `String` is one of `Number`.
+        try {
+            Source.text().numbers().all(new String[1]);
+        } catch (ClassCastException e) {
+            System.out.println("array");
+        }
+        Source.comparable().numbers().all(Source.fives());
         // The value is unboxed after the wildcards.
         try {
             Source.text().tasks().count("a");

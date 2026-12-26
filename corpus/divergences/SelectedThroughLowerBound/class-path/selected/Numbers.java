@@ -9,6 +9,14 @@ public class Numbers<T extends Number> {
         System.out.println("Object");
     }
 
+    public void all(Number[] items) {
+        System.out.println("Number[] " + items.length);
+    }
+
+    public void all(Object item) {
+        System.out.println("Object");
+    }
+
     public class Item {
         public Item(Number item) {
             System.out.println("Item " + item);
