@@ -747,9 +747,10 @@ Mitigation: the refusals are deterministic. Remove each entry when the case is h
 
 - A class whose method overrides, only for the JVM, a `final` method of a superclass returns `NJS1001` (Impact 2, Frequency 1).
 - More than 65,536 classes in one compilation return `NJS1001` (Impact 2, Frequency 1).
+- A program ends with the error "the program uses too many classes" if it needs the names of more than 65,535 classes of the library (Impact 4, Frequency 1). The generic supertypes of the used classes, the generic classes around them, and the classes that these name in type parameters, type arguments and types of members can count, also if the program does not use them.
 - A program that uses more than 65,536 different lists of type arguments ends with the error "the program uses too many type arguments" (Impact 4, Frequency 1). The lists of all parameters of the methods that it names count. A list with a type variable of a capture counts for each position that the capture has among those of its statement.
 
-Evidence: a compiler test for the lists of type arguments, and a static trace of `check_final_methods` in `sema/overriding.rs` and of `declare_class` in `sema.rs`. The frequencies are estimates over supported programs.
+Evidence: compiler tests for the names of classes and for the lists of type arguments, and a static trace of `check_final_methods` in `sema/overriding.rs` and of `declare_class` in `sema.rs`. The frequencies are estimates over supported programs.
 
 Mitigation: the refusals are deterministic. Remove each entry when the case is accepted.
 

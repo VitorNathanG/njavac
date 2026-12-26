@@ -77,13 +77,13 @@ use crate::source_type::{
 use crate::span::Span;
 use crate::types::{
     ArrayElement, ArrayType, ClassTable, ClassTableError, InducedClass, LocalContext, LocalScope,
-    SourceMembers, Type, join_package,
+    SourceMembers, Type, erased_type, join_package,
 };
 use accessor::{Accessors, NAME_PREFIX};
 use analyzer::AnalyzedConstructor;
 use capture::{AnonymousCreation, Captures, Environment, OuterVariable};
 pub(crate) use capture::{CapturedVariable, VariableId};
-use library_member::{LibraryField, erased_signature, erased_type, is_throwable, library_field};
+use library_member::{LibraryField, erased_signature, is_throwable, library_field};
 use member::{FoundField, Members, NamedVariable};
 use qualified::{FoundSuperclasses, QualifiedSuperclasses};
 use relation::is_known_subtype;
@@ -1280,9 +1280,19 @@ fn analyze_passes<'l>(
 ) -> Result<Analysis<'l>, CompileError> {
     let mut superclasses = QualifiedSuperclasses::unknown(&program.classes);
     loop {
-        match analyze_once(program, source_files, library, &superclasses, scope_of_pass)? {
-            Pass::Complete(analysis) => return Ok(*analysis),
-            Pass::Incomplete(found) => {
+        let classes = declare_classes(program, source_files, library)?;
+        match analyze_declared(program, classes, &superclasses, scope_of_pass)? {
+            (classes, Pass::Complete(analyzed)) => {
+                return Ok(Analysis {
+                    arena_identity: program.exprs.identity(),
+                    source_files: source_files.to_vec(),
+                    classes,
+                    expr_facts: analyzed.expr_facts,
+                    fields: analyzed.fields,
+                    class_analyses: analyzed.class_analyses,
+                });
+            }
+            (_, Pass::Incomplete(found)) => {
                 superclasses = superclasses.with(&program.classes, found);
             }
         }
@@ -1290,36 +1300,57 @@ fn analyze_passes<'l>(
 }
 
 /// The result of one analysis of a program.
-enum Pass<'l> {
-    Complete(Box<Analysis<'l>>),
+enum Pass {
+    Complete(Box<Analyzed>),
     /// The analysis did not know the superclasses of some classes. Its errors do not count,
     /// because they can follow from that.
     Incomplete(FoundSuperclasses),
 }
 
-fn analyze_once<'l>(
+/// What an analysis finds beside the classes.
+struct Analyzed {
+    expr_facts: ExprFacts,
+    fields: Vec<FieldInfo>,
+    class_analyses: Vec<ClassAnalysis>,
+}
+
+/// Analyze the program whose classes `classes` has.
+fn analyze_declared<'l>(
     program: &Program,
-    source_files: &[String],
-    library: &'l Library,
+    mut classes: ClassTable<'l>,
     superclasses: &QualifiedSuperclasses,
     scope_of_pass: Bodies,
-) -> Result<Pass<'l>, CompileError> {
-    let mut classes = declare_classes(program, source_files, library)?;
+) -> Result<(ClassTable<'l>, Pass), CompileError> {
+    let pass = analyze_classes(program, &mut classes, superclasses, scope_of_pass);
+    // An error of the analysis can follow from this.
+    if classes.types().lacks_place() {
+        let library = classes.library().library();
+        return Err(library.too_many_classes().into());
+    }
+    Ok((classes, pass?))
+}
+
+fn analyze_classes(
+    program: &Program,
+    classes: &mut ClassTable<'_>,
+    superclasses: &QualifiedSuperclasses,
+    scope_of_pass: Bodies,
+) -> Result<Pass, CompileError> {
     let mut scopes = Vec::with_capacity(program.units.len());
     for (position, unit) in program.units.iter().enumerate() {
-        let scope = UnitScope::new(unit, &program.classes, &classes);
+        let scope = UnitScope::new(unit, &program.classes, classes);
         scopes.push(scope.map_err(|error| error.in_unit(position))?);
     }
-    header::resolve_headers(&program.classes, &scopes, &classes, superclasses)?;
+    header::resolve_headers(&program.classes, &scopes, classes, superclasses)?;
     for (position, unit) in program.units.iter().enumerate() {
         let own_classes = &program.classes[unit.classes.clone()];
-        let imported = scopes[position].import_static_classes(unit, own_classes, &classes);
+        let imported = scopes[position].import_static_classes(unit, own_classes, classes);
         imported.map_err(|error| error.in_unit(position))?;
     }
     let mut fields = Vec::new();
     let mut all_members = Vec::with_capacity(program.classes.len());
-    let bodies = class_bodies(&classes, program.classes.len())?;
-    let class_scopes = scopes_of_bodies(program, &classes, &scopes, &bodies);
+    let bodies = class_bodies(classes, program.classes.len())?;
+    let class_scopes = scopes_of_bodies(program, classes, &scopes, &bodies);
     for (position, (class, scope)) in program.classes.iter().zip(class_scopes).enumerate() {
         if superclasses.leaves_out(position) {
             classes.leave_out(classes.at(position));
@@ -1329,10 +1360,11 @@ fn analyze_once<'l>(
         let members = collect_class_headers(class, scope, &mut fields);
         all_members.push(members.map_err(|error| error.in_unit(class.unit))?);
     }
-    let recorded = recorded_members(&classes, &all_members, &fields);
+    let recorded = recorded_members(classes, &all_members, &fields);
     classes.set_members(recorded);
+    let classes = &*classes;
     let members = Members {
-        classes: &classes,
+        classes,
         declared: &all_members,
         fields: &fields,
     };
@@ -1361,8 +1393,8 @@ fn analyze_once<'l>(
     }
     let bridges: Vec<_> = bridges.into_iter().map(Option::unwrap_or_default).collect();
 
-    let bodies = class_bodies(&classes, program.classes.len())?;
-    let class_scopes = scopes_of_bodies(program, &classes, &scopes, &bodies);
+    let bodies = class_bodies(classes, program.classes.len())?;
+    let class_scopes = scopes_of_bodies(program, classes, &scopes, &bodies);
     let mut facts = ExprFacts::new(
         program.exprs.len(),
         program.array_inits.len(),
@@ -1375,7 +1407,7 @@ fn analyze_once<'l>(
         .filter(is_top_level)
         .map(|class| ClassContext {
             scope: class_scopes[class.index()],
-            classes: &classes,
+            classes,
             members: members.of(class),
             all: members,
             array_inits: &program.array_inits,
@@ -1411,25 +1443,25 @@ fn analyze_once<'l>(
             .extend(bodies.anonymous_header.take());
     }
     let members = Members {
-        classes: &classes,
+        classes,
         declared: &all_members,
         fields: &fields,
     };
-    let captured = captured_variables(&program.classes, &classes, members, &facts.captures)?;
+    let captured = captured_variables(&program.classes, classes, members, &facts.captures)?;
     let mut outer_fields = Vec::with_capacity(all_members.len());
     for members in &all_members {
         let own_fields = &fields[members.fields.clone()];
         let is_read = facts.reads_outer_field[members.id.index()];
-        outer_fields.push(outer_field(&classes, members.id, own_fields, is_read)?);
+        outer_fields.push(outer_field(classes, members.id, own_fields, is_read)?);
     }
-    let accessors = name_accessors(&classes, members, &mut facts.accessors)?;
+    let accessors = name_accessors(classes, members, &mut facts.accessors)?;
     let add_captured = |call: &mut ResolvedCall| {
         if let ClassType::Source(class) = call.invocation.owner
             && !captured[class.index()].is_empty()
             && call.invocation.member == CONSTRUCTOR_NAME
         {
             let captured = &captured[class.index()];
-            call.invocation.add_captured(&classes, captured);
+            call.invocation.add_captured(classes, captured);
         }
     };
     facts.calls.iter_mut().for_each(add_captured);
@@ -1445,7 +1477,7 @@ fn analyze_once<'l>(
         let captured = &captured[position];
         if !captured.is_empty() {
             for header in &mut all_members[position].constructor_headers {
-                header.add_captured(&classes, captured);
+                header.add_captured(classes, captured);
             }
         }
         all_bodies.push(bodies);
@@ -1480,10 +1512,7 @@ fn analyze_once<'l>(
         )
         .collect();
 
-    Ok(Pass::Complete(Box::new(Analysis {
-        arena_identity: program.exprs.identity(),
-        source_files: source_files.to_vec(),
-        classes,
+    Ok(Pass::Complete(Box::new(Analyzed {
         expr_facts: facts,
         fields,
         class_analyses,
@@ -3307,10 +3336,12 @@ mod tests {
 
     use super::subtyping::{Support, least_upper_bound};
     use super::{
-        ClassMembers, Conversion, ExpressionAttribution, Implementation, MethodHeader,
-        UseConversion, analyze,
+        Bodies, ClassMembers, Conversion, ExpressionAttribution, Implementation, MethodHeader,
+        QualifiedSuperclasses, UseConversion, analyze, analyze_declared, declare_classes,
     };
+    use crate::diagnostic::CompileError;
     use crate::span::Anchor;
+    use crate::test_library::class_files::class_path;
     use crate::test_library::standard;
 
     /// The conversion of the primitive value of `expr`.
@@ -3349,6 +3380,34 @@ mod tests {
             Some(VarInit::Expr(expr)) => expr,
             other => panic!("expected an expression initializer, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_name_without_a_place_ends_the_analysis() {
+        let (_root, library) = class_path(
+            "class p/Lib = <T:Lp/Named;>{O}
+               get()V
+               get(Lp/Other;)V",
+        );
+        let analyzed = |source: &str, places: u16| {
+            let program = crate::parser::parse(vec![crate::lexer::lex(source).unwrap()]).unwrap();
+            let superclasses = QualifiedSuperclasses::unknown(&program.classes);
+            let classes = declare_classes(&program, &["X.java".to_owned()], &library).unwrap();
+            for _ in places..u16::MAX {
+                classes.types().add_unnamed_class("A");
+            }
+            analyze_declared(&program, classes, &superclasses, Bodies::All).map(|_| ())
+        };
+        let valid = "class X { void f(p.Lib a) { a.get(); } }";
+        let invalid = "class X { void f(p.Lib a) { a.get(); int b = true; } }";
+        // `p.Named` has no class file, and needs a place beside `p.Lib`.
+        for source in [valid, invalid] {
+            let error = analyzed(source, 1).unwrap_err();
+            let expected = "the program uses too many classes";
+            assert!(matches!(error, CompileError::Library(it) if it.reason == expected));
+        }
+        assert_eq!(analyzed(valid, 2), Ok(()));
+        assert!(matches!(analyzed(invalid, 2), Err(CompileError::Source(_))));
     }
 
     /// A table with one source class.

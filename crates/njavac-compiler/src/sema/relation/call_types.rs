@@ -8,19 +8,19 @@
 
 use std::cell::OnceCell;
 
-use super::{MAX_WORK, Question, Relation, erased, relation_in};
+use super::{MAX_WORK, Question, Relation, erased, known_class, relation_in};
 use crate::fxhash::FxHashSet;
-use crate::library::{
-    Capture, CaptureId, GenericElement, GenericType, LibraryError, TypeArgument,
-    arguments_in_scope, bounds_of_parameter, captures_in,
-};
+use crate::library::{LibraryError, arguments_in_scope, bounds_of_parameter};
 use crate::sema::library_member::LowerBound;
 use crate::sema::primitive_widens_to;
 use crate::sema::subtyping::{
     class_of, is_loosely_applicable, is_reference_subtype, is_strict_applicable, parts,
     unboxed_type,
 };
-use crate::source_type::{Certain, SourceType, TypeArguments, Unknown};
+use crate::source_type::{
+    Capture, CaptureId, Certain, ResolvedElement, ResolvedType, SourceType, TypeArgument,
+    TypeArguments, Unknown, captures_in,
+};
 use crate::types::ClassTable;
 
 /// The numbers of the types that a search for pairs captures are above this one. The comparison that
@@ -259,7 +259,7 @@ pub(super) struct Mark {
 
 impl Pairs {
     /// The pairs for a comparison outside a call with `ty` on the left.
-    pub(super) fn of_type(classes: &ClassTable<'_>, ty: GenericType) -> Self {
+    pub(super) fn of_type(classes: &ClassTable<'_>, ty: ResolvedType) -> Self {
         let mut pairs = Self::new(Vec::new());
         pairs.add(classes, ty);
         pairs
@@ -335,18 +335,18 @@ impl Pairs {
     pub(super) fn has_path_between(
         &self,
         question: &Question<'_, '_>,
-        from: &GenericType,
-        to: &GenericType,
+        from: &ResolvedType,
+        to: &ResolvedType,
     ) -> bool {
         let classes = question.classes;
-        let end = |ty: &GenericType| known_erasure(classes, ty).map_or(End::Unknown, End::Type);
+        let end = |ty: &ResolvedType| known_erasure(classes, ty).map_or(End::Unknown, End::Type);
         let from = if from.is_of_captured_variable() {
             End::Variable
         } else {
             end(from)
         };
         let to = match &to.element {
-            GenericElement::Captured(capture, position) => {
+            ResolvedElement::Captured(capture, position) => {
                 match question.wildcard(capture, *position) {
                     Ok(TypeArgument::Super(lower)) => {
                         let lower = lower.array(to.dims);
@@ -370,34 +370,34 @@ impl Pairs {
             return;
         }
         if let (TypeArguments::Known(id), Some(class)) = (ty.arguments(), class_of(ty)) {
-            let element = GenericElement::Class {
-                name: class.internal_name(classes).into(),
+            let element = ResolvedElement::Class {
+                class,
                 arguments: Some(classes.arguments(id).to_vec()),
             };
-            self.add(classes, GenericType { element, dims: 0 });
+            self.add(classes, ResolvedType { element, dims: 0 });
         }
     }
 
     /// Add the pairs of the capture of `ty`, of those that it mentions, and of the bounds in the
     /// pairs. The bounds can have ever larger types. If that is too much work, a pair of
     /// unknown types stands for the others.
-    pub(super) fn add(&mut self, classes: &ClassTable<'_>, ty: GenericType) {
+    pub(super) fn add(&mut self, classes: &ClassTable<'_>, ty: ResolvedType) {
         let mut open = vec![ty];
         let mut seen = FxHashSet::default();
         while let Some(ty) = open.pop() {
             let capture = match ty.element {
-                GenericElement::Class {
-                    name,
+                ResolvedElement::Class {
+                    class,
                     arguments: Some(arguments),
                 } if !arguments.is_empty() => {
                     self.captures += 1;
                     Capture {
                         id: CaptureId::Comparison(self.captures),
-                        class: name,
+                        class,
                         arguments,
                     }
                 }
-                GenericElement::Captured(capture, _) => (*capture).clone(),
+                ResolvedElement::Captured(capture, _) => (*capture).clone(),
                 _ => continue,
             };
             if !seen.insert(capture.id) {
@@ -417,8 +417,8 @@ impl Pairs {
             };
             self.work = work;
             let mentioned = captures_in(&capture.arguments).into_iter();
-            open.extend(mentioned.map(|it| GenericType {
-                element: GenericElement::Captured(it, 0),
+            open.extend(mentioned.map(|it| ResolvedType {
+                element: ResolvedElement::Captured(it, 0),
                 dims: 0,
             }));
             if has_lower_bound {
@@ -441,11 +441,10 @@ impl Pairs {
         &mut self,
         classes: &ClassTable<'_>,
         capture: &Capture,
-        open: &mut Vec<GenericType>,
+        open: &mut Vec<ResolvedType>,
     ) {
-        let class = classes.class_type(&capture.class);
-        let class = class.and_then(|it| Ok(classes.supertypes(it)?.first()));
-        let in_scope = class.ok().flatten().and_then(|class| {
+        let class = known_class(classes, capture.class);
+        let in_scope = class.ok().and_then(|class| {
             let arguments = arguments_in_scope(class, &capture.arguments).ok()?;
             Some((class, arguments))
         });
@@ -458,7 +457,14 @@ impl Pairs {
                 continue;
             };
             let levels = &capture.arguments;
-            let bounds = bounds_of_parameter(class, levels, position, capture.id, &mut self.work);
+            let bounds = bounds_of_parameter(
+                classes.types(),
+                class,
+                levels,
+                position,
+                capture.id,
+                &mut self.work,
+            );
             let Ok(bounds) = bounds else {
                 // The bounds are too much work, and so are the pairs of their types.
                 self.add_unknown();
@@ -485,8 +491,8 @@ impl Pairs {
     fn is_certain_subtype(
         &mut self,
         classes: &ClassTable<'_>,
-        ty: &GenericType,
-        other: &GenericType,
+        ty: &ResolvedType,
+        other: &ResolvedType,
     ) -> bool {
         let mut question = Question {
             captures: self.captures,
@@ -506,7 +512,7 @@ fn can_have_wildcards(ty: SourceType) -> bool {
 
 /// The erasure of `ty`. Nothing for a type variable of a capture, and if a class file is missing
 /// or damaged.
-fn known_erasure(classes: &ClassTable<'_>, ty: &GenericType) -> Option<SourceType> {
+fn known_erasure(classes: &ClassTable<'_>, ty: &ResolvedType) -> Option<SourceType> {
     erased(classes, ty).ok()?.ok()
 }
 

@@ -450,7 +450,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let position = position_of(classes, types, interface)?;
         let position = position.expect("the interface is a direct supertype");
         let member = self.member_of(types, &chosen.method);
-        let named = NamedMethods::new(types, &name.text);
+        let named = NamedMethods::new(classes.types(), types, &name.text);
         for &direct in types[0].parents.iter().filter(|it| **it != position) {
             match named.is_overridden(direct, &member) {
                 Ok(false) => {}
@@ -2403,7 +2403,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             position,
             method: found.method,
         };
-        let named = NamedMethods::new(types, chosen.name());
+        let named = NamedMethods::new(self.class.classes.types(), types, chosen.name());
         named.is_equivalent(&self.member_of(types, chosen), &found) == Ok(true)
     }
 

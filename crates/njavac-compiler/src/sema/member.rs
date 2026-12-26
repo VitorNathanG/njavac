@@ -7,10 +7,10 @@ use super::{ClassMembers, FieldId, FieldInfo, MethodHeader};
 use crate::ast::Name;
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::library::{
-    ACC_PRIVATE, ACC_PROTECTED, ACC_STATIC, Access, CaptureId, ClassFileRecord, FieldRecord,
-    LibraryError, MethodRecord, Origin, Supertype, View, is_inherited,
+    ACC_PRIVATE, ACC_PROTECTED, ACC_STATIC, Access, ClassFileRecord, FieldRecord, LibraryError,
+    MethodRecord, Origin, Supertype, View, is_inherited,
 };
-use crate::source_type::{ClassId, ClassType, ClassUse, JAVA_LANG_OBJECT, Unknown};
+use crate::source_type::{CaptureId, ClassId, ClassType, ClassUse, JAVA_LANG_OBJECT, Unknown};
 use crate::span::Span;
 use crate::types::ClassTable;
 
@@ -398,7 +398,7 @@ impl<'a> Members<'a> {
             |method: FoundMethod<'_>| argument_count.is_none_or(|count| method.accepts(count));
         let mut found = Found::nothing();
         let hierarchy = self.classes.hierarchy(class)?;
-        let members = match hierarchy.methods(name) {
+        let members = match hierarchy.methods(self.classes.types(), name) {
             Ok(members) => members,
             Err(reason) => {
                 found.undecided = Some(reason);

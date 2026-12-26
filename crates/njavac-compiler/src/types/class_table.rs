@@ -3,17 +3,17 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::sync::Arc;
 
-use super::InducedClass;
+use super::{InducedClass, erased_type};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::library::{
     ACC_FINAL, ACC_INTERFACE, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, Access, Body,
-    CaptureId, ClassFileRecord, ErasedType, FieldRecord, Hierarchy, InducedPart, InducedTypes,
-    InnerClassRecord, LevelArguments, Library, LibraryError, MethodNames, MethodRecord, Nesting,
-    Origin, SeenSupertype, SourceClasses, Supertype, TypeArgument, UsedClasses, View,
+    ClassFileRecord, FieldRecord, GenericType, Hierarchy, InducedPart, InducedTypes,
+    InnerClassRecord, Library, LibraryError, MethodNames, MethodRecord, Nesting, Origin,
+    SeenSupertype, SourceClasses, Supertype, TypeParameter, UsedClasses, View,
 };
 use crate::source_type::{
-    ArgumentsId, ClassId, ClassType, ClassUse, Interned, Intersection, IntersectionId,
-    JAVA_LANG_OBJECT, JAVA_LANG_STRING, TypeArguments, TypeTable, Unknown,
+    ArgumentsId, CaptureId, ClassId, ClassType, ClassUse, Interned, Intersection, IntersectionId,
+    JAVA_LANG_STRING, LevelArguments, SourceType, TypeArgument, TypeArguments, TypeTable, Unknown,
 };
 
 /// The classes of one compilation: those declared in source, in the order of the
@@ -172,13 +172,13 @@ impl<'l> ClassTable<'l> {
     }
 
     /// The class or interface that the intersection type induces in `package` (JLS 25 §4.9). It has
-    /// the parts as its direct supertypes and declares nothing. No name finds it. `is_subtype` tells
-    /// whether it is known that one erased type is a subtype of another one.
+    /// the parts as its direct supertypes and declares nothing. No name finds it. `is_subtype`
+    /// tells whether it is known that one erased type is a subtype of another one.
     pub(crate) fn induced_class(
         &self,
         id: IntersectionId,
         package: &str,
-        is_subtype: &dyn Fn(&ErasedType, &ErasedType) -> bool,
+        is_subtype: &dyn Fn(SourceType, SourceType) -> bool,
     ) -> Result<Arc<InducedClass>, LibraryError> {
         let key = (id, package.to_owned());
         if let Some(known) = self.induced.borrow().get(&key) {
@@ -189,7 +189,15 @@ impl<'l> ClassTable<'l> {
         let parts = parts.collect::<Result<Vec<_>, _>>()?;
         // No class has such a name (JVMS 25 §4.2.2).
         let name = join_package(package, ";");
-        let induced = InducedTypes::of(&name, &parts, is_subtype);
+        let class = self.types.add_unnamed_class(&name);
+        let induced = InducedTypes::of(class, &parts, &self.types, is_subtype);
+        let parameters = induced.parameters.iter().map(|(name, erased)| {
+            let bound = erased_type(self, erased.erasure(self));
+            TypeParameter {
+                name: Arc::clone(name),
+                bounds: vec![GenericType::of_erased(&bound)],
+            }
+        });
         let name_of = |part: &ClassUse| part.class.internal_name(self).to_owned();
         let is_interface = intersection.class.class == ClassType::Object;
         let record = ClassFileRecord::declared(
@@ -202,13 +210,11 @@ impl<'l> ClassTable<'l> {
                 inner_classes: Vec::new(),
             },
         );
-        let record = Arc::new(record.with_parameters(induced.parameters));
+        let record = Arc::new(record.with_parameters(parameters.collect()));
         let library = self.library.library();
-        let links = &induced.links;
-        let types = self.with_sources(|it| library.supertypes_of_induced(&record, it, links))?;
-        let class = self
-            .library
-            .add_unnamed(&self.types, record, Hierarchy::new(types))?;
+        let types = self.with_sources(|it| library.supertypes_of_induced(&record, it, &induced))?;
+        self.library
+            .add_unnamed(class, record, Hierarchy::new(types))?;
         let class = Arc::new(InducedClass {
             class: ClassType::Library(class),
             captured: induced.captured,
@@ -217,8 +223,8 @@ impl<'l> ClassTable<'l> {
         Ok(class)
     }
 
-    /// The type in which an expression of the intersection type selects members: `induced`, the class
-    /// that it induces, with the type variables of a new capture of each part.
+    /// The type in which an expression of the intersection type selects members: `induced`, the
+    /// class that it induces, with the type variables of a new capture of each part.
     pub(crate) fn induced_type(
         &self,
         id: IntersectionId,
@@ -379,14 +385,25 @@ impl<'l> ClassTable<'l> {
 
     /// The class with a binary name that a class file or a record has.
     pub(crate) fn class_type(&self, name: &str) -> Result<ClassType, LibraryError> {
-        Ok(match name {
-            JAVA_LANG_OBJECT => ClassType::Object,
-            JAVA_LANG_STRING => ClassType::String,
-            _ => match self.find(name) {
-                Some(class) => ClassType::Source(class),
-                None => ClassType::Library(self.library.require(&self.types, name)?),
-            },
-        })
+        let class = self.types.class_named(name);
+        self.read(class)?;
+        Ok(class)
+    }
+
+    /// Read the class `class` if it is one of the library, whose absence is then an error. `Object`
+    /// and `String` are read at their first use.
+    pub(crate) fn read(&self, class: ClassType) -> Result<(), LibraryError> {
+        match class {
+            ClassType::Library(id) => self.library.read(&self.types, id),
+            ClassType::Source(_) | ClassType::Object | ClassType::String => Ok(()),
+        }
+    }
+
+    /// Whether a class file can name the source class. The JDK can have a hidden class with the
+    /// name of a source class, and a class file does not mean a local class.
+    pub(crate) fn can_be_in_class_file(&self, class: ClassId) -> Result<bool, LibraryError> {
+        let library = self.library.library();
+        Ok(!self.is_in_local(class) && !library.is_jdk_package(self.package(class))?)
     }
 
     /// The direct supertypes, which are those of a class without clauses until they are set.
@@ -400,15 +417,16 @@ impl<'l> ClassTable<'l> {
         self.parents(class).superclass
     }
 
-    /// The type of `class` in its own body, and that of the creation of an anonymous class. Its type
-    /// arguments are the type parameters of the class and of those around it up to a static context
-    /// (JLS 25 §8.1.2, §15.8.3). No class of the source can declare some.
+    /// The type of `class` in its own body, and that of the creation of an anonymous class. Its
+    /// type arguments are the type parameters of the class and of those around it up to a static
+    /// context (JLS 25 §8.1.2, §15.8.3). No class of the source can declare some.
     pub(crate) fn type_in_body(&self, class: ClassId) -> ClassUse {
         ClassUse::erased(ClassType::Source(class))
     }
 
     /// The type with which `class` names its direct superclass or superinterface `supertype`, or
-    /// `Object` without a clause (JLS 25 §8.1.4, §8.1.5, §15.9.5). No clause can have type arguments.
+    /// `Object` without a clause (JLS 25 §8.1.4, §8.1.5, §15.9.5). No clause can have type
+    /// arguments.
     pub(crate) fn declared_supertype(&self, class: ClassId, supertype: ClassType) -> ClassUse {
         let parents = self.parents(class);
         assert!(
@@ -881,5 +899,52 @@ impl<'l> ClassTable<'l> {
 
     pub(crate) fn is_interface(&self, id: ClassId) -> bool {
         self.entries[id.index()].flags & ACC_INTERFACE != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source_type::{ResolvedElement, ResolvedType};
+    use crate::test_library::class_files::class_path;
+
+    #[test]
+    fn induced_classes_of_one_package_have_different_type_parameters() {
+        let (_root, library) = class_path(
+            "abstract interface p/A = <T:{O}>{O}
+             abstract interface p/B
+             abstract interface p/C",
+        );
+        let classes = ClassTable::new(&library);
+        let class = |name| classes.class_type(name).unwrap();
+        let level = LevelArguments {
+            name_length: "p/A".len(),
+            arguments: vec![TypeArgument::Unbounded],
+        };
+        let captured = ClassUse {
+            class: class("p/A"),
+            arguments: classes.add_arguments(vec![level]).unwrap(),
+        };
+        let [first, second] = ["p/B", "p/C"].map(|other| {
+            let intersection = classes.add_intersection(Intersection {
+                class: ClassUse::erased(ClassType::Object),
+                interfaces: vec![captured, ClassUse::erased(class(other))],
+            });
+            let induced = classes.induced_class(intersection.unwrap(), "p", &|a, b| a == b);
+            let induced = induced.unwrap().class;
+            assert_eq!(induced.internal_name(&classes), "p/;");
+            let types = classes.supertypes(induced).unwrap();
+            let position = types.iter().position(|it| it.record.name == "p/A");
+            let given = ClassUse {
+                class: induced,
+                arguments: TypeArguments::Given,
+            };
+            let (_, seen) = classes.seen(given, position.unwrap()).unwrap();
+            seen.substitution.as_ref().unwrap().at(0).clone()
+        });
+        let is_variable =
+            |ty: &ResolvedType| matches!(ty.element, ResolvedElement::Variable { .. });
+        assert!(is_variable(&first) && is_variable(&second));
+        assert_eq!(first.equals(&second), Ok(false));
     }
 }

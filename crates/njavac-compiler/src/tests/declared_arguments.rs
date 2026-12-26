@@ -186,9 +186,13 @@ fn a_class_with_more_than_1024_types_keeps_its_name() {
     let arguments = "{S}".repeat(511);
     let (_root, library) = library(&format!(
         "interface Twice : - List = <T:{{O}}>{{O}}LList<LList<TT;TT;>;>;
+         interface Huge : - List = {{O}}LList<LList<{more}>;>;
          class Large
-           twice()LTwice; = ()LTwice<LMap<{arguments}>;>;"
+           huge()LHuge;
+           twice()LTwice; = ()LTwice<LMap<{arguments}>;>;",
+        more = "{S}".repeat(1100),
     ));
+    select(&library, "o(new Large().huge().get());", "(LList;)V");
     select(&library, "o(new Large().twice().get());", "(LList;)V");
 }
 

@@ -1,12 +1,19 @@
 //! The identifiers of classes, the types of the source language over them, and what is known about
 //! these types.
 
+mod resolved;
+
 use std::cell::{Cell, OnceCell, RefCell};
 use std::num::NonZeroU8;
 use std::sync::Arc;
 
 use crate::fxhash::FxHashMap;
 use crate::primitive::PrimitiveType;
+
+pub(crate) use self::resolved::{
+    Capture, CaptureId, LevelArguments, MAX_PRODUCED, ResolvedElement, ResolvedType, Substitution,
+    TypeArgument, TypeParameterId, captures_in, has_variable_of,
+};
 
 pub(crate) const JAVA_LANG_OBJECT: &str = "java/lang/Object";
 pub(crate) const JAVA_LANG_STRING: &str = "java/lang/String";
@@ -32,6 +39,9 @@ impl ClassId {
 pub struct LibraryClassId([u8; 2]);
 
 impl LibraryClassId {
+    /// That of all names for which the table has no place. No class has it.
+    pub(crate) const WITHOUT_PLACE: Self = Self(u16::MAX.to_ne_bytes());
+
     fn new(index: u16) -> Self {
         Self(index.to_ne_bytes())
     }
@@ -199,21 +209,15 @@ impl<T> Blocks<T> {
         assert!(is_new, "each index is used once");
     }
 
-    /// The values in the order of their indices.
-    pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
-        let blocks = self.0.iter().filter_map(OnceCell::get);
-        blocks.flatten().filter_map(OnceCell::get)
-    }
-
     pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
         let blocks = self.0.iter_mut().filter_map(OnceCell::get_mut);
         blocks.flatten().filter_map(OnceCell::get_mut)
     }
 }
 
-/// Issues the identifiers of classes and intersection types in one analysis, and holds the number of
-/// the next capture. Binary names, which have slashes, find all classes but those that intersection
-/// types induce. No function reads a class file.
+/// Issues the identifiers of classes and intersection types in one analysis, and holds the number
+/// of the next capture. Binary names, which have slashes, find all classes but those that
+/// intersection types induce. No function reads a class file.
 #[derive(Debug, Default)]
 pub(crate) struct TypeTable {
     source_names: Vec<Arc<str>>,
@@ -221,6 +225,8 @@ pub(crate) struct TypeTable {
     library_names: Blocks<Arc<str>>,
     library_classes: RefCell<FxHashMap<Arc<str>, LibraryClassId>>,
     library_count: Cell<u16>,
+    /// Whether a name of the library had no place.
+    lacks_place: Cell<bool>,
     intersections: RefCell<Interned<Intersection>>,
     /// The number of the next capture of an expression.
     next_capture: Cell<u32>,
@@ -253,39 +259,66 @@ impl TypeTable {
         &self.source_names[id.index()]
     }
 
+    /// The class that the name `name` means in a class file: a source class takes the place of one
+    /// of the library.
+    pub(crate) fn class_named(&self, name: &str) -> ClassType {
+        match name {
+            JAVA_LANG_OBJECT => ClassType::Object,
+            JAVA_LANG_STRING => ClassType::String,
+            _ => match self.source_class(name) {
+                Some(class) => ClassType::Source(class),
+                None => ClassType::Library(self.library_class(name)),
+            },
+        }
+    }
+
     /// The class of the library with the name `name`, if it has an identifier. The source can have
     /// one with the same name.
-    pub(crate) fn library_class(&self, name: &str) -> Option<LibraryClassId> {
+    pub(crate) fn known_library_class(&self, name: &str) -> Option<LibraryClassId> {
         self.library_classes.borrow().get(name).copied()
     }
 
-    /// Issue the identifier of a class of the library that has none yet. Nothing if there are too
-    /// many.
-    pub(crate) fn add_library_class(&self, name: &str) -> Option<LibraryClassId> {
+    /// The class of the library with the name `name`, which need not exist.
+    pub(crate) fn library_class(&self, name: &str) -> LibraryClassId {
+        if let Some(known) = self.known_library_class(name) {
+            return known;
+        }
         let name: Arc<str> = name.into();
-        let id = self.next_library_class(Arc::clone(&name))?;
-        let known = self.library_classes.borrow_mut().insert(name, id);
-        assert!(known.is_none(), "each class of the library is added once");
-        Some(id)
+        let id = self.next_library_class(Arc::clone(&name));
+        if id != LibraryClassId::WITHOUT_PLACE {
+            self.library_classes.borrow_mut().insert(name, id);
+        }
+        id
     }
 
-    /// Issue the identifier of a class that `library_class` does not find by its name `name`.
-    /// Nothing if there are too many.
-    pub(crate) fn add_unnamed_class(&self, name: &str) -> Option<LibraryClassId> {
+    /// The identifier of a new class that `library_class` does not find by its name `name`.
+    pub(crate) fn add_unnamed_class(&self, name: &str) -> LibraryClassId {
         self.next_library_class(name.into())
     }
 
-    fn next_library_class(&self, name: Arc<str>) -> Option<LibraryClassId> {
+    fn next_library_class(&self, name: Arc<str>) -> LibraryClassId {
         let index = self.library_count.get();
-        self.library_count.set(index.checked_add(1)?);
+        let Some(next) = index.checked_add(1) else {
+            self.lacks_place.set(true);
+            return LibraryClassId::WITHOUT_PLACE;
+        };
+        self.library_count.set(next);
         let id = LibraryClassId::new(index);
         self.library_names.set(id.index(), name);
-        Some(id)
+        id
+    }
+
+    /// Whether a name had no place. The analysis can then have a wrong result.
+    pub(crate) fn lacks_place(&self) -> bool {
+        self.lacks_place.get()
     }
 
     pub(crate) fn library_class_name(&self, id: LibraryClassId) -> &str {
+        if id == LibraryClassId::WITHOUT_PLACE {
+            return "?";
+        }
         let name = self.library_names.get(id.index());
-        name.expect("the identifier is from this table")
+        name.expect("the table has issued the identifier")
     }
 
     pub(crate) fn intersection(&self, id: IntersectionId) -> Arc<Intersection> {
@@ -303,7 +336,8 @@ impl TypeTable {
         self.next_capture.get()
     }
 
-    /// Make `number` that of the next capture of an expression, and return the one that it replaces.
+    /// Make `number` that of the next capture of an expression, and return the one that it
+    /// replaces.
     pub(crate) fn replace_next_capture(&self, number: u32) -> u32 {
         self.next_capture.replace(number)
     }
@@ -311,7 +345,7 @@ impl TypeTable {
 
 /// The type of a variable, member, or expression (JLS 25 §4.1). Descriptors, frames, and
 /// instructions use its erasure.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum SourceType {
     Void,
     Null,
@@ -322,7 +356,7 @@ pub(crate) enum SourceType {
 }
 
 /// The type of the innermost components of an array.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum SourceElement {
     Primitive(PrimitiveType),
     Class(ClassType),
@@ -330,7 +364,7 @@ pub(crate) enum SourceElement {
 }
 
 /// An array type with `1..=255` dimensions.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct SourceArray {
     element: SourceElement,
     /// Those of the class of the element. The parts of an intersection have their own.
@@ -354,6 +388,18 @@ impl SourceArray {
 }
 
 impl SourceType {
+    /// The type of the innermost components and the dimensions of an array, or the type itself
+    /// without any. The type has values.
+    pub(crate) fn element(self) -> (SourceElement, u8) {
+        match self {
+            SourceType::Primitive(ty) => (ty.into(), 0),
+            SourceType::Class(class, _) => (class.into(), 0),
+            SourceType::Intersection(id) => (SourceElement::Intersection(id), 0),
+            SourceType::Array(array) => (array.element, array.dims.get()),
+            SourceType::Void | SourceType::Null => unreachable!("the type has no values"),
+        }
+    }
+
     /// The type of a class without type arguments, as [`ClassUse::erased`] gives it.
     pub(crate) const fn erased(class: ClassType) -> Self {
         SourceType::Class(class, TypeArguments::None)
@@ -408,14 +454,8 @@ impl SourceType {
     /// The type of an array whose components have the reference type `component`, of which an
     /// array has fewer than 255 dimensions.
     pub(crate) fn array_of(component: SourceType) -> Self {
-        let (element, dims) = match component {
-            SourceType::Class(class, _) => (class.into(), 0),
-            SourceType::Intersection(id) => (SourceElement::Intersection(id), 0),
-            SourceType::Array(array) => (array.element, array.dims.get()),
-            SourceType::Void | SourceType::Null | SourceType::Primitive(_) => {
-                unreachable!("the component has a reference type")
-            }
-        };
+        debug_assert!(component.as_primitive().is_none());
+        let (element, dims) = component.element();
         SourceType::with_dims(element, dims + 1).with_arguments(component.arguments())
     }
 

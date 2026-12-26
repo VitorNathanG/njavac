@@ -33,20 +33,17 @@ pub(crate) use class_file::{
     FieldRecord, InnerClassRecord, MethodNames, MethodRecord, Nesting, Origin, SearchStart,
 };
 pub(crate) use dispatch::JvmMethod;
-pub(crate) use generic::{
-    Capture, CaptureId, GenericElement, GenericType, LevelArguments, Substitution, TypeArgument,
-    captures_in, has_variable_of,
-};
+pub(crate) use generic::GenericType;
 pub(crate) use hierarchy::{
-    CapturedParameter, InducedPart, InducedTypes, Link, SeenSupertype, SourceClasses, Supertype,
-    View, arguments_in_scope, arguments_of_supertype, bounds_of_parameter, conflicting_supertype,
+    CapturedParameter, InducedPart, InducedTypes, SeenSupertype, SourceClasses, Supertype, View,
+    arguments_in_scope, arguments_of_supertype, bounds_of_parameter, conflicting_supertype,
     direct_supertypes, is_inherited, is_overridable, is_simple_capture, is_supertype,
     position_in_scope, types_in_supertype, types_of_parameters,
 };
 #[cfg(test)]
 pub(crate) use inflate::{checksum, inflate};
 pub(crate) use members::{Hierarchy, Member, NamedMethods, methods};
-pub(crate) use signature::{Element, ErasedType, MethodSignature, TypeUse};
+pub(crate) use signature::{Element, ErasedType, MethodSignature, TypeParameter, TypeUse};
 pub(crate) use used::UsedClasses;
 
 pub(crate) const JAVA_LANG_CLASS: &str = "java/lang/Class";
@@ -353,15 +350,15 @@ impl Library {
         hierarchy::supertypes(self, class, source, None)
     }
 
-    /// The class that an intersection type induces, and its supertypes, which it names as `links`
-    /// tell: first the superclass and then the interfaces.
+    /// The class that an intersection type induces, and its supertypes, which it names as `induced`
+    /// tells: first the superclass and then the interfaces.
     pub(crate) fn supertypes_of_induced(
         &self,
         class: &Arc<ClassFileRecord>,
         source: SourceClasses<'_>,
-        links: &[Link],
+        induced: &InducedTypes,
     ) -> Result<Vec<Supertype>, LibraryError> {
-        hierarchy::supertypes(self, class, source, Some(links))
+        hierarchy::supertypes(self, class, source, Some(induced))
     }
 
     /// How a type of `class` without type arguments sees its class (JLS 25 §4.8): as raw if the
@@ -383,6 +380,10 @@ impl Library {
         table: &TypeTable,
     ) -> Result<bool, LibraryError> {
         hierarchy::is_in_generic_class(self, class, table)
+    }
+
+    pub(crate) fn too_many_classes(&self) -> LibraryError {
+        self.error("the program uses too many classes".to_owned())
     }
 
     /// A class that another class names, so that its absence is a failure.

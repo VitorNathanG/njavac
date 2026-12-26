@@ -1,4 +1,4 @@
-use crate::test_library::class_files::{Root, class_path};
+use crate::test_library::class_files::{Root, class_path, nest_in};
 use std::path::PathBuf;
 
 use super::decode_full_class;
@@ -8,7 +8,7 @@ use crate::diagnostic::DiagnosticCode::{SemanticError, UnsupportedSemantic};
 use crate::library::Library;
 use crate::test_library::{
     ABSTRACT, ClassSpec, FINAL, INTERFACE, PRIVATE, PROTECTED, PUBLIC, STATIC, SYNTHETIC, VARARGS,
-    Value,
+    Value, library_of_file,
 };
 use crate::{CompiledUnit, SourceUnit};
 
@@ -413,6 +413,35 @@ fn a_source_class_replaces_the_generic_one_that_encloses_a_supertype() {
     compile(&library, &[user, outer]).unwrap();
     // The supertype is raw if its enclosing class has type parameters.
     assert_refused(&library, user);
+}
+
+#[test]
+fn the_class_file_that_is_used_first_describes_an_enclosing_class() {
+    let member = |name: &str, flags| {
+        let class =
+            ClassSpec::new(PUBLIC, &format!("p/Outer$In${name}")).method(PUBLIC, "run", "()V");
+        let class = nest_in("p/Outer", class, flags, "In");
+        nest_in("p/Outer$In", class, PUBLIC | STATIC, name)
+    };
+    // The bound names the class that is read last.
+    let library = ClassSpec::new(PUBLIC, "p/Lib")
+        .signed("<T:Lp/Outer$In$Last;>Ljava/lang/Object;")
+        .method(PUBLIC, "first", "()Lp/Outer$In$First;")
+        .method(PUBLIC, "last", "()Lp/Outer$In$Last;");
+    let root = Root::with(&[
+        library,
+        member("Last", PUBLIC | STATIC | FINAL),
+        member("First", PUBLIC | STATIC | ABSTRACT),
+    ]);
+    let library = root.library(&["d"]);
+    let source =
+        "package q; class X { void m(p.Lib lib) { lib.first().run(); lib.last().run(); } }";
+    let units = compile(&library, &[source]).unwrap();
+    let file = library_of_file("q/X", units[0].classes[0].bytes.clone());
+    let record = file.find("q/X").unwrap().unwrap();
+    let mut entries = record.inner_classes.iter();
+    let outer = entries.find(|it| it.class == "p/Outer$In").unwrap();
+    assert_eq!(outer.flags, PUBLIC | STATIC | ABSTRACT);
 }
 
 #[test]

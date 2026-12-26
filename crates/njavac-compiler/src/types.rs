@@ -4,7 +4,7 @@ mod class_table;
 
 use std::num::NonZeroU8;
 
-use crate::library::CapturedParameter;
+use crate::library::{CapturedParameter, Element, ErasedType};
 use crate::primitive::PrimitiveType;
 use crate::source_type::{
     ClassType, IntersectionId, JAVA_LANG_OBJECT, JAVA_LANG_STRING, SourceElement, SourceType,
@@ -19,6 +19,24 @@ pub(crate) struct InducedClass {
     pub(crate) class: ClassType,
     /// For each of its type parameters the one of a part whose type variable it stands for.
     captured: Vec<CapturedParameter>,
+}
+
+/// How class files write the type `ty` of a field or parameter.
+pub(crate) fn erased_type(classes: &ClassTable<'_>, ty: Type) -> ErasedType {
+    let class = |ty: ClassType| Element::Class(ty.internal_name(classes).into());
+    let (element, dims) = match ty {
+        Type::Primitive(ty) => (Element::Primitive(ty), 0),
+        Type::Class(ty) => (class(ty), 0),
+        Type::Array(array) => {
+            let element = match array.element() {
+                ArrayElement::Primitive(ty) => Element::Primitive(ty),
+                ArrayElement::Class(ty) => class(ty),
+            };
+            (element, array.dims())
+        }
+        Type::Void | Type::Null => unreachable!("no field or parameter has the type"),
+    };
+    ErasedType { element, dims }
 }
 
 impl ClassType {

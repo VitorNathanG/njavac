@@ -4,12 +4,14 @@ use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use super::generic::{GenericSignature, GenericType, MemberTypes, Substitution};
+use super::generic::{GenericSignature, GenericType, MemberTypes};
 use super::hierarchy::{Link, MAX_WAYS, Scope, SeenSupertype, Supertype, is_inherited, views_of};
-use super::signature::{ErasedType, MethodSignature};
+use super::signature::MethodSignature;
 use super::{ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, ClassFileRecord, MethodRecord};
 use crate::fxhash::FxHashMap;
-use crate::source_type::{Certain, Unknown, all_hold, any_holds, both};
+use crate::source_type::{
+    Certain, ResolvedType, SourceType, Substitution, TypeTable, Unknown, all_hold, any_holds, both,
+};
 
 /// A method and the position of the type that declares it.
 #[derive(Clone, Copy)]
@@ -59,12 +61,12 @@ impl Hierarchy {
 
     /// The methods named `name` that the class has, in the order of the types and then of the
     /// declarations, or why this cannot be decided.
-    pub(crate) fn methods(&self, name: &str) -> KnownMethods {
+    pub(crate) fn methods(&self, table: &TypeTable, name: &str) -> KnownMethods {
         if let Some(known) = self.methods.borrow().get(name) {
             return known.clone();
         }
-        let found: KnownMethods =
-            methods(&self.types, name).map(|members| members.iter().map(Member::place).collect());
+        let found: KnownMethods = methods(table, &self.types, name)
+            .map(|members| members.iter().map(Member::place).collect());
         // The search in a class and `Object` is short, unless both declare the name.
         if self.types.len() > 2 {
             let mut methods = self.methods.borrow_mut();
@@ -173,14 +175,15 @@ impl Ways {
 
 /// A type in a class, and its erasure.
 pub(crate) struct SeenType {
-    pub(crate) erased: ErasedType,
-    pub(crate) ty: GenericType,
+    pub(crate) erased: SourceType,
+    pub(crate) ty: ResolvedType,
     /// Whether the method of the type has type parameters in the class.
     pub(crate) is_of_generic: bool,
 }
 
 /// The methods with one name that a class and each of its supertypes have.
 pub(crate) struct NamedMethods<'t> {
+    table: &'t TypeTable,
     types: &'t [Supertype],
     /// The methods that the type at each position sees.
     seen: Vec<Vec<Seen<'t>>>,
@@ -207,7 +210,11 @@ fn is_pair(pairs: &[Overriding], method: &Member<'_>, other: &Member<'_>) -> Cer
 
 /// The methods named `name` that the class at the start of `types` has, or why this
 /// cannot be decided. They are in the order of the types and then of the declarations.
-pub(crate) fn methods<'t>(types: &'t [Supertype], name: &str) -> Result<Vec<Member<'t>>, Unknown> {
+pub(crate) fn methods<'t>(
+    table: &'t TypeTable,
+    types: &'t [Supertype],
+    name: &str,
+) -> Result<Vec<Member<'t>>, Unknown> {
     let mut declaring = types.iter().enumerate().filter_map(|(owner, ty)| {
         let methods = declared(ty, owner, name);
         methods.clone().next()?;
@@ -215,7 +222,7 @@ pub(crate) fn methods<'t>(types: &'t [Supertype], name: &str) -> Result<Vec<Memb
     });
     let (first, second) = (declaring.next(), declaring.next());
     if second.is_some() {
-        return NamedMethods::new(types, name).members();
+        return NamedMethods::new(table, types, name).members();
     }
     // The methods of one class do not replace each other, unless its type arguments make
     // their signatures equal.
@@ -223,7 +230,7 @@ pub(crate) fn methods<'t>(types: &'t [Supertype], name: &str) -> Result<Vec<Memb
         return Ok(Vec::new());
     };
     if ty.scope.has_raw_type() && methods.clone().any(|it| !it.method.signature.is_erased()) {
-        return NamedMethods::new(types, name).members();
+        return NamedMethods::new(table, types, name).members();
     }
     let is_inherited = |it: &Member<'_>| {
         let is_of_interface = ty.record.is_interface() && it.method.is_static();
@@ -260,7 +267,7 @@ fn is_inheritable(
 
 /// The types of a method in the class that declares it, where the type parameters in scope
 /// are those of `scope`.
-fn declared_types(signature: &MethodSignature, scope: &Scope) -> MemberTypes {
+fn declared_types(table: &TypeTable, signature: &MethodSignature, scope: &Scope) -> MemberTypes {
     if signature.is_erased() {
         return MemberTypes::Erased;
     }
@@ -270,15 +277,15 @@ fn declared_types(signature: &MethodSignature, scope: &Scope) -> MemberTypes {
     let of_method = &*signature.type_parameters;
     let all = |types: &[GenericType]| {
         let types = types.iter();
-        types.map(|it| scope.types.resolve(it)).collect()
+        types.map(|it| scope.types.resolve(table, it)).collect()
     };
     let parameters = of_method.iter();
-    let bounds: Vec<Vec<GenericType>> = parameters.map(|it| all(&it.bounds)).collect();
+    let bounds: Vec<Vec<ResolvedType>> = parameters.map(|it| all(&it.bounds)).collect();
     let mut unreadable: Option<Unknown> = None;
     let mut read = |it: &super::TypeUse| {
-        let ty = scope.types.resolve(&it.to_generic());
+        let ty = scope.types.resolve(table, &it.to_generic());
         let erasure = ty.erasure(&bounds);
-        if erasure.as_ref() != Some(&it.erased) {
+        if erasure != Some(it.erased.resolve(table)) {
             let reason = match erasure {
                 // The missing class can declare the type parameter.
                 None if scope.lacks_class() => Unknown::ClassFile,
@@ -303,6 +310,7 @@ fn declared_types(signature: &MethodSignature, scope: &Scope) -> MemberTypes {
 /// Whether the signature of `a` with types `own` is a subsignature of that of `b` with types
 /// `others` (JLS 25 §8.4.2).
 fn is_subsignature(
+    table: &TypeTable,
     a: &MethodRecord,
     own: &MemberTypes,
     b: &MethodRecord,
@@ -317,7 +325,7 @@ fn is_subsignature(
         Arc::new(GenericSignature {
             bounds: Vec::new(),
             parameters: parameters
-                .map(|it| GenericType::of_erased(&it.erased))
+                .map(|it| ResolvedType::of_erased(it.erased.resolve(table)))
                 .collect(),
             result: None,
         })
@@ -348,11 +356,11 @@ impl<'t> Seen<'t> {
 
     /// Whether the signature is a subsignature of that of `other` in the same class. This is not
     /// known if the ways to the methods give different answers.
-    fn is_subsignature_of(&self, other: &Self) -> Certain {
+    fn is_subsignature_of(&self, table: &TypeTable, other: &Self) -> Certain {
         let (a, b) = (self.member.method, other.member.method);
         let answers = self.types.iter().flat_map(|own| {
             let others = other.types.iter();
-            others.map(move |others| is_subsignature(a, own, b, others))
+            others.map(move |others| is_subsignature(table, a, own, b, others))
         });
         let open = Err(Unknown::TypeArguments);
         let answer = answers.reduce(|a, b| match both(a, b)? {
@@ -373,8 +381,9 @@ impl<'t> Seen<'t> {
 }
 
 impl<'t> NamedMethods<'t> {
-    pub(crate) fn new(types: &'t [Supertype], name: &str) -> Self {
+    pub(crate) fn new(table: &'t TypeTable, types: &'t [Supertype], name: &str) -> Self {
         let mut named = Self {
+            table,
             types,
             seen: types.iter().map(|_| Vec::new()).collect(),
             decided: vec![Ok(()); types.len()],
@@ -385,7 +394,7 @@ impl<'t> NamedMethods<'t> {
             let mut seen = named.inherited(position);
             let own = declared(&types[position], position, name).map(|member| {
                 let types = &types[position];
-                let declared = declared_types(&member.method.signature, &types.scope);
+                let declared = declared_types(table, &member.method.signature, &types.scope);
                 let keeps_types =
                     member.method.is_static() || matches!(declared, MemberTypes::Unreadable(_));
                 let raw = if keeps_types {
@@ -462,7 +471,7 @@ impl<'t> NamedMethods<'t> {
             if seen.is_member == Ok(false) {
                 continue;
             }
-            let by_own = own.iter().map(|it| it.is_subsignature_of(seen));
+            let by_own = own.iter().map(|it| it.is_subsignature_of(self.table, seen));
             let is_of_interface = seen.is_of_interface(self.types);
             let parents = parents.iter().filter(|_| is_of_interface);
             let by_others = parents.map(|&it| self.is_overridden(it, &seen.member));
@@ -479,8 +488,10 @@ impl<'t> NamedMethods<'t> {
             }
             let concrete = inherited.iter().filter(|it| is_concrete(it));
             let concrete = concrete.filter(|it| it.is_member != Ok(false));
-            let is_replaced =
-                any_holds(concrete.map(|it| all_hold([it.is_member, it.is_subsignature_of(seen)])));
+            let is_replaced = any_holds(
+                concrete
+                    .map(|it| all_hold([it.is_member, it.is_subsignature_of(self.table, seen)])),
+            );
             inherited[index].lose(is_replaced);
         }
     }
@@ -544,7 +555,10 @@ impl<'t> NamedMethods<'t> {
         let Some((a, b)) = find(a).zip(find(b)) else {
             return Ok(false);
         };
-        let is_equivalent = any_holds([a.is_subsignature_of(b), b.is_subsignature_of(a)]);
+        let is_equivalent = any_holds([
+            a.is_subsignature_of(self.table, b),
+            b.is_subsignature_of(self.table, a),
+        ]);
         all_hold([a.is_member, b.is_member, is_equivalent])
     }
 
@@ -581,7 +595,7 @@ impl<'t> NamedMethods<'t> {
         all_hold([
             method.is_member,
             is_missing,
-            method.is_subsignature_of(other),
+            method.is_subsignature_of(self.table, other),
         ])
     }
 
@@ -726,7 +740,8 @@ impl<'t> NamedMethods<'t> {
     /// Whether the signature of `method` is a subsignature of that of `other` in the first type.
     pub(crate) fn is_subsignature(&self, method: &Member<'_>, other: &Member<'_>) -> Certain {
         let other = self.seen_in_first(other);
-        self.seen_in_first(method).is_subsignature_of(other)
+        self.seen_in_first(method)
+            .is_subsignature_of(self.table, other)
     }
 
     /// Whether the signature of one of the methods is a subsignature of that of the other in
@@ -744,11 +759,14 @@ impl<'t> NamedMethods<'t> {
         }
         match &seen.types.first {
             MemberTypes::Unreadable(_) => None,
-            MemberTypes::Erased => Some(SeenType {
-                erased: declared.erased.clone(),
-                ty: GenericType::of_erased(&declared.erased),
-                is_of_generic: false,
-            }),
+            MemberTypes::Erased => {
+                let erased = declared.erased.resolve(self.table);
+                Some(SeenType {
+                    erased,
+                    ty: ResolvedType::of_erased(erased),
+                    is_of_generic: false,
+                })
+            }
             MemberTypes::Generic(signature) => {
                 let ty = signature.result.clone()?;
                 let erased = ty.erasure(&signature.bounds)?;

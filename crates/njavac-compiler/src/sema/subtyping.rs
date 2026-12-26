@@ -6,13 +6,12 @@ use std::mem::discriminant;
 use super::primitive_widens_to;
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::library::{
-    ACC_FINAL, Access, CLONEABLE, ClassFileRecord, LibraryError, Origin, SERIALIZABLE,
-    TypeArgument, View,
+    ACC_FINAL, Access, CLONEABLE, ClassFileRecord, LibraryError, Origin, SERIALIZABLE, View,
 };
 use crate::primitive::PrimitiveType;
 use crate::source_type::{
     ClassType, ClassUse, Intersection, IntersectionId, JAVA_LANG_OBJECT, LibraryClassId,
-    SourceElement, SourceType, TypeArguments,
+    SourceElement, SourceType, TypeArgument, TypeArguments,
 };
 use crate::types::{ArrayElement, ClassTable, Type};
 

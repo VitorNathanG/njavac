@@ -3,9 +3,9 @@
 use std::sync::Arc;
 
 use super::class_file::MAX_NESTING;
-use super::generic::{GenericElement, GenericType, LevelArguments, TypeArgument};
+use super::generic::{GenericElement, GenericType, ParsedLevelArguments, ParsedTypeArgument};
 use crate::primitive::PrimitiveType;
-use crate::source_type::JAVA_LANG_OBJECT;
+use crate::source_type::{JAVA_LANG_OBJECT, SourceType, TypeTable};
 
 /// The element type of an erased type.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -45,7 +45,7 @@ pub(crate) struct ClassSignature {
     pub(crate) parameters: Vec<TypeParameter>,
     /// The type arguments of the superclass and then of each superinterface, for each class
     /// that the type names with some.
-    pub(crate) supertypes: Vec<Vec<LevelArguments>>,
+    pub(crate) supertypes: Vec<Vec<ParsedLevelArguments>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -161,6 +161,15 @@ impl ErasedType {
             dims: 0,
         }
     }
+
+    /// The type with the classes that the names mean.
+    pub(crate) fn resolve(&self, table: &TypeTable) -> SourceType {
+        let element = match &self.element {
+            Element::Primitive(primitive) => (*primitive).into(),
+            Element::Class(name) => table.class_named(name).into(),
+        };
+        SourceType::with_dims(element, self.dims)
+    }
 }
 
 type Decoded<T> = Result<T, String>;
@@ -252,7 +261,7 @@ impl<'a> Parser<'a> {
             ty.erased.element = Element::Class(Arc::clone(&name));
             element = (!levels.is_empty()).then_some(GenericElement::Class {
                 name,
-                arguments: Some(levels),
+                arguments: levels,
             });
         } else if self.is_signature() && self.eat('T') {
             element = Some(GenericElement::Named(self.name()?.into()));
@@ -283,12 +292,12 @@ impl<'a> Parser<'a> {
         mut name: String,
         nesting: u32,
         ty: &mut TypeUse,
-    ) -> Decoded<(Arc<str>, Vec<LevelArguments>)> {
+    ) -> Decoded<(Arc<str>, Vec<ParsedLevelArguments>)> {
         let mut levels = Vec::new();
         while self.is_signature() {
             if self.eat('<') {
                 let arguments = self.arguments(nesting, ty)?;
-                levels.push(LevelArguments {
+                levels.push(ParsedLevelArguments {
                     name_length: name.len(),
                     arguments,
                 });
@@ -304,18 +313,18 @@ impl<'a> Parser<'a> {
     }
 
     /// Type arguments after their `<`. Sets the marks of `ty`, which has them.
-    fn arguments(&mut self, nesting: u32, ty: &mut TypeUse) -> Decoded<Vec<TypeArgument>> {
+    fn arguments(&mut self, nesting: u32, ty: &mut TypeUse) -> Decoded<Vec<ParsedTypeArgument>> {
         let mut arguments = Vec::new();
         loop {
             if self.eat('*') {
-                arguments.push(TypeArgument::Unbounded);
+                arguments.push(ParsedTypeArgument::Unbounded);
             } else {
                 let kind = if self.eat('+') {
-                    TypeArgument::extending
+                    ParsedTypeArgument::extending
                 } else if self.eat('-') {
-                    TypeArgument::Super
+                    ParsedTypeArgument::Super
                 } else {
-                    TypeArgument::Exact
+                    ParsedTypeArgument::Exact
                 };
                 let argument = self.ty(nesting + 1)?;
                 if argument.erased.dims == 0
@@ -515,13 +524,13 @@ fn method(text: &str, form: Form) -> Decoded<ParsedMethod> {
 mod tests {
     use std::sync::Arc;
 
-    use super::super::generic::{GenericElement, GenericType, TypeArgument};
+    use super::super::generic::{GenericElement, GenericType, ParsedTypeArgument};
     use super::parse_field;
 
-    fn levels(ty: &GenericType) -> Vec<(&str, &[TypeArgument])> {
+    fn levels(ty: &GenericType) -> Vec<(&str, &[ParsedTypeArgument])> {
         let GenericElement::Class {
             name,
-            arguments: Some(levels),
+            arguments: levels,
         } = &ty.element
         else {
             panic!("{ty:?}");
@@ -549,17 +558,28 @@ mod tests {
         let [("p/Map", outer), ("p/Map$Entry", own)] = levels(generic)[..] else {
             panic!("{generic:?}");
         };
-        let [TypeArgument::Exact(key), TypeArgument::Exact(array)] = outer else {
+        let [
+            ParsedTypeArgument::Exact(key),
+            ParsedTypeArgument::Exact(array),
+        ] = outer
+        else {
             panic!("{outer:?}");
         };
-        assert_eq!(levels(key), [("p/Key", &[TypeArgument::Unbounded][..])]);
+        assert_eq!(
+            levels(key),
+            [("p/Key", &[ParsedTypeArgument::Unbounded][..])]
+        );
         assert_eq!(*array, variable("T", 1));
-        let [TypeArgument::Extends(upper), TypeArgument::Super(lower)] = own else {
+        let [
+            ParsedTypeArgument::Extends(upper),
+            ParsedTypeArgument::Super(lower),
+        ] = own
+        else {
             panic!("{own:?}");
         };
         let plain = |descriptor| parse_field(descriptor, None).unwrap();
         assert_eq!(*upper, plain("[Lp/A;").to_generic());
-        let bound = TypeArgument::Extends(variable("U", 0));
+        let bound = ParsedTypeArgument::Extends(variable("U", 0));
         assert_eq!(levels(lower), [("p/B", &[bound][..])]);
 
         let key = parse_field("Lp/Key;", Some("Lp/Key<*>;")).unwrap();

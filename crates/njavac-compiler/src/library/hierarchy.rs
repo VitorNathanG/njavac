@@ -3,16 +3,17 @@
 use std::sync::Arc;
 
 use super::class_file::MAX_NESTING;
-use super::generic::{
-    Capture, CaptureId, GenericElement, GenericType, LevelArguments, Substitution, TypeArgument,
-    TypeParameterId,
-};
+use super::generic::{GenericElement, GenericType, ParsedLevelArguments, ParsedTypeArgument};
 use super::signature::TypeParameter;
 use super::{
     ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ClassFileRecord, ErasedType, Kind, Library,
     LibraryError, Origin,
 };
-use crate::source_type::{Certain, JAVA_LANG_OBJECT, TypeTable, Unknown};
+use crate::source_type::{
+    Capture, CaptureId, Certain, ClassType, JAVA_LANG_OBJECT, LevelArguments, LibraryClassId,
+    ResolvedElement, ResolvedType, SourceType, Substitution, TypeArgument, TypeParameterId,
+    TypeTable, Unknown,
+};
 
 /// A class or one of its supertypes.
 #[derive(Debug)]
@@ -28,8 +29,8 @@ pub(crate) struct Supertype {
 
 impl Supertype {
     /// Whether `ty` is a type parameter in scope in the class that has no bound but `Object`.
-    pub(crate) fn is_unbounded_parameter(&self, ty: &GenericType) -> bool {
-        let GenericElement::Variable { parameter, .. } = &ty.element else {
+    pub(crate) fn is_unbounded_parameter(&self, ty: &ResolvedType) -> bool {
+        let ResolvedElement::Variable { parameter, .. } = &ty.element else {
             return false;
         };
         let position = self.scope.types.parameters().position(|it| it == parameter);
@@ -95,13 +96,13 @@ pub(crate) struct SourceClasses<'f> {
 
 /// The class and its supertypes, each once and before its own supertypes. The last one is
 /// `Object`. For an interface it has the implicit members of an interface that has no direct
-/// superinterface (JLS 25 §9.2). The interfaces of a class do not have it as a parent. `links`, if
-/// given, tells how the class names each direct supertype, in place of its signature.
+/// superinterface (JLS 25 §9.2). The interfaces of a class do not have it as a parent. `induced` is
+/// given for the class that an intersection type induces.
 pub(super) fn supertypes(
     library: &Library,
     class: &Arc<ClassFileRecord>,
     source: SourceClasses<'_>,
-    links: Option<&[Link]>,
+    induced: Option<&InducedTypes>,
 ) -> Result<Vec<Supertype>, LibraryError> {
     struct Visit {
         record: Arc<ClassFileRecord>,
@@ -168,8 +169,12 @@ pub(super) fn supertypes(
             scope: Scope::default(),
         })
         .collect();
-    for ty in &mut types {
-        ty.scope = Scope::of(library, &ty.record, source.table)?;
+    for (position, ty) in types.iter_mut().enumerate() {
+        let induced = induced.filter(|_| position == 0);
+        ty.scope = match induced {
+            Some(induced) => Scope::of_induced(&ty.record, induced.class, source.table),
+            None => Scope::of(library, &ty.record, source.table)?,
+        };
     }
     for position in 0..types.len() {
         let record = Arc::clone(&types[position].record);
@@ -184,12 +189,18 @@ pub(super) fn supertypes(
             let Some(parent) = types.iter().position(|it| it.record.name == name) else {
                 continue;
             };
-            let link = match links {
-                Some(links) if position == 0 => links[nth].clone(),
+            let link = match induced {
+                Some(induced) if position == 0 => induced.links[nth].clone(),
                 _ => {
                     let arguments = declared.and_then(|it| it.supertypes.get(nth));
                     let arguments = arguments.map_or(&[][..], |it| it.as_slice());
-                    link(library, &types[parent], arguments, &types[position].scope)?
+                    link(
+                        library,
+                        source.table,
+                        &types[parent],
+                        arguments,
+                        &types[position].scope,
+                    )?
                 }
             };
             types[position].parents.push(parent);
@@ -201,10 +212,12 @@ pub(super) fn supertypes(
 
 /// How the class that an intersection type induces names its direct supertypes, the parts.
 pub(crate) struct InducedTypes {
-    pub(crate) links: Vec<Link>,
-    /// The type parameters of the class. Each stands for a type variable that the capture of a part
-    /// has, because each selection of a member captures the parts anew (JLS 25 §5.1.10).
-    pub(crate) parameters: Vec<TypeParameter>,
+    class: LibraryClassId,
+    links: Vec<Link>,
+    /// The names of the type parameters of the class with their erasures. Each stands for a type
+    /// variable that the capture of a part has, because each selection of a member captures the
+    /// parts anew (JLS 25 §5.1.10).
+    pub(crate) parameters: Vec<(Arc<str>, SourceType)>,
     /// For each type parameter the one of a part whose type variable it stands for.
     pub(crate) captured: Vec<CapturedParameter>,
 }
@@ -233,28 +246,29 @@ impl InducedPart<'_> {
         let types = levels.and_then(|levels| types_of_parameters(self.class, levels, id).ok());
         types.unwrap_or_else(|| {
             let parameters = self.class.scope.types.parameters().cloned();
-            parameters.map(|it| (it, GenericType::UNKNOWN)).collect()
+            parameters.map(|it| (it, ResolvedType::UNKNOWN)).collect()
         })
     }
 
     /// The erasure of the type variable that the capture has at `position` (JLS 25 §4.6, §5.1.10):
     /// that of the bound of the wildcard, or else of the first declared bound. Nothing if it is not
-    /// known, or if the wildcard has a bound that is not known to be a subtype of each declared one.
-    /// The reference compiler can then take another one as the leftmost bound.
+    /// known, or if the wildcard has a bound that is not known to be a subtype of each declared
+    /// one. The reference compiler can then take another one as the leftmost bound.
     fn erasure_in_class(
         &self,
+        table: &TypeTable,
         position: usize,
-        is_subtype: &dyn Fn(&ErasedType, &ErasedType) -> bool,
-    ) -> Option<ErasedType> {
+        is_subtype: &dyn Fn(SourceType, SourceType) -> bool,
+    ) -> Option<SourceType> {
         let argument = arguments_in_scope(self.class, self.levels.as_ref()?).ok()?[position];
         let parameter = self.class.scope.parameters().nth(position)?;
         // Another type parameter as the bound can have a type argument.
-        let mut declared = parameter.bounds.iter().map(|it| it.erasure(&[]));
+        let declared = parameter.bounds.iter().map(|it| it.erasure(&[]));
+        let mut declared = declared.map(|it| it.map(|it| it.resolve(table)));
         match argument {
             TypeArgument::Extends(bound) => {
                 let bound = bound.erasure(&[])?;
-                let is_below =
-                    |it: Option<ErasedType>| it.is_some_and(|it| is_subtype(&bound, &it));
+                let is_below = |it: Option<SourceType>| it.is_some_and(|it| is_subtype(bound, it));
                 declared.all(is_below).then_some(bound)
             }
             TypeArgument::Unbounded | TypeArgument::Super(_) | TypeArgument::Exact(_) => {
@@ -265,18 +279,18 @@ impl InducedPart<'_> {
 }
 
 impl InducedTypes {
-    /// `name` is the binary name of the class.
     pub(crate) fn of(
-        name: &str,
+        class: LibraryClassId,
         parts: &[InducedPart<'_>],
-        is_subtype: &dyn Fn(&ErasedType, &ErasedType) -> bool,
+        table: &TypeTable,
+        is_subtype: &dyn Fn(SourceType, SourceType) -> bool,
     ) -> Self {
         let mut induced = Self {
+            class,
             links: Vec::with_capacity(parts.len()),
             parameters: Vec::new(),
             captured: Vec::new(),
         };
-        let name: Arc<str> = name.into();
         // It is in no type of the class.
         let id = CaptureId::Comparison(0);
         for (at, part) in parts.iter().enumerate() {
@@ -286,16 +300,16 @@ impl InducedTypes {
                     let mut types = part.types(id);
                     for (position, ty) in types.types_mut().enumerate() {
                         let is_captured = matches!(&ty.element,
-                            GenericElement::Captured(capture, _) if capture.id == id);
+                            ResolvedElement::Captured(capture, _) if capture.id == id);
                         if !is_captured {
                             continue;
                         }
-                        let erasure = part.erasure_in_class(position, is_subtype);
-                        *ty = erasure.map_or(GenericType::UNKNOWN, |it| {
+                        let erasure = part.erasure_in_class(table, position, is_subtype);
+                        *ty = erasure.map_or(ResolvedType::UNKNOWN, |it| {
                             induced
                                 .captured
                                 .push(CapturedParameter { part: at, position });
-                            induced.add_parameter(&name, it)
+                            induced.add_parameter(it)
                         });
                     }
                     Link::Typed(types)
@@ -308,17 +322,14 @@ impl InducedTypes {
         induced
     }
 
-    fn add_parameter(&mut self, class: &Arc<str>, erased: ErasedType) -> GenericType {
+    fn add_parameter(&mut self, erased: SourceType) -> ResolvedType {
         let position = self.parameters.len();
         let name: Arc<str> = position.to_string().into();
-        self.parameters.push(TypeParameter {
-            name: Arc::clone(&name),
-            bounds: vec![GenericType::of_erased(&erased)],
-        });
-        GenericType {
-            element: GenericElement::Variable {
+        self.parameters.push((Arc::clone(&name), erased));
+        ResolvedType {
+            element: ResolvedElement::Variable {
                 parameter: Arc::new(TypeParameterId {
-                    class: Arc::clone(class),
+                    class: ClassType::Library(self.class),
                     position,
                     name,
                 }),
@@ -334,8 +345,9 @@ impl InducedTypes {
 /// inner class of a generic class.
 fn link(
     library: &Library,
+    table: &TypeTable,
     supertype: &Supertype,
-    arguments: &[LevelArguments],
+    arguments: &[ParsedLevelArguments],
     own: &Scope,
 ) -> Result<Link, LibraryError> {
     let (record, scope) = (&supertype.record, &supertype.scope);
@@ -344,9 +356,12 @@ fn link(
         return Ok(Link::Raw);
     }
     let mut types = Vec::new();
-    for (class, parameters) in &scope.levels {
+    for Level {
+        name, parameters, ..
+    } in &scope.levels
+    {
         let mut levels = arguments.iter();
-        let level = levels.find(|it| record.name.get(..it.name_length) == Some(&**class));
+        let level = levels.find(|it| record.name.get(..it.name_length) == Some(&**name));
         let level = level.map_or(&[][..], |it| it.arguments.as_slice());
         if level.len() != parameters.len() {
             return Ok(if arguments.is_empty() {
@@ -355,13 +370,13 @@ fn link(
                 Link::NotKnown(Unknown::Mismatch)
             });
         }
-        let is_outer = **class != *record.name;
+        let is_outer = **name != *record.name;
         types.extend(level.iter().map(|argument| match argument {
-            TypeArgument::Exact(ty) => own.types.resolve_argument(ty, is_outer),
+            ParsedTypeArgument::Exact(ty) => own.types.resolve_argument(table, ty, is_outer),
             // No supertype has such an argument (JLS 25 §8.1.4, §8.1.5).
-            TypeArgument::Unbounded | TypeArgument::Extends(_) | TypeArgument::Super(_) => {
-                GenericType::UNKNOWN
-            }
+            ParsedTypeArgument::Unbounded
+            | ParsedTypeArgument::Extends(_)
+            | ParsedTypeArgument::Super(_) => ResolvedType::UNKNOWN,
         }));
     }
     let parameters = scope.types.parameters().cloned();
@@ -474,9 +489,9 @@ pub(super) fn views_of(types: &[Supertype], has_arguments: bool) -> Vec<SeenSupe
 }
 
 /// The types that a type of the class at the start of `types` gives the type parameters in scope in
-/// its supertype at `position`, or nothing if each way to that has a raw type. `levels` are the type
-/// arguments of the type, whose wildcards are captured as `id`. Without type arguments, the class
-/// keeps its own type parameters.
+/// its supertype at `position`, or nothing if each way to that has a raw type. `levels` are the
+/// type arguments of the type, whose wildcards are captured as `id`. Without type arguments, the
+/// class keeps its own type parameters.
 pub(crate) fn types_in_supertype(
     types: &[Supertype],
     levels: &[LevelArguments],
@@ -518,16 +533,16 @@ pub(crate) fn types_of_parameters(
             let capture = capture.get_or_insert_with(|| {
                 Arc::new(Capture {
                     id,
-                    class: class.record.name.as_str().into(),
+                    class: class.scope.class.expect("the class is in its scope"),
                     arguments: levels.to_vec(),
                 })
             });
-            GenericType {
-                element: GenericElement::Captured(Arc::clone(capture), position),
+            ResolvedType {
+                element: ResolvedElement::Captured(Arc::clone(capture), position),
                 dims: 0,
             }
         }
-        _ => GenericType::UNKNOWN,
+        _ => ResolvedType::UNKNOWN,
     });
     let parameters = class.scope.types.parameters().cloned();
     Ok(parameters.zip(types).collect())
@@ -543,7 +558,7 @@ pub(crate) fn is_simple_capture<'c>(
     class: impl FnOnce() -> Result<&'c Supertype, Unknown>,
     levels: &[LevelArguments],
 ) -> Certain {
-    lower_bounds_allow(class, levels, |_, bound| bound.is_closed())
+    lower_bounds_allow(class, levels, |_, bound| bound.is_closed_except_for(None))
 }
 
 /// Whether the type variables in the capture of a type of `class` with the type arguments `levels`
@@ -599,8 +614,8 @@ pub(crate) fn arguments_of_supertype(
         Some((arguments_in_scope(class, levels).ok()?, types))
     });
     let (own, own_types) = own.unwrap_or_default();
-    let passed_on = |ty: &GenericType| {
-        let GenericElement::Variable { parameter, .. } = &ty.element else {
+    let passed_on = |ty: &ResolvedType| {
+        let ResolvedElement::Variable { parameter, .. } = &ty.element else {
             return None;
         };
         let position = own_types.parameters().position(|it| it == parameter);
@@ -626,20 +641,23 @@ pub(crate) fn arguments_of_supertype(
 /// parameters in them. There are none if the numbers differ, as for class files of different
 /// versions, or if this takes more than `left`.
 pub(crate) fn bounds_of_parameter(
+    table: &TypeTable,
     class: &Supertype,
     levels: &[LevelArguments],
     position: usize,
     id: CaptureId,
     left: &mut usize,
-) -> Result<Vec<GenericType>, Unknown> {
+) -> Result<Vec<ResolvedType>, Unknown> {
     let types = types_of_parameters(class, levels, id)?;
     let mut inner = 0;
-    for (_, parameters) in &class.scope.levels {
+    for Level { parameters, .. } in &class.scope.levels {
         if let Some(parameter) = parameters.get(position - inner) {
             // The bound does not see the type parameters of inner classes.
             let types = types.without_first(inner);
             let bounds = parameter.bounds.iter();
-            return bounds.map(|it| types.resolve_within(it, left)).collect();
+            return bounds
+                .map(|it| types.resolve_within(table, it, left))
+                .collect();
         }
         inner += parameters.len();
     }
@@ -674,7 +692,10 @@ pub(crate) fn arguments_in_scope<'a>(
         return Err(Unknown::Mismatch);
     }
     let mut arguments = Vec::new();
-    for (name, parameters) in &scope.levels {
+    for Level {
+        name, parameters, ..
+    } in &scope.levels
+    {
         let mut levels = levels.iter();
         let level = levels.find(|it| it.name_length == name.len());
         let level = level.filter(|it| it.arguments.len() == parameters.len());
@@ -683,12 +704,22 @@ pub(crate) fn arguments_in_scope<'a>(
     Ok(arguments)
 }
 
+/// A class that has type parameters.
+#[derive(Debug)]
+struct Level {
+    class: ClassType,
+    /// The binary name with slashes.
+    name: Arc<str>,
+    parameters: Vec<TypeParameter>,
+}
+
 /// The type parameters in scope in a class (JLS 25 §6.3).
 #[derive(Debug, Default)]
 pub(super) struct Scope {
-    /// The binary names of the class and of its enclosing instances that have type
-    /// parameters, from the inside out.
-    levels: Vec<(Arc<str>, Vec<TypeParameter>)>,
+    /// The class of the scope, if there are type parameters.
+    class: Option<ClassType>,
+    /// The class and its enclosing instances that have type parameters, from the inside out.
+    levels: Vec<Level>,
     /// The enclosing class whose file is missing. The search ends there.
     missing: Option<String>,
     /// Each type parameter as a type.
@@ -702,14 +733,7 @@ impl Scope {
         table: &TypeTable,
     ) -> Result<Self, LibraryError> {
         let mut scope = Self::default();
-        let mut add = |class: &ClassFileRecord| {
-            let parameters = class.signature.as_ref().map(|it| &it.parameters);
-            if let Some(parameters) = parameters.filter(|it| !it.is_empty()) {
-                let level = (class.name.as_str().into(), parameters.clone());
-                scope.levels.push(level);
-            }
-        };
-        add(class);
+        scope.add(class, |name| table.class_named(name));
         let mut next = enclosing_file(class, table);
         // A malformed class file can make a class its own outer class.
         for _ in 0..MAX_NESTING {
@@ -720,16 +744,40 @@ impl Scope {
                 scope.missing = Some(name);
                 break;
             };
-            add(&outer);
+            scope.add(&outer, |name| table.class_named(name));
             next = enclosing_file(&outer, table);
         }
-        scope.types = scope.own_types();
+        if !scope.levels.is_empty() {
+            scope.class = Some(table.class_named(&class.name));
+        }
+        scope.types = scope.own_types(table);
         Ok(scope)
+    }
+
+    /// That of `record`, which an intersection type induces and which no class encloses.
+    fn of_induced(record: &ClassFileRecord, class: LibraryClassId, table: &TypeTable) -> Self {
+        let mut scope = Self::default();
+        scope.add(record, |_| ClassType::Library(class));
+        scope.class = scope.levels.first().map(|it| it.class);
+        scope.types = scope.own_types(table);
+        scope
+    }
+
+    /// Add the type parameters of `class`, whose identifier `id_of` gives for its name.
+    fn add(&mut self, class: &ClassFileRecord, id_of: impl Fn(&str) -> ClassType) {
+        let parameters = class.signature.as_ref().map(|it| &it.parameters);
+        if let Some(parameters) = parameters.filter(|it| !it.is_empty()) {
+            self.levels.push(Level {
+                class: id_of(&class.name),
+                name: class.name.as_str().into(),
+                parameters: parameters.clone(),
+            });
+        }
     }
 
     /// All type parameters in scope, from the inside out.
     fn parameters(&self) -> impl Iterator<Item = &TypeParameter> {
-        self.levels.iter().flat_map(|(_, parameters)| parameters)
+        self.levels.iter().flat_map(|it| &it.parameters)
     }
 
     /// Whether the class can have a raw type, which it has if it or one of its enclosing
@@ -738,7 +786,8 @@ impl Scope {
         !self.levels.is_empty() || self.missing.is_some()
     }
 
-    /// Whether the file of an enclosing class is missing, so that its type parameters are not known.
+    /// Whether the file of an enclosing class is missing, so that its type parameters are not
+    /// known.
     pub(super) fn lacks_class(&self) -> bool {
         self.missing.is_some()
     }
@@ -746,7 +795,7 @@ impl Scope {
     /// The type of `class`, which has this scope, with or without type arguments. Those of
     /// enclosing classes are not known.
     fn named(&self, class: &ClassFileRecord, has_arguments: bool) -> Link {
-        let is_own = |(level, _): &(Arc<str>, _)| **level == *class.name;
+        let is_own = |level: &Level| *level.name == *class.name;
         if !has_arguments && !self.levels.is_empty() {
             Link::Raw
         } else if self.missing.is_some() {
@@ -764,7 +813,7 @@ impl Scope {
         library: &Library,
         class: &ClassFileRecord,
     ) -> Result<bool, LibraryError> {
-        if self.levels.iter().any(|(it, _)| **it != *class.name) {
+        if self.levels.iter().any(|it| *it.name != *class.name) {
             return Ok(true);
         }
         match &self.missing {
@@ -773,24 +822,24 @@ impl Scope {
         }
     }
 
-    fn own_types(&self) -> Substitution {
+    fn own_types(&self, table: &TypeTable) -> Substitution {
         let mut types = Vec::new();
-        for (level, (class, parameters)) in self.levels.iter().enumerate() {
-            for (position, parameter) in parameters.iter().enumerate() {
+        for (level, declaring) in self.levels.iter().enumerate() {
+            for (position, parameter) in declaring.parameters.iter().enumerate() {
                 let id = Arc::new(TypeParameterId {
-                    class: Arc::clone(class),
+                    class: declaring.class,
                     position,
                     name: Arc::clone(&parameter.name),
                 });
                 let ty = match self.erasure(level, parameter) {
-                    Some(erased) => GenericType {
-                        element: GenericElement::Variable {
+                    Some(erased) => ResolvedType {
+                        element: ResolvedElement::Variable {
                             parameter: Arc::clone(&id),
-                            erased,
+                            erased: erased.resolve(table),
                         },
                         dims: 0,
                     },
-                    None => GenericType::UNKNOWN,
+                    None => ResolvedType::UNKNOWN,
                 };
                 types.push((id, ty));
             }
@@ -804,7 +853,7 @@ impl Scope {
         mut level: usize,
         mut parameter: &'s TypeParameter,
     ) -> Option<ErasedType> {
-        let count: usize = self.levels.iter().map(|(_, it)| it.len()).sum();
+        let count: usize = self.levels.iter().map(|it| it.parameters.len()).sum();
         // The bounds of a malformed signature can form a cycle.
         for _ in 0..count {
             let bound = parameter.bounds.first()?;
@@ -812,8 +861,8 @@ impl Scope {
                 return bound.erasure(&[]);
             };
             let mut outwards = self.levels.iter().enumerate().skip(level);
-            (level, parameter) = outwards.find_map(|(level, (_, parameters))| {
-                let mut parameters = parameters.iter();
+            (level, parameter) = outwards.find_map(|(level, declaring)| {
+                let mut parameters = declaring.parameters.iter();
                 Some((level, parameters.find(|it| it.name == *name)?))
             })?;
         }
@@ -945,8 +994,7 @@ pub(crate) fn is_supertype(types: &[Supertype], supertype: usize, of: usize) -> 
 mod tests {
     use super::Unknown::{ClassFile, Limit, Mismatch};
     use super::{Arc, Link, MAX_WAYS, Scope, TypeParameterId, View, add_way};
-    use crate::library::GenericType;
-    use crate::source_type::TypeTable;
+    use crate::source_type::{ClassType, ResolvedType, TypeTable};
     use crate::test_library::class_files::class_path;
 
     #[test]
@@ -971,9 +1019,9 @@ mod tests {
         let types = Scope::of(&library, &class, &TypeTable::default())
             .unwrap()
             .types;
-        let given = [1, 2].map(|dims| GenericType {
+        let given = [1, 2].map(|dims| ResolvedType {
             dims,
-            ..GenericType::UNKNOWN
+            ..ResolvedType::UNKNOWN
         });
         let arguments = types.parameters().cloned().zip(given).collect();
         assert_eq!(types.replaced_by(&arguments), arguments);
@@ -983,12 +1031,12 @@ mod tests {
     #[test]
     fn too_many_ways_are_a_limit() {
         let way = |dims| {
-            let ty = GenericType {
+            let ty = ResolvedType {
                 dims,
-                ..GenericType::UNKNOWN
+                ..ResolvedType::UNKNOWN
             };
             let parameter = TypeParameterId {
-                class: "C".into(),
+                class: ClassType::Object,
                 position: 0,
                 name: "T".into(),
             };

@@ -34,7 +34,7 @@ struct Inheritance<'a> {
 pub(super) fn check_inherited_methods<'t>(
     class: &Class,
     id: ClassId,
-    classes: &ClassTable<'_>,
+    classes: &'t ClassTable<'_>,
     types: &'t [Supertype],
     names: &mut FxHashMap<&'t str, NamedMethods<'t>>,
     bridges: &mut Vec<Bridge>,
@@ -44,7 +44,7 @@ pub(super) fn check_inherited_methods<'t>(
     for name in names_of_interfaces(types) {
         let named = names
             .entry(name)
-            .or_insert_with(|| NamedMethods::new(types, name));
+            .or_insert_with(|| NamedMethods::new(classes.types(), types, name));
         inheritance.check(name, named, bridges)?;
     }
     Ok(())
@@ -56,7 +56,7 @@ pub(super) fn check_inherited_methods<'t>(
 pub(super) fn check_run_methods<'t>(
     class: &Class,
     id: ClassId,
-    classes: &ClassTable<'_>,
+    classes: &'t ClassTable<'_>,
     types: &'t [Supertype],
     checked: &[&'t str],
     names: &mut FxHashMap<&'t str, NamedMethods<'t>>,
@@ -68,7 +68,7 @@ pub(super) fn check_run_methods<'t>(
     for &name in checked {
         let named = names
             .entry(name)
-            .or_insert_with(|| NamedMethods::new(types, name));
+            .or_insert_with(|| NamedMethods::new(classes.types(), types, name));
         inheritance.check_run(name, named)?;
     }
     Ok(())

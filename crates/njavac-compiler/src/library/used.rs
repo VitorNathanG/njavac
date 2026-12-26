@@ -1,6 +1,6 @@
 //! The classes of the library that one compilation uses.
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
@@ -13,12 +13,15 @@ struct UsedClass {
     hierarchy: OnceCell<Hierarchy>,
 }
 
-/// The classes by their identifiers, which a [`TypeTable`] issues in the order of their first use.
-/// The types that intersection types induce are also here, but no name finds them.
+/// The classes that were read, by the identifiers that a [`TypeTable`] issues. The table can also
+/// have names of classes that were not read. The classes that intersection types induce are here,
+/// too, but no name finds them.
 #[derive(Debug)]
 pub(crate) struct UsedClasses<'l> {
     library: &'l Library,
     classes: Blocks<UsedClass>,
+    /// The classes in the order in which they were read.
+    order: RefCell<Vec<LibraryClassId>>,
 }
 
 impl<'l> UsedClasses<'l> {
@@ -26,6 +29,7 @@ impl<'l> UsedClasses<'l> {
         Self {
             library,
             classes: Blocks::default(),
+            order: RefCell::default(),
         }
     }
 
@@ -36,25 +40,28 @@ impl<'l> UsedClasses<'l> {
         types: &TypeTable,
         name: &str,
     ) -> Result<Option<LibraryClassId>, LibraryError> {
-        if let Some(id) = types.library_class(name) {
+        // A class can have a name in the table before it is read.
+        if let Some(id) = types.known_library_class(name)
+            && self.classes.get(id.index()).is_some()
+        {
             return Ok(Some(id));
         }
         let Some(record) = self.library.find(name)? else {
             return Ok(None);
         };
-        let id = types.add_library_class(&record.name);
+        let id = types.library_class(&record.name);
         self.add(id, record, OnceCell::new()).map(Some)
     }
 
-    /// Add a class that no name finds, with its hierarchy.
+    /// Add the class `id`, which no name finds, with its hierarchy.
     pub(crate) fn add_unnamed(
         &self,
-        types: &TypeTable,
+        id: LibraryClassId,
         record: Arc<ClassFileRecord>,
         hierarchy: Hierarchy,
-    ) -> Result<LibraryClassId, LibraryError> {
-        let id = types.add_unnamed_class(&record.name);
-        self.add(id, record, OnceCell::from(hierarchy))
+    ) -> Result<(), LibraryError> {
+        self.add(id, record, OnceCell::from(hierarchy))?;
+        Ok(())
     }
 
     /// The class with the binary name `name` if it is on the class path.
@@ -72,16 +79,16 @@ impl<'l> UsedClasses<'l> {
     /// Add a class with the identifier `id`, if it has a place.
     fn add(
         &self,
-        id: Option<LibraryClassId>,
+        id: LibraryClassId,
         record: Arc<ClassFileRecord>,
         hierarchy: OnceCell<Hierarchy>,
     ) -> Result<LibraryClassId, LibraryError> {
-        let id = id.ok_or_else(|| {
-            let reason = "the program uses too many classes";
-            self.library.error(reason.to_owned())
-        })?;
+        if id == LibraryClassId::WITHOUT_PLACE {
+            return Err(self.library.too_many_classes());
+        }
         self.classes
             .set(id.index(), UsedClass { record, hierarchy });
+        self.order.borrow_mut().push(id);
         Ok(id)
     }
 
@@ -125,13 +132,26 @@ impl<'l> UsedClasses<'l> {
             .ok_or_else(|| self.library.missing_class(name))
     }
 
+    /// Read the class `id`, which a class file names, unless it was read before. Its absence is a
+    /// failure.
+    pub(crate) fn read(&self, types: &TypeTable, id: LibraryClassId) -> Result<(), LibraryError> {
+        if id == LibraryClassId::WITHOUT_PLACE {
+            return Err(self.library.too_many_classes());
+        }
+        if self.classes.get(id.index()).is_none() {
+            self.require(types, types.library_class_name(id))?;
+        }
+        Ok(())
+    }
+
     /// The entries for the used classes that are nested and for those that enclose
     /// them, each once, after its enclosing one, and in an order that depends only on
     /// their names.
     pub(crate) fn nested_classes(&self) -> Vec<&InnerClassRecord> {
         // Each key has the names of the enclosing classes and then that of the class.
         let mut found: BTreeMap<Vec<&str>, &InnerClassRecord> = BTreeMap::new();
-        for UsedClass { record, .. } in self.classes.iter() {
+        for &id in &*self.order.borrow() {
+            let record = self.record(id);
             let mut chain: Vec<&InnerClassRecord> = Vec::new();
             let mut next = record.own_inner_class();
             while let Some(entry) =
@@ -170,7 +190,7 @@ mod tests {
     fn a_full_table_is_a_library_failure() {
         let (classes, types) = (UsedClasses::new(standard()), TypeTable::default());
         for _ in 1..u16::MAX {
-            assert!(types.add_unnamed_class("A").is_some());
+            types.add_unnamed_class("A");
         }
         assert_eq!(classes.find(&types, "java/lang/Missing"), Ok(None));
         let last = classes.find(&types, "java/lang/Math").unwrap().unwrap();

@@ -6,7 +6,8 @@ use super::inheritance::{
     repeated_names,
 };
 use super::library_member::{
-    erased_parameters, erased_signature, has_unpermitted_exception, is_abstract, to_type,
+    erased_parameters, erased_signature, has_unpermitted_exception, is_abstract, read_erasure,
+    to_type,
 };
 use super::member::{Members, undecided_methods};
 use super::relation::converts_unchecked;
@@ -131,7 +132,8 @@ pub(super) fn check_methods(
         for (owner, ty) in types.iter().enumerate().skip(1) {
             for (position, other) in ty.record.methods_named(&own.name) {
                 let named = names.entry(&own.name);
-                let named = &*named.or_insert_with(|| NamedMethods::new(types, &own.name));
+                let named =
+                    &*named.or_insert_with(|| NamedMethods::new(classes.types(), types, &own.name));
                 if let Err(reason) = named.decided() {
                     check_type_arguments(class, id, classes, types)?;
                     return Err(undecided_methods(&own.name, reason, span));
@@ -424,9 +426,9 @@ pub(super) fn has_result_for(
         return Ok(known_if(own.ty.arguments().is_some(), false));
     }
     if !has_equal_erasure {
-        let erased = to_type(classes, &other.erased)?;
+        let erased = read_erasure(classes, other.erased)?;
         let is_subtype = erased.is_reference()
-            && is_erased_subtype(classes, to_type(classes, &own.erased)?, erased)?;
+            && is_erased_subtype(classes, read_erasure(classes, own.erased)?, erased)?;
         if !is_subtype {
             // The erasure of a type parameter is that of its first bound only.
             return Ok(known_if(!own.ty.is_of_method(), false));
@@ -451,7 +453,7 @@ fn access_rank(flags: u16) -> u8 {
 /// abstract itself (JLS 25 §8.1.1.1).
 fn check_abstract_methods<'t>(
     class: &Class,
-    classes: &ClassTable<'_>,
+    classes: &'t ClassTable<'_>,
     id: ClassId,
     types: &'t [Supertype],
     names: &mut FxHashMap<&'t str, NamedMethods<'t>>,
@@ -475,7 +477,7 @@ fn check_abstract_methods<'t>(
         }
         let named = names
             .entry(&method.name)
-            .or_insert_with(|| NamedMethods::new(types, &method.name));
+            .or_insert_with(|| NamedMethods::new(classes.types(), types, &method.name));
         for (member, is_member) in named.seen() {
             let owner = &types[member.owner].record;
             let is_closed = closed
@@ -535,7 +537,7 @@ fn add_access_bridges(
             if !is_new || flags != ACC_PUBLIC || method.name == CONSTRUCTOR_NAME {
                 continue;
             }
-            let inherited = methods(types, &method.name)
+            let inherited = methods(classes.types(), types, &method.name)
                 .map_err(|reason| undecided_methods(&method.name, reason, span))?;
             if inherited
                 .iter()
