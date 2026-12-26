@@ -20,6 +20,10 @@ const CLASSES: &str = "
     class Thing
       own()I
     package class p/Hidden
+    class Point
+      field x I
+      field y J
+    class RightText : Box = <T:{S}:LRight;>LBox<TT;>;
     class Wraps = <A:Ljava/lang/Short;B:{I}>{O}
       same(I)V
       wider(D)V
@@ -194,6 +198,8 @@ const CLASSES: &str = "
       texts()LBox; = ()LBox<+Ljava/lang/CharSequence;>;
       sameTexts()LBox; = ()LBox<+Ljava/lang/Comparable<{S}>;>;
       rights()LBox; = ()LBox<+LRight;>;
+      point()LPoint;
+      rightText()LRightText; = ()LRightText<*>;
       wraps()LWraps; = ()LWraps<-{S}-{S}>;
       box()LBox; = ()LBox<{I}>;
       numBox()LNumBox; = ()LNumBox<-{I}>;
@@ -734,6 +740,18 @@ fn a_value_is_cast_to_its_type() {
         // No cast to the bound of the value comes first, because the object need not fit it.
         ("u.wraps().same(u.strs().v);", &[integer]),
         ("int i = (int) u.numBoxAboveText().v;", &[integer]),
+        // The value is unboxed for a field with a primitive type.
+        ("u.point().x = u.ints().v;", &[integer]),
+        ("u.point().y = u.box().get();", &[integer]),
+        // The erased type of the value is `String`, which its other bound does not change.
+        (
+            "Object o = \"a\" + u.rightText().get();",
+            &["java/lang/String"],
+        ),
+        (
+            "String s = \"a\"; s += u.rightText().v;",
+            &["java/lang/String"],
+        ),
         // The result of a concatenation is stored like another value.
         ("u.numAboveText().v += \"a\";", &[number]),
         ("Number n = u.numAboveText().v += \"a\";", &[number]),

@@ -1153,7 +1153,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     };
                     if matches!(attribution, DirectAttribution::StringConcat) {
                         for (operand, ty) in [(left_expr, left_ty), (right_expr, right_ty)] {
-                            if !self.class.classes.upper(ty).is_string() {
+                            if !ty.erasure(self.class.classes).is_string() {
                                 self.accept_wider(operand, Type::object(), exprs)?;
                             }
                         }
@@ -1441,7 +1441,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             self.record_member_value(expr, given.erasure(self.class.classes), target_ty, span)?;
         } else {
             self.validate_assigned(value, target_ty, exprs)?;
-            if let Some(declared) = self.declared_field_type(var) {
+            // A value that is unboxed keeps its cast to the wrapper class.
+            if let Some(declared) = self.declared_field_type(var)
+                && declared.is_reference()
+            {
                 self.accept_wider(value, declared, exprs)?;
             }
             self.record_field_value(expr, var, span)?;
@@ -1633,7 +1636,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     )?
         };
         let attribution = if is_concat {
-            if !self.class.classes.upper(source_ty).is_string() {
+            if !source_ty.erasure(self.class.classes).is_string() {
                 self.accept_wider(value, Type::object(), exprs)?;
             }
             DirectAttribution::StringConcat
