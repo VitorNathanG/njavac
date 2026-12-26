@@ -11,6 +11,9 @@ use crate::test_library::class_files::{Root, class_path};
 /// `{N}` stands for `Number`, and `{many}` for more type arguments than the compiler records.
 const CLASSES: &str = "
     interface List = <E:{O}>{O}
+    interface Names : - List = {O}LList<{S}>;
+    class RawLists = <T::LList;>{O}
+      get()LList; = ()TT;
     interface Tk
       abstract over({O})V
     class Shape : - Tk
@@ -76,6 +79,8 @@ const CLASSES: &str = "
       ends()LEnds; = ()LEnds<*>;
       chain()LChain; = ()LChain<*-{I}>;
       chains()LChain; = ()LChain<**>;
+      names()LNames;
+      rawLists()LRawLists; = ()LRawLists<-LNames;>;
       cells()LNumS; = ()LNumS<-LCell;>;
       shapes()LNumS; = ()LNumS<*>;
       tks()LNumS; = ()LNumS<-LTk;>;
@@ -206,6 +211,11 @@ fn a_conditional_whose_type_no_lower_bound_can_change_has_a_type() {
         ("(c ? u.cells().get() : u.shape()).over(1)", integer),
         ("(c ? u.cells().get() : u.cells().get()).over(1)", integer),
         ("(c ? u.cells().get() : null).over(1)", integer),
+        // The declared bound is raw, and the lower bound is below it.
+        (
+            "(c ? u.rawLists().get() : u.names()).toString()",
+            "List.toString:",
+        ),
         (
             "(c ? u.cells().get() : \"none\").toString()",
             "Object.toString:",

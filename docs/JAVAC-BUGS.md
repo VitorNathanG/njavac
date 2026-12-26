@@ -876,6 +876,33 @@ public class LowerBoundOutsideBound {
 - Required `njavac` behavior: select `over(List<Integer>)` and `over(Number)`, and accept the call of `set`. The calls of `over(Number)` and `set` throw a `ClassCastException`, so that the program prints `List<Integer>`, `over` and `set`.
 - Current `njavac` status: with classes from class files, the call of `set` compiles and throws the `ClassCastException`, also for an interface as the bound and for an assignment to a field, verified by compiler tests and by `CastOutsideBound` and `CastToInterfaceBound` in `corpus/divergences/`. Both calls of `over` return `NJS1001`, verified by compiler tests. So do the other calls and conditionals named above, and calls with a value whose type is not known completely and could hide such a lower bound, as described in [Known Issues](KNOWN-ISSUES.md#values-whose-type-is-a-type-variable-of-a-capture). Shared structures in [Roadmap](ROADMAP.md) replaces the refusals by the required selections.
 
+#### Raw Bound of a Type Variable Not Used Beside Another Bound (JLS 25 §4.10.2, §5.1.10, §5.3)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: the capture of `? extends String` for a type parameter with the raw bound `Comparable` is a type variable with the bound `String & Comparable` (JLS 25 §5.1.10). A type variable is a direct subtype of each type in its bound (§4.10.2), and so of raw `Comparable`. An unchecked conversion to `Comparable<Integer>` can follow (§5.3). The chain of these conversions has only one parameterized type. The class `String` has the supertype raw `Comparable` only through `Comparable<String>`, so that a chain from there has two that are not in the subtype relation, and `Comparable<Integer>` is not reached.
+- Minimal reproducer (`RawBoundDropped.java`):
+
+```java
+public class RawBoundDropped {
+    static class Sorter<T extends Comparable> {
+        T first() { return null; }
+    }
+    static String over(Comparable<Integer> value) { return "Comparable<Integer>"; }
+    static String over(Object value) { return "Object"; }
+    static String call(Sorter<? extends String> sorter) {
+        return over(sorter.first());
+    }
+    public static void main(String[] args) {
+        System.out.println(call(new Sorter<String>()));
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and `java -Xverify:all RawBoundDropped` prints `Object`. It drops the raw bound also for an array of the type variable. For `over(String)` beside `over(Comparable<Integer>)`, both methods apply to `sorter.first()` and neither is more specific (§15.12.2.5), so the call is ambiguous, but `javac` selects `over(String)`.
+- Same rule with a lower bound: on a `Sorter<? super String>` with an instance method `over(Comparable<Integer>)` beside `over(Object)`, `over("x")` selects `over(Object)` in `javac`, although `String` is a subtype of the type variable and that of raw `Comparable`.
+- Required `njavac` behavior: select `over(Comparable<Integer>)` in both cases, and return `NJS0001` for the ambiguous call.
+- Current `njavac` status: with classes from class files, the first case selects the required method, and the ambiguous call returns `NJS0001`, verified by compiler tests and, for the first case, by `RawBoundBesideAnother` in `corpus/divergences/`. The case with a lower bound returns `NJS1001`, as described in [Known Issues](KNOWN-ISSUES.md#values-whose-type-is-a-type-variable-of-a-capture).
+
 #### Bound of a Wildcard Not Used Beside a Captured Type Variable (JLS 25 §4.10.2, §5.1.10)
 
 - OpenJDK JBS: None confirmed.

@@ -10,11 +10,13 @@
 use std::cell::OnceCell;
 
 use super::{
-    MAX_WORK, Question, Relation, erased, has_variable_bound, known_class, relation_in,
+    MAX_WORK, Question, Relation, class_use, erased, has_variable_bound, known_class, relation_in,
     upper_bounds, wildcard,
 };
 use crate::fxhash::FxHashSet;
-use crate::library::{LibraryError, arguments_in_scope, bounds_with_types, types_of_parameters};
+use crate::library::{
+    LibraryError, View, arguments_in_scope, bounds_with_types, types_of_parameters,
+};
 use crate::sema::primitive_widens_to;
 use crate::sema::subtyping::{class_of, is_reference_subtype, parts, unboxed_type};
 use crate::source_type::{
@@ -81,12 +83,48 @@ impl<'c, 'l> CallTypes<'c, 'l> {
             return Ok(found);
         }
         let pairs = || Some(self.pairs_for(from));
-        let found = relation_in(self.classes, self.classes.upper(from), to_upper, &pairs)?;
+        let mut found = relation_in(self.classes, self.classes.upper(from), to_upper, &pairs)?;
+        if found != Relation::Subtype && to_upper.arguments() != TypeArguments::None {
+            found = found.or(self.relation_of_raw_bounds(from, to_upper)?);
+        }
         Ok(if self.can_have_path(from) {
             self.with_paths(found, from, to_upper)
         } else {
             found
         })
+    }
+
+    /// The relation to `to` of the raw bounds of `from`, if it is a type variable or an array of one.
+    /// A type variable is a direct subtype of each of its bounds (JLS 25 §4.10.2), also of a raw one
+    /// above another bound that alone gives its values their type.
+    fn relation_of_raw_bounds(
+        &self,
+        from: SourceType,
+        to: UpperType,
+    ) -> Result<Relation, LibraryError> {
+        let Some((capture, position)) = self.classes.types().captured_variable(from) else {
+            return Ok(Relation::No);
+        };
+        let bounds = Question::new(self.classes).written_bounds(&capture, position);
+        let bounds = match bounds {
+            Ok(bounds) => bounds,
+            Err(reason) => return Ok(Relation::Undecided(reason)),
+        };
+        let mut found = Relation::No;
+        for bound in bounds {
+            if own_view(self.classes, bound) == View::NotRaw {
+                continue;
+            }
+            let bound = match erased(self.classes, bound)? {
+                Ok(_) => bound.array(from.dims()),
+                Err(reason) => Err(reason),
+            };
+            found = found.or(match bound {
+                Ok(bound) => relation_in(self.classes, self.classes.upper(bound), to, &|| None)?,
+                Err(reason) => Relation::Undecided(reason),
+            });
+        }
+        Ok(found)
     }
 
     /// `relation` to a type variable or an array of one. No unchecked conversion ends there (JLS 25
@@ -172,13 +210,33 @@ impl<'c, 'l> CallTypes<'c, 'l> {
     }
 }
 
-/// The lower bound and a declared bound of one type variable, where it is not certain that the first
-/// is a subtype of the second.
+/// Whether `ty`, or the type of its elements, is raw. Without type arguments, this is not known
+/// without the class file.
+fn own_view(classes: &ClassTable<'_>, ty: SourceType) -> View {
+    let class = match ty.arguments() {
+        TypeArguments::Given(_) | TypeArguments::Known(_) => None,
+        TypeArguments::None | TypeArguments::Perhaps(_) => UpperType::of(ty).and_then(class_of),
+    };
+    let Some(class) = class else {
+        return View::NotRaw;
+    };
+    let view = known_class(classes, class).map(|_| classes.own_view(class_use(class, ty)));
+    match view {
+        Ok(Ok(view)) => view,
+        Ok(Err(_)) => View::Undecided(Unknown::ClassFile),
+        Err(reason) => View::Undecided(reason),
+    }
+}
+
+/// The lower bound and a declared bound of one type variable, where it is not certain that the
+/// first is a subtype of the second, or the second can be raw.
 #[derive(Clone, Copy)]
 enum Pair {
     Known {
         lower: SourceType,
         upper: SourceType,
+        /// Whether the lower bound is certainly a subtype of the declared one, which can then be raw.
+        is_within: bool,
     },
     /// Stands for all pairs that the search does not find.
     Unknown,
@@ -332,7 +390,7 @@ impl Pairs {
         let mut rest = Vec::with_capacity(self.found.len());
         for &pair in &self.found {
             match pair {
-                Pair::Known { lower, upper } if !lower.is_array() && !upper.is_array() => {
+                Pair::Known { lower, upper, .. } if !lower.is_array() && !upper.is_array() => {
                     rest.push((lower, upper));
                 }
                 Pair::Known { .. } | Pair::Unknown => return true,
@@ -515,14 +573,25 @@ impl Pairs {
             };
             for bound in bounds {
                 // `Object` needs no class file of the lower bound.
-                if known_erasure(classes, bound) == Some(UpperType::object())
-                    || self.is_certain_subtype(classes, lower, bound)
+                if known_erasure(classes, bound) == Some(UpperType::object()) {
+                    continue;
+                }
+                // The step to a bound that is certain exists without the type variable, too, so the
+                // wildcards in it do not count. After a raw one, an unchecked conversion can follow,
+                // which adds nothing if the lower bound is raw itself, or the same type.
+                let is_within = self.is_certain_subtype(classes, lower, bound);
+                let is_same = lower == bound && bound.arguments() == TypeArguments::None;
+                if is_within
+                    && (is_same
+                        || own_view(classes, lower) == View::Raw
+                        || own_view(classes, bound) == View::NotRaw)
                 {
                     continue;
                 }
                 self.found.push(Pair::Known {
                     lower,
                     upper: bound,
+                    is_within,
                 });
                 // The bounds of an unknown bound are not known.
                 if matches!(bound.element().0, SourceElement::Unknown(_)) {
@@ -570,7 +639,18 @@ pub(in crate::sema) fn can_be_below_lower_bound(
     classes: &ClassTable<'_>,
     types: [SourceType; 2],
 ) -> bool {
-    let pairs = Pairs::of_types(classes, types);
+    let mut pairs = Pairs::of_types(classes, types);
+    // The classes tell all that a raw bound above the lower bound permits.
+    let is_outside = |pair: &Pair| {
+        !matches!(
+            pair,
+            Pair::Known {
+                is_within: true,
+                ..
+            }
+        )
+    };
+    pairs.found.retain(is_outside);
     let is_below = |ty| pairs.has_path(classes, End::Type(classes.upper(ty)), End::Unknown);
     types.into_iter().any(is_below)
 }

@@ -160,6 +160,19 @@ const CLASSES: &str = "
       <init>(LBase;{O})V
     class Sub : Base = <T:{N}>LBase;
     class SubOfX : X = <T:{N}>LX;
+    interface Cmp = <E:{O}>{O}
+    interface Tag = <E::LCmp;>{O}
+    interface Key : - Cmp Tag = {O}LCmp<LKey;>;LTag<LKey;>;
+    class KeyBox = <T::LTag<-LKey;>;>{O}
+      over(LCmp;)V = (LCmp<{I}>;)V
+      over({O})V
+    class RawLists = <T::LList;>{O}
+      get()LList; = ()TT;
+      beside(LInts;)V
+      beside(LList;)V = (LList<{S}>;)V
+      pass(LList;)LList; = (LList<{S}>;)LList<{S}>;
+      over(LList;)V = (LList<{S}>;)V
+      over({O})V
     interface NumI = <T:{N}>{O}
     class BoxI = <R:{O}T::LNumI<-TR;>;>{O}
       list()LList; = ()LList<TT;>;
@@ -170,6 +183,15 @@ const CLASSES: &str = "
     class BoxV = <R:{O}A::LNumI<-TR;>;B:TA;>{O}
     class BoxTwo = <R:{O}T::LRuns;:LNumI<-TR;>;>{O}
     class Use
+      rawListsBelowInts()LRawLists; = ()LRawLists<+LInts;>;
+      key()LKey;
+      keyBox()LKeyBox; = ()LKeyBox<-LKey;>;
+      rawListsOfIntLists()LRawLists; = ()LRawLists<-LList<{I}>;>;
+      rawArray()LArray;
+      rawListsOfArrays()LRawLists; = ()LRawLists<-LArray;>;
+      rawListsOfLists()LRawLists; = ()LRawLists<-LList;>;
+      rawListsOfInts()LRawLists; = ()LRawLists<-LInts;>;
+      lostOfGone()LLost; = ()LLost<-LGone;>;
       boxI()LBoxI; = ()LBoxI<LRuns;+LRuns;>;
       boxTwo()LBoxTwo; = ()LBoxTwo<LRuns;*>;
       takeBox(LBoxI;)V = (LBoxI<LRuns;+{N}>;)V
@@ -281,6 +303,9 @@ fn refuse(library: &Library, source: &str) {
 fn a_call_that_a_lower_bound_can_change_is_refused() {
     let (_root, library) = library();
     for call in [
+        // The declared bound is raw. In the first call the lower bound is certainly below it.
+        "u.rawListsOfInts().over(ints)",
+        "u.rawListsOfIntLists().over(ints)",
         // One bound of a type variable leads through the wildcard in another one.
         "u.take(u.boxI().list())",
         "u.takeBox(u.boxI())",
@@ -371,6 +396,26 @@ fn a_call_that_a_lower_bound_can_change_is_refused() {
 fn a_call_that_no_lower_bound_can_change_selects_a_method() {
     let (_root, library) = library();
     for (call, parameters) in [
+        // A raw bound counts beside the one below it, but a raw supertype of a class does not.
+        (
+            "u.rawListsBelowInts().over(u.rawListsBelowInts().get())",
+            "LList;",
+        ),
+        ("u.rawListsBelowInts().over(ints)", OBJECT),
+        // The lower bound is within the declared one, whose wildcard has a raw bound.
+        ("u.keyBox().over(u.key())", OBJECT),
+        // The lower bound is the declared one, which has no class file.
+        ("u.lostOfGone().over(\"x\")", OBJECT),
+        // The lower bound and the declared bound are raw.
+        ("u.rawListsOfLists().over(ints)", OBJECT),
+        // The lower bound is a type variable that has none itself.
+        ("u.anyHold().num().over(5)", NUMBER),
+        // The type arguments of the declared bound do not fit those of the parameter.
+        ("u.sorted().over(\"x\")", OBJECT),
+        // The bound and the receiver of the call are captured each by itself.
+        ("u.ofNum().get().own(\"x\")", OBJECT),
+        // An unchecked conversion can only be the last step.
+        ("u.namesRun().over(raw)", OBJECT),
         // The argument is not below the lower bound.
         ("u.num().over(5)", NUMBER),
         ("u.num().over(runs)", OBJECT),
@@ -440,6 +485,20 @@ fn a_call_that_no_lower_bound_can_change_selects_a_method() {
         let expected = "an assignment to field `v` is unsupported";
         assert!(message.contains(expected), "{assignment}: {message}");
     }
+    // The bounds are both raw, so the result is certainly erased.
+    let use_of_result = "u.rawListsOfArrays().pass(u.rawArray()).get().length();";
+    let (code, message) = refusal(&library, &in_method(use_of_result));
+    assert_eq!(code, SemanticError, "{message}");
+    // The unchecked conversion from a raw bound erases the result.
+    let own = "u.rawListsBelowInts()";
+    let use_of_result = format!("{own}.pass({own}.get()).get().length();");
+    let (code, message) = refusal(&library, &in_method(&use_of_result));
+    assert_eq!(code, SemanticError, "{message}");
+    // A value is an `Ints` and a raw `List`, and neither parameter is more specific.
+    let call = "u.rawListsBelowInts().beside(u.rawListsBelowInts().get());";
+    let (code, message) = refusal(&library, &in_method(call));
+    assert_eq!(code, SemanticError, "{message}");
+    assert!(message.contains("is ambiguous"), "{message}");
     let (code, message) = refusal(&library, &in_method("u.num().only(runs);"));
     assert_eq!(code, SemanticError, "{message}");
     let (code, message) = refusal(&library, &in_method("u.rawLists().pass(raw).get();"));
