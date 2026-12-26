@@ -64,6 +64,14 @@ impl Relation {
         }
     }
 
+    /// That of a type that is no subtype, but it is not known whether it converts.
+    const fn with_open_conversion(reason: Unknown) -> Self {
+        Self {
+            is_subtype: Ok(false),
+            converts: Err(reason),
+        }
+    }
+
     /// Whether the type is a subtype.
     pub(super) fn is_subtype(self) -> Certain {
         self.is_subtype
@@ -183,7 +191,7 @@ pub(super) fn converts_unchecked(
     };
     let found = question.converts_unchecked(own, other)?;
     let pairs = question.pairs.take();
-    let has_path = || pairs.is_some_and(|it| it.has_path_between(&question, own, other));
+    let has_path = || pairs.is_some_and(|it| it.has_path_between(&question, own, other, true));
     Ok(if found == Ok(false) && has_path() {
         Err(Unknown::LowerBound)
     } else {
@@ -701,7 +709,7 @@ impl<'c, 'l> Question<'c, 'l> {
         };
         if found == Ok(false)
             && let Some(pairs) = &self.pairs
-            && pairs.has_path_between(self, ty, other)
+            && pairs.has_path_between(self, ty, other, false)
         {
             found = Err(Unknown::LowerBound);
         }

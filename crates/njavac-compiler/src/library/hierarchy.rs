@@ -28,6 +28,30 @@ pub(crate) struct Supertype {
 }
 
 impl Supertype {
+    /// The type arguments of a type of the class that has `types` for the type parameters in scope.
+    pub(crate) fn arguments_with(
+        &self,
+        table: &TypeTable,
+        types: &Substitution,
+    ) -> Result<TypeArguments, Unknown> {
+        if self.scope.missing.is_some() {
+            return Err(Unknown::ClassFile);
+        }
+        let mut types = types.types();
+        let levels = self.scope.levels.iter().map(|level| LevelArguments {
+            name_length: level.name.len(),
+            arguments: types
+                .by_ref()
+                .take(level.parameters.len())
+                .map(TypeArgument::Exact)
+                .collect(),
+        });
+        let mut levels: Vec<_> = levels.collect();
+        // The scope begins with the class itself, and a type with the outermost one.
+        levels.reverse();
+        Ok(table.type_arguments(levels))
+    }
+
     /// Whether `ty` is a type parameter in scope in the class that has no bound but `Object`.
     pub(crate) fn is_unbounded_parameter(&self, table: &TypeTable, ty: SourceType) -> bool {
         let Some(parameter) = table.type_parameter(ty) else {

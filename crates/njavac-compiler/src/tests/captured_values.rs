@@ -208,6 +208,7 @@ const CLASSES: &str = "
       grid()LGrid; = ()LGrid<+{S}>;
       hidden()LBox; = ()LBox<+Lp/Hidden;>;
       lists()LBox; = ()LBox<+LList<{S}>;>;
+      wilds()LBox; = ()LBox<+LList<+{I}>;>;
       num()LNum; = ()LNum<*>;
       numInt()LNum; = ()LNum<+{I}>;
       fixedNumber()LFixed; = ()LFixed<+Ljava/lang/Number;>;
@@ -371,7 +372,17 @@ fn a_value_has_the_bounds_of_its_type_variable() {
         // The method whose result is a subtype of the other result, in both orders.
         ("u.below().m()", "LCmp<{S}>;", Yes),
         ("u.above().m()", "LCmp<{S}>;", Yes),
-        ("u.above().m()", "LCmp<{I}>;", No),
+        // The raw type is a supertype of a bound with a wildcard, too. The type arguments of the
+        // bound have to contain those of the parameter.
+        ("u.above().m()", "LCmp<{I}>;", Yes),
+        ("u.wilds().get()", "LList<{I}>;", Yes),
+        ("u.wilds().get()", "LList<{S}>;", No),
+        ("u.wilds().get()", "LList<*>;", Yes),
+        // An array has no type arguments itself.
+        ("u.all()", "[LList<{S}>;", Yes),
+        ("u.all()", "[LList<{I}>;", Refused(TYPE_ARGUMENT)),
+        ("u.all()", "[{S}", No),
+        ("u.wilds().array()", "[LList<{I}>;", Refused(TYPE_ARGUMENT)),
         ("u.things().get()", "LLeft;", Yes),
         ("u.things().get()", "LThing;", Yes),
         ("u.both().get()", "LRight;", Yes),

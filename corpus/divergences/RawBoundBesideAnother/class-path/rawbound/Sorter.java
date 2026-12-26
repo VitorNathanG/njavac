@@ -13,6 +13,18 @@ public class Sorter<T extends Comparable> {
         return new Sorter<String>(new String[] {"a"});
     }
 
+    public static Sorter<? super String> aboveText() {
+        return new Sorter<String>(new String[] {"a"});
+    }
+
+    public String pick(Comparable<Integer> value) {
+        return "Comparable<Integer>";
+    }
+
+    public String pick(Object value) {
+        return "Object";
+    }
+
     public T first() {
         return values[0];
     }
