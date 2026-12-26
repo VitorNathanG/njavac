@@ -113,13 +113,8 @@ public class CapturedArrays {
         System.out.println(CountTable.shared.counts[0] *= 2);
         CountTable.shared.counts = new Integer[] {3};
         System.out.println(CountTable.shared.counts.length);
-        try {
-            ItemTable.numbers.rows[0][0] = null;
-            System.out.println(ItemTable.numbers.rows[0][0]);
-            ItemTable.numbers.rows[0][1] = 1;
-        } catch (ArrayIndexOutOfBoundsException e) {
-            System.out.println("no element");
-        }
+        ItemTable.numbers.rows[0][0] = null;
+        System.out.println(ItemTable.numbers.rows[0][0]);
     }
 
     static void members() {

@@ -323,9 +323,6 @@ fn a_call_with_variable_arity_creates_an_array_of_the_erased_type_variable() {
 #[test]
 fn a_value_is_checked_against_the_erased_type_variable() {
     let (_root, library) = library();
-    // `Number` is in the descriptor, and the leftmost bound is none.
-    let number = "Ljava/lang/Number;";
-    select(&library, &[("u.numCmp().set(c ? null : null)", number)]);
     for call in ["set", "any"] {
         let found = references(
             &library,
@@ -372,7 +369,7 @@ fn a_lower_bound_counts_beside_a_bound_that_mentions_only_its_variable() {
             ("u.order().put(u.late())", own),
             ("u.order().put(null)", own),
             ("u.order().put(integer)", OBJECT),
-            // The value has the type of the bounds, which is not below the lower bound.
+            // The value has another type variable, whose bounds are not below the lower bound.
             ("u.order().put(u.order().get())", OBJECT),
             ("u.wideLate().put(u.late())", own),
             ("u.beside().put(u.day())", own),

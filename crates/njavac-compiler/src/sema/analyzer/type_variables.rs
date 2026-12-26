@@ -1,5 +1,5 @@
-//! Uses of a value whose type is a captured type variable (JLS 25 §4.4, §5.1.10) that this compiler
-//! refuses because the type variable differs from its bound there.
+//! Uses of a value whose type is a captured type variable or an array of one (JLS 25 §4.4, §5.1.10)
+//! that this compiler refuses because the type variable differs from its bound there.
 
 use super::MethodAnalyzer;
 use crate::ast::{ExprArena, ExprId, Name, Visibility};

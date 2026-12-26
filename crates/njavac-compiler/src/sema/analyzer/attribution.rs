@@ -26,7 +26,7 @@ use super::super::constants::{
 };
 use super::super::library_member::{
     MemberView, NoType, Parameter, declared_type, declaring_position, erased_parameters,
-    find_lower_bound, is_abstract, is_permitted, is_signature_polymorphic, parameter_types,
+    is_abstract, is_permitted, is_signature_polymorphic, parameter_types, record_lower_bound,
     result_type, thrown_exceptions,
 };
 use super::super::member::{Denied, Found, FoundMethod, undecided_methods};
@@ -352,7 +352,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 FieldUse::Update => boxed_value(self.class.classes, ty).is_some(),
             };
         if is_needed {
-            find_lower_bound(self.class.classes, ty)?;
+            record_lower_bound(self.class.classes, ty)?;
         }
         Ok(())
     }
@@ -3978,9 +3978,9 @@ impl<'c> Chosen<'c> {
 /// whose result can take the place of theirs, and the type of the call (JLS 25 §15.12.2.5). If it
 /// is not known which candidate that is, the type covers the results of all that it can be. The
 /// call is ambiguous if there is none. It is undecided if a candidate is `static` or a preview
-/// method, a result is not known, only some are type variables, which can differ from their bounds,
-/// it can be more than one of several type variables, or a lower bound of the call can give a result
-/// the place of another one.
+/// method, a result is not known, only some are type variables or arrays of one, which can differ
+/// from their bounds, it can be more than one of several type variables, or a lower bound of the
+/// call can give a result the place of another one.
 fn preferred_candidate(
     classes: &ClassTable<'_>,
     call: &CallTypes<'_, '_>,

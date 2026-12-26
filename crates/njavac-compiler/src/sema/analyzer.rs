@@ -1278,8 +1278,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         Ok(())
     }
 
-    /// Whether a `switch` can be valid in a way that the compiler does not decide: its
-    /// selector has a type of the library or an intersection type, or a label can name an enum constant of a
+    /// Whether a `switch` can be valid in a way that the compiler does not decide: its selector has
+    /// a type of the library or an intersection type, or a label can name an enum constant of a
     /// subclass of the selector's type (JLS 25 §14.11.1).
     fn is_unsupported_selector(
         &self,

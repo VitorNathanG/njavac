@@ -458,24 +458,19 @@ impl TypeTable {
         array.expect("the array has as many dimensions as that of the type variable")
     }
 
-    /// Record `lower` as the lower bound of `ty`, a type variable or an array of one, or nothing
-    /// as that of the null type.
+    /// Record `lower` as the lower bound of the type variable that `ty` is or has as array element,
+    /// or nothing as that of the null type.
     pub(crate) fn set_lower_type(&self, ty: SourceType, lower: Option<SourceType>) {
-        let lower = lower.map(|it| {
-            let (element, dims) = it.element();
-            SourceType::with_dims(element, dims - ty.dims())
-        });
-        let known = self
-            .lower_types
-            .borrow_mut()
-            .insert(ty.type_variable(), lower);
+        let mut types = self.lower_types.borrow_mut();
+        let known = types.insert(ty.type_variable(), lower);
         assert!(
             known.is_none_or(|it| it == lower),
             "a type variable has the same lower bound each time"
         );
     }
 
-    /// The lower bound of `ty`, a type variable or an array of one: nothing for the null type.
+    /// The lower bound of `ty`, a type variable or an array of one: nothing for the null type. There
+    /// is no answer if the bound is not known or was not looked for.
     pub(crate) fn lower_type(&self, ty: SourceType) -> Result<Option<SourceType>, Unknown> {
         let known = self.lower_types.borrow().get(&ty.type_variable()).copied();
         let lower = known.ok_or(Unknown::LowerBound)?;
@@ -508,7 +503,8 @@ pub(crate) enum SourceType {
     Primitive(PrimitiveType),
     Class(ClassType, TypeArguments),
     Intersection(IntersectionId),
-    /// No expression has this type.
+    /// A type variable of a capture, or a type parameter in a signature. Expressions, parameters and
+    /// targets have only the first.
     Variable(TypeVariableId),
     Array(SourceArray),
     /// A type that is not known. No expression has it, and it can be an array.
@@ -866,6 +862,12 @@ impl UpperType {
 impl From<ClassUse> for UpperType {
     fn from(ty: ClassUse) -> Self {
         Self(ty.into())
+    }
+}
+
+impl From<IntersectionId> for UpperType {
+    fn from(id: IntersectionId) -> Self {
+        Self(SourceType::Intersection(id))
     }
 }
 

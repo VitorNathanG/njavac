@@ -473,7 +473,7 @@ pub(crate) fn least_upper_bound(
         return Ok(Some(class.into()));
     }
     let id = classes.add_intersection(intersection)?;
-    Ok(UpperType::of(SourceType::Intersection(id)))
+    Ok(Some(id.into()))
 }
 
 /// The intersection of the types `parts`, of which none is a supertype of another one and at most
@@ -521,7 +521,7 @@ pub(super) fn type_of_two_values(
         class: part(intersection.class),
         interfaces: intersection.interfaces.iter().copied().map(part).collect(),
     })?;
-    Ok(UpperType::of(SourceType::Intersection(id)).expect("an intersection is no type variable"))
+    Ok(id.into())
 }
 
 /// `ty`, which all `types` have as a supertype after erasure, as they see it: raw if each of them

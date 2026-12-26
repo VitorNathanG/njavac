@@ -3485,13 +3485,13 @@ mod tests {
         }
     }
 
-    /// A table with one source class.
     fn least_upper_bound(table: &ClassTable<'_>, types: [SourceType; 2]) -> Option<SourceType> {
         let types = types.map(|it| table.upper(it));
         let bound = subtyping::least_upper_bound(table, &types).unwrap();
         bound.map(|it| it.ty())
     }
 
+    /// A table with one source class.
     fn table_with_class() -> (ClassTable<'static>, ClassType) {
         let mut table = ClassTable::new(standard());
         let class = table.declare("", "C", 0).unwrap();

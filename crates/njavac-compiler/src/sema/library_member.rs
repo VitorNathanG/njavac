@@ -371,7 +371,7 @@ fn type_of_bounds(
         return Ok(bound.into());
     }
     let id = classes.add_intersection(intersection_of(classes, bounds))?;
-    Ok(classes.upper(SourceType::Intersection(id)))
+    Ok(id.into())
 }
 
 /// The class type of a bound.
@@ -614,9 +614,9 @@ impl Parameter {
     }
 }
 
-/// The lower bound of `ty`, a captured type variable or an array of one, whose upper bounds are
-/// recorded. The bound can be another type variable or an array of one, and need not be within the
-/// upper bounds. It is then not known what is below the variable.
+/// The lower bound of the captured type variable that `ty` is or has as array element, whose upper
+/// bounds are recorded. The bound can be another type variable or an array of one, and need not be
+/// within the upper bounds. It is then not known what is below the variable.
 fn lower_bound_of_variable(
     classes: &ClassTable<'_>,
     ty: SourceType,
@@ -626,15 +626,15 @@ fn lower_bound_of_variable(
     let Some(lower) = lower_bound(classes, &capture, position)? else {
         return Ok(None);
     };
-    let lower = lower.array(ty.dims())?;
     let erasure = classes.types().erasure(lower, &[]);
     let erasure = erasure.ok_or(Unknown::LowerBound)?;
     let arguments = match lower.arguments() {
         known @ (TypeArguments::None | TypeArguments::Known(_)) => known,
         TypeArguments::Given | TypeArguments::Perhaps => TypeArguments::Given,
     };
-    let is_within_upper =
-        |lower| is_reference_subtype(classes, classes.upper(lower), classes.upper(ty));
+    let variable = ty.component(ty.dims());
+    let upper = classes.upper(variable.expect("the type has its dimensions"));
+    let is_within_upper = |lower| is_reference_subtype(classes, classes.upper(lower), upper);
     match type_or_reason(supported_type(classes, erasure, arguments))? {
         Ok(lower) if is_within_upper(lower)? => Ok(Some(lower)),
         Ok(_) | Err(NoType::Unknown(_)) => Err(Unknown::LowerBound.into()),
@@ -645,7 +645,7 @@ fn lower_bound_of_variable(
 /// Record the lower bound of the type `ty` of a variable that is assigned, a captured type variable
 /// or an array of one, if the bound is known.
 #[inline(never)]
-pub(super) fn find_lower_bound(
+pub(super) fn record_lower_bound(
     classes: &ClassTable<'_>,
     ty: SourceType,
 ) -> Result<(), LibraryError> {

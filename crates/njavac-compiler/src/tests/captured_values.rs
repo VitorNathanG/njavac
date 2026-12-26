@@ -57,6 +57,7 @@ const CLASSES: &str = "
       field v Ljava/lang/Number; = TT;
       get()Ljava/lang/Number; = ()TT;
       text(){S} = ()TT;
+      array()[Ljava/lang/Number; = ()[TT;
       list()LList; = ()LList<TT;>;
       eat(LList;)V = (LList<TT;>;)V
       eat({O})V
@@ -139,6 +140,7 @@ const CLASSES: &str = "
       abstract a()[{I}
     interface TwoArrays : - GetArray AlsoArray = <T:{O}>{O}LGetArray<TT;>;LAlsoArray<TT;>;
     interface BelowArrays : - GetArray AlsoArray = <A:Ljava/lang/Number;B:TA;>{O}LGetArray<TA;>;LAlsoArray<TB;>;
+    interface HalvesArrays : - GetArray AlsoArray = <A::LCmp<+LGone;>;B::LCmp<+LLostToo;>;>{O}LGetArray<TA;>;LAlsoArray<TB;>;
     interface MixedArrays : - GetArray GetIntegers = <T:{O}>{O}LGetArray<TT;>;LGetIntegers;
     interface Mixed : - GetOf GetText = <T:{O}>{O}LGetOf<TT;>;LGetText;
     class Use
@@ -157,6 +159,7 @@ const CLASSES: &str = "
       halves()LHalves; = ()LHalves<**>;
       twoArrays()LTwoArrays; = ()LTwoArrays<+{I}>;
       belowArrays()LBelowArrays; = ()LBelowArrays<**>;
+      halvesArrays()LHalvesArrays; = ()LHalvesArrays<**>;
       mixedArrays()LMixedArrays; = ()LMixedArrays<+{I}>;
       above()LAbove; = ()LAbove<*+LCmp<{S}>;>;
       ownLeft()LLefts; = ()LLefts<+LX;>;
@@ -194,6 +197,7 @@ const CLASSES: &str = "
       fixedNumber()LFixed; = ()LFixed<+Ljava/lang/Number;>;
       numSame()LNum; = ()LNum<+Ljava/lang/Number;>;
       numSup()LNum; = ()LNum<-{I}>;
+      numAboveText()LNum; = ()LNum<-{S}>;
       numTop()LNum; = ()LNum<-Ljava/lang/Number;>;
       numCmp()LNum; = ()LNum<+LCmp<{I}>;>;
       numText()LNum; = ()LNum<+{S}>;
@@ -569,7 +573,10 @@ fn a_value_without_one_type_is_refused() {
     unsupported(
         &library,
         "several methods with equivalent signatures in a call of method `a` is unsupported",
-        &["Object o = u.mixedArrays().a();"],
+        &[
+            "Object o = u.mixedArrays().a();",
+            "Object o = u.halvesArrays().a();",
+        ],
     );
     unsupported(
         &library,
@@ -784,6 +791,8 @@ fn a_field_takes_the_values_within_the_lower_bound() {
         &[
             "u.ints().sup().v = integer;",
             "u.supList().v = (d ? raws : u.all())[0];",
+            // The lower bound is not within the upper one.
+            "u.numAboveText().v = \"a\";",
         ],
     );
     accepted(
@@ -907,6 +916,10 @@ fn an_array_has_the_type_variable_as_the_type_of_its_elements() {
         ("u.ints().array()[0] += 1;", element),
         ("u.ints().array()[0]++;", element),
         ("u.ints().array()[0] += \"a\";", "incompatible types"),
+        (
+            "u.grid().array()[0] = new String[1];",
+            "to an array element whose type is an array of a type variable of a wildcard",
+        ),
         ("u.ints().arr = new Integer[1];", array),
         ("u.ints().arr = u.ints().arr;", array),
         ("u.ints().arr += \"a\";", "incompatible types"),
@@ -920,7 +933,15 @@ fn an_array_has_the_type_variable_as_the_type_of_its_elements() {
     unsupported(
         &library,
         "an assignment to an array element whose type is a type variable is unsupported",
-        &["u.supList().array()[0] = (d ? raws : u.all())[0];"],
+        &[
+            "u.supList().array()[0] = (d ? raws : u.all())[0];",
+            "u.numAboveText().array()[0] = \"a\";",
+        ],
+    );
+    unsupported(
+        &library,
+        "a switch over this type is unsupported",
+        &["switch (u.ints().array()) { default: }"],
     );
     unsupported(
         &library,

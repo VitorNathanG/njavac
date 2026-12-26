@@ -1426,9 +1426,9 @@ class CapturedIncrement {
 }
 ```
 
-- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `4` with `java.lang.AssertionError: T.intValue` at `Symbol$MethodSymbol.<init>(Symbol.java:1985)`, also for a `Num<? extends Integer>`. If the class is in another package than the code, it reports `error: Integer.intValue() is defined in an inaccessible class or interface` instead (`corpus/divergences/PostfixOfCapturedType`). It accepts the prefix form `--n.v`, `v++` inside `Num`, and `v++` if `Num` inherits the field from a class with an unbounded type parameter. It also accepts these forms without a lower bound, as in `++box.v` for a `Box<? extends Integer>`, and `box.array()[0]++` with `T[] array()`: they store an `Integer` in a variable of a type of which `Integer` is no subtype (`corpus/divergences/IncrementBelowWildcard`). It refuses the equivalent `box.v += 1` and `box.v = box.v + 1`.
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `4` with `java.lang.AssertionError: T.intValue` at `Symbol$MethodSymbol.<init>(Symbol.java:1985)`, also for a `Num<? extends Integer>`. If the class is in another package than the code, it reports `error: Integer.intValue() is defined in an inaccessible class or interface` instead (`corpus/divergences/PostfixOfCapturedType`). It accepts the prefix form `--n.v`, `v++` inside `Num`, and `v++` if `Num` inherits the field from a class with an unbounded type parameter. It also accepts these forms without a lower bound, as in `++box.v` for a `Box<? extends Integer>` (`corpus/divergences/IncrementBelowWildcard`), and `box.array()[0]++` with `T[] array()`: they store an `Integer` in a variable of a type of which `Integer` is no subtype. It refuses the equivalent `box.v += 1` and `box.v = box.v + 1`.
 - Required `njavac` behavior: by the text each of these forms is an error. As with the other operators, `njavac` reads such a value as its bound does ([Known Issues](KNOWN-ISSUES.md#values-whose-type-is-a-type-variable-of-a-capture)), and accepts an update only if the boxed result is a subtype of the type variable. So `n.v++` and `--n.v` are accepted for `Num<? super Integer>`, and return `NJS0001` for `Num<? extends Integer>` and inside `Num`. An element of an array of the type variable follows the same rule.
-- Current `njavac` status: implemented for fields of class files, verified by compiler tests, the fixture `CapturedFields`, and both corpus programs. The reproducer and `v++` inside `Num` follow with Generic declarations in [Roadmap](ROADMAP.md).
+- Current `njavac` status: implemented for fields of class files and the elements of arrays from them, verified by compiler tests, the fixtures `CapturedFields` and `CapturedArrays`, and both corpus programs. The reproducer and `v++` inside `Num` follow with Generic declarations in [Roadmap](ROADMAP.md).
 
 #### Constant Narrowed for a Variable Whose Type Is a Type Variable (JLS 25 §5.2)
 
@@ -1445,7 +1445,7 @@ class NarrowedConstant {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` accepts the program and stores a `Short`. It refuses `box.v = 1` for a `Box<? super Short>` with an unbounded `T`.
 - Required `njavac` behavior: return `NJS0001` for both.
-- Current `njavac` status: implemented for fields of class files (`corpus/divergences/NarrowedConstantOfCapturedType`). The reproducer follows with Generic declarations in [Roadmap](ROADMAP.md).
+- Current `njavac` status: implemented for fields of class files (`corpus/divergences/NarrowedConstantOfCapturedType`) and the elements of arrays from them. The reproducer follows with Generic declarations in [Roadmap](ROADMAP.md).
 
 #### Member of a Conditional Whose Least Upper Bound Is Not Accessible Fails (JLS 25 §15.25.3, §4.10.4, §13.1, §6.6.1)
 

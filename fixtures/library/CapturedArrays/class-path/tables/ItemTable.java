@@ -3,7 +3,7 @@ package tables;
 public class ItemTable<T> {
     public static ItemTable<? extends Integer> integers = new ItemTable<>(new Integer[] {1, 2});
 
-    public static ItemTable<? super Integer> numbers = new ItemTable<>(new Number[] {1.5, 2});
+    public static ItemTable<? super Integer> numbers;
 
     public static ItemTable<? extends CharSequence> texts =
             new ItemTable<>(new CharSequence[] {"a", "b"});
