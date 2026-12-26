@@ -759,7 +759,7 @@ fn a_class_file_does_not_extend_a_local_class_of_the_source() {
         &library,
         &[(
             UnsupportedSemantic,
-            "the type of field `f` is unsupported",
+            "a mismatch in the class files in the type of field `f` is unsupported",
             &["class A { Object f = new Object() {}; Object g(W w) { return w.¦f; } }"],
         )],
     );

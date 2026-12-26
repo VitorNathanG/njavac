@@ -392,7 +392,7 @@ fn a_lower_bound_counts_beside_a_bound_that_mentions_only_its_variable() {
     let (code, message) = refusal(&library, &in_method("Cmp value = u.order().upper().get();"));
     assert_eq!(code, UnsupportedSemantic, "{message}");
     assert!(
-        message.contains("the result or declaration of method"),
+        message.contains("a type argument whose effect is not known in the result of method"),
         "{message}"
     );
     refuse(

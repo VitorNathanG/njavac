@@ -308,7 +308,7 @@ fn a_call_that_no_lower_bound_can_change_selects_a_method() {
     assert_eq!(code, SemanticError, "{message}");
     let (code, message) = refusal(&library, &in_method("u.rawLists().pass(raw).get();"));
     assert_eq!(code, UnsupportedSemantic, "{message}");
-    let expected = "the result or declaration of method `get`";
+    let expected = "a type argument whose effect is not known in the result of method `get`";
     assert!(message.contains(expected), "{message}");
 }
 

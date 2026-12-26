@@ -699,7 +699,8 @@ fn unknown_type_arguments_give_no_erased_types() {
         format!("class X {{ void f(boolean c, {a} a, {b} b) {{ {body} }} }}")
     };
     let get = "(c ? a : b).¦get();";
-    let message = "the result or declaration of method `get` is unsupported";
+    let message =
+        "a type argument whose effect is not known in the result of method `get` is unsupported";
     let put = "a type argument whose effect is not known in a call of method `put` is unsupported";
     for classes in [["Text", "Words"], ["Text", "Number"], ["Text", "Raw"]] {
         for body in ["(c ? a : b).size();", "(c ? a : b).all(null);"] {

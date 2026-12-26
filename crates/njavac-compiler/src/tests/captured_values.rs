@@ -207,8 +207,8 @@ enum Answer {
     No,
     /// It is not known whether the argument converts, for this reason.
     Refused(&'static str),
-    /// The type of the argument is not known.
-    Untyped,
+    /// The type of the argument is not known, for this reason.
+    Untyped(&'static str),
 }
 
 use Answer::{No, Refused, Untyped, Yes};
@@ -231,19 +231,17 @@ fn check(rows: &[(&str, &str, Answer)]) {
     let mut wrong = Vec::new();
     for (position, (value, ty, expected)) in rows.iter().enumerate() {
         let source = in_method(&format!("Take.over{position}({value});"));
-        let found = if matches!(expected, Refused(_) | Untyped) {
+        let found = if matches!(expected, Refused(_) | Untyped(_)) {
             let (code, message) = refusal(&library, &source);
             assert_eq!(code, UnsupportedSemantic, "{value}: {message}");
-            let call = format!(" in a call of method `over{position}` is unsupported");
-            if let Some(reason) = message.strip_suffix(&call) {
-                let reasons = [LOWER_BOUND, TYPE_ARGUMENT, CLASS_FILE];
-                Refused(reasons.into_iter().find(|it| *it == reason).expect(reason))
+            let mut reasons = [LOWER_BOUND, TYPE_ARGUMENT, CLASS_FILE].into_iter();
+            let reason = reasons.find(|it| message.starts_with(it)).expect(&message);
+            let place = &message[reason.len()..];
+            if place == format!(" in a call of method `over{position}` is unsupported") {
+                Refused(reason)
             } else {
-                assert!(
-                    message.contains("the result or declaration of"),
-                    "{message}"
-                );
-                Untyped
+                assert!(place.starts_with(" in the result of method"), "{message}");
+                Untyped(reason)
             }
         } else {
             let references = references(&library, &source);
@@ -559,14 +557,12 @@ fn a_value_without_one_type_is_refused() {
     let (_root, library) = library();
     unsupported(
         &library,
-        "the result or declaration of method",
+        "a type without support in the result of method",
         &[
             // The bounds are two classes, disagree, or are an array.
             "u.numText().get();",
             "u.recInt().get();",
             "u.arrays().get();",
-            // The class files are of different versions.
-            "u.moved().get();",
             // An element of a list of arrays of a type variable.
             "u.ints().arrays().get();",
             // One of several bounds is a wrapper class.
@@ -574,8 +570,19 @@ fn a_value_without_one_type_is_refused() {
             // An array of a type variable.
             "u.ints().array();",
             "u.grid().get();",
-            "u.foo().array().get();",
         ],
+    );
+    // The class files are of different versions.
+    unsupported(
+        &library,
+        "a mismatch in the class files in the result of method",
+        &["u.moved().get();"],
+    );
+    // The bound of the type variable is an array of another one.
+    unsupported(
+        &library,
+        "a type argument whose effect is not known in the result of method",
+        &["u.foo().array().get();"],
     );
     unsupported(
         &library,
@@ -904,7 +911,7 @@ fn two_values_of_a_conditional_have_different_type_variables() {
         (
             "(c ? u.ints().list() : u.ints().list()).get()",
             "{I}",
-            Untyped,
+            Untyped(TYPE_ARGUMENT),
         ),
         ("(c ? u.ints().list() : null).get()", "{I}", Yes),
         ("u.itself().get()", "LLeft;", Yes),

@@ -2527,14 +2527,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
         let library_result = match &chosen.method {
             MethodCandidate::Library { method, view, .. } => {
+                if method.preview {
+                    return Err(preview_member(callee).into());
+                }
                 let result = result_type(self.class.classes, method, *view)?;
-                let result = result.ok_or_else(|| {
-                    Diagnostic::unsupported_semantic(
-                        name.span,
-                        format!("the result or declaration of {callee} is unsupported"),
-                    )
-                })?;
-                Some(result)
+                Some(result.map_err(|reason| undecided_result(callee, reason))?)
             }
             _ => None,
         };
@@ -2781,11 +2778,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             unreachable!("the candidates with known parameters are constructors of a library class")
         };
         if method.preview {
-            return Err(Diagnostic::unsupported_semantic(
-                name.span,
-                format!("the preview {callee} is unsupported"),
-            )
-            .into());
+            return Err(preview_member(callee).into());
         }
         let params = params.iter().map(ParameterType::target).collect();
         let arguments = arg_types.arguments();
@@ -3345,6 +3338,18 @@ fn unsupported_call(callee: Callee<'_>, reason: &str) -> Diagnostic {
 /// specific than another one.
 fn undecided_call(callee: Callee<'_>, reason: NoType) -> Diagnostic {
     unsupported_call(callee, reason.cause())
+}
+
+/// The refusal of a call whose result has no type.
+fn undecided_result(callee: Callee<'_>, reason: NoType) -> Diagnostic {
+    let cause = reason.cause();
+    let message = format!("{cause} in the result of {callee} is unsupported");
+    Diagnostic::unsupported_semantic(callee.name.span, message)
+}
+
+fn preview_member(callee: Callee<'_>) -> Diagnostic {
+    let message = format!("the preview {callee} is unsupported");
+    Diagnostic::unsupported_semantic(callee.name.span, message)
 }
 
 fn missing_instance(callee: Callee<'_>, problem: &str) -> Diagnostic {
@@ -3977,9 +3982,9 @@ impl<'c> Chosen<'c> {
 /// The position of the candidate whose signature is a subsignature of those of all others and
 /// whose result can take the place of theirs, and the type of the call (JLS 25 §15.12.2.5). If it
 /// is not known which candidate that is, the type covers the results of all that it can be. The
-/// call is ambiguous if there is none. It is undecided if a candidate is `static`, a result is not
-/// known, only some are type variables, which can differ from their bounds, or a lower bound of the
-/// call can give a result the place of another one.
+/// call is ambiguous if there is none. It is undecided if a candidate is `static` or a preview
+/// method, a result is not known, only some are type variables, which can differ from their bounds,
+/// or a lower bound of the call can give a result the place of another one.
 fn preferred_candidate(
     classes: &ClassTable<'_>,
     call: &CallTypes<'_, '_>,
@@ -3990,7 +3995,10 @@ fn preferred_candidate(
     for candidate in candidates {
         let result = match candidate {
             MethodCandidate::Declared { header, .. } => Some(header.source_return_type.into()),
-            MethodCandidate::Library { method, view, .. } => result_type(classes, method, *view)?,
+            MethodCandidate::Library { method, .. } if method.preview => None,
+            MethodCandidate::Library { method, view, .. } => {
+                result_type(classes, method, *view)?.ok()
+            }
         };
         let Some(result) = result.filter(|_| !candidate.is_static()) else {
             return Ok(Err(NotPreferred::Undecided));

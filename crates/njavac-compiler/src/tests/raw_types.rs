@@ -490,9 +490,11 @@ fn values_have_type_arguments_if_they_are_certainly_not_raw() {
 
 #[test]
 fn members_of_types_that_can_be_raw_are_refused() {
-    let get = "the result or declaration of method `get` is unsupported";
+    let get =
+        "a type argument whose effect is not known in the result of method `get` is unsupported";
     let set = "a type argument whose effect is not known in a call of method `set` is unsupported";
-    let read = "the result or declaration of method `read` is unsupported";
+    let read =
+        "a type argument whose effect is not known in the result of method `read` is unsupported";
     let comparison = "this comparison of library types is unsupported";
     let rows: &[(DiagnosticCode, &str, &[&str])] = &[
         (
@@ -516,7 +518,7 @@ fn members_of_types_that_can_be_raw_are_refused() {
         ),
         (
             UnsupportedSemantic,
-            "the type of field `of` is unsupported",
+            "a type argument whose effect is not known in the type of field `of` is unsupported",
             &["p.User u) { Object o = u.within.of;"],
         ),
         // Raw `Results` has other parameters for the method of `Numbers`.

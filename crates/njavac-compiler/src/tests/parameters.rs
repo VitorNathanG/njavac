@@ -222,7 +222,7 @@ fn other_type_arguments_are_refused() {
         (
             "(c ? ofs : u.ofs()).r().get();",
             UnsupportedSemantic,
-            "the result or declaration of",
+            "a type argument whose effect is not known in the result of",
         ),
         ("u.holder().same(u.any());", SemanticError, no_method),
         // The receiver can be raw, and then the method accepts the argument.

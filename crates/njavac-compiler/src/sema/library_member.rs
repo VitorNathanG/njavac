@@ -443,12 +443,19 @@ pub(super) fn library_field(
     span: Span,
 ) -> SemaResult<(LibraryField, ValueType)> {
     let value = type_or_reason(value_type(classes, &field.ty, view))?;
-    let Some(value) = value.ok().filter(|_| !field.preview) else {
-        return Err(Diagnostic::unsupported_semantic(
-            span,
-            format!("the type of field `{}` is unsupported", field.name),
-        )
-        .into());
+    let refuse = |message| Err(Diagnostic::unsupported_semantic(span, message).into());
+    let name = &field.name;
+    if field.preview {
+        return refuse(format!("the preview field `{name}` is unsupported"));
+    }
+    let value = match value {
+        Ok(value) => value,
+        Err(reason) => {
+            let cause = reason.cause();
+            return refuse(format!(
+                "{cause} in the type of field `{name}` is unsupported"
+            ));
+        }
     };
     let is_final = field.flags & ACC_FINAL != 0;
     let field = LibraryField {
@@ -811,18 +818,15 @@ pub(super) fn is_signature_polymorphic(owner: &ClassFileRecord, method: &MethodR
         && method.descriptor.starts_with("([Ljava/lang/Object;)")
 }
 
-/// The result type of a chosen method, unless a call of it is unsupported.
+/// The result type of a chosen method, or why it has none.
 pub(super) fn result_type(
     classes: &ClassTable<'_>,
     method: &MethodRecord,
     view: MemberView<'_>,
-) -> Result<Option<ValueType>, LibraryError> {
-    if method.preview {
-        return Ok(None);
-    }
+) -> Result<Result<ValueType, NoType>, LibraryError> {
     match &method.signature.result {
-        None => Ok(Some(SourceType::Void.into())),
-        Some(ty) => Ok(type_or_reason(value_type(classes, ty, view))?.ok()),
+        None => Ok(Ok(SourceType::Void.into())),
+        Some(ty) => type_or_reason(value_type(classes, ty, view)),
     }
 }
 

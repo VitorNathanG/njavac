@@ -130,7 +130,7 @@ fn a_created_object_has_the_type_arguments_of_its_enclosing_instance() {
     for (body, message) in [
         (
             "o(new p.D().new In().get());",
-            "the result or declaration of method `get` is unsupported",
+            "a type argument whose effect is not known in the result of method `get` is unsupported",
         ),
         (
             "new p.Use().texts().new Choice(\"x\");",
@@ -139,7 +139,7 @@ fn a_created_object_has_the_type_arguments_of_its_enclosing_instance() {
         // It is not known whether the type is raw.
         (
             "new p.Use().gone().get();",
-            "the result or declaration of method `get` is unsupported",
+            "a missing or damaged class file in the result of method `get` is unsupported",
         ),
         (
             "(this == null ? new p.Use().texts() : new p.Outer()).new Choice(\"x\");",

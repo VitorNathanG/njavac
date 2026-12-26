@@ -398,24 +398,20 @@ fn members_without_a_known_type_are_refused() {
         refuse(&library, &[(UnsupportedSemantic, message, &sources)]);
     };
     refused(
-        "the result or declaration of method `get` is unsupported",
+        "a type argument whose effect is not known in the result of method `get` is unsupported",
         &[
             // One way to `Get` is raw.
             "p.Mixed m) { m.¦get();",
-            "p.Outside o) { o.¦get();",
             "p.Values x) { x.other.¦get();",
-            "p.Values x) { x.bound.¦get();",
         ],
     );
-    let local = "class X { void f(p.OfLocal o) { class Own {} o.¦get(); } }";
-    refuse(
-        &library,
-        &[(
-            UnsupportedSemantic,
-            "the result or declaration of method `get` is unsupported",
-            &[local],
-        )],
+    let mismatch = "a mismatch in the class files in the result of method `get` is unsupported";
+    refused(
+        mismatch,
+        &["p.Outside o) { o.¦get();", "p.Values x) { x.bound.¦get();"],
     );
+    let local = "class X { void f(p.OfLocal o) { class Own {} o.¦get(); } }";
+    refuse(&library, &[(UnsupportedSemantic, mismatch, &[local])]);
     refused(
         "a value of the inaccessible type `p.Hidden` is unsupported here",
         &[
@@ -648,7 +644,7 @@ fn a_call_with_equal_parameters_selects_one_method_or_is_ambiguous() {
             // The receiver can be raw.
             (
                 UnsupportedSemantic,
-                "the result or declaration of method `get` is unsupported",
+                "a type argument whose effect is not known in the result of method `get` is unsupported",
                 &[
                     "class X { void f(boolean c, p.Made m) { (c ? p.Typed.made(null) : m).r().¦get(); } }",
                 ],

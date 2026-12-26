@@ -115,6 +115,10 @@ static MEMBERS: LazyLock<Library> = LazyLock::new(|| {
             .extends("java/lang/ShutBase")
             .implements(&["java/lang/Low"]),
         interface("java/lang/OtherLow").method(PUBLIC | ABSTRACT, "greet", "()I"),
+        interface("java/lang/SoonLow")
+            .method(PUBLIC | ABSTRACT, "greet", "()I")
+            .preview(),
+        interface("java/lang/LowOrSoon").implements(&["java/lang/OtherLow", "java/lang/SoonLow"]),
         interface("java/lang/Lower").implements(&["java/lang/Low", "java/lang/OtherLow"]),
         class("java/lang/Twice").implements(&["java/lang/Low", "java/lang/OtherLow"]),
         class("java/lang/AbstractGreeter").method(PUBLIC | ABSTRACT, "greet", "()I"),
@@ -632,22 +636,22 @@ fn members_that_cannot_be_selected_are_refused() {
         ),
         (
             UnsupportedSemantic,
-            "the type of field `variable` is unsupported",
+            "a type argument whose effect is not known in the type of field `variable` is unsupported",
             &["void f(Sub s) { Object o = s.¦variable; }"],
         ),
         (
             UnsupportedSemantic,
-            "the type of field `stream` is unsupported",
+            "a type without support in the type of field `stream` is unsupported",
             &["void f(Sub s) { Object o = s.¦stream; }"],
         ),
         (
             UnsupportedSemantic,
-            "the type of field `streams` is unsupported",
+            "a type without support in the type of field `streams` is unsupported",
             &["void f(Sub s) { Object o = s.¦streams; }"],
         ),
         (
             UnsupportedSemantic,
-            "the type of field `newest` is unsupported",
+            "the preview field `newest` is unsupported",
             &["void f(Sub s) { Object o = s.¦newest; }"],
         ),
         (
@@ -677,7 +681,7 @@ fn members_that_cannot_be_selected_are_refused() {
         ),
         (
             UnsupportedSemantic,
-            "the result or declaration of method `resultAndException` is unsupported",
+            "a type argument whose effect is not known in the result of method `resultAndException` is unsupported",
             &["void f(Sub s) { s.¦resultAndException(); }"],
         ),
         (
@@ -822,17 +826,22 @@ fn members_that_cannot_be_selected_are_refused() {
         ),
         (
             UnsupportedSemantic,
-            "the result or declaration of method `result` is unsupported",
+            "a type argument whose effect is not known in the result of method `result` is unsupported",
             &["void f(Sub s) { s.¦result(); }"],
         ),
         (
             UnsupportedSemantic,
-            "the result or declaration of method `soon` is unsupported",
+            "the preview method `soon` is unsupported",
             &["void f(Sub s) { s.¦soon(); }", "void f() { Sub.¦soon(); }"],
         ),
         (
             UnsupportedSemantic,
-            "the result or declaration of method `chars` is unsupported",
+            "several methods with equivalent signatures in a call of method `greet` is unsupported",
+            &["void f(LowOrSoon s) { s.¦greet(); }"],
+        ),
+        (
+            UnsupportedSemantic,
+            "a type without support in the result of method `chars` is unsupported",
             &["void f(String s) { s.¦chars(); }"],
         ),
         (
