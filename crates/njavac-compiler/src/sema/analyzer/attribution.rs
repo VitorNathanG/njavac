@@ -24,6 +24,7 @@ use super::super::constants::{
     BooleanFlow, CompileConstant, ConcatFact, ConstantFact, PrimitiveConstant, eval_boolean_flow,
     eval_constant,
 };
+use super::super::conversion::{Context, Phase, argument_relation, conversion};
 use super::super::library_member::{
     MemberView, NoType, Parameter, declared_type, declaring_position, erased_parameters,
     is_abstract, is_permitted, is_signature_polymorphic, parameter_types, record_lower_bound,
@@ -31,20 +32,17 @@ use super::super::library_member::{
 };
 use super::super::member::{Denied, Found, FoundMethod, undecided_methods};
 use super::super::overriding::invocation;
-use super::super::relation::{
-    CallTypes, Phase, Relation, can_be_below_lower_bound, hidden_in, relation,
-};
+use super::super::relation::{CallTypes, Relation, can_be_below_lower_bound, hidden_in, relation};
 use super::super::subtyping::{
-    Support, boxed_value, is_castable, is_erased_subtype, is_interface, is_loosely_applicable,
-    is_reference_subtype, is_strict_applicable, least_upper_bound, reference_comparison,
-    type_of_two_values, unboxed_type,
+    Support, boxed_value, is_castable, is_erased_subtype, is_interface, is_reference_subtype,
+    least_upper_bound, reference_comparison, type_of_two_values, unboxed_type,
 };
 use super::super::{
     Arguments, ArrayType, CONSTRUCTOR_NAME, CallReceiver, ConditionalKind, ConstructorId,
     Conversion, DirectAttribution, EnclosingInstance, ExprFacts, FieldAccess, Implementation,
     MemberValue, MethodHeader, ResolvedCall, ResolvedInvocation, ResolvedVar, UseConversion,
-    binary_promote, conditional_numeric_type, erasures, is_implicit_constant_narrowing,
-    is_integral, is_numeric, primitive_widens_to, resolve_type, select_chain_root, unary_promote,
+    binary_promote, conditional_numeric_type, erasures, is_integral, is_numeric, resolve_type,
+    select_chain_root, unary_promote,
 };
 use super::type_variables::{MemberKind, kind_of_variable, require_no_type_variable};
 use super::{
@@ -588,8 +586,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             ExprKind::Cast { ty, expr: inner } => {
                 let target = (*ty).into();
                 let operand = self.validate_cast_operand(*inner, target, exprs)?;
-                let conversion = self.primitive_cast(operand, *ty, exprs.span(*inner))?;
-                self.expr_facts.record_use_conversion(*inner, conversion);
+                self.convert_cast(operand, target, *inner, exprs)?;
                 let attribution = DirectAttribution::Leaf;
                 let constant = self.record_expr_facts(expr, exprs, target, attribution);
                 Ok(self.finish_leaf_expr(target, constant))
@@ -691,28 +688,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     ) -> SemaResult<SourceType> {
         let target = resolve_type(&ty.base, ty.dims, ty.span, self.scope)?;
         let source = self.validate_cast_operand(inner, target, exprs)?;
-        let source = match source {
-            SourceType::Primitive(primitive) => {
-                let boxed = UpperType::erased(self.wrapper(primitive)?);
-                if !is_reference_subtype(self.class.classes, boxed, UpperType::of_target(target))? {
-                    return Err(self.incompatible(source, target, exprs.span(inner)).into());
-                }
-                self.box_value(inner, primitive, primitive)?
-            }
-            _ => source,
-        };
-        self.require_castable(source, target, exprs.span(inner))?;
-        // The verifier gives `null` no class, so its cast is kept.
-        let classes = self.class.classes;
-        let is_checked = source == SourceType::Null
-            || !is_reference_subtype(classes, classes.upper(source), UpperType::of_target(target))?;
-        if is_checked {
-            self.accept_wider(inner, Type::object(), exprs)?;
-            let conversion = UseConversion::Cast(target.erasure(self.class.classes));
-            self.expr_facts.record_use_conversion(inner, conversion);
-        } else {
-            self.accept_wider(inner, target.erasure(self.class.classes), exprs)?;
-        }
+        self.convert_cast(source, target, inner, exprs)?;
         self.record_expr_facts(expr, exprs, target, DirectAttribution::Leaf);
         Ok(target)
     }
@@ -727,26 +703,30 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     ) -> SemaResult<DirectAttribution> {
         let source = self.validate_expr_value(inner, exprs)?;
         let target = resolve_type(&ty.base, ty.dims, ty.span, self.scope)?;
-        self.require_castable(source, target, exprs.span(inner))?;
+        let classes = self.class.classes;
+        let is_castable = source.is_reference_or_null()
+            && is_castable(classes, classes.upper(source), UpperType::of_target(target))?;
+        if !is_castable {
+            return Err(self.incompatible(source, target, exprs.span(inner)).into());
+        }
         self.accept_wider(inner, Type::object(), exprs)?;
         Ok(DirectAttribution::InstanceOf(
             target.erasure(self.class.classes),
         ))
     }
 
-    fn require_castable(
-        &self,
+    /// Convert the operand `expr`, of the type `source`, of a cast to `target` (JLS 25 §5.5).
+    fn convert_cast(
+        &mut self,
         source: SourceType,
         target: SourceType,
-        span: Span,
+        expr: ExprId,
+        exprs: &ExprArena,
     ) -> SemaResult<()> {
-        let classes = self.class.classes;
-        if source.is_reference_or_null()
-            && is_castable(classes, classes.upper(source), UpperType::of_target(target))?
-        {
+        if self.convert(source, target, Context::Cast, expr, exprs)? {
             return Ok(());
         }
-        Err(self.incompatible(source, target, span).into())
+        Err(self.incompatible(source, target, exprs.span(expr)).into())
     }
 
     fn incompatible(&self, source: SourceType, target: SourceType, span: Span) -> Diagnostic {
@@ -763,42 +743,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.class.classes.class_type(primitive.wrapper_name())
     }
 
-    /// Convert `expr`, of the type `source`, to `primitive`, and box it (JLS 25 §5.1.7).
-    /// Returns the wrapper class.
-    fn box_value(
-        &mut self,
-        expr: ExprId,
-        source: PrimitiveType,
-        primitive: PrimitiveType,
-    ) -> Result<SourceType, LibraryError> {
+    /// Box `expr`, of the type `primitive` (JLS 25 §5.1.7).
+    fn box_value(&mut self, expr: ExprId, primitive: PrimitiveType) -> Result<(), LibraryError> {
         let wrapper = self.wrapper(primitive)?;
-        let value = Conversion::new(source, primitive);
+        let value = Conversion::identity(primitive);
         let conversion = UseConversion::Boxing { value, wrapper };
         self.expr_facts.record_use_conversion(expr, conversion);
-        Ok(SourceType::erased(wrapper))
-    }
-
-    /// The conversion of a value of the type `source` to `target` as in a loose invocation
-    /// context (JLS 25 §5.3), or None if the types do not permit it.
-    pub(super) fn loose_conversion(
-        &self,
-        source: SourceType,
-        target: SourceType,
-    ) -> Result<Option<LooseConversion>, LibraryError> {
-        let classes = self.class.classes;
-        let upper = classes.upper(source);
-        if !is_loosely_applicable(classes, upper, UpperType::of_target(target))? {
-            return Ok(None);
-        }
-        Ok(Some(if let Some(target) = target.as_primitive() {
-            LooseConversion::Value(self.conversion_to_primitive(source, target))
-        } else if let Some(primitive) = source.as_primitive() {
-            let wrapper = self.wrapper(primitive)?;
-            let value = Conversion::identity(primitive);
-            LooseConversion::Value(UseConversion::Boxing { value, wrapper })
-        } else {
-            LooseConversion::Reference
-        }))
+        Ok(())
     }
 
     /// The type of the value of an operand of type `ty`, which is unboxed if that is a wrapper
@@ -819,64 +770,21 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     /// Convert the value of `expr`, whose type `ty` is primitive or a wrapper class, to
     /// `target`.
     fn convert_operand(&mut self, expr: ExprId, ty: SourceType, target: PrimitiveType) {
-        let conversion = self.conversion_to_primitive(ty, target);
-        self.expr_facts.record_use_conversion(expr, conversion);
-    }
-
-    /// The conversion to `target` of a value whose type `ty` is primitive or a wrapper class.
-    fn conversion_to_primitive(&self, ty: SourceType, target: PrimitiveType) -> UseConversion {
-        match boxed_value(self.class.classes, ty) {
+        let conversion = match boxed_value(self.class.classes, ty) {
             None => UseConversion::Primitive(Conversion::new(ty.primitive(), target)),
             Some((wrapper, value)) => UseConversion::Unboxing {
                 wrapper,
                 value: Conversion::new(value, target),
                 is_checked: false,
             },
-        }
+        };
+        self.expr_facts.record_use_conversion(expr, conversion);
     }
 
     /// Validate an operand of which the context needs a primitive value.
     fn validate_operand(&mut self, expr: ExprId, exprs: &ExprArena) -> SemaResult<SourceType> {
         let ty = self.validate_expr_value(expr, exprs)?;
         Ok(self.unboxed(expr, ty))
-    }
-
-    /// The conversion of an operand of type `source` in a cast to `target` (JLS 25 §5.5). Only
-    /// a wrapper class permits a widening conversion after unboxing.
-    fn primitive_cast(
-        &self,
-        source: SourceType,
-        target: PrimitiveType,
-        span: Span,
-    ) -> SemaResult<UseConversion> {
-        if let Some(value) = source.as_primitive() {
-            if value.is_numeric() != target.is_numeric() {
-                return Err(Diagnostic::semantic(span, "invalid primitive cast").into());
-            }
-            return Ok(UseConversion::Primitive(Conversion::new(value, target)));
-        }
-        let classes = self.class.classes;
-        let incompatible = || self.incompatible(source, target.into(), span);
-        let (wrapper, value, is_checked) = if let Some((own, value)) = boxed_value(classes, source)
-        {
-            if !primitive_widens_to(value, target) {
-                return Err(incompatible().into());
-            }
-            (own, value, false)
-        } else {
-            let wrapper = self.wrapper(target)?;
-            let is_null = source == SourceType::Null;
-            let upper = classes.upper(source);
-            if is_null || !is_castable(classes, upper, UpperType::erased(wrapper))? {
-                return Err(incompatible().into());
-            }
-            (wrapper, target, true)
-        };
-        Ok(UseConversion::Unboxing {
-            wrapper,
-            value: Conversion::new(value, target),
-            is_checked,
-        })
     }
 
     /// Validate a condition, which has the type `boolean` or `Boolean`. The latter has one
@@ -908,7 +816,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let context = PolyContext::Assignment(target);
         self.poly_expr = Some((exprs.unwrap_parens(expr), context));
         let source = self.validate_expr_value(expr, exprs)?;
-        self.convert_assigned(target, source, expr, exprs)
+        self.convert_assigned(source, target, expr, exprs)
     }
 
     /// Validate an argument of a call.
@@ -1451,7 +1359,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         match context {
             Some(PolyContext::Assignment(target)) => {
                 for (arm, ty) in arms {
-                    self.convert_assigned(target, ty, arm, exprs)?;
+                    self.convert_assigned(ty, target, arm, exprs)?;
                 }
                 return Ok(target);
             }
@@ -1486,7 +1394,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         };
         for (arm, source) in arms {
             if let SourceType::Primitive(primitive) = source {
-                self.box_value(arm, primitive, primitive)?;
+                self.box_value(arm, primitive)?;
             } else if ty.intersection().is_none() {
                 // The class of an intersection does not have the members of its interfaces.
                 self.accept_wider(arm, ty.ty().erasure(self.class.classes), exprs)?;
@@ -1547,7 +1455,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let types = CallTypes::outside_call(self.class.classes);
         let mut is_decided = true;
         for operand in &operands {
-            let found = types.argument_relation(operand.ty, ty, Phase::Loose)?;
+            let found = argument_relation(&types, operand.ty, ty, Phase::Loose)?;
             match found.is_subtype() {
                 Ok(true) => {}
                 Ok(false) => {
@@ -1564,7 +1472,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
         let upper = self.class.classes.upper(ty).ty();
         for operand in &operands {
-            let is_converted = self.convert_loosely(upper, operand.ty, operand.expr, exprs)?;
+            let is_converted = self.convert(
+                operand.ty,
+                upper,
+                Context::Assignment(None),
+                operand.expr,
+                exprs,
+            )?;
             assert!(
                 is_converted,
                 "the lower bound is a subtype of the upper bounds"
@@ -1662,7 +1576,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             let classes = self.class.classes;
             op == BinOp::Add && target_ty == SourceType::string()
                 || is_string
-                    && is_strict_applicable(
+                    && target_ty.is_reference()
+                    && is_reference_subtype(
                         classes,
                         classes.upper(source_ty),
                         UpperType::of_target(target_ty),
@@ -2052,7 +1967,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                         if is_array == Ok(false) {
                             break;
                         }
-                        let found = call.argument_relation(operand.ty, objects, Phase::Loose)?;
+                        let found = argument_relation(call, operand.ty, objects, Phase::Loose)?;
                         is_array = all_hold([is_array, found.converts()]);
                     }
                     match is_array {
@@ -2069,7 +1984,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 }
             };
             for operand in operands {
-                let is_converted = self.convert_loosely(param, operand.ty, operand.expr, exprs)?;
+                let is_converted = self.convert(
+                    operand.ty,
+                    param,
+                    Context::Assignment(None),
+                    operand.expr,
+                    exprs,
+                )?;
                 assert!(is_converted, "the argument converts to the parameter");
             }
             if is_conditional {
@@ -3130,28 +3051,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     /// Convert `expr`, of the type `source`, in an assignment context (JLS 25 §5.2).
     fn convert_assigned(
         &mut self,
-        target: SourceType,
         source: SourceType,
+        target: SourceType,
         expr: ExprId,
         exprs: &ExprArena,
     ) -> SemaResult<()> {
-        if self.convert_loosely(target, source, expr, exprs)? {
-            return Ok(());
-        }
-        // Only a constant can be narrowed, also before it is boxed.
-        let narrowed = target
-            .as_primitive()
-            .or_else(|| unboxed_type(self.class.classes, UpperType::of_target(target)));
-        let constant = self.expr_facts.expr_primitive_constant(expr);
-        if let Some(narrowed) =
-            narrowed.filter(|&it| is_implicit_constant_narrowing(it.into(), source, constant))
-        {
-            let value = source.primitive();
-            if target.is_reference() {
-                self.box_value(expr, value, narrowed)?;
-            } else {
-                self.convert_operand(expr, source, narrowed);
-            }
+        let context = Context::Assignment(self.expr_facts.expr_primitive_constant(expr));
+        if self.convert(source, target, context, expr, exprs)? {
             return Ok(());
         }
         Err(self.not_assignable(source, target, exprs.span(expr)).into())
@@ -3168,23 +3074,30 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Diagnostic::semantic(span, format!("cannot assign `{source}` to `{target}`"))
     }
 
-    /// Convert `expr`, of the type `source`, as in a loose invocation context if the types
-    /// permit it (JLS 25 §5.3). Returns whether they do.
-    fn convert_loosely(
+    /// Convert `expr`, of the type `source`, to `target` if a context that does not compare type
+    /// arguments permits it. Returns whether it does.
+    fn convert(
         &mut self,
-        target: SourceType,
         source: SourceType,
+        target: SourceType,
+        context: Context<'_, '_, '_>,
         expr: ExprId,
         exprs: &ExprArena,
     ) -> Result<bool, LibraryError> {
-        match self.loose_conversion(source, target)? {
-            None => return Ok(false),
-            Some(LooseConversion::Value(conversion)) => {
-                self.expr_facts.record_use_conversion(expr, conversion)
-            }
-            Some(LooseConversion::Reference) => {
-                self.accept_wider(expr, target.erasure(self.class.classes), exprs)?;
-            }
+        let found = conversion(self.class.classes, source, target, context)?;
+        if !found.is_permitted() {
+            return Ok(false);
+        }
+        if source.is_reference_or_null() && target.is_reference() {
+            // A cast at run time takes each value.
+            let accepted = match found.step {
+                Some(_) => Type::object(),
+                None => target.erasure(self.class.classes),
+            };
+            self.accept_wider(expr, accepted, exprs)?;
+        }
+        if let Some(step) = found.step {
+            self.expr_facts.record_use_conversion(expr, step);
         }
         Ok(true)
     }
@@ -3396,13 +3309,6 @@ enum QualifiedSuper {
     Class(ClassId),
     /// The current object as one of this direct superinterface.
     Interface(ClassType),
-}
-
-/// What a loose invocation context does with a value.
-pub(super) enum LooseConversion {
-    /// It stays a reference.
-    Reference,
-    Value(UseConversion),
 }
 
 /// The context of an expression that takes its type from it if it is a reference conditional
@@ -3650,7 +3556,7 @@ impl MethodCandidate<'_> {
         let mut all = Relation::Subtype;
         for operand in operands {
             let param = self.parameter_for(operand.position, phase);
-            let found = call.argument_relation(operand.ty, param.ty, phase)?;
+            let found = argument_relation(call, operand.ty, param.ty, phase)?;
             all = all.and(found);
             if all == Relation::No {
                 break;
@@ -3694,13 +3600,6 @@ impl MethodCandidate<'_> {
         from: SourceType,
         to: SourceType,
     ) -> Result<Certain, LibraryError> {
-        if !from.is_reference() || !to.is_reference() {
-            // No primitive type is a subtype of a type variable.
-            let Some(to) = UpperType::of(to) else {
-                return Ok(Ok(false));
-            };
-            return is_strict_applicable(classes, classes.upper(from), to).map(Ok);
-        }
         // Both parameters of one class are raw, or none is.
         let from = match (from.arguments(), to.arguments()) {
             (TypeArguments::Perhaps(hidden), TypeArguments::Perhaps(_))
@@ -3710,7 +3609,7 @@ impl MethodCandidate<'_> {
             }
             _ => from,
         };
-        Ok(call.relation(from, to)?.is_subtype())
+        Ok(argument_relation(call, from, to, Phase::Strict)?.is_subtype())
     }
 
     /// Whether one class declares this method and `other`, and both or none are `static`.
@@ -3835,7 +3734,7 @@ fn is_excluded_by_erasure(
             } else {
                 param
             };
-            call.argument_relation(operand.ty, param.ty, phase)
+            argument_relation(call, operand.ty, param.ty, phase)
         });
         relation.is_ok_and(|it| it.converts() == Ok(false))
     })

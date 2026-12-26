@@ -34,6 +34,7 @@ use crate::types::Type;
 use super::accessor::FieldUse;
 use super::capture::{AnonymousCreation, Environment, OuterVariable, VariableId, VisibleVariable};
 use super::constants::{CompileConstant, PrimitiveConstant};
+use super::conversion::{Context, conversion};
 use super::library_member::library_field;
 use super::member::{FoundField, NamedVariable};
 use super::scope;
@@ -43,8 +44,8 @@ use super::{
     ASSERTIONS_DISABLED, Arguments, CallReceiver, ClassContext, ClosedResource, ConstructorCall,
     ConstructorId, ConstructorInfo, EnclosingInstance, ExprFacts, FieldAccess, FieldId, Finality,
     LibraryFieldId, LocalId, LocalInfo, MemberOrder, MethodHeader, MethodInfo, ResolvedCall,
-    ResolvedInvocation, ResolvedVar, SwitchDispatch, SwitchPlan, UseConversion,
-    fits_integral_target, java_string_hash, resolve_declared_type,
+    ResolvedInvocation, ResolvedVar, SwitchDispatch, SwitchPlan, UseConversion, java_string_hash,
+    resolve_declared_type,
 };
 
 /// Dense active-scope index for DA/DU tracking. Indices `0..blank_final_count`
@@ -2299,22 +2300,22 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                                             )
                                             .into());
                                         };
-                                        // Boxing gives no `Integer` for a constant of another
-                                        // type (JLS 25 §14.11.1, §5.2).
-                                        let is_convertible = declared_ty == selector_ty
-                                            || selector_prim != PrimitiveType::Int
-                                            || case_ty == selector_ty;
-                                        if !is_convertible {
-                                            return Err(Diagnostic::semantic(
-                                                span,
-                                                "switch case constant for an `Integer` must have type int",
-                                            ).into());
-                                        }
-                                        if !fits_integral_target(selector_prim, val) {
-                                            return Err(Diagnostic::semantic(
-                                                span,
-                                                "switch case constant is out of range for selector type",
-                                            ).into());
+                                        // The constant converts as in an assignment (JLS 25
+                                        // §14.11.1).
+                                        let constant = Some(PrimitiveConstant::Int(val));
+                                        let context = Context::Assignment(constant);
+                                        let classes = self.class.classes;
+                                        if !conversion(classes, case_ty, declared_ty, context)?
+                                            .is_permitted()
+                                        {
+                                            // Each constant fits an `int`, but boxing gives no
+                                            // `Integer` for one of another type.
+                                            let message = if selector_prim == PrimitiveType::Int {
+                                                "switch case constant for an `Integer` must have type int"
+                                            } else {
+                                                "switch case constant is out of range for selector type"
+                                            };
+                                            return Err(Diagnostic::semantic(span, message).into());
                                         }
                                         if seen_int_cases.insert(val, group_idx).is_some() {
                                             return Err(Diagnostic::semantic(

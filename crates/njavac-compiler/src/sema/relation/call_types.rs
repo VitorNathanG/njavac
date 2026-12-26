@@ -12,10 +12,7 @@ use super::{MAX_WORK, Question, Relation, erased, has_variable_bound, known_clas
 use crate::fxhash::FxHashSet;
 use crate::library::{LibraryError, arguments_in_scope, bounds_of_parameter};
 use crate::sema::primitive_widens_to;
-use crate::sema::subtyping::{
-    class_of, is_loosely_applicable, is_reference_subtype, is_strict_applicable, parts,
-    unboxed_type,
-};
+use crate::sema::subtyping::{class_of, is_reference_subtype, parts, unboxed_type};
 use crate::source_type::{
     Capture, CaptureId, Hidden, SourceElement, SourceType, TypeArgument, TypeArguments, Unknown,
     UpperType, any_holds, arguments_of,
@@ -25,17 +22,6 @@ use crate::types::ClassTable;
 /// The numbers of the types that a search for pairs captures are above this one. The comparison that
 /// needs the pairs counts from one and can be about types that it has captured.
 const CAPTURES_BEFORE: u32 = 1 << 30;
-
-/// How the arguments of a call are matched with the parameters of a method.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::sema) enum Phase {
-    /// One to one, without boxing and unboxing (JLS 25 §15.12.2.2).
-    Strict,
-    /// One to one (§15.12.2.3).
-    Loose,
-    /// The last parameter takes any number of arguments (§15.12.2.4).
-    VariableArity,
-}
 
 /// The types that a call captures, with the comparisons for it.
 pub(in crate::sema) struct CallTypes<'c, 'l> {
@@ -67,6 +53,10 @@ impl<'c, 'l> CallTypes<'c, 'l> {
         }
     }
 
+    pub(in crate::sema) fn classes(&self) -> &'c ClassTable<'l> {
+        self.classes
+    }
+
     /// How the reference or `null` type `from` converts to the reference type `to`. Either can be a
     /// type variable.
     pub(in crate::sema) fn relation(
@@ -87,7 +77,11 @@ impl<'c, 'l> CallTypes<'c, 'l> {
         }
         let pairs = || self.pairs_for(from);
         let found = relation_in(self.classes, self.classes.upper(from), to_upper, &pairs)?;
-        Ok(self.with_paths(found, from, to_upper))
+        Ok(if self.can_have_path(from) {
+            self.with_paths(found, from, to_upper)
+        } else {
+            found
+        })
     }
 
     /// `relation` to a type variable or an array of one. No unchecked conversion ends there (JLS 25
@@ -124,67 +118,20 @@ impl<'c, 'l> CallTypes<'c, 'l> {
         })
     }
 
-    /// How an argument of type `from` converts to the parameter type `to` in `phase` (JLS 25
-    /// §5.3). Boxing and unboxing do not count as unchecked.
-    pub(in crate::sema) fn argument_relation(
-        &self,
-        from: SourceType,
-        to: SourceType,
-        phase: Phase,
-    ) -> Result<Relation, LibraryError> {
-        let classes = self.classes;
-        let without_arguments =
-            UpperType::of(to).filter(|it| it.arguments() == TypeArguments::None);
-        let Some(to) = without_arguments else {
-            return match self.boxed(from, phase)? {
-                Some(from) => self.relation(from, to),
-                None => Ok(Relation::No),
-            };
-        };
-        let upper = classes.upper(from);
-        let converts = match phase {
-            Phase::Strict => is_strict_applicable(classes, upper, to)?,
-            Phase::Loose | Phase::VariableArity => is_loosely_applicable(classes, upper, to)?,
-        };
-        if converts {
-            return Ok(Relation::Subtype);
-        }
-        // This saves the search for the wrapper class.
-        if !self.can_have_path(from) {
-            return Ok(Relation::No);
-        }
-        // No conversion unboxes after boxing.
-        if to.as_primitive().is_some() && (phase == Phase::Strict || from.as_primitive().is_some())
-        {
-            return Ok(Relation::No);
-        }
-        Ok(match self.boxed(from, phase)? {
-            Some(from) => self.with_paths(Relation::No, from, to),
-            None => Relation::No,
-        })
-    }
-
-    /// The reference type that an argument of type `from` has in `phase`. Nothing for a primitive
-    /// type in the phase without boxing.
-    fn boxed(&self, from: SourceType, phase: Phase) -> Result<Option<SourceType>, LibraryError> {
-        let Some(primitive) = from.as_primitive() else {
-            return Ok(Some(from));
-        };
-        if phase == Phase::Strict {
-            return Ok(None);
-        }
-        let wrapper = self.classes.class_type(primitive.wrapper_name())?;
-        Ok(Some(SourceType::erased(wrapper)))
-    }
-
     /// The answer `found` for `from` and `to`, or a weaker one if a path between them can change it.
-    fn with_paths(&self, found: Relation, from: SourceType, to: UpperType) -> Relation {
+    /// Asked only if there can be a path.
+    pub(in crate::sema) fn with_paths(
+        &self,
+        found: Relation,
+        from: SourceType,
+        to: UpperType,
+    ) -> Relation {
         let changed = match found {
             Relation::No => Relation::Undecided(Unknown::LowerBound),
             Relation::Unchecked => Relation::Either(Unknown::LowerBound),
             Relation::Subtype | Relation::Either(_) | Relation::Undecided(_) => return found,
         };
-        if from == SourceType::Null || !self.can_have_path(from) {
+        if from == SourceType::Null {
             return found;
         }
         let pairs = self.pairs_for(from);
@@ -197,7 +144,7 @@ impl<'c, 'l> CallTypes<'c, 'l> {
     }
 
     /// Whether there can be a pair for a question with `from` on the left. Most calls have none.
-    fn can_have_path(&self, from: SourceType) -> bool {
+    pub(in crate::sema) fn can_have_path(&self, from: SourceType) -> bool {
         let captured = self.captured.as_ref();
         captured.is_some_and(|it| !it.is_empty() || can_have_wildcards(from))
     }

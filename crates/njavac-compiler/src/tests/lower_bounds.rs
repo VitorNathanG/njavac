@@ -157,6 +157,7 @@ const CLASSES: &str = "
       run()LRun; = ()LRun<-{I}>;
       anyRun()LRun; = ()LRun<*>;
       texts()LBelow; = ()LBelow<[{S}-{S}>;
+      boxed()LBelow; = ()LBelow<[J-{I}>;
       longs()LBelow; = ()LBelow<[J-[I>;
       par()LPar; = ()LPar<*-{S}>;
       hold()LHold; = ()LHold<-{S}>;
@@ -248,6 +249,7 @@ fn a_call_that_a_lower_bound_can_change_is_refused() {
         // Arrays as lower bounds and as declared ones.
         "u.numArray().over(new Integer[0][0])",
         "u.texts().grow(\"x\")",
+        "u.boxed().longs(5)",
         "u.longs().longs(new int[0])",
         // The lower bound or the declared one is a type variable.
         "u.hold().num().over(\"x\")",

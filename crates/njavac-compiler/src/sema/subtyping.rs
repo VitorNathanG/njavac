@@ -1,9 +1,9 @@
-//! Conversions between reference types, and between primitive and reference types.
+//! Subtyping, casts and least upper bounds of reference types, and the types that wrapper classes
+//! box.
 
 use std::cmp::Ordering;
 use std::mem::discriminant;
 
-use super::primitive_widens_to;
 use super::relation::hidden_in;
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::library::{
@@ -343,38 +343,6 @@ impl Disjointness<'_, '_> {
             }
         }
         Ok(!sealed.permitted.is_empty())
-    }
-}
-
-/// JLS 25 §15.12.2.2 strict invocation applicability / parameter specificity.
-pub(super) fn is_strict_applicable(
-    classes: &ClassTable<'_>,
-    arg: UpperType,
-    param: UpperType,
-) -> Answer {
-    match (arg.as_primitive(), param.as_primitive()) {
-        (Some(arg), Some(param)) => Ok(primitive_widens_to(arg, param)),
-        (None, None) => is_reference_subtype(classes, arg, param),
-        (Some(_), None) | (None, Some(_)) => Ok(false),
-    }
-}
-
-/// Whether an argument converts to a parameter in a loose invocation context, by boxing and
-/// widening or by unboxing and widening (JLS 25 §5.3).
-pub(super) fn is_loosely_applicable(
-    classes: &ClassTable<'_>,
-    arg: UpperType,
-    param: UpperType,
-) -> Answer {
-    match (arg.as_primitive(), param.as_primitive()) {
-        (Some(value), None) if param.is_class_or_intersection() => {
-            let wrapper = classes.class_type(value.wrapper_name())?;
-            is_reference_subtype(classes, UpperType::erased(wrapper), param)
-        }
-        (None, Some(param)) => {
-            Ok(unboxed_type(classes, arg).is_some_and(|it| primitive_widens_to(it, param)))
-        }
-        _ => is_strict_applicable(classes, arg, param),
     }
 }
 

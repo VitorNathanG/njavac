@@ -3,7 +3,7 @@
 mod call_types;
 
 use self::call_types::Pairs;
-pub(super) use self::call_types::{CallTypes, Phase, can_be_below_lower_bound, hidden_in};
+pub(super) use self::call_types::{CallTypes, can_be_below_lower_bound, hidden_in};
 use super::library_member::{NoType, TypeError};
 use super::subtyping::{class_of, is_interface, is_reference_subtype, parts, unboxed_type};
 use crate::library::{
@@ -26,7 +26,8 @@ const MAX_WORK: usize = 4096;
 /// those beside it still have theirs.
 const MAX_DEPTH: usize = 50;
 
-/// How a reference type converts to another one without a cast (JLS 25 §5.3).
+/// How a type converts to another one: as a reference without a cast (JLS 25 §5.3), or by the step
+/// that is found with this answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Relation {
     /// It is a subtype.

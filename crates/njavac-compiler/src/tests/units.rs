@@ -93,7 +93,10 @@ fn a_diagnostic_points_at_the_token_that_stands_for_the_expression() {
         ),
         ("array required for indexing", "int x = a[0]¦[1];"),
         ("unary `-` requires numeric operands", "int x = 1 - ¦-b;"),
-        ("invalid primitive cast", "int x = 1 + (int) ¦b;"),
+        (
+            "incompatible types: `boolean` cannot be converted to `int`",
+            "int x = 1 + (int) ¦b;",
+        ),
     ] {
         let source = format!(
             "class C {{ static void v() {{}} static int g() {{ return 1; }} \

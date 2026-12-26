@@ -27,6 +27,7 @@ mod accessor;
 mod analyzer;
 mod capture;
 mod constants;
+mod conversion;
 mod header;
 mod inheritance;
 mod library_member;
@@ -2800,17 +2801,9 @@ fn resolve_constant_values(
             match self.eval_expr(init, field.id) {
                 Some((expr_ty, ConstantFact::Value(c))) => match (field.source_type, c) {
                     (SourceType::Primitive(target_prim), CompileConstant::Primitive(prim_val)) => {
-                        if primitive_converts(field.source_type, expr_ty)
-                            || is_implicit_constant_narrowing(
-                                field.source_type,
-                                expr_ty,
-                                Some(prim_val),
-                            )
-                        {
-                            Some(CompileConstant::Primitive(prim_val.convert(target_prim)))
-                        } else {
-                            None
-                        }
+                        let source = expr_ty.as_primitive()?;
+                        conversion::primitive_conversion(source, target_prim, Some(prim_val))?;
+                        Some(CompileConstant::Primitive(prim_val.convert(target_prim)))
                     }
                     (target, CompileConstant::String(s))
                         if [target, expr_ty] == [SourceType::string(); 2] =>
@@ -2926,11 +2919,7 @@ fn resolve_constant_values(
                     let target = *ty;
                     let (source_ty, inner_fact) = self.eval_expr(*inner, user)?;
                     let source = source_ty.as_primitive()?;
-                    let valid = (source.is_numeric() && target.is_numeric())
-                        || (source == PrimitiveType::Boolean && target == PrimitiveType::Boolean);
-                    if !valid {
-                        return None;
-                    }
+                    conversion::primitive_cast(source, target)?;
                     Some((target.into(), fold_cast(target, &inner_fact)))
                 }
                 ExprKind::ReferenceCast { ty, expr: inner } => {
@@ -3215,39 +3204,6 @@ fn is_integral(ty: SourceType) -> bool {
     ty.as_primitive().is_some_and(PrimitiveType::is_integral)
 }
 
-/// Whether a primitive value converts to another primitive type without a cast.
-fn primitive_converts(target: SourceType, source: SourceType) -> bool {
-    match (target.as_primitive(), source.as_primitive()) {
-        (Some(target), Some(source)) => primitive_widens_to(source, target),
-        _ => false,
-    }
-}
-
-/// Accept Java's implicit constant narrowing only when attribution can evaluate
-/// an int-family constant and its value fits the target.
-fn is_implicit_constant_narrowing(
-    target: SourceType,
-    source: SourceType,
-    constant: Option<PrimitiveConstant>,
-) -> bool {
-    let Some(target) = target.as_primitive() else {
-        return false;
-    };
-    if !matches!(
-        source.as_primitive(),
-        Some(PrimitiveType::Int | PrimitiveType::Byte | PrimitiveType::Short | PrimitiveType::Char)
-    ) {
-        return false;
-    }
-    let Some(value) = constant.and_then(PrimitiveConstant::as_int_value) else {
-        return false;
-    };
-    matches!(
-        target,
-        PrimitiveType::Byte | PrimitiveType::Short | PrimitiveType::Char
-    ) && fits_integral_target(target, value)
-}
-
 /// JLS 25 §15.25.2 numeric conditional result type.
 fn conditional_numeric_type(
     t: PrimitiveType,
@@ -3262,36 +3218,12 @@ fn conditional_numeric_type(
         (PrimitiveType::Byte, PrimitiveType::Short) | (PrimitiveType::Short, PrimitiveType::Byte)
     ) {
         PrimitiveType::Short
-    } else if matches!(
-        t,
-        PrimitiveType::Byte | PrimitiveType::Short | PrimitiveType::Char
-    ) && e == PrimitiveType::Int
-        && is_implicit_constant_narrowing(t.into(), e.into(), else_const)
-    {
+    } else if e == PrimitiveType::Int && conversion::narrows_constant(e, t, else_const) {
         t
-    } else if matches!(
-        e,
-        PrimitiveType::Byte | PrimitiveType::Short | PrimitiveType::Char
-    ) && t == PrimitiveType::Int
-        && is_implicit_constant_narrowing(e.into(), t.into(), then_const)
-    {
+    } else if t == PrimitiveType::Int && conversion::narrows_constant(t, e, then_const) {
         e
     } else {
         binary_promote(t, e)
-    }
-}
-
-/// Whether an `int` constant fits a `byte`, `short`, `char`, or `int` target.
-fn fits_integral_target(target: PrimitiveType, value: i32) -> bool {
-    match target {
-        PrimitiveType::Byte => i8::try_from(value).is_ok(),
-        PrimitiveType::Short => i16::try_from(value).is_ok(),
-        PrimitiveType::Char => u16::try_from(value).is_ok(),
-        PrimitiveType::Int => true,
-        PrimitiveType::Boolean
-        | PrimitiveType::Long
-        | PrimitiveType::Float
-        | PrimitiveType::Double => false,
     }
 }
 

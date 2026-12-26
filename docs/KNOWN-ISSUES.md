@@ -205,11 +205,11 @@ Evidence: executed reproducers. Impact 1: `x` has a value on every path of the p
 
 Mitigation: use operands of type `boolean`. Remove when the meaning of the term is confirmed.
 
-## `byte` constants boxed as `Short` and `Character` as in `javac`
+## `byte` constants converted to `char`, `Short` and `Character` as in `javac`
 
-Affected scope and observable limit: `Short s = (byte) 1;` and `Character c = (byte) 1;` compile. JLS 25 §5.2 permits a narrowing conversion before boxing, but the conversion from `byte` to `short` is a widening one, and the one from `byte` to `char` is both (§5.1.4).
+Affected scope and observable limit: `char c = (byte) 1;`, `Short s = (byte) 1;` and `Character c = (byte) 1;` compile, and so does the label `case (byte) 1` over a `char`. For a constant, JLS 25 §5.2 also permits a narrowing conversion, and one before boxing, but the conversion from `byte` to `short` is a widening one, and the one from `byte` to `char` is both (§5.1.4).
 
-Evidence: executed reproducers; both compilers accept the programs. Impact 1: a program that a literal reading forbids compiles, with the value of the constant. Frequency 1 (estimate over supported compilations): needs a constant cast to `byte` as the value of such a variable.
+Evidence: executed reproducers; both compilers accept the programs. Impact 1: a program that a literal reading forbids compiles, with the value of the constant. Frequency 1 (estimate over supported compilations): needs a constant cast to `byte` as the value of such a variable or as such a label.
 
 Mitigation: results match the reference compiler. Remove when the programs are refused or the rule is confirmed.
 
