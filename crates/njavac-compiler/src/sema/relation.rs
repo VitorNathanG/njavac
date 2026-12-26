@@ -11,14 +11,15 @@ use crate::library::{
     is_simple_capture, position_in_scope, types_in_supertype, types_of_parameters,
 };
 use crate::source_type::{
-    Capture, CaptureId, Certain, ClassType, ClassUse, Hidden, LevelArguments, SourceElement,
-    SourceType, Substitution, TypeArgument, TypeArguments, Unknown, UpperType, all_hold, any_holds,
-    arguments_of, both, known_if, take_work,
+    Capture, CaptureId, Certain, ClassType, ClassUse, Hidden, SourceElement, SourceType,
+    Substitution, TypeArgument, TypeArguments, Unknown, UpperType, all_hold, any_holds,
+    arguments_of, both, known_if, paired, take_work,
 };
 use crate::types::ClassTable;
 
-/// How many types one question can compare and produce. The supertypes of a class can have ever
-/// larger type arguments, so that a comparison need not end.
+/// How many types one question can compare and produce, where two types that must be equal count as
+/// one. The supertypes of a class can have ever larger type arguments, so that a comparison need
+/// not end.
 const MAX_WORK: usize = 4096;
 
 /// How many questions about supertypes can be open inside each other. One more has no answer, and
@@ -618,10 +619,9 @@ impl<'c, 'l> Question<'c, 'l> {
         match (argument, other) {
             (Unbounded, _) => Ok(true),
             (Exact(ty), Exact(other)) => self.are_equal(other, ty),
-            (Exact(_), Extends(_) | Unbounded) | (Super(_), Extends(_) | Unbounded) => Ok(false),
             // The type variable of `other` is new.
-            (Exact(ty), Super(_)) if self.variable(ty).is_some() => Ok(false),
-            (Exact(ty), Super(bound)) => self.is_only_type_above(bound, ty),
+            (Exact(_), Extends(_) | Unbounded | Super(_)) => Ok(false),
+            (Super(_), Extends(_) | Unbounded) => Ok(false),
             (Extends(bound), Exact(other)) => self.is_subtype(other, bound),
             (Extends(bound), Extends(other)) => match self.is_subtype(other, bound) {
                 Ok(true) => Ok(true),
@@ -642,15 +642,6 @@ impl<'c, 'l> Question<'c, 'l> {
     /// one (JLS 25 §4.10.2).
     fn has_subtype(&mut self, bounds: Result<Vec<SourceType>, Unknown>, ty: SourceType) -> Certain {
         any_holds(bounds?.into_iter().map(|bound| self.is_subtype(bound, ty)))
-    }
-
-    /// Whether `? super` with this bound is `ty`. The reference compiler takes both as one type if
-    /// the type parameter has no other type above the bound, which JLS 25 §4.5.1 does not permit.
-    fn is_only_type_above(&mut self, bound: SourceType, ty: SourceType) -> Certain {
-        match self.are_equal(bound, ty) {
-            Ok(true) => Err(Unknown::LowerBound),
-            found => found,
-        }
     }
 
     /// Whether `ty` is a subtype of `other`. It is not known if a class file is missing or damaged,
@@ -932,79 +923,10 @@ impl<'c, 'l> Question<'c, 'l> {
         self.of_classes(class_use(from_class, from), class_use(to_class, to))
     }
 
-    /// Whether both are one type. The answer is missing also for some different types with
-    /// wildcards that the reference compiler takes as one, against JLS 25 §4.5.1.
+    /// Whether both are one type (JLS 25 §4.3.4).
     fn are_equal(&mut self, a: SourceType, b: SourceType) -> Certain {
         take_work(&mut self.work)?;
-        let (SourceElement::Class(own), SourceElement::Class(other)) =
-            (a.element().0, b.element().0)
-        else {
-            return self.are_equal_elements(a, b);
-        };
-        if a.dims() != b.dims() || own.class != other.class {
-            return Ok(false);
-        }
-        let table = self.classes.types();
-        let levels = table.levels_of(own.arguments)?;
-        let others = table.levels_of(other.arguments)?;
-        if levels.is_empty() != others.is_empty() {
-            return Ok(false);
-        }
-        all_hold(paired(&levels, &others)?.map(|(a, b)| self.are_equal_arguments(a, b)))
-    }
-
-    /// `are_equal` if one of the types is not of a class.
-    fn are_equal_elements(&mut self, a: SourceType, b: SourceType) -> Certain {
-        let is_of_class = |ty: SourceType| matches!(ty.element().0, SourceElement::Class(_));
-        let ((capture, position), variable, other) = match (self.variable(a), self.variable(b)) {
-            (Some(captured), None) if is_of_class(b) => (captured, a, b),
-            (None, Some(captured)) if is_of_class(a) => (captured, b, a),
-            _ => return self.classes.types().equals(a, b),
-        };
-        let Some(other) = other.component(variable.dims()) else {
-            return Ok(false);
-        };
-        match self.wildcard(&capture, position)? {
-            TypeArgument::Super(bound) => self.is_only_type_above(bound, other),
-            _ => Ok(false),
-        }
-    }
-
-    fn are_equal_arguments(&mut self, a: TypeArgument, b: TypeArgument) -> Certain {
-        use TypeArgument::{Exact, Extends, Super, Unbounded};
-        match (a, b) {
-            (Exact(a), Exact(b)) | (Super(a), Super(b)) => self.are_equal(a, b),
-            (Unbounded, Unbounded) => Ok(true),
-            // The type parameter can have the bound.
-            (Extends(a), Extends(b)) => match self.are_equal(a, b) {
-                Ok(false) => Err(Unknown::TypeArguments),
-                found => found,
-            },
-            (Unbounded, Extends(_)) | (Extends(_), Unbounded) => Err(Unknown::TypeArguments),
-            (Super(bound), Exact(ty)) | (Exact(ty), Super(bound)) => {
-                self.is_only_type_above(bound, ty)
-            }
-            (Exact(_) | Super(_), Unbounded | Extends(_))
-            | (Unbounded | Extends(_), Exact(_) | Super(_)) => Ok(false),
-        }
-    }
-}
-
-/// The type arguments of two types of one class in pairs. They do not belong to the same type
-/// parameters if the class files are of different versions.
-fn paired(
-    own: &[LevelArguments],
-    others: &[LevelArguments],
-) -> Result<impl Iterator<Item = (TypeArgument, TypeArgument)>, Unknown> {
-    let has_same_parameters = own.len() == others.len()
-        && own
-            .iter()
-            .zip(others)
-            .all(|(a, b)| a.name_length == b.name_length && a.arguments.len() == b.arguments.len());
-    if has_same_parameters {
-        Ok(arguments_of(own).zip(arguments_of(others)))
-    } else {
-        Err(Unknown::Mismatch)
+        self.classes.types().equals(a, b)
     }
 }
 
@@ -1171,7 +1093,7 @@ mod tests {
             ("LList<{S}>;", "LList<{C}>;", No),
             ("LList<+{S}>;", "LList<{S}>;", No),
             ("LList<*>;", "LList<{S}>;", No),
-            ("LList<-{S}>;", "LList<{S}>;", Undecided(LowerBound)),
+            ("LList<-{S}>;", "LList<{S}>;", No),
             ("LList<-{S}>;", "LList<{C}>;", No),
             ("LList<{S}>;", "LList<+{C}>;", Subtype),
             ("LList<{I}>;", "LList<+{C}>;", No),
@@ -1257,33 +1179,13 @@ mod tests {
             ("LList<LList<*>;>;", "LList<LList<{S}>;>;", No),
             ("LList<LList<{S}>;>;", "LList<LColl<{S}>;>;", No),
             ("LList<LList<+{S}>;>;", "LList<LList<+{S}>;>;", Subtype),
-            (
-                "LList<LList<+{S}>;>;",
-                "LList<LList<+{C}>;>;",
-                Undecided(Arguments),
-            ),
-            (
-                "LList<LList<*>;>;",
-                "LList<LList<+{C}>;>;",
-                Undecided(Arguments),
-            ),
-            (
-                "LList<LList<+{C}>;>;",
-                "LList<LList<*>;>;",
-                Undecided(Arguments),
-            ),
+            ("LList<LList<+{S}>;>;", "LList<LList<+{C}>;>;", No),
+            ("LList<LList<*>;>;", "LList<LList<+{C}>;>;", No),
+            ("LList<LList<+{C}>;>;", "LList<LList<*>;>;", No),
             ("LList<LList<*>;>;", "LList<LList<-{S}>;>;", No),
             ("LList<LList<-{S}>;>;", "LList<LList<-{C}>;>;", No),
-            (
-                "LList<LList<-{S}>;>;",
-                "LList<LList<{S}>;>;",
-                Undecided(LowerBound),
-            ),
-            (
-                "LList<LList<{S}>;>;",
-                "LList<LList<-{S}>;>;",
-                Undecided(LowerBound),
-            ),
+            ("LList<LList<-{S}>;>;", "LList<LList<{S}>;>;", No),
+            ("LList<LList<{S}>;>;", "LList<LList<-{S}>;>;", No),
             ("LList<LList<{I}>;>;", "LList<LList<-{S}>;>;", No),
             ("LList<LList;>;", "LList<LList<{S}>;>;", No),
             ("LList<LList<{S}>;>;", "LList<LList;>;", No),

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use super::{
     ArgumentsId, Certain, ClassType, ClassUse, Hidden, SourceElement, SourceType, TypeArguments,
-    TypeTable, Unknown, all_equal, known_if, take_work,
+    TypeTable, Unknown, all_equal, all_hold, known_if, take_work,
 };
 
 /// How many types and wildcards a substitution can produce for one type.
@@ -202,7 +202,9 @@ impl Substitution {
 
     /// Whether both have the same types, if the known parts decide this.
     pub(crate) fn equals(&self, table: &TypeTable, other: &Self) -> Certain {
-        all_equal(&self.0, &other.0, |(_, a), (_, b)| table.equals(*a, *b))
+        all_equal(&self.0, &other.0, |(_, a), (_, b)| {
+            table.are_declared_equal(*a, *b)
+        })
     }
 
     /// Without the types of the first `count` type parameters.
@@ -493,6 +495,15 @@ impl TypeTable {
         }
     }
 
+    /// `equals` for two types in declarations. If one class has different numbers of type arguments
+    /// in them, they are different.
+    pub(crate) fn are_declared_equal(&self, a: SourceType, b: SourceType) -> Certain {
+        match self.equals(a, b) {
+            Err(Unknown::Mismatch) => Ok(false),
+            found => found,
+        }
+    }
+
     /// `equals` for the type arguments of two types of one class.
     fn equal_arguments(&self, a: TypeArguments, b: TypeArguments) -> Certain {
         let (a, b) = match (a, b) {
@@ -508,14 +519,9 @@ impl TypeTable {
         if a == b && !self.facts_of_arguments(a).has_unknown {
             return Ok(true);
         }
-        all_equal(&self.arguments(a), &self.arguments(b), |a, b| {
-            if a.name_length != b.name_length {
-                return Ok(false);
-            }
-            all_equal(&a.arguments, &b.arguments, |a, b| {
-                self.equal_type_arguments(*a, *b)
-            })
-        })
+        let (own, others) = (self.arguments(a), self.arguments(b));
+        let pairs = paired(&own, &others)?;
+        all_hold(pairs.map(|(a, b)| self.equal_type_arguments(a, b)))
     }
 
     fn equal_type_arguments(&self, a: TypeArgument, b: TypeArgument) -> Certain {
@@ -536,6 +542,24 @@ impl TypeTable {
 /// The type arguments of all levels.
 pub(crate) fn arguments_of(levels: &[LevelArguments]) -> impl Iterator<Item = TypeArgument> {
     levels.iter().flat_map(|it| &it.arguments).copied()
+}
+
+/// The type arguments of two types of one class in pairs. They do not belong to the same type
+/// parameters if the class files are of different versions.
+pub(crate) fn paired(
+    own: &[LevelArguments],
+    others: &[LevelArguments],
+) -> Result<impl Iterator<Item = (TypeArgument, TypeArgument)>, Unknown> {
+    let has_same_parameters = own.len() == others.len()
+        && own
+            .iter()
+            .zip(others)
+            .all(|(a, b)| a.name_length == b.name_length && a.arguments.len() == b.arguments.len());
+    if has_same_parameters {
+        Ok(arguments_of(own).zip(arguments_of(others)))
+    } else {
+        Err(Unknown::Mismatch)
+    }
 }
 
 /// Whether the known type `ty` is an array with `dims` dimensions of an unknown reference type.
@@ -597,6 +621,25 @@ mod tests {
             assert_eq!(table.equals(a, b), expected, "{a:?} {b:?}");
             assert_eq!(table.equals(b, a), expected, "{b:?} {a:?}");
         }
+    }
+
+    #[test]
+    fn another_number_of_type_arguments_counts_before_an_unknown_one() {
+        let table = TypeTable::default();
+        let of = |arguments: &[SourceType]| {
+            let level = LevelArguments {
+                name_length: 1,
+                arguments: arguments.iter().copied().map(TypeArgument::Exact).collect(),
+            };
+            SourceType::Class(ClassType::Object, table.type_arguments(vec![level]))
+        };
+        let (string, unknown) = (SourceType::string(), SourceType::Unknown(Hidden::Nothing));
+        let with_one = of(&[unknown, of(&[string])]);
+        let with_two = of(&[string, of(&[string, string])]);
+        assert_eq!(table.equals(with_one, with_two), Err(Unknown::Mismatch));
+        assert_eq!(table.are_declared_equal(with_one, with_two), Ok(false));
+        let known = of(&[string, of(&[string])]);
+        assert_eq!(table.are_declared_equal(with_one, known), Err(Arguments));
     }
 
     fn of_exact(table: &TypeTable, ty: SourceType) -> TypeArgument {

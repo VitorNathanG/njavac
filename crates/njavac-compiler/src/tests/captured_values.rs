@@ -188,7 +188,6 @@ const CLASSES: &str = "
       sortedRight()LSortedRight; = ()LSortedRight<**>;
       own()LBox; = ()LBox<+LX;>;
       arrays()LBox; = ()LBox<+[{I}>;
-      supArrays()LBox; = ()LBox<-[{I}>;
       grid()LGrid; = ()LGrid<+{S}>;
       hidden()LBox; = ()LBox<+Lp/Hidden;>;
       lists()LBox; = ()LBox<+LList<{S}>;>;
@@ -381,11 +380,8 @@ fn type_arguments_with_a_type_variable_are_compared_by_its_bounds() {
         ("u.sup().list()", "LList<-{I}>;", Yes),
         ("u.sup().list()", "LList<-Ljava/lang/Number;>;", No),
         ("u.sup().list()", "LList<Ljava/lang/Number;>;", No),
-        // The reference compiler can take a variable and its lower bound as one type, so they are
-        // not compared.
-        ("u.sup().list()", "LList<{I}>;", Refused(LOWER_BOUND)),
-        ("u.supArrays().list()", "LList<[{I}>;", Refused(LOWER_BOUND)),
-        ("u.supArrays().list()", "LList<[{S}>;", No),
+        // A variable and its lower bound are different types.
+        ("u.sup().list()", "LList<{I}>;", No),
         ("u.sup().list()", "LList<+Ljava/lang/Number;>;", No),
         ("u.numSup().list()", "LList<+Ljava/lang/Number;>;", Yes),
         ("u.numSup().list()", "LList<-{I}>;", Yes),

@@ -201,25 +201,24 @@ fn arguments_are_compared_in_order_until_the_limit() {
     refuse(&library, "Take.deepFirst(u.deepFirst());", limit);
 }
 
-/// The equal arguments of `Big` count for each of the 13 levels, and `count` more once.
+/// The 50 types that `Wide` gives its supertype count for each value of the type `Wide`.
 #[test]
 fn a_comparison_has_4096_steps() {
-    let parameters: String = (0..39).map(|it| format!("P{it}:{{O}}")).collect();
-    let big = format!("LBig<{}>;", "{S}".repeat(39));
-    for (count, is_compared) in [(352, true), (353, false)] {
-        let more = "{S}".repeat(count);
-        let nested = |innermost: &str| {
-            let inner = (1..13).fold(innermost.to_owned(), |ty, _| format!("LMap<+{ty}{big}>;"));
-            format!("LMap<+{inner}{big}{more}>;")
-        };
-        let (from, to) = (nested("{S}"), nested("Ljava/lang/CharSequence;"));
+    for (count, is_compared) in [(123, true), (124, false)] {
+        let nested =
+            |wide: &str, text: &str| format!("LMap<{}{}>;", wide.repeat(70), text.repeat(count));
+        let from = nested("LWide;", "{S}");
+        let to = nested("+LShort<+LBig;>;", "+{C}");
         let (_root, library) = library(&format!(
-            "class Big = <{parameters}>{{O}}
-             class Levels
+            "class Big = <T:{{O}}>{{O}}
+             class Short = <T:{{O}}>{{O}}
+             class Wide : Short = LShort<LBig<{}>;>;
+             class Values
                static give()LMap; = (){from}
-               static take(LMap;)V = ({to})V"
+               static take(LMap;)V = ({to})V",
+            "{S}".repeat(50),
         ));
-        let code = "Levels.take(Levels.give());";
+        let code = "Values.take(Values.give());";
         if is_compared {
             select(&library, code, "(LMap;)V");
         } else {

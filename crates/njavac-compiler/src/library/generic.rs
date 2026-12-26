@@ -358,7 +358,7 @@ impl GenericSignature {
 
     /// Whether the signature is a subsignature of `other` (JLS 25 §8.4.2).
     pub(super) fn is_subsignature_of(&self, table: &TypeTable, other: &Self) -> Certain {
-        let equals = |a: &SourceType, b: &SourceType| table.equals(*a, *b);
+        let equals = |a: &SourceType, b: &SourceType| table.are_declared_equal(*a, *b);
         let is_equal = all_hold([
             all_equal(&self.parameters, &other.parameters, equals),
             all_equal(&self.bounds, &other.bounds, |a, b| {
@@ -372,7 +372,7 @@ impl GenericSignature {
             let erasure = table.erasure(*parameter, &other.bounds);
             let unknown =
                 SourceType::with_dims(SourceElement::Unknown(Hidden::LowerBound), parameter.dims());
-            table.equals(*own, erasure.unwrap_or(unknown))
+            table.are_declared_equal(*own, erasure.unwrap_or(unknown))
         });
         any_holds([is_equal, is_erasure])
     }
@@ -380,6 +380,7 @@ impl GenericSignature {
 
 /// Whether `all` contains each of `types`. The order of bounds has no meaning (JLS 25 §4.4).
 fn contains_all(table: &TypeTable, all: &[SourceType], types: &[SourceType]) -> Certain {
-    let is_contained = |ty: &SourceType| any_holds(all.iter().map(|it| table.equals(*it, *ty)));
+    let is_contained =
+        |ty: &SourceType| any_holds(all.iter().map(|it| table.are_declared_equal(*it, *ty)));
     all_hold(types.iter().map(is_contained))
 }

@@ -82,8 +82,8 @@ const CLASSES: &str = "
       static box(LList;)V = (LList<{S}>;)V
       static kind({O})V
       static kind(Ljava/lang/Class;)V = (Ljava/lang/Class<{S}>;)V
-      static mix(LList;LList;)V = (LList<+{C}>;LList<{S}>;)V
-      static mixed(LList;LList;)V = (LList<{S}>;LList<+{C}>;)V
+      static mix(Ljava/lang/Class;LList;)V = (Ljava/lang/Class<+{C}>;LList<{S}>;)V
+      static mixed(LList;Ljava/lang/Class;)V = (LList<{S}>;Ljava/lang/Class<+{C}>;)V
       static same(Ljava/lang/Comparable;)V = (Ljava/lang/Comparable<{I}>;)V
       static differs(Ljava/lang/Comparable;)V = (Ljava/lang/Comparable<{S}>;)V
       static bound({O})V
@@ -175,7 +175,6 @@ fn other_type_arguments_are_refused() {
     let (_root, library) = class_path(CLASSES);
     let no_method = "no suitable overload found for";
     let is_ambiguous = "is ambiguous";
-    let lower_bound = "a lower bound whose effect is not known in a call of";
     let type_argument = "a type argument whose effect is not known in a call of";
     let mismatch = "a mismatch in the class files in a call of";
     let limit = "a limit of the compiler on types in a call of";
@@ -194,17 +193,25 @@ fn other_type_arguments_are_refused() {
         ("u.map().put(\"a\", u.strings());", SemanticError, no_method),
         ("u.strings().put(u.ints());", SemanticError, no_method),
         // One argument is certainly wrong, whatever the other one is.
-        ("Take.mix(u.ints(), u.lower());", SemanticError, no_method),
-        ("Take.mixed(u.lower(), u.ints());", SemanticError, no_method),
         (
-            "Take.mix(u.strings(), u.lower());",
-            UnsupportedSemantic,
-            lower_bound,
+            "Take.mix(String.class, u.ints());",
+            SemanticError,
+            no_method,
         ),
         (
-            "Take.mixed(u.lower(), u.strings());",
+            "Take.mixed(u.ints(), String.class);",
+            SemanticError,
+            no_method,
+        ),
+        (
+            "Take.mix(String.class, u.strings());",
             UnsupportedSemantic,
-            lower_bound,
+            type_argument,
+        ),
+        (
+            "Take.mixed(u.strings(), String.class);",
+            UnsupportedSemantic,
+            type_argument,
         ),
         // An unchecked conversion makes no method more specific.
         ("Take.two(raw);", SemanticError, is_ambiguous),
@@ -217,7 +224,7 @@ fn other_type_arguments_are_refused() {
             UnsupportedSemantic,
             type_argument,
         ),
-        ("Take.text(u.lower());", UnsupportedSemantic, lower_bound),
+        ("Take.text(u.lower());", SemanticError, no_method),
         // One of the two results can be raw.
         (
             "(c ? ofs : u.ofs()).r().get();",
@@ -330,21 +337,22 @@ fn the_first_method_without_an_answer_gives_the_reason() {
         "interface Coll = <E:{O}>{O}
          interface List : - Coll = <E:{O}>{O}LColl<TE;>;
          class Use
-           lower()LList; = ()LList<-{S}>;
-         class BoundFirst
-           static m(LList;)V = (LList<{S}>;)V
-           static m(LColl;)V = (LColl<+Lgone/C;>;)V
+           strings()LList; = ()LList<{S}>;
+         class ArgumentFirst
+           static m(Ljava/lang/Class;LList;)V = (Ljava/lang/Class<{S}>;LList<{S}>;)V
+           static m(Ljava/lang/Class;LColl;)V = (Ljava/lang/Class<*>;LColl<+Lgone/C;>;)V
          class FileFirst
-           static m(LColl;)V = (LColl<+Lgone/C;>;)V
-           static m(LList;)V = (LList<{S}>;)V",
+           static m(Ljava/lang/Class;LColl;)V = (Ljava/lang/Class<*>;LColl<+Lgone/C;>;)V
+           static m(Ljava/lang/Class;LList;)V = (Ljava/lang/Class<{S}>;LList<{S}>;)V",
     );
     root.write("d/gone/C.class", b"damaged");
     let library = root.library(&["d"]);
     for (class, reason) in [
-        ("BoundFirst", "a lower bound whose effect is not known"),
+        ("ArgumentFirst", "a type argument whose effect is not known"),
         ("FileFirst", "a missing or damaged class file"),
     ] {
-        let source = format!("class X {{ void f(Use u) {{ {class}.m(u.lower()); }} }}");
+        let source =
+            format!("class X {{ void f(Use u) {{ {class}.m(String.class, u.strings()); }} }}");
         let message = format!("{reason} in a call of method `m` is unsupported");
         assert_eq!(refusal(&library, &source), (UnsupportedSemantic, message));
     }

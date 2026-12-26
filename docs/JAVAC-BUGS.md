@@ -801,7 +801,8 @@ public class SuperObjectAsObject {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and `java -Xverify:all SuperObjectAsObject` prints `Comparator<Object>`. With the methods `items()` of the type `List<T>`, `put(List<T>)` and `put(Object)` in `Bin`, the call `bin.put(bin.items())` runs `put(List<T>)` (`CaptureAboveItsBound.java`).
 - Required `njavac` behavior: select `over(Object)` and `put(Object)`, and reject the call of `nested` with `NJS0001`.
-- Current `njavac` status: implemented for the type variables of two captures, verified by compiler tests and a corpus program. Where the types are equal but for `? super`, as in `SuperObjectAsObject.java`, the call returns `NJS1001`, verified by compiler tests with classes from class files.
+- Same cause, other effects, each observed with library classes: `javac` accepts a class that inherits `List<Comparator<Object>> v()` and `List<Comparator<? super Object>> v()` and a call of `v()`, which is ambiguous (§15.12.2.5), and a method with the result `Comparator<? super Object>` that overrides one with the result `Comparator<Object>` (§8.4.5). It selects `eat(List<T>)` and not `eat(Object)` for a `List<Object>` on a `Box<? super Object>`, selects `pick(List<? super Object>)` for a `List<Object>` where `pick(Collection<Object>)` makes the call ambiguous, and accepts `box.v = l` for a field of the type `T`, a `Box<? super List<Comparator<Object>>>` and a `List<Comparator<? super Object>>`.
+- Current `njavac` status: implemented for classes from class files, verified by compiler tests and corpus programs. The compiler tests cover the invalid calls.
 
 #### Lower Bound of a Captured Type Variable Not Used With Its Bounds (JLS 25 §4.10.2, §5.1.10)
 
@@ -925,9 +926,9 @@ public class BoundAsWildcard {
 }
 ```
 
-- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and `java -Xverify:all BoundAsWildcard` prints `List<Q<? extends Number>>`. It also takes the methods `m(Q<?>)` and `m(Q<? extends Number>)` of two interfaces as one signature, so that a class can inherit both and a call of `m` is accepted. `njavac` returns `NJS0001` for the call, because it is ambiguous (§15.12.2.5).
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and `java -Xverify:all BoundAsWildcard` prints `List<Q<? extends Number>>`. It also takes the methods `m(Q<?>)` and `m(Q<? extends Number>)` of two interfaces as one signature, so that a class can inherit both and a call of `m` is accepted. `njavac` returns `NJS0001` for the call, because it is ambiguous (§15.12.2.5). `javac` also accepts a method with the result `List<Q<?>>` that overrides one with the result `List<Q<? extends Number>>` (§8.4.5), accepts a call of `v()` that inherits both results, and selects `m(List<Q<?>>)` before `m(Collection<Q<? extends Number>>)` for `null`.
 - Required `njavac` behavior: select `over(Object)`, and reject the call of `only` with `NJS0001`.
-- Current `njavac` status: such a call returns `NJS1001`, verified by compiler tests with classes from class files.
+- Current `njavac` status: implemented for classes from class files, verified by compiler tests and a corpus program. The compiler tests cover the invalid call.
 
 #### Members Above a Non-Generic Superclass of a Raw Type Erased (JLS 25 §4.8)
 
@@ -1060,7 +1061,7 @@ public class RawResultOfSubsignature {
 }
 ```
 
-- Observed pinned GraalVM CE `25.0.2` behavior: `javac` accepts `ResultWithoutSubsignature.java`, and the call has the type `String`. `RawResultOfSubsignature.java` compiles and prints `String`, because the call has the type `List<String>` of `names(T)`. It also accepts `List<T> name(T)` beside `List<?> name(Object)`.
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` accepts `ResultWithoutSubsignature.java`, and the call has the type `String`. `RawResultOfSubsignature.java` compiles and prints `String`, because the call has the type `List<String>` of `names(T)`. It also accepts `List<T> name(T)` beside `List<?> name(Object)`, and `List<Object> w(T)` beside `List<? super Object> w(Object)`.
 - Required `njavac` behavior: reject `ResultWithoutSubsignature.java` as ambiguous with `NJS0001`. In `RawResultOfSubsignature.java`, select `names(Object)`, whose raw result `List` can take the place of `List<String>` (§8.4.5), and print `Object`.
 - Current `njavac` status: implemented (`ResultWithoutSubsignature` and `RawResultOfSubsignature` in `corpus/divergences/`).
 

@@ -237,6 +237,7 @@ mod tests {
     mod synchronized;
     mod text_blocks;
     mod thrown_types;
+    mod type_equality;
     mod units;
 
     use super::{CompileObserver, CompilePhase, CompiledClass, SourceUnit, compile_observed};

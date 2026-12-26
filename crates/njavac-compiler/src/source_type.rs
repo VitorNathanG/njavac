@@ -13,7 +13,7 @@ use crate::primitive::PrimitiveType;
 
 pub(crate) use self::arguments::{
     Capture, CaptureId, LevelArguments, MAX_PRODUCED, Substitution, TypeArgument, TypeParameterId,
-    Variable, arguments_of,
+    Variable, arguments_of, paired,
 };
 
 pub(crate) const JAVA_LANG_OBJECT: &str = "java/lang/Object";

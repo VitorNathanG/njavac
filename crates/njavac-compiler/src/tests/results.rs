@@ -73,6 +73,7 @@ fn a_method_overrides_one_whose_result_its_own_converts_to() {
         ("Same", "LM<{S}{S}>;", accepted),
         ("Same", "LM<{S}*>;", accepted),
         ("Same", "LM<{S}{I}>;", refused),
+        ("Same", "LM<LL<-{O}>;LL<{O}>;>;", refused),
         ("Same", "LM<+{C}{S}>;", open),
         // The type parameter is unknown inside another type.
         ("Nest", "LM<{S}LL<{S}>;>;", open),
@@ -151,6 +152,14 @@ fn inherited_results_follow_the_same_rule() {
         ("LFree;", "()LFree<*>;", "LL;", "()LL<*>;", accepted),
         ("LL;", "()LL<+{S}>;", "LL;", "()LL<+{C}>;", accepted),
         ("LL;", "()LL<+{S}>;", "LL;", "()LL<{S}>;", refused),
+        ("LL;", "()LL<-{O}>;", "LL;", "()LL<{O}>;", refused),
+        (
+            "LL;",
+            "()LL<LFree<*>;>;",
+            "LL;",
+            "()LL<LFree<+{C}>;>;",
+            refused,
+        ),
         // `String` is below the type variable for `B`, and this one is below `Number`.
         (
             "LPair;",
