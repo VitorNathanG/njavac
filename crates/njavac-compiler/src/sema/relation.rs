@@ -13,7 +13,8 @@ use crate::library::{
     Capture, CaptureId, Certain, ErasedType, GenericElement, GenericType, LevelArguments,
     LibraryError, Substitution, Supertype, TypeArgument, Unknown, View, all_hold, any_holds,
     arguments_in_scope, arguments_of_supertype, both, bounds_of_parameter, has_variable_of,
-    is_simple_capture, position_in_scope, take_work, types_of_parameters,
+    is_simple_capture, known_if, position_in_scope, take_work, types_in_supertype,
+    types_of_parameters,
 };
 use crate::types::{ClassTable, ClassType, ClassUse, TypeArguments};
 
@@ -170,6 +171,28 @@ fn relation_to_arguments(
     Ok(found)
 }
 
+/// Whether `own` is a subtype of `other`, or an unchecked conversion leads to one (JLS 25 §4.10.2,
+/// §5.1.9), for the results of two methods. The erasure of `own` is a subtype of that of `other`,
+/// which has type arguments. If both are of one class, `own` has some, too.
+pub(super) fn converts_unchecked(
+    classes: &ClassTable<'_>,
+    own: &GenericType,
+    other: &GenericType,
+) -> Result<Certain, LibraryError> {
+    let mut question = Question {
+        pairs: Some(Pairs::of_type(classes, own.clone())),
+        ..Question::new(classes)
+    };
+    let found = question.converts_unchecked(own, other)?;
+    let pairs = question.pairs.take();
+    let has_path = || pairs.is_some_and(|it| it.has_path_between(&question, own, other));
+    Ok(if found == Ok(false) && has_path() {
+        Err(Unknown::LowerBound)
+    } else {
+        found
+    })
+}
+
 /// The bounds that give a value the type of a captured type variable (JLS 25 §4.4, §4.9): one, or
 /// several that an intersection type has. No intersection type can have two classes, or bounds that
 /// give one supertype different type arguments. If one of several is a wrapper class, the value
@@ -323,7 +346,7 @@ struct Question<'c, 'l> {
     captures: u32,
     work: usize,
     depth: usize,
-    /// The pairs that can change a "no". Nothing outside a call.
+    /// The pairs that can change a "no", for a call or the results of two methods.
     pairs: Option<Pairs>,
 }
 
@@ -435,7 +458,9 @@ impl<'c, 'l> Question<'c, 'l> {
             let Some(from_levels) = from.list else {
                 return Ok(Err(Unknown::TypeArguments));
             };
-            return Ok(self.has_contained_arguments_of_one(from.class, from_levels, to_levels, id));
+            // Few types need the class.
+            let class = || known_class(classes, from.class);
+            return Ok(self.has_contained_arguments_of_one(class, from_levels, to_levels, id));
         };
         let types = classes.supertypes(from.class)?;
         let given = from.with_arguments(TypeArguments::Given);
@@ -461,18 +486,12 @@ impl<'c, 'l> Question<'c, 'l> {
     /// `has_contained_arguments` for the type arguments of two types of the class `class`.
     fn has_contained_arguments_of_one(
         &mut self,
-        class: ClassType,
+        class: impl Fn() -> Result<&'c Supertype, Unknown> + Copy,
         from: &[LevelArguments],
         to: &[LevelArguments],
         id: CaptureId,
     ) -> Certain {
-        let classes = self.classes;
         let pairs = paired(from, to)?;
-        // Few types need the class.
-        let class = || match classes.supertypes(class) {
-            Ok(types) => Ok(&types[0]),
-            Err(_) => Err(Unknown::ClassFile),
-        };
         let is_simple = is_simple_capture(class, from);
         all_hold(pairs.enumerate().map(|(nth, (own, other))| {
             let bounds = |left: &mut usize| {
@@ -481,6 +500,91 @@ impl<'c, 'l> Question<'c, 'l> {
                 bounds_of_parameter(class, from, position, id, left)
             };
             self.contains_captured(other, own, is_simple, &bounds)
+        }))
+    }
+
+    /// The function `converts_unchecked` without the paths through lower bounds.
+    fn converts_unchecked(
+        &mut self,
+        own: &GenericType,
+        other: &GenericType,
+    ) -> Result<Certain, LibraryError> {
+        let (
+            GenericElement::Class {
+                name,
+                arguments: Some(own_levels),
+            },
+            GenericElement::Class {
+                name: other_name,
+                arguments: Some(other_levels),
+            },
+        ) = (&own.element, &other.element)
+        else {
+            return Ok(Err(Unknown::TypeArguments));
+        };
+        // Only malformed types differ here, such as arrays and a `Cloneable` with type arguments.
+        if own.dims != other.dims {
+            return Ok(Err(Unknown::Mismatch));
+        }
+        let classes = self.classes;
+        let id = self.new_capture();
+        if name == other_name {
+            // Few types need the class, whose file can be missing.
+            let class = || named_class(classes, name);
+            return Ok(self.has_contained_arguments_of_one(class, own_levels, other_levels, id));
+        }
+        let class = classes.class_type(name)?;
+        let types = classes.supertypes(class)?;
+        let position = types.iter().position(|it| *it.record.name == **other_name);
+        // `Object` is not among them, but a class file can give it type arguments.
+        let Some(position) = position else {
+            return Ok(Err(Unknown::Mismatch));
+        };
+        let is_raw = own_levels.is_empty() && classes.has_raw_type(class)?;
+        let seen = types_in_supertype(types, own_levels, position, id);
+        let arguments = arguments_in_scope(&types[position], other_levels);
+        let (seen, arguments) = match both(seen, arguments) {
+            Ok(both) => both,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        let Some(seen) = seen else {
+            // The text leaves open what holds if only an enclosing class has type parameters.
+            let is_generic = other_levels
+                .iter()
+                .any(|it| it.name_length == other_name.len());
+            return Ok(known_if(is_generic, false));
+        };
+        let seen: Vec<_> = seen.into_iter().map(|(_, ty)| ty).zip(arguments).collect();
+        if is_raw {
+            return Ok(self.can_be_contained(&types[0], &seen));
+        }
+        let is_simple = is_simple_capture(|| Ok(&types[0]), own_levels);
+        Ok(all_hold(seen.into_iter().map(|(ty, argument)| {
+            let ty = TypeArgument::Exact(ty);
+            self.contains_captured(argument, &ty, is_simple, &|_| Err(Unknown::TypeArguments))
+        })))
+    }
+
+    /// Whether there are types for the type parameters in scope in `class` with which each type is
+    /// contained in the type argument beside it.
+    fn can_be_contained(
+        &mut self,
+        class: &Supertype,
+        seen: &[(GenericType, &TypeArgument)],
+    ) -> Certain {
+        use TypeArgument::{Exact, Unbounded};
+        let needed = seen.iter().filter(|(_, argument)| **argument != Unbounded);
+        all_hold(needed.clone().enumerate().map(|(at, (ty, argument))| {
+            if class.is_unbounded_parameter(ty) {
+                let same = needed.clone().take(at).filter(|(other, _)| other == ty);
+                return all_hold(same.map(|(_, other)| match (argument, other) {
+                    (Exact(ty), Exact(other)) => self.are_equal(ty, other),
+                    _ => Err(Unknown::TypeArguments),
+                }));
+            }
+            // The type parameters in it become unknown types.
+            let ty = Exact(ty.produce(&Substitution::new(), &mut self.work)?);
+            self.contains(argument, &ty, &|_| Err(Unknown::TypeArguments))
         }))
     }
 
@@ -665,9 +769,7 @@ impl<'c, 'l> Question<'c, 'l> {
     }
 
     fn captured_class(&self, capture: &Capture) -> Result<&'c Supertype, Unknown> {
-        let class = self.classes.class_type(&capture.class);
-        let types = class.and_then(|it| self.classes.supertypes(it));
-        types.map_or(Err(Unknown::ClassFile), |it| Ok(&it[0]))
+        named_class(self.classes, &capture.class)
     }
 
     /// The upper bounds of a captured type variable (JLS 25 §5.1.10), first that of the wildcard.
@@ -944,6 +1046,19 @@ fn paired<'a>(
     } else {
         Err(Unknown::Mismatch)
     }
+}
+
+fn named_class<'c>(classes: &'c ClassTable<'_>, name: &str) -> Result<&'c Supertype, Unknown> {
+    let class = classes.class_type(name);
+    known_class(classes, class.map_err(|_| Unknown::ClassFile)?)
+}
+
+fn known_class<'c>(
+    classes: &'c ClassTable<'_>,
+    class: ClassType,
+) -> Result<&'c Supertype, Unknown> {
+    let types = classes.supertypes(class);
+    types.map_or(Err(Unknown::ClassFile), |it| Ok(&it[0]))
 }
 
 /// The type without its type arguments.

@@ -38,13 +38,13 @@ pub(crate) use generic::{
 };
 pub(crate) use hierarchy::{
     CapturedParameter, InducedPart, InducedTypes, Link, SeenSupertype, SourceClasses, Supertype,
-    View, arguments_in_scope, arguments_of_supertype, bounds_of_parameter, certainly_converts,
-    conflicting_supertype, direct_supertypes, is_inherited, is_overridable, is_simple_capture,
-    is_supertype, position_in_scope, types_of_parameters,
+    View, arguments_in_scope, arguments_of_supertype, bounds_of_parameter, conflicting_supertype,
+    direct_supertypes, is_inherited, is_overridable, is_simple_capture, is_supertype,
+    position_in_scope, types_in_supertype, types_of_parameters,
 };
 #[cfg(test)]
 pub(crate) use inflate::{checksum, inflate};
-pub(crate) use members::{Hierarchy, Member, NamedMethods, SeenType, methods};
+pub(crate) use members::{Hierarchy, Member, NamedMethods, methods};
 pub(crate) use signature::{Element, ErasedType, MethodSignature, TypeUse};
 pub use used::LibraryClassId;
 pub(crate) use used::UsedClasses;

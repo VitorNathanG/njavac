@@ -147,18 +147,6 @@ pub(super) fn all_equal<T>(a: &[T], b: &[T], is_equal: impl Fn(&T, &T) -> Certai
     all_hold(a.iter().zip(b).map(|(a, b)| is_equal(a, b)))
 }
 
-/// Whether it is certain that each type argument `own` is contained in that of `other`, which
-/// belongs to the same class (JLS 25 §4.5.1).
-fn are_contained(own: &[LevelArguments], other: &[LevelArguments]) -> bool {
-    let is_contained = |(a, b): (&LevelArguments, &LevelArguments)| {
-        let mut pairs = a.arguments.iter().zip(&b.arguments);
-        a.name_length == b.name_length
-            && a.arguments.len() == b.arguments.len()
-            && pairs.all(|(a, b)| b.certainly_contains(a))
-    };
-    own.len() == other.len() && own.iter().zip(other).all(is_contained)
-}
-
 impl GenericElement {
     fn is_parameter(&self) -> bool {
         matches!(
@@ -191,15 +179,6 @@ impl GenericType {
             element,
             dims: erased.dims,
         }
-    }
-
-    /// Whether it is certain that each type argument is contained in that of `other`, which has
-    /// the same erasure (JLS 25 §4.5.1).
-    pub(crate) fn has_contained_arguments(&self, other: &Self) -> bool {
-        let (Some(own), Some(other)) = (self.arguments(), other.arguments()) else {
-            return false;
-        };
-        are_contained(own, other)
     }
 
     /// The type arguments of a class type or of the element of an array, if they are known.
@@ -246,7 +225,7 @@ impl GenericType {
                     erased.element.clone()
                 }
                 GenericElement::OfMethod(position) => {
-                    ty = bounds[*position].first()?;
+                    ty = bounds.get(*position)?.first()?;
                     continue;
                 }
                 GenericElement::Named(_)
@@ -560,11 +539,6 @@ impl TypeArgument {
     /// Whether each part is known and none is a type parameter or a type variable.
     pub(crate) fn is_closed(&self) -> bool {
         self.bound().is_none_or(GenericType::is_closed)
-    }
-
-    /// Whether it is certain that this argument contains `other` (JLS 25 §4.5.1).
-    pub(super) fn certainly_contains(&self, other: &Self) -> bool {
-        matches!(self, Self::Unbounded) || self.equals(other) == Ok(true)
     }
 
     pub(super) fn extending(bound: GenericType) -> Self {

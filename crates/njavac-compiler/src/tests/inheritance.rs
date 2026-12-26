@@ -363,8 +363,8 @@ fn overriding_and_hiding_are_checked() {
                 &["class X extends g.Text { public Integer ¦take() { return null; } }"],
             ),
             (
-                UnsupportedSemantic,
-                "overriding the generic method `id` is unsupported",
+                SemanticError,
+                "method `id` has another result than the method of `g.Free`",
                 &["class X extends g.Free { public String ¦id(Object o) { return null; } }"],
             ),
             (

@@ -1150,8 +1150,8 @@ fn results_with_type_parameters_of_methods_are_compared_only_where_that_is_possi
     }
     // `Object` is no result for one that returns its type parameter.
     let (_root, library) = class("get(){O} = <T:{O}>(){O}");
-    let result = "implementing `get` of `I` with another generic result is unsupported";
-    let expected = (UnsupportedSemantic, result.to_owned());
+    let result = "the inherited method `get` of `A` has another result than the method of `I`";
+    let expected = (SemanticError, result.to_owned());
     assert_eq!(refusal(&library, source), expected);
 
     // The raw supertype removes the type parameter of the implementation.

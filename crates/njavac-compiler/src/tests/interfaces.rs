@@ -614,8 +614,8 @@ fn methods_of_interfaces_are_implemented() {
                 ],
             ),
             (
-                UnsupportedSemantic,
-                "implementing `same` of `l.Same` with another generic result is unsupported",
+                SemanticError,
+                "the inherited method `same` of `Y` has another result than the method of `l.Same`",
                 &[
                     "class ¦X extends Y implements l.Same {} class Y { public String same(Object o) { return null; } }",
                 ],
@@ -628,13 +628,13 @@ fn methods_of_interfaces_are_implemented() {
                 ],
             ),
             (
-                UnsupportedSemantic,
-                "implementing `m` of `l.ToTexts` with another generic result is unsupported",
+                SemanticError,
+                "the inherited method `m` of `l.MakesStrings` has another result than the method of `l.ToTexts`",
                 &["class ¦X extends l.MakesStrings implements l.ToTexts {}"],
             ),
             (
-                UnsupportedSemantic,
-                "inheriting `m` with different generic results from `l.ToTexts` and `l.ToStrings` is unsupported",
+                SemanticError,
+                "the methods `m` of `l.ToTexts` and `l.ToStrings` have incompatible results",
                 &["abstract class ¦X implements l.ToStrings, l.ToTexts {}"],
             ),
             (
@@ -727,8 +727,8 @@ fn a_method_with_the_erased_parameters_of_an_interface_method_must_override_it()
                 ],
             ),
             (
-                UnsupportedSemantic,
-                "overriding the generic method `m` is unsupported",
+                SemanticError,
+                "method `m` has another result than the method of `l.Makes`",
                 &["class X implements l.MakesString { public Object ¦m() { return null; } }"],
             ),
             (

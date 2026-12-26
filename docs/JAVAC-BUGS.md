@@ -3875,9 +3875,9 @@ public class RawSuperclassResult {
 }
 ```
 
-- Observed pinned GraalVM CE `25.0.2` behavior: `javac` accepts `Table.keySet`, which overrides a method with the result `Set<Object>`, with an unchecked warning, and `main` prints `0`. It also accepts the raw type of `Fixed<T> extends ArrayList<String>` for `List<Integer>`, and that of `Same<A, B> extends HashMap<A, A>` for `Map<String, Integer>`. It accepts `String m()` for `<T> T m()` and `List<String> m()` for `<T extends List<Integer>> T m()`.
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` accepts `Table.keySet`, which overrides a method with the result `Set<Object>`, with an unchecked warning, and `main` prints `0`. It also accepts the raw type of `Fixed<T> extends ArrayList<String>` for `List<Integer>`, that of `Same<A, B> extends HashMap<A, A>` for `Map<String, Integer>`, that of `Rows<T> extends ArrayList<T[]>` for `List<String>`, and that of a class with type parameters that extends the raw `ArrayList`. It accepts `String m()` for `<T> T m()` and `List<String> m()` for `<T extends List<Integer>> T m()`.
 - Required `njavac` behavior: reject these methods.
-- Current `njavac` status: returns `NJS1001` for each of them, verified by compiler tests with classes from class files. A source class cannot extend a generic class.
+- Current `njavac` status: rejects each of them, verified by compiler tests with classes from class files and by `RawSuperclassResult` in `corpus/divergences`. It returns `NJS1001` for a raw type with a bounded type parameter, such as `Bound<T extends Runnable> extends ArrayList<T>` for `List<String>`, which `javac` accepts, too: §4.5 calls `Bound<String>` not well-formed, and §5.1.9 does not say whether it counts. A source class cannot extend a generic class.
 
 ### Member of an Intersection Type With an Inaccessible Part Fails (JLS 25 §4.9, §6.6.1, §13.1, §15.12.4.3)
 

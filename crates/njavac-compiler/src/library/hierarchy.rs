@@ -25,6 +25,17 @@ pub(crate) struct Supertype {
     pub(super) scope: Scope,
 }
 
+impl Supertype {
+    /// Whether `ty` is a type parameter in scope in the class that has no bound but `Object`.
+    pub(crate) fn is_unbounded_parameter(&self, ty: &GenericType) -> bool {
+        let GenericElement::Variable { name, .. } = &ty.element else {
+            return false;
+        };
+        let parameter = self.scope.parameters().find(|it| it.name == *name);
+        ty.dims == 0 && parameter.is_some_and(|it| it.bounds.iter().all(GenericType::is_object))
+    }
+}
+
 /// How many different types a class can have for one of its supertypes, or for a method. More
 /// types of a supertype count as not known, and so do all types of a method that has more. Each
 /// class on the ways to it can double the number.
@@ -461,53 +472,30 @@ pub(super) fn views_of(types: &[Supertype], has_arguments: bool) -> Vec<SeenSupe
     ways(types, itself).into_iter().map(seen).collect()
 }
 
-/// Whether it is certain that a value of the class type `ty`, or of an array of it, is one of
-/// `other` by subtyping or by an unchecked conversion (JLS 25 §4.10.2, §5.1.9). `types` are the
-/// class of `ty` and its supertypes, and the one at `position` is the class of `other`, which is
-/// another one with type arguments. Both types have as many dimensions.
-pub(crate) fn certainly_converts(
+/// The types that a type of the class at the start of `types` gives the type parameters in scope in
+/// its supertype at `position`, or nothing if each way to that has a raw type. `levels` are the type
+/// arguments of the type, whose wildcards are captured as `id`. Without type arguments, the class
+/// keeps its own type parameters.
+pub(crate) fn types_in_supertype(
     types: &[Supertype],
-    ty: &GenericType,
+    levels: &[LevelArguments],
     position: usize,
-    other: &GenericType,
-) -> bool {
-    let (Some(own_levels), Some(other_levels)) = (ty.arguments(), other.arguments()) else {
-        return false;
-    };
-    let scope = &types[0].scope;
-    let is_raw = own_levels.is_empty() && scope.has_raw_type();
-    let itself = if own_levels.is_empty() {
-        scope.named(&types[0].record, true)
+    id: CaptureId,
+) -> Result<Option<Substitution>, Unknown> {
+    let class = &types[0];
+    let itself = if levels.is_empty() {
+        class.scope.named(&class.record, true)
     } else {
-        let Ok(own_types) = types_of_parameters(&types[0], own_levels, CaptureId::Comparison(0))
-        else {
-            return false;
-        };
-        Link::Typed(own_types)
+        Link::Typed(types_of_parameters(class, levels, id)?)
     };
-    let links = ways(types, itself).swap_remove(position);
-    let [Link::Typed(seen)] = &links[..] else {
-        return false;
-    };
-    let Ok(other_arguments) = arguments_in_scope(&types[position], other_levels) else {
-        return false;
-    };
-    if is_raw {
-        // Type arguments can be chosen that give each one of the other type.
-        let is_free = |ty: &GenericType| {
-            let mut parameters = scope.parameters();
-            let GenericElement::Variable { name, .. } = &ty.element else {
-                return false;
-            };
-            let parameter = parameters.find(|it| it.name == *name);
-            ty.dims == 0 && parameter.is_some_and(|it| it.bounds.iter().all(GenericType::is_object))
-        };
-        let mut chosen = seen.iter().enumerate();
-        return chosen
-            .all(|(at, (_, ty))| is_free(ty) && seen[..at].iter().all(|(_, other)| other != ty));
+    let mut ways = ways(types, itself).swap_remove(position);
+    match (ways.pop(), ways.is_empty()) {
+        (Some(Link::Raw), true) => Ok(None),
+        (Some(Link::Typed(types)), true) => Ok(Some(types)),
+        (Some(Link::NotKnown(reason)), true) => Err(reason),
+        // The ways give different types.
+        _ => Err(Unknown::TypeArguments),
     }
-    let mut pairs = seen.iter().zip(other_arguments);
-    pairs.all(|((_, ty), argument)| argument.certainly_contains(&TypeArgument::Exact(ty.clone())))
 }
 
 /// The types that a type of `class` with the type arguments `levels` gives the type parameters in

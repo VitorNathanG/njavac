@@ -3,7 +3,8 @@
 //! The type variable of `? super L` is above `L` and below the declared bounds of its type
 //! parameter (JLS 25 §4.10.2, §5.1.10). So `L` is a subtype of these bounds, also if its class
 //! tells otherwise. The comparison of two types does not follow this. For a call, a "no" that can
-//! depend on it becomes a missing answer, so that no other method is selected in its place.
+//! depend on it becomes a missing answer, so that no other method is selected in its place. The
+//! results of two methods are compared in the same way.
 
 use std::cell::OnceCell;
 
@@ -256,6 +257,13 @@ pub(super) struct Mark {
 }
 
 impl Pairs {
+    /// The pairs for a comparison outside a call with `ty` on the left.
+    pub(super) fn of_type(classes: &ClassTable<'_>, ty: GenericType) -> Self {
+        let mut pairs = Self::new(Vec::new());
+        pairs.add(classes, ty);
+        pairs
+    }
+
     fn new(found: Vec<Pair>) -> Self {
         Self {
             found,

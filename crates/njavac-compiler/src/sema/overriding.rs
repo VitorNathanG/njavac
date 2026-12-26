@@ -9,6 +9,7 @@ use super::library_member::{
     erased_parameters, erased_signature, has_unpermitted_exception, is_abstract, to_type,
 };
 use super::member::{Members, undecided_methods};
+use super::relation::converts_unchecked;
 use super::subtyping::is_erased_subtype;
 use super::{CONSTRUCTOR_NAME, CallReceiver, MethodHeader, ResolvedInvocation};
 use crate::ast::{Class, ClassKind, ClassMember, Visibility};
@@ -16,9 +17,8 @@ use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::library::{
     ACC_ABSTRACT, ACC_FINAL, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, BridgeCall,
-    Certain, ClassFileRecord, Element, LibraryError, Member, MethodRecord, NamedMethods, Origin,
-    SearchStart, SeenType, Supertype, Unknown, any_holds, certainly_converts, is_overridable,
-    is_supertype, known_if, methods,
+    Certain, ClassFileRecord, LibraryError, Member, MethodRecord, NamedMethods, Origin,
+    SearchStart, Supertype, Unknown, any_holds, is_overridable, is_supertype, known_if, methods,
 };
 use crate::span::Span;
 use crate::types::{ClassId, ClassTable, ClassType, Type};
@@ -417,8 +417,10 @@ pub(super) fn has_result_for(
     // Only the erasure can take the place of a type parameter of the method itself.
     if other.ty.is_of_method() {
         let is_erasure = has_equal_erasure && !own.is_of_generic && !own.ty.has_arguments();
-        let is_equal = own.ty.equals(&other.ty) == Ok(true);
-        return Ok(known_if(is_equal || is_erasure, true));
+        if is_erasure || own.ty.equals(&other.ty) == Ok(true) {
+            return Ok(Ok(true));
+        }
+        return Ok(known_if(own.ty.arguments().is_some(), false));
     }
     if !has_equal_erasure {
         let erased = to_type(classes, &other.erased)?;
@@ -429,31 +431,10 @@ pub(super) fn has_result_for(
             return Ok(known_if(!own.ty.is_of_method(), false));
         }
     }
-    let is_certain = if !other.ty.has_arguments() {
-        true
-    } else if has_equal_erasure {
-        !own.ty.has_arguments() || own.ty.has_contained_arguments(&other.ty)
-    } else {
-        converts_with_arguments(classes, &own, &other)?
-    };
-    Ok(known_if(is_certain, true))
-}
-
-/// Whether it is certain that `own` converts to `other`, which has type arguments. Its erasure
-/// is a proper subtype of that of `other`.
-fn converts_with_arguments(
-    classes: &ClassTable<'_>,
-    own: &SeenType,
-    other: &SeenType,
-) -> Result<bool, LibraryError> {
-    let (Element::Class(name), Element::Class(class)) =
-        (&own.erased.element, &other.erased.element)
-    else {
-        return Ok(false);
-    };
-    let types = classes.supertypes(classes.class_type(name)?)?;
-    let position = types.iter().position(|it| *it.record.name == **class);
-    Ok(position.is_some_and(|it| certainly_converts(types, &own.ty, it, &other.ty)))
+    if !other.ty.has_arguments() || has_equal_erasure && !own.ty.has_arguments() {
+        return Ok(Ok(true));
+    }
+    converts_unchecked(classes, &own.ty, &other.ty)
 }
 
 fn access_rank(flags: u16) -> u8 {

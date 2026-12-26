@@ -1,6 +1,8 @@
 use super::class_path::{compile, references};
+use super::decode_full_class;
+use super::inheritance::bridges;
 use super::library_members::refusal;
-use crate::diagnostic::DiagnosticCode::{SemanticError, UnsupportedSemantic};
+use crate::diagnostic::DiagnosticCode::{self, SemanticError, UnsupportedSemantic};
 use crate::test_library::class_files::class_path;
 
 /// `L` has one type parameter and `M` has two. The other classes give them types.
@@ -13,132 +15,234 @@ const TYPES: &str = "
     class Fixed : - L = <T:{O}>{O}LL<{S}>;
     class Bound : - L = <T:{O}:Ljava/lang/Runnable;>{O}LL<TT;>;
     class Rows : - L = <T:{O}>{O}LL<[TT;>;
+    class Nest : - M = <T:{O}>{O}LM<TT;LL<TT;>;>;
+    class Box : - L = <T::LL<{I}>;>{O}LL<{S}>;
+    interface Pair = <A:{O}B:Ljava/lang/Number;>{O}
     class OfRaw : Free
+    class SubRaw : Free = <T:{O}>LFree;
     class Text : Free = LFree<{S}>;
     class Outer = <X:{O}>{O}
     class Outer$In : - L = <T:{O}>{O}LL<TT;>;
     static class Outer$Nested : - L = <T:{O}>{O}LL<TT;>;
     class Outer$Two : - L = <T:{O}>{O}LL<TT;>;
+    class Outer$Flat
+    class OfFlat : Outer$Flat
     interface OneWay : - L = <T:{O}U:{O}>{O}LL<TT;>;
     class Ways : - L OneWay = <T:{O}U:{O}>{O}LL<TU;>;LOneWay<TT;TU;>;
     interface Was
     class OfWas : - Was = <T:{O}>{O}LWas;";
 
-/// Whether a class can override a method whose result has the signature `other` by one whose
-/// result is `own`.
-fn overrides(own: &str, erased: &str, other: &str) -> bool {
-    let classes = format!("{TYPES}\n class Base\n m(){erased} = (){other}");
+/// What a class gets that overrides a method whose result has the signature `other` by one whose
+/// result is `own`: the code of the refusal, or nothing.
+fn override_with(own: &str, erased: &str, other: &str) -> Option<DiagnosticCode> {
+    let classes = format!("{TYPES}\n class Base\n m(){erased} = {other}");
     let (_root, library) = class_path(&classes);
     let source = format!("class X extends Base {{ public {own} m() {{ return null; }} }}");
-    match compile(&library, &[&source]) {
-        Ok(_) => true,
-        Err(_) => {
-            let message = "overriding the generic method `m` is unsupported".to_owned();
-            assert_eq!(refusal(&library, &source), (UnsupportedSemantic, message));
-            false
-        }
+    if let Ok(units) = compile(&library, &[&source]) {
+        let result = match own.strip_suffix("[]") {
+            Some(element) => format!("[L{element};"),
+            None => format!("L{own};"),
+        };
+        let bridge = format!("1 m(){erased} -> virtual X.m(){result}");
+        let expected: Vec<_> = (result != erased).then_some(bridge).into_iter().collect();
+        let class = decode_full_class(&units[0].classes[0].bytes);
+        assert_eq!(bridges(&class), expected, "{own} for {other}");
+        return None;
     }
+    let (code, message) = refusal(&library, &source);
+    let expected = match code {
+        SemanticError => "method `m` has another result than the method of `Base`",
+        _ => "overriding the generic method `m` is unsupported",
+    };
+    assert_eq!(message, expected, "{own} for {other}");
+    Some(code)
 }
 
 #[test]
 fn a_method_overrides_one_whose_result_its_own_converts_to() {
+    let accepted = None;
+    let (refused, open) = (Some(SemanticError), Some(UnsupportedSemantic));
     for (own, other, expected) in [
         // An unchecked conversion of a raw type gives any type arguments.
-        ("Free", "LL<{S}>;", true),
-        ("Swap", "LM<{S}{I}>;", true),
-        ("Same", "LM<{S}{I}>;", false),
-        ("Fixed", "LL<{I}>;", false),
-        ("Bound", "LL<{S}>;", false),
-        ("Rows", "LL<{S}>;", false),
-        ("Ways", "LL<{S}>;", false),
-        ("OfWas", "LWas<{S}>;", false),
-        // A class without type parameters has no raw type.
-        ("OfRaw", "LL<{S}>;", false),
-        ("Text", "LL<{S}>;", true),
-        ("Text", "LL<*>;", true),
-        ("Text", "LL<{I}>;", false),
-        ("Text", "LL<+{C}>;", false),
-        ("Text", "LFree<{S}>;", true),
+        ("Free", "LL<{S}>;", accepted),
+        ("Swap", "LM<{S}{I}>;", accepted),
+        ("Fixed", "LL<{S}>;", accepted),
+        ("Fixed", "LL<+{C}>;", accepted),
+        ("Fixed", "LL<{I}>;", refused),
+        // One type parameter has one type.
+        ("Same", "LM<{S}{S}>;", accepted),
+        ("Same", "LM<{S}*>;", accepted),
+        ("Same", "LM<{S}{I}>;", refused),
+        ("Same", "LM<+{C}{S}>;", open),
+        // The type parameter is unknown inside another type.
+        ("Nest", "LM<{S}LL<{S}>;>;", open),
+        ("Nest", "LM<{S}{S}>;", refused),
+        ("Rows", "LL<{S}>;", refused),
+        ("Rows", "LL<[{S}>;", open),
+        ("Rows", "LL<+[{O}>;", accepted),
+        // A bound, different ways, or another number of type arguments leave the answer open.
+        ("Bound", "LL<{S}>;", open),
+        ("Bound", "LL<*>;", accepted),
+        ("Ways", "LL<{S}>;", open),
+        ("OfWas", "LWas<{S}>;", open),
+        // A class without type parameters has no raw type, and no type arguments pass a raw
+        // supertype.
+        ("OfRaw", "LL<{S}>;", refused),
+        ("OfRaw", "LL<*>;", refused),
+        ("SubRaw", "LL<{S}>;", refused),
+        ("Text", "LL<{S}>;", accepted),
+        ("Text", "LL<*>;", accepted),
+        ("Text", "LL<+{C}>;", accepted),
+        ("Text", "LL<{I}>;", refused),
+        ("Text", "LL<-{I}>;", refused),
+        ("Text", "LFree<{S}>;", accepted),
     ] {
         let erased = format!("{};", other.split('<').next().unwrap());
-        assert_eq!(
-            overrides(own, &erased, other),
-            expected,
-            "{own} for {other}"
-        );
+        let found = override_with(own, &erased, &format!("(){other}"));
+        assert_eq!(found, expected, "{own} for {other}");
     }
-    assert!(overrides("Free[]", "[LL;", "[LL<{S}>;"));
+    for (own, erased, other, expected) in [
+        ("Free[]", "[LL;", "()[LL<{S}>;", accepted),
+        ("Fixed[]", "[LL;", "()[LL<{I}>;", refused),
+        // Only the class around the other one has type parameters.
+        ("OfFlat", "LOuter$Flat;", "()LOuter<{S}>.Flat;", open),
+        // Only the array has this supertype, and a class file gives it type arguments.
+        (
+            "Free[]",
+            "Ljava/lang/Cloneable;",
+            "()Ljava/lang/Cloneable<{S}>;",
+            open,
+        ),
+        ("Free", "{O}", "()Ljava/lang/Object<{S}>;", open),
+        // Whether `String` is a subtype of the type parameter, or the other way round, is open.
+        ("Text", "LL;", "<T:{O}>()LL<+TT;>;", open),
+        ("Text", "LL;", "<T:{O}>()LL<-TT;>;", open),
+        ("Text", "LL;", "<T:{O}>()LL<TT;>;", refused),
+        ("String[]", "[{O}", "<T:{O}>()[TT;", refused),
+        ("Free", "LL;", "<T:{O}>()LL<+TT;>;", accepted),
+    ] {
+        let found = override_with(own, erased, other);
+        assert_eq!(found, expected, "{own} for {other}");
+    }
+}
+
+#[test]
+fn a_local_class_can_be_the_result() {
+    let (_root, library) = class_path(&format!(
+        "{TYPES}
+         class Base
+           m()LL; = ()LL<{{S}}>;"
+    ));
+    let source = "class X { void f() { class Loc extends Text { } \
+                  class Y extends Base { public Loc m() { return null; } } } }";
+    compile(&library, &[source]).unwrap();
 }
 
 #[test]
 fn inherited_results_follow_the_same_rule() {
-    let inherited = |erased: &str, own: &str, other: &str| {
-        class_path(&format!(
-            "{TYPES}
-             class A
-               m(){erased} = {own}
-             interface I
-               abstract m()LL; = {other}"
-        ))
-    };
     let source = "class X extends A implements I { }";
-    for (erased, own, other, expected) in [
-        ("LFree;", "()LFree;", "()LL<{S}>;", true),
-        ("LFree;", "()LFree<{S}>;", "()LL<{S}>;", true),
-        ("LFree;", "()LFree<{I}>;", "()LL<{S}>;", false),
-        ("LFree;", "()LFree<+{S}>;", "()LL<{S}>;", false),
-        ("LFree;", "()LFree<*>;", "()LL<*>;", true),
-        ("LL;", "()LL<{S}>;", "()LL<*>;", true),
-        ("LL;", "()LL<+{S}>;", "()LL<{S}>;", false),
-        ("LOuter$Two;", "()LOuter<{I}>.Two<{S}>;", "()LL<{S}>;", true),
+    let accepted = None;
+    let (refused, open) = (Some(SemanticError), Some(UnsupportedSemantic));
+    for (erased, own, other_erased, other, expected) in [
+        ("LFree;", "()LFree<{S}>;", "LL;", "()LL<{S}>;", accepted),
+        ("LFree;", "()LFree<{I}>;", "LL;", "()LL<{S}>;", refused),
+        ("LFree;", "()LFree<+{S}>;", "LL;", "()LL<{S}>;", refused),
+        ("LFree;", "()LFree<+{S}>;", "LL;", "()LL<+{C}>;", accepted),
+        ("LFree;", "()LFree<*>;", "LL;", "()LL<*>;", accepted),
+        ("LL;", "()LL<+{S}>;", "LL;", "()LL<+{C}>;", accepted),
+        ("LL;", "()LL<+{S}>;", "LL;", "()LL<{S}>;", refused),
+        // `String` is below the type variable for `B`, and this one is below `Number`.
+        (
+            "LPair;",
+            "()LPair<{S}-{S}>;",
+            "LPair;",
+            "()LPair<+Ljava/lang/Number;*>;",
+            open,
+        ),
+        // `Box<? super Box<?>>` is a `Box<?>`, which is below the type variable, and this one is
+        // below `L<Integer>`.
+        ("LBox;", "()LBox<-LBox<*>;>;", "LL;", "()LL<{I}>;", open),
+        // A type parameter of the method is equal to itself and below `Object`.
+        (
+            "LL;",
+            "<T:{O}>()LL<TT;>;",
+            "LL;",
+            "<T:{O}>()LL<TT;>;",
+            accepted,
+        ),
+        ("LL;", "()LL<{O}>;", "LL;", "<T:{O}>()LL<-TT;>;", accepted),
+        ("{O}", "<A:{O}B:TA;>()TB;", "{O}", "<A:{O}B:TA;>()TA;", open),
+        // The arguments of the enclosing class are known.
         (
             "LOuter$Two;",
             "()LOuter<{I}>.Two<{S}>;",
+            "LL;",
+            "()LL<{S}>;",
+            accepted,
+        ),
+        (
+            "LOuter$Two;",
+            "()LOuter<{I}>.Two<{S}>;",
+            "LL;",
             "()LL<{I}>;",
-            false,
+            refused,
         ),
         // The other result is that of the second bound.
         (
             "Ljava/lang/Number;",
             "<T:Ljava/lang/Number;:LL<{I}>;>()TT;",
+            "LL;",
             "<T:Ljava/lang/Number;:LL<{I}>;>()LL<{I}>;",
-            false,
+            open,
         ),
-        // Only an inner class has a raw type because of its enclosing class.
-        ("LOuter$Nested;", "()LOuter$Nested;", "()LL<{S}>;", true),
-        ("LOuter$In;", "()LOuter$In;", "()LL<{S}>;", false),
+        // An enclosing instance with type parameters leaves the answer open. A static class has
+        // none.
+        (
+            "LOuter$Nested;",
+            "()LOuter$Nested;",
+            "LL;",
+            "()LL<{S}>;",
+            accepted,
+        ),
+        ("LOuter$In;", "()LOuter$In;", "LL;", "()LL<{S}>;", open),
         // A type parameter is no raw type.
         (
             "LFree;",
             "<T:LFree<{I}>;>()TT;",
+            "LL;",
             "<T:LFree<{I}>;>()LL<{S}>;",
-            false,
+            open,
         ),
         // Only the erasure of a type parameter of the other method replaces it.
-        ("LL;", "()LL;", "<T::LL<{I}>;>()TT;", true),
-        ("LL;", "()LL<{S}>;", "<T::LL<{I}>;>()TT;", false),
+        ("LL;", "()LL;", "LL;", "<T::LL<{I}>;>()TT;", accepted),
+        ("LL;", "()LL<{S}>;", "LL;", "<T::LL<{I}>;>()TT;", refused),
     ] {
-        let (_root, library) = inherited(erased, own, other);
-        let result = compile(&library, &[source]);
-        assert_eq!(
-            result.is_ok(),
-            expected,
-            "{own} for {other}: {:?}",
-            result.err()
-        );
-        if !expected {
+        let (_root, library) = class_path(&format!(
+            "{TYPES}
+             class A
+               m(){erased} = {own}
+             interface I
+               abstract m(){other_erased} = {other}"
+        ));
+        let found = compile(&library, &[source]).err().map(|_| {
             let (code, message) = refusal(&library, source);
-            assert_eq!(code, UnsupportedSemantic, "{own}");
-            assert!(message.contains("with another generic result"), "{message}");
-        }
+            let expected = match code {
+                SemanticError => {
+                    "the inherited method `m` of `A` has another result than the method of `I`"
+                }
+                _ => "implementing `m` of `I` with another generic result is unsupported",
+            };
+            assert_eq!(message, expected, "{own} for {other}");
+            code
+        });
+        assert_eq!(found, expected, "{own} for {other}");
     }
 }
 
 #[test]
-fn equal_classes_are_compared_without_their_supertypes() {
+fn equal_classes_are_compared_without_their_class_files() {
     let (_root, library) = class_path(
-        "interface L : - Gone = <E:{O}>{O}LGone;
-         interface J
+        "interface J
            abstract m()LL; = ()LL<{S}>;
          interface K
            abstract m()LL; = ()LL<*>;",

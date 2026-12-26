@@ -126,8 +126,8 @@ fn override_needs_an_overridden_method() {
                 ],
             ),
             (
-                UnsupportedSemantic,
-                "overriding the generic method `id` is unsupported",
+                SemanticError,
+                "method `id` has another result than the method of `g.Free`",
                 &[
                     "class X extends g.Free { @Override public String ¦id(Object o) { return null; } }",
                 ],
