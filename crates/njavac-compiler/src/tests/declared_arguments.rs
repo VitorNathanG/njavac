@@ -73,7 +73,7 @@ fn library(classes: &str) -> (Root, Library) {
 fn in_method(code: &str) -> String {
     format!(
         "class X {{
-            static void list(List x) {{ }} static void base(Outer.Base x) {{ }}
+            static void list(List x) {{ }}
             void f(Use u, boolean c) {{ {code} }}
         }}"
     )
@@ -123,9 +123,6 @@ fn a_class_keeps_arguments_that_do_not_fit_its_type_parameters_inside_another_ty
 #[test]
 fn a_conditional_keeps_arguments_with_equal_parts() {
     let (_root, library) = library("");
-    // The argument of `Outer` is not known.
-    let inner = "base((c ? u.g().inner() : u.g().inner()).get());";
-    select(&library, inner, "(LOuter$Base;)V");
     let nested = "list((c ? u.nested() : u.nested()).get());";
     select(&library, nested, "(LList;)V");
 }

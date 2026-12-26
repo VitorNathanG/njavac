@@ -11,6 +11,13 @@ use crate::test_library::class_files::{Root, class_path};
 /// `{N}` stands for `Number`, and `{many}` for more type arguments than the compiler records.
 const CLASSES: &str = "
     interface List = <E:{O}>{O}
+    interface Tk
+      abstract over({O})V
+    class Shape : - Tk
+      over({O})V
+      over({I})V
+    class Cell : - Tk
+      over({O})V
     class Num = <T:{N}>{O}
       in()LNum$In; = ()LNum<TT;>.In;
       self()LNum; = ()LNum<TT;>;
@@ -52,6 +59,12 @@ const CLASSES: &str = "
     class Ends = <T::LLeft<{S}-{I}>;:LRight<{S}-{S}>;>{O}
       get()LLeft; = ()TT;
     class Chain = <A:LNum<-{O}>;B:TA;>{O}
+    class NumS = <T:LShape;>{O}
+      get()LShape; = ()TT;
+    class Tks = <T:LShape;U::LTk;>{O}
+      u()LTk; = ()TU;
+    class HideS = <A:LShape;B:TA;>{O}
+      self()LHideS; = ()LHideS<TA;TB;>;
     class Use
       nums()LNum; = ()LNum<-{S}>;
       num()LNum; = ()LNum<*>;
@@ -63,6 +76,15 @@ const CLASSES: &str = "
       ends()LEnds; = ()LEnds<*>;
       chain()LChain; = ()LChain<*-{I}>;
       chains()LChain; = ()LChain<**>;
+      cells()LNumS; = ()LNumS<-LCell;>;
+      shapes()LNumS; = ()LNumS<*>;
+      tks()LNumS; = ()LNumS<-LTk;>;
+      ints()LNumS; = ()LNumS<-{I}>;
+      us()LTks; = ()LTks<-LTk;*>;
+      hides()LHideS; = ()LHideS<*-LCell;>;
+      cell()LCell;
+      shape()LShape;
+      tk()LTk;
     class Take
       static perhaps(LNum;)LNum; = (LNum<*>;)LNum<-{S}>;
       static harmless(LNum;)LNum; = (LNum<*>;)LNum<*>;
@@ -148,6 +170,50 @@ fn an_unknown_type_without_a_lower_bound_changes_no_call() {
         (
             "Take.text((c ? u.ends().get() : u.ends().get()).last())",
             "text:(Ljava/lang/String;)V",
+        ),
+    ];
+    select(&library, &calls);
+}
+
+/// A type is above the lower bound of a type variable and below its declared bound, so the least
+/// upper bound of both operands (JLS 25 §4.10.4) is not that of their classes.
+#[test]
+fn a_conditional_whose_type_a_lower_bound_can_change_is_refused() {
+    let (_root, library) = library();
+    let calls = [
+        // Each operand can be the one below the bound.
+        "(c ? u.cells().get() : u.cell()).over(1)",
+        "(c ? u.cell() : u.cells().get()).over(1)",
+        // The class of one operand is a supertype of that of the other one.
+        "(c ? u.tks().get() : u.tk()).over(1)",
+        // Both operands have the same class.
+        "(c ? u.us().u() : u.tk()).over(1)",
+        // An operand with a primitive type is boxed.
+        "(c ? u.ints().get() : 1).toString()",
+        // The lower bound is hidden.
+        "(c ? u.hides().self() : u.cell()).toString()",
+    ];
+    let expected = "a conditional expression whose type can depend on a lower bound";
+    refuse(&library, &calls, expected);
+}
+
+#[test]
+fn a_conditional_whose_type_no_lower_bound_can_change_has_a_type() {
+    let (_root, library) = library();
+    let integer = "Shape.over:(Ljava/lang/Integer;)V";
+    let calls = [
+        ("(c ? u.shapes().get() : u.cell()).over(1)", "Tk.over:"),
+        ("(c ? u.cells().get() : u.shape()).over(1)", integer),
+        ("(c ? u.cells().get() : u.cells().get()).over(1)", integer),
+        ("(c ? u.cells().get() : null).over(1)", integer),
+        (
+            "(c ? u.cells().get() : \"none\").toString()",
+            "Object.toString:",
+        ),
+        // The target decides the type, and not the operands.
+        (
+            "Object o = c ? u.cells().get() : u.cell()",
+            "Use.cell:()LCell;",
         ),
     ];
     select(&library, &calls);

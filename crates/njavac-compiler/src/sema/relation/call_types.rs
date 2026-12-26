@@ -537,6 +537,17 @@ pub(in crate::sema) fn hidden_in(
     }
 }
 
+/// Whether one of `types` can be a subtype of the lower bound of a type variable of their captures.
+/// It then has supertypes that its class does not tell (JLS 25 §4.10.2).
+pub(in crate::sema) fn can_be_below_lower_bound(
+    classes: &ClassTable<'_>,
+    types: [SourceType; 2],
+) -> bool {
+    let pairs = Pairs::of_types(classes, types);
+    let is_below = |ty| pairs.has_path(classes, End::Type(classes.upper(ty)), End::Unknown);
+    types.into_iter().any(is_below)
+}
+
 /// Whether there can be a wildcard in the type `ty` of an expression or a parameter, or behind it.
 /// A type variable comes from one.
 fn can_have_wildcards(ty: SourceType) -> bool {

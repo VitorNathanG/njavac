@@ -31,7 +31,9 @@ use super::super::library_member::{
 };
 use super::super::member::{Denied, Found, FoundMethod, undecided_methods};
 use super::super::overriding::invocation;
-use super::super::relation::{CallTypes, Phase, Relation, hidden_in, relation};
+use super::super::relation::{
+    CallTypes, Phase, Relation, can_be_below_lower_bound, hidden_in, relation,
+};
 use super::super::subtyping::{
     Support, boxed_value, is_castable, is_erased_subtype, is_interface, is_loosely_applicable,
     is_reference_subtype, is_strict_applicable, least_upper_bound, reference_comparison,
@@ -1457,12 +1459,20 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             Some(PolyContext::Argument) => return Ok(SourceType::object()),
             None => self.require_no_wrapper_variable(arms, exprs)?,
         }
-        let mut types = [UpperType::NULL; 2];
-        for (boxed, (_, ty)) in types.iter_mut().zip(arms) {
-            *boxed = match ty {
-                SourceType::Primitive(primitive) => UpperType::erased(self.wrapper(primitive)?),
-                _ => self.class.classes.upper(ty),
-            };
+        let mut operands = arms.map(|(_, ty)| ty);
+        for ty in &mut operands {
+            if let SourceType::Primitive(primitive) = *ty {
+                *ty = SourceType::erased(self.wrapper(primitive)?);
+            }
+        }
+        let types = operands.map(|ty| self.class.classes.upper(ty));
+        // With `null`, the type is that of the other operand.
+        if !types.contains(&UpperType::NULL)
+            && can_be_below_lower_bound(self.class.classes, operands)
+        {
+            let message =
+                "a conditional expression whose type can depend on a lower bound is unsupported";
+            return Err(Diagnostic::unsupported_semantic(exprs.span(expr), message).into());
         }
         let ty = least_upper_bound(self.class.classes, &types)?;
         let Some(ty) = ty else {

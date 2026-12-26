@@ -3,7 +3,7 @@
 mod call_types;
 
 use self::call_types::Pairs;
-pub(super) use self::call_types::{CallTypes, Phase, hidden_in};
+pub(super) use self::call_types::{CallTypes, Phase, can_be_below_lower_bound, hidden_in};
 use super::library_member::{NoType, TypeError};
 use super::subtyping::{class_of, is_interface, is_reference_subtype, parts, unboxed_type};
 use crate::library::{
