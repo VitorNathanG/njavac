@@ -574,14 +574,6 @@ impl SourceType {
         }
     }
 
-    /// The type of an array whose components have the reference type `component`, of which an
-    /// array has fewer than 255 dimensions.
-    pub(crate) fn array_of(component: SourceType) -> Self {
-        debug_assert!(component.as_primitive().is_none());
-        let (element, dims) = component.element();
-        SourceType::with_dims(element, dims + 1)
-    }
-
     pub(crate) fn dims(self) -> u8 {
         self.as_array().map_or(0, |it| it.dims.get())
     }
@@ -612,28 +604,6 @@ impl SourceType {
         self.element().0 == SourceElement::Unknown || self.arguments() != TypeArguments::None
     }
 
-    /// The intersection type that this type is or has as array element, and the dimensions of the
-    /// array.
-    #[inline]
-    pub(crate) fn intersection(self) -> Option<(IntersectionId, u8)> {
-        match self {
-            SourceType::Intersection(id) => Some((id, 0)),
-            SourceType::Array(array) => match array.element {
-                SourceElement::Intersection(id) => Some((id, array.dims.get())),
-                SourceElement::Primitive(_)
-                | SourceElement::Class(_)
-                | SourceElement::Variable(_)
-                | SourceElement::Unknown => None,
-            },
-            SourceType::Void
-            | SourceType::Null
-            | SourceType::Primitive(_)
-            | SourceType::Variable(_)
-            | SourceType::Unknown
-            | SourceType::Class(_, _) => None,
-        }
-    }
-
     pub(crate) fn as_primitive(self) -> Option<PrimitiveType> {
         match self {
             SourceType::Primitive(ty) => Some(ty),
@@ -644,25 +614,6 @@ impl SourceType {
             | SourceType::Variable(_)
             | SourceType::Unknown
             | SourceType::Null => None,
-        }
-    }
-
-    /// Whether the members of the type are those of a class or interface.
-    pub(crate) fn is_class_or_intersection(self) -> bool {
-        matches!(self, SourceType::Class(..) | SourceType::Intersection(_))
-    }
-
-    /// The class or interface that the type names, with its type arguments.
-    pub(crate) fn as_class(self) -> Option<ClassUse> {
-        match self {
-            SourceType::Class(class, arguments) => Some(ClassUse { class, arguments }),
-            SourceType::Void
-            | SourceType::Null
-            | SourceType::Primitive(_)
-            | SourceType::Intersection(_)
-            | SourceType::Variable(_)
-            | SourceType::Unknown
-            | SourceType::Array(_) => None,
         }
     }
 
@@ -692,10 +643,6 @@ impl SourceType {
         self == SourceType::Primitive(PrimitiveType::Boolean)
     }
 
-    pub(crate) fn is_string(self) -> bool {
-        self == SourceType::string()
-    }
-
     pub(crate) fn is_array(self) -> bool {
         self.as_array().is_some()
     }
@@ -716,7 +663,135 @@ impl SourceType {
     }
 
     pub(crate) fn is_primitive_or_string(self) -> bool {
-        self.as_primitive().is_some() || self.is_string()
+        self.as_primitive().is_some() || self == SourceType::string()
+    }
+}
+
+/// A type whose class and members are known: no type variable, no array of one, and no unknown type.
+/// For the value of a type variable it is that of the upper bounds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct UpperType(SourceType);
+
+impl UpperType {
+    pub(crate) const NULL: Self = Self(SourceType::Null);
+
+    /// `ty`, or nothing if it is or has as array element a type variable or an unknown type.
+    #[inline]
+    pub(crate) fn of(ty: SourceType) -> Option<Self> {
+        let is_open = match ty {
+            SourceType::Variable(_) | SourceType::Unknown => true,
+            SourceType::Array(array) => matches!(
+                array.element,
+                SourceElement::Variable(_) | SourceElement::Unknown
+            ),
+            SourceType::Void
+            | SourceType::Null
+            | SourceType::Primitive(_)
+            | SourceType::Class(_, _)
+            | SourceType::Intersection(_) => false,
+        };
+        (!is_open).then_some(Self(ty))
+    }
+
+    /// The type `ty` to which a value converts. That to a type variable has rules of its own, which
+    /// come first.
+    #[inline]
+    pub(crate) fn of_target(ty: SourceType) -> Self {
+        Self::of(ty).expect("the rules for a type variable come first")
+    }
+
+    /// The type of a class without type arguments.
+    pub(crate) const fn erased(class: ClassType) -> Self {
+        Self(SourceType::erased(class))
+    }
+
+    pub(crate) fn object() -> Self {
+        Self::erased(ClassType::Object)
+    }
+
+    pub(crate) fn ty(self) -> SourceType {
+        self.0
+    }
+
+    pub(crate) fn arguments(self) -> TypeArguments {
+        self.0.arguments()
+    }
+
+    pub(crate) fn with_arguments(self, arguments: TypeArguments) -> Self {
+        Self(self.0.with_arguments(arguments))
+    }
+
+    pub(crate) fn dims(self) -> u8 {
+        self.0.dims()
+    }
+
+    /// The array of the type with `more` dimensions more.
+    pub(crate) fn array(self, more: u8) -> Result<Self, Unknown> {
+        self.0.array(more).map(Self)
+    }
+
+    /// The type of the components, if the type is an array.
+    pub(crate) fn component_type(self) -> Option<Self> {
+        Some(Self(self.0.as_array()?.component_type()))
+    }
+
+    pub(crate) fn as_primitive(self) -> Option<PrimitiveType> {
+        self.0.as_primitive()
+    }
+
+    pub(crate) fn is_array(self) -> bool {
+        self.0.is_array()
+    }
+
+    pub(crate) fn is_string(self) -> bool {
+        self.0 == SourceType::string()
+    }
+
+    /// The intersection type that this type is or has as array element, and the dimensions of the
+    /// array.
+    #[inline]
+    pub(crate) fn intersection(self) -> Option<(IntersectionId, u8)> {
+        match self.0 {
+            SourceType::Intersection(id) => Some((id, 0)),
+            SourceType::Array(SourceArray {
+                element: SourceElement::Intersection(id),
+                dims,
+            }) => Some((id, dims.get())),
+            _ => None,
+        }
+    }
+
+    /// The intersection type that this type is itself.
+    pub(crate) fn as_intersection(self) -> Option<IntersectionId> {
+        match self.0 {
+            SourceType::Intersection(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Whether the members of the type are those of a class or interface.
+    pub(crate) fn is_class_or_intersection(self) -> bool {
+        matches!(self.0, SourceType::Class(..) | SourceType::Intersection(_))
+    }
+
+    /// The class or interface that the type names, with its type arguments.
+    pub(crate) fn as_class(self) -> Option<ClassUse> {
+        match self.0 {
+            SourceType::Class(class, arguments) => Some(ClassUse { class, arguments }),
+            _ => None,
+        }
+    }
+}
+
+impl From<ClassUse> for UpperType {
+    fn from(ty: ClassUse) -> Self {
+        Self(ty.into())
+    }
+}
+
+impl From<PrimitiveType> for UpperType {
+    fn from(value: PrimitiveType) -> Self {
+        Self(value.into())
     }
 }
 

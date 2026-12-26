@@ -3,7 +3,7 @@
 use crate::ast::{CatchClause, ExprArena, ExprId, ExprKind, Stmt, Synchronized};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::JAVA_LANG_THROWABLE;
-use crate::source_type::{ClassType, SourceType};
+use crate::source_type::{ClassType, SourceType, UpperType};
 use crate::span::Span;
 
 use super::super::library_member::{is_checked, is_permitted, is_throwable};
@@ -91,6 +91,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         exprs: &ExprArena,
     ) -> SemaResult<()> {
         let ty = self.validate_expr_value(expr, exprs)?;
+        let ty = self.class.classes.upper(ty);
         if !is_throwable(self.class.classes, ty)? {
             return Err(Diagnostic::semantic(
                 exprs.span(expr),
@@ -98,22 +99,16 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
             )
             .into());
         }
-        let thrown = match (self.rethrown(expr, exprs), ty) {
-            (Some(rethrown), _) => rethrown,
-            (None, SourceType::Class(class, _)) => vec![class],
+        let thrown = if let Some(rethrown) = self.rethrown(expr, exprs) {
+            rethrown
+        } else if let Some(class) = ty.as_class() {
+            vec![class.class]
+        } else if let Some(id) = ty.as_intersection() {
             // No interface is a `Throwable`.
-            (None, SourceType::Intersection(id)) => {
-                vec![self.class.classes.intersection(id).class.class]
-            }
-            (None, SourceType::Null) => Vec::new(),
-            (
-                None,
-                SourceType::Void
-                | SourceType::Primitive(_)
-                | SourceType::Variable(_)
-                | SourceType::Unknown
-                | SourceType::Array(_),
-            ) => unreachable!("the value is a `Throwable`"),
+            vec![self.class.classes.intersection(id).class.class]
+        } else {
+            assert!(ty == UpperType::NULL, "the value is a `Throwable`");
+            Vec::new()
         };
         for exception in thrown {
             self.check_exception(exception, statement, &"`throw`")?;
@@ -443,9 +438,9 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         if let [class] = *caught {
             return Ok(SourceType::erased(class));
         }
-        let types: Vec<_> = caught.iter().map(|&it| SourceType::erased(it)).collect();
+        let types: Vec<_> = caught.iter().map(|&it| UpperType::erased(it)).collect();
         let bound = least_upper_bound(self.class.classes, &types)?;
-        bound.ok_or_else(|| {
+        bound.map(UpperType::ty).ok_or_else(|| {
             let message =
                 "a clause for exceptions whose common superclass is not accessible is unsupported";
             Diagnostic::unsupported_semantic(clause.name.span, message).into()

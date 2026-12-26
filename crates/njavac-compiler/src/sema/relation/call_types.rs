@@ -18,7 +18,8 @@ use crate::sema::subtyping::{
     unboxed_type,
 };
 use crate::source_type::{
-    Capture, CaptureId, Certain, SourceType, TypeArgument, TypeArguments, Unknown, arguments_of,
+    Capture, CaptureId, Certain, SourceType, TypeArgument, TypeArguments, Unknown, UpperType,
+    arguments_of,
 };
 use crate::types::ClassTable;
 
@@ -74,14 +75,17 @@ impl<'c, 'l> CallTypes<'c, 'l> {
         to: SourceType,
     ) -> Result<Relation, LibraryError> {
         // The last step of a path leads to one part of an intersection type.
-        if let Some(parts) = parts(self.classes, to) {
+        let to_upper = UpperType::of_target(to);
+        if let Some(parts) = parts(self.classes, to_upper) {
             let mut found = Relation::Subtype;
             for part in parts {
-                found = found.and(self.relation(from, part)?);
+                found = found.and(self.relation(from, part.ty())?);
             }
             return Ok(found);
         }
-        let found = relation_in(self.classes, from, to, &|| self.pairs_for(from))?;
+        let from_upper = self.classes.upper(from);
+        let pairs = || self.pairs_for(from);
+        let found = relation_in(self.classes, from_upper, to_upper, &pairs)?;
         Ok(self.with_paths(found, from, to))
     }
 
@@ -100,9 +104,12 @@ impl<'c, 'l> CallTypes<'c, 'l> {
                 None => Ok(Relation::No),
             };
         }
+        let (from_upper, to_upper) = (classes.upper(from), UpperType::of_target(to));
         let converts = match phase {
-            Phase::Strict => is_strict_applicable(classes, from, to)?,
-            Phase::Loose | Phase::VariableArity => is_loosely_applicable(classes, from, to)?,
+            Phase::Strict => is_strict_applicable(classes, from_upper, to_upper)?,
+            Phase::Loose | Phase::VariableArity => {
+                is_loosely_applicable(classes, from_upper, to_upper)?
+            }
         };
         if converts {
             return Ok(Relation::Subtype);
@@ -153,8 +160,13 @@ impl<'c, 'l> CallTypes<'c, 'l> {
             LowerBound::Type(lower) => Ok(self.relation(ty, lower)?.is_subtype()),
             LowerBound::Null => {
                 let pairs = self.pairs_for(ty);
-                let has_path =
-                    pairs.is_some_and(|it| it.has_path(self.classes, End::Type(ty), End::Variable));
+                let has_path = pairs.is_some_and(|it| {
+                    it.has_path(
+                        self.classes,
+                        End::Type(self.classes.upper(ty)),
+                        End::Variable,
+                    )
+                });
                 Ok(if has_path {
                     Err(Unknown::LowerBound)
                 } else {
@@ -188,7 +200,9 @@ impl<'c, 'l> CallTypes<'c, 'l> {
             return found;
         }
         let pairs = self.pairs_for(from);
-        if pairs.is_some_and(|it| it.has_path(self.classes, End::Type(from), End::Type(to))) {
+        let from = End::Type(self.classes.upper(from));
+        let to = End::Type(UpperType::of_target(to));
+        if pairs.is_some_and(|it| it.has_path(self.classes, from, to)) {
             changed
         } else {
             found
@@ -224,14 +238,14 @@ impl<'c, 'l> CallTypes<'c, 'l> {
 /// one, or that is not known, is missing: it can be each type.
 #[derive(Clone, Copy)]
 struct Pair {
-    lower: Option<SourceType>,
-    upper: Option<SourceType>,
+    lower: Option<UpperType>,
+    upper: Option<UpperType>,
 }
 
 /// A type at one end of a path.
 #[derive(Clone, Copy)]
 enum End {
-    Type(SourceType),
+    Type(UpperType),
     /// A type variable for whose bounds the question is asked, too. Apart from these, only a bound
     /// that names it leads from it or to it.
     Variable,
@@ -315,7 +329,7 @@ impl Pairs {
             || self
                 .found
                 .iter()
-                .any(|it| it.upper.is_none_or(SourceType::is_array));
+                .any(|it| it.upper.is_none_or(UpperType::is_array));
         let is_end = |pair: &Pair| match (pair.upper, to) {
             (None, _) | (_, End::Unknown) => true,
             (_, End::Variable) => false,
@@ -366,9 +380,9 @@ impl Pairs {
 
     /// Add the pairs of the classes with type arguments that `ty` is or has as array element.
     fn add_type(&mut self, classes: &ClassTable<'_>, ty: SourceType) {
-        if let Some(parts) = parts(classes, ty) {
+        if let Some(parts) = UpperType::of(ty).and_then(|it| parts(classes, it)) {
             for part in parts {
-                self.add_type(classes, part);
+                self.add_type(classes, part.ty());
             }
             return;
         }
@@ -385,7 +399,7 @@ impl Pairs {
         while let Some(next) = open.pop() {
             let capture = match next {
                 Open::Capture(capture) => capture,
-                Open::Type(ty) => match (class_of(ty), ty.arguments()) {
+                Open::Type(ty) => match (UpperType::of(ty).and_then(class_of), ty.arguments()) {
                     (Some(class), TypeArguments::Known(arguments)) => {
                         self.captures += 1;
                         Capture {
@@ -466,7 +480,7 @@ impl Pairs {
             for bound in bounds {
                 let upper = known_erasure(classes, bound);
                 // `Object` needs no class file of the lower bound.
-                if upper == Some(SourceType::object())
+                if upper == Some(UpperType::object())
                     || self.is_certain_subtype(classes, lower, bound)
                 {
                     continue;
@@ -500,17 +514,18 @@ impl Pairs {
 }
 
 fn can_have_wildcards(ty: SourceType) -> bool {
-    ty.intersection().is_some() || matches!(ty.arguments(), TypeArguments::Known(_))
+    let intersection = UpperType::of(ty).and_then(UpperType::intersection);
+    intersection.is_some() || matches!(ty.arguments(), TypeArguments::Known(_))
 }
 
 /// The erasure of `ty`. Nothing for a type variable of a capture, and if a class file is missing
 /// or damaged.
-fn known_erasure(classes: &ClassTable<'_>, ty: SourceType) -> Option<SourceType> {
+fn known_erasure(classes: &ClassTable<'_>, ty: SourceType) -> Option<UpperType> {
     erased(classes, ty).ok()?.ok()
 }
 
 /// Whether the erasure of `from` is a subtype of that of `to`, or this is not known.
-fn fits(classes: &ClassTable<'_>, from: Option<SourceType>, to: Option<SourceType>) -> bool {
+fn fits(classes: &ClassTable<'_>, from: Option<UpperType>, to: Option<UpperType>) -> bool {
     let (Some(from), Some(to)) = (from, to) else {
         return true;
     };

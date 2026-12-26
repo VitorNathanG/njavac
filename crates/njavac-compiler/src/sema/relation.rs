@@ -12,8 +12,8 @@ use crate::library::{
 };
 use crate::source_type::{
     Capture, CaptureId, Certain, ClassType, ClassUse, LevelArguments, SourceElement, SourceType,
-    Substitution, TypeArgument, TypeArguments, Unknown, all_hold, any_holds, arguments_of, both,
-    known_if, take_work,
+    Substitution, TypeArgument, TypeArguments, Unknown, UpperType, all_hold, any_holds,
+    arguments_of, both, known_if, take_work,
 };
 use crate::types::ClassTable;
 
@@ -93,8 +93,8 @@ impl Relation {
 /// How the reference or `null` type `from` converts to the reference type `to`.
 pub(super) fn relation(
     classes: &ClassTable<'_>,
-    from: SourceType,
-    to: SourceType,
+    from: UpperType,
+    to: UpperType,
 ) -> Result<Relation, LibraryError> {
     relation_in(classes, from, to, &|| None)
 }
@@ -102,14 +102,14 @@ pub(super) fn relation(
 /// `relation` with the pairs that count for a comparison of type arguments, if it has some.
 fn relation_in(
     classes: &ClassTable<'_>,
-    from: SourceType,
-    to: SourceType,
+    from: UpperType,
+    to: UpperType,
     pairs: &dyn Fn() -> Option<Pairs>,
 ) -> Result<Relation, LibraryError> {
     if !is_reference_subtype(classes, from, to)? {
         return Ok(Relation::No);
     }
-    if from == SourceType::Null {
+    if from == UpperType::NULL {
         return Ok(Relation::Subtype);
     }
     if to.arguments() == TypeArguments::None {
@@ -125,8 +125,8 @@ fn relation_in(
 #[inline(never)]
 fn relation_to_parts(
     classes: &ClassTable<'_>,
-    from: SourceType,
-    parts: &[SourceType],
+    from: UpperType,
+    parts: &[UpperType],
 ) -> Result<Relation, LibraryError> {
     let mut found = Relation::Subtype;
     for &part in parts {
@@ -140,15 +140,15 @@ fn relation_to_parts(
 #[inline(never)]
 fn relation_to_arguments(
     classes: &ClassTable<'_>,
-    from: SourceType,
-    to: SourceType,
+    from: UpperType,
+    to: UpperType,
     pairs: &dyn Fn() -> Option<Pairs>,
 ) -> Result<Relation, LibraryError> {
-    let of_class = |ty| {
+    let of_class = |ty: UpperType| {
         let class = class_of(ty).expect("a class or an array of one can have type arguments");
-        class_use(class, ty)
+        class_use(class, ty.ty())
     };
-    let of_part = |part: SourceType| {
+    let of_part = |part: UpperType| {
         let mut question = Question {
             pairs: pairs(),
             ..Question::new(classes)
@@ -230,7 +230,7 @@ pub(super) fn bounds_of_value(
 /// because the virtual machine takes no other array there.
 pub(super) fn erasure_of_variable(
     classes: &ClassTable<'_>,
-    declared: SourceType,
+    declared: UpperType,
     dims: u8,
     capture: &Capture,
     position: usize,
@@ -238,15 +238,15 @@ pub(super) fn erasure_of_variable(
     let bounds = Question::new(classes).written_bounds(capture, position)?;
     // Each reference passes for one of an interface (JVMS 25 §4.10.1.2).
     let takes_all = class_of(declared).is_some_and(|it| {
-        is_interface(classes, it) && declared == SourceType::with_dims(it.into(), dims)
+        is_interface(classes, it) && UpperType::erased(it).array(dims) == Ok(declared)
     });
     for bound in bounds {
-        let SourceType::Class(class, _) = erased(classes, bound)?? else {
+        let Some(class) = erased(classes, bound)??.as_class() else {
             return Err(NoType::Unsupported.into());
         };
-        let erasure = SourceType::with_dims(class.into(), dims);
+        let erasure = UpperType::from(class).array(dims)?;
         if takes_all || is_reference_subtype(classes, erasure, declared)? {
-            return Ok(erasure);
+            return Ok(erasure.ty());
         }
     }
     Err(Unknown::Mismatch.into())
@@ -399,7 +399,7 @@ impl<'c, 'l> Question<'c, 'l> {
     fn can_be_subclass(&self, class: ClassType, ty: SourceType) -> bool {
         match erased(self.classes, ty) {
             Ok(Ok(ty)) => {
-                is_reference_subtype(self.classes, SourceType::erased(class), ty) != Ok(false)
+                is_reference_subtype(self.classes, UpperType::erased(class), ty) != Ok(false)
             }
             Ok(Err(_)) | Err(_) => true,
         }
@@ -699,7 +699,7 @@ impl<'c, 'l> Question<'c, 'l> {
     fn is_variable_subtype(&mut self, ty: SourceType, other: SourceType) -> Certain {
         let above = if let Some((capture, position)) = self.variable(ty) {
             // This needs no bound.
-            let objects = SourceType::with_dims(ClassType::Object.into(), ty.dims());
+            let objects = array_of_objects(ty.dims());
             let classes = self.classes;
             if let Ok(Ok(other)) = erased(classes, other)
                 && is_reference_subtype(classes, objects, other) == Ok(true)
@@ -914,7 +914,7 @@ impl<'c, 'l> Question<'c, 'l> {
             Err(reason) => {
                 // An unknown reference type is certainly a subtype only of what `Object` is one of,
                 // and an array of it only of what an array of `Object` is one of.
-                let objects = SourceType::with_dims(ClassType::Object.into(), from.dims());
+                let objects = array_of_objects(from.dims());
                 return Ok(if is_reference_subtype(classes, objects, to_erased)? {
                     Relation::Subtype
                 } else {
@@ -1024,11 +1024,17 @@ fn known_class<'c>(
     types.map_or(Err(Unknown::ClassFile), |it| Ok(&it[0]))
 }
 
+/// `Object`, or an array of it with `dims` dimensions.
+fn array_of_objects(dims: u8) -> UpperType {
+    let array = UpperType::object().array(dims);
+    array.expect("a type has as many dimensions")
+}
+
 /// The type without its type arguments.
 fn erased(
     classes: &ClassTable<'_>,
     ty: SourceType,
-) -> Result<Result<SourceType, Unknown>, LibraryError> {
+) -> Result<Result<UpperType, Unknown>, LibraryError> {
     let Some(erasure) = classes.types().erasure(ty, &[]) else {
         return Ok(Err(Unknown::TypeArguments));
     };
@@ -1047,7 +1053,7 @@ pub(super) fn is_known_subtype(
             return Ok(false);
         };
         // This needs no class file of `ty`.
-        if other == SourceType::object() {
+        if other == UpperType::object() {
             return Ok(true);
         }
         match type_in_file(classes, ty)? {
@@ -1063,7 +1069,10 @@ pub(super) fn is_known_subtype(
 fn type_in_file(
     classes: &ClassTable<'_>,
     ty: SourceType,
-) -> Result<Result<SourceType, Unknown>, LibraryError> {
+) -> Result<Result<UpperType, Unknown>, LibraryError> {
+    let Some(ty) = UpperType::of(ty) else {
+        return Ok(Err(Unknown::TypeArguments));
+    };
     let Some(class) = class_of(ty) else {
         return Ok(Ok(ty));
     };
@@ -1076,8 +1085,8 @@ fn type_in_file(
 
 #[cfg(test)]
 mod tests {
+    use super::Question;
     use super::Relation::{self, Either, No, Subtype, Unchecked, Undecided};
-    use super::{Question, relation};
     use crate::library::Library;
     use crate::sema::library_member::{MemberView, ParameterType, parameter_types};
     use crate::source_type::Unknown::{
@@ -1086,6 +1095,10 @@ mod tests {
     use crate::source_type::{ClassUse, Intersection, SourceType, TypeArguments};
     use crate::test_library::class_files::{class_path, erased};
     use crate::types::ClassTable;
+
+    fn relation(classes: &ClassTable<'_>, from: SourceType, to: SourceType) -> Relation {
+        super::relation(classes, classes.upper(from), classes.upper(to)).unwrap()
+    }
 
     const CLASSES: &str = "
         interface Coll = <E:{O}>{O}
@@ -1382,7 +1395,7 @@ mod tests {
         with_types(&pairs, |classes, types| {
             let mut wrong = Vec::new();
             for (row, &(from, to)) in rows.iter().zip(types) {
-                let found = relation(classes, from, to).unwrap();
+                let found = relation(classes, from, to);
                 if found != row.2 {
                     wrong.push((row, found));
                 }
@@ -1441,13 +1454,10 @@ mod tests {
             ] {
                 let (from, to) = types[at];
                 let to = other.map_or(to, |it| to.with_arguments(it));
-                let found = relation(classes, from.with_arguments(own), to).unwrap();
+                let found = relation(classes, from.with_arguments(own), to);
                 assert_eq!(found, expected, "{at}: {own:?} {other:?}");
             }
-            assert_eq!(
-                relation(classes, SourceType::Null, types[0].1).unwrap(),
-                Subtype
-            );
+            assert_eq!(relation(classes, SourceType::Null, types[0].1), Subtype);
         });
     }
 
@@ -1468,7 +1478,7 @@ mod tests {
             .collect();
         with_types(&pairs, |classes, types| {
             for (row, types) in rows.iter().zip(types.chunks(2)) {
-                let part = |ty: SourceType| -> ClassUse { ty.as_class().unwrap() };
+                let part = |ty| -> ClassUse { classes.upper(ty).as_class().unwrap() };
                 for (a, b) in [(0, 1), (1, 0)] {
                     let intersection = Intersection {
                         class: part(types[a].0),
@@ -1476,7 +1486,7 @@ mod tests {
                     };
                     let id = classes.add_intersection(intersection).unwrap();
                     let from = SourceType::Intersection(id);
-                    let found = relation(classes, from, types[0].1).unwrap();
+                    let found = relation(classes, from, types[0].1);
                     assert_eq!(found, row.3, "{row:?}");
                 }
             }
@@ -1499,7 +1509,7 @@ mod tests {
             .collect();
         with_types(&pairs, |classes, types| {
             for (row, types) in rows.iter().zip(types.chunks(2)) {
-                let part = |ty: SourceType| -> ClassUse { ty.as_class().unwrap() };
+                let part = |ty| -> ClassUse { classes.upper(ty).as_class().unwrap() };
                 for (a, b) in [(0, 1), (1, 0)] {
                     let intersection = Intersection {
                         class: part(types[a].1),
@@ -1507,10 +1517,10 @@ mod tests {
                     };
                     let id = classes.add_intersection(intersection).unwrap();
                     let to = SourceType::Intersection(id);
-                    let found = relation(classes, types[0].0, to).unwrap();
+                    let found = relation(classes, types[0].0, to);
                     assert_eq!(found, row.3, "{row:?}");
                     // Each part of the target has its own part of the source.
-                    assert_eq!(relation(classes, to, to).unwrap(), Subtype, "{row:?}");
+                    assert_eq!(relation(classes, to, to), Subtype, "{row:?}");
                 }
             }
         });

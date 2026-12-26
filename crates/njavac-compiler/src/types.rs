@@ -270,7 +270,7 @@ impl SourceType {
 
     /// The type as a diagnostic writes it.
     pub(crate) fn source_name(self, classes: &ClassTable<'_>) -> String {
-        let Some((id, dims)) = self.intersection() else {
+        let Some((id, dims)) = classes.upper(self).intersection() else {
             return self.erasure(classes).source_name(classes);
         };
         let intersection = classes.intersection(id);

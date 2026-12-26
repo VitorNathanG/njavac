@@ -19,6 +19,7 @@ use crate::library::{
 };
 use crate::source_type::{
     Capture, CaptureId, ClassType, ClassUse, SourceType, Substitution, TypeArguments, Unknown,
+    UpperType,
 };
 use crate::span::Span;
 use crate::types::{ArrayElement, ClassTable, Type, erased_type};
@@ -176,7 +177,7 @@ impl MemberView<'_> {
 
 /// Read the class of `ty`, which a class file names, if this compiler lets its values pass.
 /// Values of inaccessible classes are valid too, but those of the JDK are unsupported.
-fn require_supported(classes: &ClassTable<'_>, ty: SourceType) -> Result<(), TypeError> {
+fn require_supported(classes: &ClassTable<'_>, ty: UpperType) -> Result<(), TypeError> {
     let Some(class) = class_of(ty) else {
         return Ok(());
     };
@@ -199,7 +200,7 @@ fn require_supported(classes: &ClassTable<'_>, ty: SourceType) -> Result<(), Typ
 
 /// The erasure of `ty`, which a class file names, after its class is read.
 pub(super) fn read_erasure(classes: &ClassTable<'_>, ty: SourceType) -> Result<Type, LibraryError> {
-    if let Some(class) = class_of(ty) {
+    if let Some(class) = UpperType::of(ty).and_then(class_of) {
         classes.read(class)?;
     }
     Ok(ty.erasure(classes))
@@ -236,8 +237,9 @@ fn used_type(
         let has_arguments = ty.generic.is_some() && !view.is_raw();
         (ty.erased.resolve(classes.types()), has_arguments)
     });
-    require_supported(classes, erasure)?;
-    let class = class_of(erasure).filter(|_| has_arguments);
+    let upper = classes.upper(erasure);
+    require_supported(classes, upper)?;
+    let class = class_of(upper).filter(|_| has_arguments);
     let can_have_arguments = class.map(|it| classes.has_raw_type(it)).transpose()?;
     Ok(if can_have_arguments == Some(true) {
         erasure.with_arguments(match view.view {
@@ -352,12 +354,12 @@ fn bounds_of_variable(
     position: usize,
 ) -> Result<Vec<ClassUse>, TypeError> {
     let bounds = bounds_of_value(classes, capture, position)?;
-    let declared = declared_type(classes, &declared.erased)?;
+    let declared = classes.upper(declared_type(classes, &declared.erased)?);
     let mut is_in_bound = false;
     let mut parts = Vec::with_capacity(bounds.len());
     for bound in bounds {
         let part = bound_type(classes, bound)?;
-        let erased = SourceType::with_dims(part.class.into(), dims);
+        let erased = UpperType::erased(part.class).array(dims)?;
         is_in_bound |= is_reference_subtype(classes, erased, declared)?;
         parts.push(part);
     }
@@ -385,6 +387,7 @@ fn bound_type(classes: &ClassTable<'_>, bound: SourceType) -> Result<ClassUse, T
     let erased = classes
         .types()
         .erasure(bound, &[])
+        .and_then(UpperType::of)
         .ok_or(Unknown::TypeArguments)?;
     if erased.is_array() {
         return Err(NoType::Unsupported.into());
@@ -550,8 +553,7 @@ fn declared_class<'t>(record: &'t ClassFileRecord, name: &str) -> Option<&'t Inn
 fn constant(ty: SourceType, value: &ConstantRecord) -> Option<CompileConstant> {
     let primitive = match value {
         ConstantRecord::String(units) => {
-            return ty
-                .is_string()
+            return (ty == SourceType::string())
                 .then(|| CompileConstant::String(JavaString::from_units(units.clone())));
         }
         ConstantRecord::Integer(value) if ty.is_boolean() => {
@@ -680,8 +682,12 @@ fn lower_bound_of_variable(
         return Ok(LowerBound::Null);
     };
     let lower = lower.array(ty.dims())?;
+    let is_within_upper = |lower| {
+        let (lower, upper) = (classes.upper(lower), classes.upper(upper));
+        is_reference_subtype(classes, lower, upper)
+    };
     let lower = match type_or_reason(known_type(classes, declared, Some(lower), view))? {
-        Ok(lower) if is_reference_subtype(classes, lower, upper)? => lower,
+        Ok(lower) if is_within_upper(lower)? => lower,
         Ok(_) | Err(NoType::Unknown(_)) => return Err(Unknown::LowerBound.into()),
         Err(reason) => return Err(reason.into()),
     };
@@ -716,7 +722,7 @@ fn variable_parameter(
     let (capture, position) = captured.expect("the type is a captured type variable");
     let dims = ty.dims();
     let bounds = bounds_of_variable(classes, declared, dims, &capture, position)?;
-    let declared_ty = declared_type(classes, &declared.erased)?;
+    let declared_ty = classes.upper(declared_type(classes, &declared.erased)?);
     let erasure = erasure_of_variable(classes, declared_ty, dims, &capture, position)?;
     let upper = type_of_bounds(classes, bounds)?.array(dims)?;
     let lower = lower_bound_of_variable(classes, declared, ty, upper, view)?;
@@ -868,7 +874,7 @@ fn thrown_class(
     let class = classes
         .types()
         .erasure(ty, &[])
-        .and_then(SourceType::as_class);
+        .and_then(|it| UpperType::of(it)?.as_class());
     Ok(class.map(|it| it.class.internal_name(classes).to_owned()))
 }
 
@@ -923,10 +929,10 @@ pub(super) fn is_permitted(
 }
 
 /// Whether a value of type `ty` can be thrown (JLS 25 §14.18).
-pub(super) fn is_throwable(classes: &ClassTable<'_>, ty: SourceType) -> Result<bool, LibraryError> {
+pub(super) fn is_throwable(classes: &ClassTable<'_>, ty: UpperType) -> Result<bool, LibraryError> {
     let throwable = classes.class_type(JAVA_LANG_THROWABLE)?;
-    Ok(ty.is_reference_or_null()
-        && is_reference_subtype(classes, ty, SourceType::erased(throwable))?)
+    Ok(ty.ty().is_reference_or_null()
+        && is_reference_subtype(classes, ty, UpperType::erased(throwable))?)
 }
 
 /// Whether `exception` is a checked exception class (JLS 25 §11.1.1).

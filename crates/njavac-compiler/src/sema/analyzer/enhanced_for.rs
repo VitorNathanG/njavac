@@ -9,7 +9,7 @@ use super::super::subtyping::is_reference_subtype;
 use super::super::{Finality, resolve_declared_type};
 use super::attribution::LooseConversion;
 use super::{DaDuState, LoopClose, MethodAnalyzer, merge_with_opt};
-use crate::source_type::SourceType;
+use crate::source_type::{SourceType, UpperType};
 
 impl<'m> MethodAnalyzer<'_, '_, 'm> {
     /// Validate a statement that can be reached. It can always complete normally.
@@ -60,8 +60,8 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         let classes = self.class.classes;
         let span = exprs.span(expr);
         if ty.is_reference() && ty != SourceType::Null {
-            let iterable = SourceType::erased(classes.class_type(JAVA_LANG_ITERABLE)?);
-            if is_reference_subtype(classes, ty, iterable)? {
+            let iterable = UpperType::erased(classes.class_type(JAVA_LANG_ITERABLE)?);
+            if is_reference_subtype(classes, classes.upper(ty), iterable)? {
                 let message = "an enhanced `for` over an `Iterable` is unsupported";
                 return Err(Diagnostic::unsupported_semantic(span, message).into());
             }

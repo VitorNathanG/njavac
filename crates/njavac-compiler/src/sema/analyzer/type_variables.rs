@@ -5,7 +5,7 @@ use super::MethodAnalyzer;
 use crate::ast::{ExprArena, ExprId, Name, Visibility};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::ACC_PRIVATE;
-use crate::sema::subtyping::unboxed_type;
+use crate::sema::subtyping::boxed_value;
 use crate::source_type::SourceType;
 
 /// The kind of member that an expression selects.
@@ -35,7 +35,7 @@ impl MethodAnalyzer<'_, '_, '_> {
         ty: SourceType,
         exprs: &ExprArena,
     ) -> bool {
-        ty.is_string() && !self.is_of_type_variable(expr, exprs)
+        ty == SourceType::string() && !self.is_of_type_variable(expr, exprs)
     }
 
     /// Refuse `use_` of a value whose type is a type variable.
@@ -58,8 +58,10 @@ impl MethodAnalyzer<'_, '_, '_> {
         operands: [(ExprId, SourceType); 2],
         exprs: &ExprArena,
     ) -> SemaResult<()> {
-        for (expr, _) in operands.into_iter().filter(|(_, ty)| ty.is_string()) {
-            self.require_no_type_variable(expr, "an addition of", exprs)?;
+        for (expr, ty) in operands {
+            if self.class.classes.upper(ty).is_string() {
+                self.require_no_type_variable(expr, "an addition of", exprs)?;
+            }
         }
         Ok(())
     }
@@ -74,7 +76,7 @@ impl MethodAnalyzer<'_, '_, '_> {
         exprs: &ExprArena,
     ) -> SemaResult<()> {
         let has_value = |ty: SourceType| {
-            ty.as_primitive().is_some() || unboxed_type(self.class.classes, ty).is_some()
+            ty.as_primitive().is_some() || boxed_value(self.class.classes, ty).is_some()
         };
         if operands.iter().all(|&(_, ty)| has_value(ty)) {
             for (expr, _) in operands {
@@ -98,7 +100,8 @@ impl MethodAnalyzer<'_, '_, '_> {
         if !self.is_of_type_variable(qualifier, exprs) {
             return Ok(());
         }
-        let Some(class) = ty.as_class().and_then(|it| it.class.as_source()) else {
+        let class = self.class.classes.upper(ty).as_class();
+        let Some(class) = class.and_then(|it| it.class.as_source()) else {
             return Ok(());
         };
         let members = self.class.all.of(class);

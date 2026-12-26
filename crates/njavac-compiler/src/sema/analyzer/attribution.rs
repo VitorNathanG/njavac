@@ -4,8 +4,8 @@ use crate::ast::{
 };
 use crate::primitive::PrimitiveType;
 use crate::source_type::{
-    Certain, ClassId, ClassType, ClassUse, JAVA_LANG_OBJECT, SourceType, TypeArguments, Unknown,
-    all_hold, known_if,
+    Certain, ClassId, ClassType, ClassUse, IntersectionId, JAVA_LANG_OBJECT, SourceType,
+    TypeArguments, Unknown, UpperType, all_hold, known_if,
 };
 use crate::types::{ClassTable, Type};
 use std::borrow::Cow;
@@ -33,7 +33,7 @@ use super::super::member::{Denied, Found, FoundField, FoundMethod, undecided_met
 use super::super::overriding::invocation;
 use super::super::relation::{CallTypes, Phase, Relation, is_parameter_subtype, relation};
 use super::super::subtyping::{
-    Support, is_castable, is_erased_subtype, is_interface, is_loosely_applicable,
+    Support, boxed_value, is_castable, is_erased_subtype, is_interface, is_loosely_applicable,
     is_reference_subtype, is_strict_applicable, least_upper_bound, reference_comparison,
     type_of_two_values, unboxed_type,
 };
@@ -225,7 +225,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             && part == qualifier
         {
             let access = FieldAccess::Direct;
-            let class = SourceType::erased(class);
+            let class = UpperType::erased(class);
             return self.resolve_member_field(expr, class, name, access, true, usage);
         }
         if let ExprKind::Super(interface) = &exprs[qualifier] {
@@ -246,12 +246,12 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let receiver = self.validate_expr_value(qualifier, exprs);
         self.early_construction = early_construction;
         let receiver = receiver?;
-        self.require_accessible_type(receiver, name)?;
+        let upper = self.class.classes.upper(receiver);
+        self.require_accessible_type(upper, name)?;
         self.require_no_private_member(qualifier, receiver, name, MemberKind::Field, exprs)?;
-        if receiver.is_class_or_intersection() {
+        if upper.is_class_or_intersection() {
             let access = FieldAccess::Expression;
-            let target =
-                self.resolve_member_field(expr, receiver, name, access, !is_this, usage)?;
+            let target = self.resolve_member_field(expr, upper, name, access, !is_this, usage)?;
             if is_own
                 && self.early_construction
                 && let Some(NamedVariable::Field(_, field)) = self.class.variable_in_scope(name)?
@@ -286,8 +286,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
 
     /// Check that members of a value of type `ty` can be used (JLS 25 §6.6.1). For an intersection
     /// that depends on the part that has the member.
-    pub(super) fn require_accessible_type(&self, ty: SourceType, name: &Name) -> SemaResult<()> {
-        if matches!(ty, SourceType::Intersection(_)) || self.class.is_accessible_type(ty)? {
+    pub(super) fn require_accessible_type(&self, ty: UpperType, name: &Name) -> SemaResult<()> {
+        if ty.as_intersection().is_some() || self.class.is_accessible_type(ty.ty())? {
             return Ok(());
         }
         Err(Diagnostic::semantic(
@@ -295,7 +295,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             format!(
                 "cannot select `{}` from a value of type `{}`, which is not public in its package",
                 name.text,
-                ty.source_name(self.class.classes)
+                ty.ty().source_name(self.class.classes)
             ),
         )
         .into())
@@ -306,7 +306,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     fn resolve_member_field(
         &mut self,
         expr: ExprId,
-        object: SourceType,
+        object: UpperType,
         name: &Name,
         access: FieldAccess,
         is_qualified: bool,
@@ -317,13 +317,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let permission = self.field_permission(object, access)?;
         let members = self.class.all;
         let mut found = members.find_fields(searched, &name.text, permission)?;
-        if let SourceType::Intersection(id) = object {
+        if let Some(id) = object.as_intersection() {
             self.retain_accessible_fields(id, &mut found, name, permission)?;
         }
         let field = found.only(name)?.ok_or_else(|| unknown_symbol(name))?;
-        let class = match object {
-            SourceType::Intersection(id) => self.part_for_field(id, field, name, permission)?,
-            _ => searched.class,
+        let class = match object.as_intersection() {
+            Some(id) => self.part_for_field(id, field, name, permission)?,
+            None => searched.class,
         };
         if access == FieldAccess::Direct && !self.class.all.is_static(field) {
             return Err(Diagnostic::semantic(
@@ -344,7 +344,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 FieldUse::Assign => true,
                 // A numeric or boolean result must be within the lower bound. That of a
                 // concatenation is cast to the upper bounds instead.
-                FieldUse::Update => unboxed_type(self.class.classes, *upper).is_some(),
+                FieldUse::Update => boxed_value(self.class.classes, *upper).is_some(),
             }
         {
             *lower = lower_bound_of_field(self.class.classes, field, *upper, view)?;
@@ -689,8 +689,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let source = self.validate_cast_operand(inner, target, exprs)?;
         let source = match source {
             SourceType::Primitive(primitive) => {
-                let boxed = SourceType::erased(self.wrapper(primitive)?);
-                if !is_reference_subtype(self.class.classes, boxed, target)? {
+                let boxed = UpperType::erased(self.wrapper(primitive)?);
+                if !is_reference_subtype(self.class.classes, boxed, UpperType::of_target(target))? {
                     return Err(self.incompatible(source, target, exprs.span(inner)).into());
                 }
                 self.box_value(inner, primitive, primitive)?
@@ -699,8 +699,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         };
         self.require_castable(source, target, exprs.span(inner))?;
         // The verifier gives `null` no class, so its cast is kept.
+        let classes = self.class.classes;
         let is_checked = source == SourceType::Null
-            || !is_reference_subtype(self.class.classes, source, target)?;
+            || !is_reference_subtype(classes, classes.upper(source), UpperType::of_target(target))?;
         if is_checked {
             self.accept_wider(inner, Type::object(), exprs)?;
             let conversion = UseConversion::Cast(target.erasure(self.class.classes));
@@ -736,7 +737,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         span: Span,
     ) -> SemaResult<()> {
         let classes = self.class.classes;
-        if source.is_reference_or_null() && is_castable(classes, source, target)? {
+        if source.is_reference_or_null()
+            && is_castable(classes, classes.upper(source), UpperType::of_target(target))?
+        {
             return Ok(());
         }
         Err(self.incompatible(source, target, span).into())
@@ -778,7 +781,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         source: SourceType,
         target: SourceType,
     ) -> Result<Option<LooseConversion>, LibraryError> {
-        if !is_loosely_applicable(self.class.classes, source, target)? {
+        let classes = self.class.classes;
+        let upper = classes.upper(source);
+        if !is_loosely_applicable(classes, upper, UpperType::of_target(target))? {
             return Ok(None);
         }
         Ok(Some(if let Some(target) = target.as_primitive() {
@@ -795,7 +800,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     /// The type of the value of an operand of type `ty`, which is unboxed if that is a wrapper
     /// class (JLS 25 §5.1.8).
     fn value_type(&self, ty: SourceType) -> SourceType {
-        unboxed_type(self.class.classes, ty).map_or(ty, SourceType::from)
+        boxed_value(self.class.classes, ty).map_or(ty, |(_, value)| value.into())
     }
 
     /// Unbox `expr` if its type `ty` is a wrapper class. Returns the type of the value.
@@ -816,12 +821,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
 
     /// The conversion to `target` of a value whose type `ty` is primitive or a wrapper class.
     fn conversion_to_primitive(&self, ty: SourceType, target: PrimitiveType) -> UseConversion {
-        let value = Conversion::new(self.value_type(ty).primitive(), target);
-        match ty.as_class() {
-            None => UseConversion::Primitive(value),
-            Some(wrapper) => UseConversion::Unboxing {
-                wrapper: wrapper.class,
-                value,
+        match boxed_value(self.class.classes, ty) {
+            None => UseConversion::Primitive(Conversion::new(ty.primitive(), target)),
+            Some((wrapper, value)) => UseConversion::Unboxing {
+                wrapper,
+                value: Conversion::new(value, target),
                 is_checked: false,
             },
         }
@@ -849,16 +853,17 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
         let classes = self.class.classes;
         let incompatible = || self.incompatible(source, target.into(), span);
-        let unboxed = source.as_class().zip(unboxed_type(classes, source));
-        let (wrapper, value, is_checked) = if let Some((own, value)) = unboxed {
+        let (wrapper, value, is_checked) = if let Some((own, value)) = boxed_value(classes, source)
+        {
             if !primitive_widens_to(value, target) {
                 return Err(incompatible().into());
             }
-            (own.class, value, false)
+            (own, value, false)
         } else {
             let wrapper = self.wrapper(target)?;
             let is_null = source == SourceType::Null;
-            if is_null || !is_castable(classes, source, SourceType::erased(wrapper))? {
+            let upper = classes.upper(source);
+            if is_null || !is_castable(classes, upper, UpperType::erased(wrapper))? {
                 return Err(incompatible().into());
             }
             (wrapper, target, true)
@@ -952,7 +957,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             let target = match (class, &exprs[base]) {
                 (Some((class, _)), _) => self.resolve_member_field(
                     step,
-                    SourceType::erased(class),
+                    UpperType::erased(class),
                     name,
                     FieldAccess::Direct,
                     true,
@@ -975,18 +980,19 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             self.validate_expr_value(base, exprs)?
         };
         for &step in steps.iter().rev() {
+            let upper = self.class.classes.upper(ty);
             if let ExprKind::Select { qualifier, name } = &exprs[step] {
-                self.require_accessible_type(ty, name)?;
+                self.require_accessible_type(upper, name)?;
                 let kind = MemberKind::Field;
                 self.require_no_private_member(*qualifier, ty, name, kind, exprs)?;
             }
             ty = match &exprs[step] {
-                ExprKind::Select { qualifier, name } if ty.is_class_or_intersection() => {
+                ExprKind::Select { qualifier, name } if upper.is_class_or_intersection() => {
                     let is_this = is_this(exprs, *qualifier);
                     let access = FieldAccess::Expression;
                     let usage = FieldUse::Read;
                     let target =
-                        self.resolve_member_field(step, ty, name, access, !is_this, usage)?;
+                        self.resolve_member_field(step, upper, name, access, !is_this, usage)?;
                     self.require_target_assigned(target, name.span)?;
                     self.record_field_value(step, target, name.span)?;
                     let field_ty = self.target_type(target);
@@ -1223,7 +1229,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     };
                     if matches!(attribution, DirectAttribution::StringConcat) {
                         for (operand, ty) in [(left_expr, left_ty), (right_expr, right_ty)] {
-                            if !ty.is_string() {
+                            if !self.class.classes.upper(ty).is_string() {
                                 self.accept_wider(operand, Type::object(), exprs)?;
                             }
                         }
@@ -1421,7 +1427,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     ) -> Option<PrimitiveType> {
         let value = match ty.as_primitive() {
             Some(primitive) => primitive,
-            None => unboxed_type(self.class.classes, ty)?,
+            None => boxed_value(self.class.classes, ty)?.1,
         };
         // A reference conditional can have a primitive target.
         let is_reference = self.expr_facts.is_reference_kind(exprs.unwrap_parens(expr))
@@ -1451,11 +1457,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             Some(PolyContext::Argument) => return Ok(SourceType::object()),
             None => self.require_no_wrapper_variable(arms, exprs)?,
         }
-        let mut types = [SourceType::Null; 2];
+        let mut types = [UpperType::NULL; 2];
         for (boxed, (_, ty)) in types.iter_mut().zip(arms) {
             *boxed = match ty {
-                SourceType::Primitive(primitive) => SourceType::erased(self.wrapper(primitive)?),
-                _ => ty,
+                SourceType::Primitive(primitive) => UpperType::erased(self.wrapper(primitive)?),
+                _ => self.class.classes.upper(ty),
             };
         }
         let ty = least_upper_bound(self.class.classes, &types)?;
@@ -1469,8 +1475,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             ty
         };
         let is_variable = |(arm, _): (ExprId, SourceType)| self.is_of_type_variable(arm, exprs);
-        if types[1] == SourceType::Null && is_variable(arms[0])
-            || types[0] == SourceType::Null && is_variable(arms[1])
+        if types[1] == UpperType::NULL && is_variable(arms[0])
+            || types[0] == UpperType::NULL && is_variable(arms[1])
         {
             self.record_variable_type(expr);
         }
@@ -1479,10 +1485,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 self.box_value(arm, primitive, primitive)?;
             } else if ty.intersection().is_none() {
                 // The class of an intersection does not have the members of its interfaces.
-                self.accept_wider(arm, ty.erasure(self.class.classes), exprs)?;
+                self.accept_wider(arm, ty.ty().erasure(self.class.classes), exprs)?;
             }
         }
-        Ok(ty)
+        Ok(ty.ty())
     }
 
     fn validate_assign(
@@ -1563,7 +1569,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     /// §5.1.6.1).
     fn is_string_castable(&self, upper: SourceType) -> Result<Certain, LibraryError> {
         let classes = self.class.classes;
-        let string = SourceType::string();
+        let string = UpperType::erased(ClassType::String);
+        let upper = classes.upper(upper);
         if !is_reference_subtype(classes, string, upper)? {
             return Ok(Ok(false));
         }
@@ -1642,11 +1649,17 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 }
                 is_string
             } else {
-                op == BinOp::Add && target_ty.is_string()
-                    || is_string && is_strict_applicable(self.class.classes, source_ty, target_ty)?
+                let classes = self.class.classes;
+                op == BinOp::Add && target_ty == SourceType::string()
+                    || is_string
+                        && is_strict_applicable(
+                            classes,
+                            classes.upper(source_ty),
+                            UpperType::of_target(target_ty),
+                        )?
             };
         let attribution = if is_concat {
-            if !source_ty.is_string() {
+            if !self.class.classes.upper(source_ty).is_string() {
                 self.accept_wider(value, Type::object(), exprs)?;
             }
             DirectAttribution::StringConcat
@@ -1715,12 +1728,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         promoted: PrimitiveType,
     ) {
         self.convert_operand(target, ty, promoted);
-        let value = Conversion::new(promoted, self.value_type(ty).primitive());
-        let conversion = match ty.as_class() {
-            None => UseConversion::Primitive(value),
-            Some(wrapper) => UseConversion::Boxing {
-                value,
-                wrapper: wrapper.class,
+        let conversion = match boxed_value(self.class.classes, ty) {
+            None => UseConversion::Primitive(Conversion::new(promoted, ty.primitive())),
+            Some((wrapper, value)) => UseConversion::Boxing {
+                value: Conversion::new(promoted, value),
+                wrapper,
             },
         };
         self.expr_facts
@@ -2211,18 +2223,28 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     ) -> SemaResult<Candidates<'c>> {
         let access = self.method_access(qualifier)?;
         let mut candidates = self.method_candidates(searched, name, argument_count, access)?;
-        if let MethodQualifier::Expression(SourceType::Intersection(id)) = qualifier {
+        if let Some(id) = self.intersection_qualifier(qualifier) {
             self.retain_accessible_methods(id, &mut candidates, name, access)?;
         }
         Ok(candidates)
     }
 
+    /// The intersection type of the expression that is `qualifier`, if it has one.
+    fn intersection_qualifier(&self, qualifier: MethodQualifier) -> Option<IntersectionId> {
+        match qualifier {
+            MethodQualifier::Expression(ty) => self.class.classes.upper(ty).as_intersection(),
+            _ => None,
+        }
+    }
+
     fn method_access(&self, qualifier: MethodQualifier) -> SemaResult<Access<'c>> {
         Ok(match qualifier {
             MethodQualifier::ClassName(class) => {
-                self.class.access_through(SourceType::erased(class))?
+                self.class.access_through(UpperType::erased(class))?
             }
-            MethodQualifier::Expression(ty) => self.class.access_through(ty)?,
+            MethodQualifier::Expression(ty) => {
+                self.class.access_through(self.class.classes.upper(ty))?
+            }
             MethodQualifier::None
             | MethodQualifier::Super
             | MethodQualifier::EnclosingSuper(_)
@@ -2465,7 +2487,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 ClassUse::erased(ClassType::Object)
             }
             MethodQualifier::Expression(ty) => {
-                let searched = self.class.searched_class(ty)?;
+                let searched = self.class.searched_class(classes.upper(ty))?;
                 searched.expect("a method is called on a class or array")
             }
         };
@@ -2488,12 +2510,12 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         };
         let (chosen, arg_types) =
             self.select_candidate(candidates, callee, receiver, args, exprs)?;
-        let part = match qualifier {
-            MethodQualifier::Expression(SourceType::Intersection(id)) => {
+        let part = match self.intersection_qualifier(qualifier) {
+            Some(id) => {
                 let access = self.method_access(qualifier)?;
                 Some(self.part_for_method(id, &chosen.method, name, access)?)
             }
-            _ => None,
+            None => None,
         };
 
         let enclosing = match (qualifier, class) {
@@ -2989,7 +3011,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
 
         let receiver = self.validate_expr_value(qualifier, exprs)?;
-        self.require_accessible_type(receiver, method_name)?;
+        self.require_accessible_type(self.class.classes.upper(receiver), method_name)?;
         let kind = MemberKind::Method;
         self.require_no_private_member(qualifier, receiver, method_name, kind, exprs)?;
         if receiver.is_array() && method_name.text == "clone" && args.is_empty() {
@@ -3056,7 +3078,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         span: Span,
     ) -> SemaResult<DirectAttribution> {
         let classes = self.class.classes;
-        match reference_comparison(classes, left, right)? {
+        match reference_comparison(classes, classes.upper(left), classes.upper(right))? {
             Support::Valid => Ok(DirectAttribution::RefCompare),
             Support::Unsupported => Err(Diagnostic::unsupported_semantic(
                 span,
@@ -3117,7 +3139,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         // Only a constant can be narrowed, also before it is boxed.
         let narrowed = target
             .as_primitive()
-            .or_else(|| unboxed_type(self.class.classes, target));
+            .or_else(|| unboxed_type(self.class.classes, UpperType::of_target(target)));
         let constant = self.expr_facts.expr_primitive_constant(expr);
         if let Some(narrowed) =
             narrowed.filter(|&it| is_implicit_constant_narrowing(it.into(), source, constant))
@@ -3696,7 +3718,8 @@ impl MethodCandidate<'_> {
         to: SourceType,
     ) -> Result<Certain, LibraryError> {
         if !from.is_reference() || !to.is_reference() {
-            return is_strict_applicable(classes, from, to).map(Ok);
+            let to = UpperType::of_target(to);
+            return is_strict_applicable(classes, classes.upper(from), to).map(Ok);
         }
         // Both parameters of one class are raw, or none is.
         let is_perhaps = |ty: SourceType| ty.arguments() == TypeArguments::Perhaps;
@@ -3848,7 +3871,7 @@ fn named_type(
     classes: &ClassTable<'_>,
     ty: SourceType,
 ) -> Result<Option<SourceType>, LibraryError> {
-    let Some((id, dims)) = ty.intersection() else {
+    let Some((id, dims)) = classes.upper(ty).intersection() else {
         return Ok(Some(ty));
     };
     let intersection = classes.intersection(id);
@@ -4026,7 +4049,8 @@ fn preferred_candidate(
             }
             // A raw result converts to one with type arguments (§8.4.5).
             let found = if other.is_reference() {
-                relation(classes, result, other)?
+                let (from, to) = (classes.upper(result), classes.upper(other));
+                relation(classes, from, to)?
             } else if result == other {
                 Relation::Subtype
             } else {
@@ -4067,7 +4091,7 @@ fn preferred_candidate(
         result.arguments()
     } else if possible
         .iter()
-        .any(|&it| results[it].intersection().is_some())
+        .any(|&it| classes.upper(results[it]).intersection().is_some())
     {
         // No type covers intersection types with different type arguments.
         return Ok(Err(NotPreferred::Undecided));

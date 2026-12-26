@@ -399,7 +399,7 @@ pub(super) fn eval_constant<'a>(
         ExprKind::Binary { op, left, right } => {
             // String `+` folds iteratively via `ConcatFact` in binary-chain passes.
             debug_assert!(
-                !(*op == BinOp::Add && result_ty.is_string()),
+                !(*op == BinOp::Add && result_ty == SourceType::string()),
                 "String concatenation must fold through ConcatFact"
             );
             fold_binary(*op, child_constant(*left), child_constant(*right))
@@ -492,7 +492,9 @@ pub(super) fn fold_unary(op: UnaryOp, inner: &ConstantFact) -> ConstantFact {
 /// (JLS 25 §15.29).
 pub(super) fn fold_reference_cast(target: SourceType, inner: &ConstantFact) -> ConstantFact {
     match inner {
-        ConstantFact::Value(value @ CompileConstant::String(_)) if target.is_string() => {
+        ConstantFact::Value(value @ CompileConstant::String(_))
+            if target == SourceType::string() =>
+        {
             ConstantFact::Value(value.clone())
         }
         _ => ConstantFact::NonConstant,
@@ -651,7 +653,7 @@ pub(super) fn fold_conditional(
                 {
                     Value(CompileConstant::Primitive(value.convert(target)))
                 }
-                (Value(CompileConstant::String(value)), ty) if ty.is_string() => {
+                (Value(CompileConstant::String(value)), ty) if ty == SourceType::string() => {
                     Value(CompileConstant::String(value.clone()))
                 }
                 _ => NonConstant,

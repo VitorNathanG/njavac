@@ -71,7 +71,9 @@ use crate::library::{
     LibraryError, MethodRecord, Origin, SERIALIZABLE, Selection, Supertype,
 };
 use crate::primitive::PrimitiveType;
-use crate::source_type::{ClassId, ClassType, ClassUse, IntersectionId, SourceElement, SourceType};
+use crate::source_type::{
+    ClassId, ClassType, ClassUse, IntersectionId, SourceElement, SourceType, UpperType,
+};
 use crate::span::Span;
 use crate::types::{
     ArrayElement, ArrayType, ClassTable, ClassTableError, InducedClass, LocalContext, LocalScope,
@@ -2092,13 +2094,13 @@ impl<'a> ClassContext<'a> {
     /// The class in which a member of a value of type `ty` is searched, if it can have members
     /// that a class declares: for an intersection the one that it induces. Its type arguments come
     /// from a new capture each time.
-    fn searched_class(&self, ty: SourceType) -> Result<Option<ClassUse>, LibraryError> {
-        match ty {
-            SourceType::Intersection(id) => {
+    fn searched_class(&self, ty: UpperType) -> Result<Option<ClassUse>, LibraryError> {
+        match ty.as_intersection() {
+            Some(id) => {
                 let induced = self.induced_class(id)?;
                 self.classes.induced_type(id, &induced).map(Some)
             }
-            _ => Ok(ty.as_class()),
+            None => Ok(ty.as_class()),
         }
     }
 
@@ -2110,10 +2112,10 @@ impl<'a> ClassContext<'a> {
     }
 
     /// How a value of type `ty` selects a member (JLS 25 §6.6.2.1).
-    fn access_through(&self, ty: SourceType) -> Result<Access<'a>, LibraryError> {
-        let class = match ty {
-            SourceType::Intersection(id) => Some(self.induced_class(id)?.class),
-            _ => ty.as_class().map(|it| it.class),
+    fn access_through(&self, ty: UpperType) -> Result<Access<'a>, LibraryError> {
+        let class = match ty.as_intersection() {
+            Some(id) => Some(self.induced_class(id)?.class),
+            None => ty.as_class().map(|it| it.class),
         };
         let types = match class {
             Some(class) => self.classes.supertypes(class)?,
@@ -2232,7 +2234,7 @@ fn resolve_exceptions(throws: &[QualifiedName], scope: Scope<'_>) -> SemaResult<
 /// The class of exceptions that `name` denotes.
 fn resolve_exception(name: &QualifiedName, scope: Scope<'_>) -> SemaResult<ClassType> {
     let class = scope.resolve_class(name, name.span())?;
-    if !is_throwable(scope.classes, SourceType::erased(class))? {
+    if !is_throwable(scope.classes, UpperType::erased(class))? {
         let message = format!("`{}` is not a subclass of `Throwable`", name.name.text);
         return Err(Diagnostic::semantic(name.span(), message).into());
     }
@@ -2618,6 +2620,7 @@ fn resolve_constant_values(
         }
 
         fn is_comparable(&mut self, a: SourceType, b: SourceType) -> bool {
+            let (a, b) = (self.classes.upper(a), self.classes.upper(b));
             let comparison = reference_comparison(self.classes, a, b);
             self.answer(comparison) == Some(Support::Valid)
         }
@@ -2731,7 +2734,7 @@ fn resolve_constant_values(
                         // Both operands are already evaluated unconditionally so cycles poison.
                         let (rt_ty, rf) = values.pop().expect("missing right binary operand");
                         let (lt_ty, lf) = values.pop().expect("missing left binary operand");
-                        if op == BinOp::Add && (lt_ty.is_string() || rt_ty.is_string()) {
+                        if op == BinOp::Add && [lt_ty, rt_ty].contains(&SourceType::string()) {
                             values.push((SourceType::string(), ConcatFact::combine(lf, rf)));
                         } else {
                             let (lt, rt) = (lt_ty.as_primitive()?, rt_ty.as_primitive()?);
@@ -2813,7 +2816,7 @@ fn resolve_constant_values(
                         }
                     }
                     (target, CompileConstant::String(s))
-                        if target.is_string() && expr_ty.is_string() =>
+                        if [target, expr_ty] == [SourceType::string(); 2] =>
                     {
                         Some(CompileConstant::String(s))
                     }
@@ -2992,8 +2995,9 @@ fn resolve_constant_values(
                         )
                         .into()
                     } else if tt.is_reference_or_null() && et.is_reference_or_null() {
-                        let ty = least_upper_bound(self.classes, &[tt, et]);
-                        self.answer(ty)??
+                        let types = [tt, et].map(|it| self.classes.upper(it));
+                        let ty = least_upper_bound(self.classes, &types);
+                        self.answer(ty)??.ty()
                     } else {
                         return None;
                     };
@@ -3333,7 +3337,7 @@ mod tests {
     use crate::source_type::{ClassType, SourceElement, SourceType};
     use crate::types::{ClassTable, Type};
 
-    use super::subtyping::{Support, least_upper_bound};
+    use super::subtyping::{self, Support};
     use super::{
         Bodies, ClassMembers, Conversion, ExpressionAttribution, Implementation, MethodHeader,
         QualifiedSuperclasses, UseConversion, analyze, analyze_declared, declare_classes,
@@ -3485,6 +3489,12 @@ mod tests {
     }
 
     /// A table with one source class.
+    fn least_upper_bound(table: &ClassTable<'_>, types: [SourceType; 2]) -> Option<SourceType> {
+        let types = types.map(|it| table.upper(it));
+        let bound = subtyping::least_upper_bound(table, &types).unwrap();
+        bound.map(|it| it.ty())
+    }
+
     fn table_with_class() -> (ClassTable<'static>, ClassType) {
         let mut table = ClassTable::new(standard());
         let class = table.declare("", "C", 0).unwrap();
@@ -3495,7 +3505,7 @@ mod tests {
     fn array_supertypes(table: &ClassTable<'_>) -> [SourceElement; 2] {
         let arrays =
             [PrimitiveType::Int, PrimitiveType::Long].map(|ty| SourceType::with_dims(ty.into(), 1));
-        let Ok(Some(SourceType::Intersection(common))) = least_upper_bound(table, &arrays) else {
+        let Some(SourceType::Intersection(common)) = least_upper_bound(table, arrays) else {
             panic!("the bound of two arrays is an intersection");
         };
         let serializable = table.class_type("java/io/Serializable").unwrap();
@@ -3505,8 +3515,10 @@ mod tests {
     #[test]
     fn reference_subtyping_covers_the_closed_type_universe() {
         let (table, source_class) = table_with_class();
-        let is_subtype =
-            |sub, sup| super::subtyping::is_reference_subtype(&table, sub, sup).unwrap();
+        let is_subtype = |sub, sup| {
+            let (sub, sup) = (table.upper(sub), table.upper(sup));
+            subtyping::is_reference_subtype(&table, sub, sup).unwrap()
+        };
         let [serializable_element, common_element] = array_supertypes(&table);
         let [object, string, serializable, cloneable] = [
             SourceType::object(),
@@ -3666,7 +3678,7 @@ mod tests {
             (sources(3), strings(2), serializables(2)),
         ] {
             for (x, y) in [(a, b), (b, a)] {
-                let found = least_upper_bound(&table, &[x, y]).unwrap();
+                let found = least_upper_bound(&table, [x, y]);
                 assert_eq!(found, Some(expected), "{x:?} with {y:?}");
             }
         }
@@ -3698,7 +3710,8 @@ mod tests {
                 Support::Invalid
             };
             for (x, y) in [(a, b), (b, a)] {
-                let found = super::subtyping::reference_comparison(&table, x, y).unwrap();
+                let (left, right) = (table.upper(x), table.upper(y));
+                let found = subtyping::reference_comparison(&table, left, right).unwrap();
                 assert_eq!(found, expected, "{x:?} == {y:?}");
             }
         }

@@ -12,7 +12,7 @@ use crate::library::{
 use crate::sema::accessor::{AccessedMember, FieldUse};
 use crate::sema::member::FoundField;
 use crate::sema::{FieldAccess, MethodHeader, ResolvedCall, ResolvedVar};
-use crate::source_type::{ClassId, ClassType, ClassUse, SourceType};
+use crate::source_type::{ClassId, ClassType, ClassUse, UpperType};
 
 /// The declaration of a static member.
 #[derive(Clone, Copy)]
@@ -289,7 +289,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     /// The permission for a field of the type `object`, which `access` selects.
     pub(super) fn field_permission(
         &self,
-        object: SourceType,
+        object: UpperType,
         access: FieldAccess,
     ) -> Result<Access<'c>, LibraryError> {
         let permission = self.scope.access;

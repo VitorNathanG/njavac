@@ -13,7 +13,7 @@ use crate::library::{
 };
 use crate::source_type::{
     CaptureId, ClassId, ClassType, ClassUse, Intersection, IntersectionId, JAVA_LANG_STRING,
-    LevelArguments, SourceType, TypeArgument, TypeArguments, TypeTable, Unknown,
+    LevelArguments, SourceType, TypeArgument, TypeArguments, TypeTable, Unknown, UpperType,
 };
 
 /// The classes of one compilation: those declared in source, in the order of the
@@ -151,6 +151,12 @@ impl<'l> ClassTable<'l> {
 
     pub(crate) fn library(&self) -> &UsedClasses<'l> {
         &self.library
+    }
+
+    /// The type of the class and the members that a value of the type `ty` has.
+    #[inline]
+    pub(crate) fn upper(&self, ty: SourceType) -> UpperType {
+        UpperType::of(ty).expect("no expression has the type")
     }
 
     pub(crate) fn intersection(&self, id: IntersectionId) -> Arc<Intersection> {

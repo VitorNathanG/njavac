@@ -10,7 +10,7 @@ use super::super::{ClosedResource, Finality, ResolvedVar};
 use super::attribution::{MethodQualifier, ResultUse};
 use super::type_variables::MemberKind;
 use super::{Assignments, MethodAnalyzer};
-use crate::source_type::SourceType;
+use crate::source_type::{SourceType, UpperType};
 
 impl<'m> MethodAnalyzer<'_, '_, 'm> {
     /// Validate a `try` statement with a resource. Return whether it can complete normally.
@@ -54,8 +54,9 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         exprs: &ExprArena,
     ) -> SemaResult<()> {
         let classes = self.class.classes;
-        let closeable = SourceType::erased(classes.class_type(JAVA_LANG_AUTO_CLOSEABLE)?);
-        if !ty.is_reference() || !is_reference_subtype(classes, ty, closeable)? {
+        let closeable = UpperType::erased(classes.class_type(JAVA_LANG_AUTO_CLOSEABLE)?);
+        let upper = classes.upper(ty);
+        if !ty.is_reference() || !is_reference_subtype(classes, upper, closeable)? {
             let message = format!(
                 "a resource of type `{}` is not an `AutoCloseable`",
                 ty.source_name(classes)
@@ -66,7 +67,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
             text: "close".to_owned(),
             span,
         };
-        self.require_accessible_type(ty, &name)?;
+        self.require_accessible_type(upper, &name)?;
         if let Resource::Variable(expr) = statement.resource {
             self.require_no_private_member(expr, ty, &name, MemberKind::Method, exprs)?;
         }

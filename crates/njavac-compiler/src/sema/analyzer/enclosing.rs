@@ -9,7 +9,7 @@ use crate::library::InnerClassRecord;
 use crate::sema::EnclosingInstance;
 use crate::sema::library_member::member_classes;
 use crate::sema::subtyping::is_reference_subtype;
-use crate::source_type::{ClassId, ClassType, ClassUse, SourceType};
+use crate::source_type::{ClassId, ClassType, ClassUse, SourceType, UpperType};
 use crate::span::Span;
 
 impl MethodAnalyzer<'_, '_, '_> {
@@ -121,12 +121,12 @@ impl MethodAnalyzer<'_, '_, '_> {
 
     /// Check that a value of type `ty` can be the enclosing instance of an object of the class
     /// `name`.
-    fn require_enclosing_type(&self, ty: SourceType, name: &Name) -> SemaResult<()> {
-        if let SourceType::Intersection(_) = ty {
+    fn require_enclosing_type(&self, ty: UpperType, name: &Name) -> SemaResult<()> {
+        if ty.as_intersection().is_some() {
             let message = format!(
                 "using `{}` of a value of type `{}` is unsupported",
                 name.text,
-                ty.source_name(self.class.classes)
+                ty.ty().source_name(self.class.classes)
             );
             return Err(Diagnostic::unsupported_semantic(name.span, message).into());
         }
@@ -143,9 +143,10 @@ impl MethodAnalyzer<'_, '_, '_> {
         exprs: &ExprArena,
     ) -> SemaResult<(SourceType, ClassUse)> {
         let ty = self.validate_expr_value(qualifier, exprs)?;
-        self.require_enclosing_type(ty, name)?;
+        let upper = self.class.classes.upper(ty);
+        self.require_enclosing_type(upper, name)?;
         self.require_no_private_member(qualifier, ty, name, MemberKind::Class, exprs)?;
-        let member = match ty.as_class() {
+        let member = match upper.as_class() {
             Some(it) => self.scope.created_member(it, name)?,
             None => None,
         };
@@ -246,13 +247,14 @@ impl MethodAnalyzer<'_, '_, '_> {
             let message = format!("`{}` takes no enclosing instance", name.text);
             return Err(Diagnostic::semantic(span, message).into());
         };
-        self.require_enclosing_type(ty, &name)?;
-        let outer = SourceType::erased(outer);
-        if ty.as_class().is_none() || !is_reference_subtype(classes, ty, outer)? {
+        let upper = classes.upper(ty);
+        self.require_enclosing_type(upper, &name)?;
+        let outer = UpperType::erased(outer);
+        if upper.as_class().is_none() || !is_reference_subtype(classes, upper, outer)? {
             let message = format!(
                 "the enclosing instance of `{}` must be a `{}`, not a `{}`",
                 name.text,
-                outer.source_name(classes),
+                outer.ty().source_name(classes),
                 ty.source_name(classes)
             );
             return Err(Diagnostic::semantic(span, message).into());

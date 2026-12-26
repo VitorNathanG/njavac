@@ -26,7 +26,7 @@ use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::java_string::JavaString;
 use crate::primitive::PrimitiveType;
-use crate::source_type::{ClassId, ClassType, SourceType};
+use crate::source_type::{ClassId, ClassType, SourceType, UpperType};
 use crate::span::Span;
 use crate::types::Type;
 
@@ -37,7 +37,7 @@ use super::library_member::{LowerBound, library_field};
 use super::member::{FoundField, NamedVariable};
 use super::scope;
 use super::static_import::ImportedField;
-use super::subtyping::{unboxed_type, uses_library};
+use super::subtyping::{boxed_value, uses_library};
 use super::{
     ASSERTIONS_DISABLED, Arguments, CallReceiver, ClassContext, ClosedResource, ConstructorCall,
     ConstructorId, ConstructorInfo, EnclosingInstance, ExprFacts, FieldAccess, FieldId, Finality,
@@ -1208,7 +1208,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         self.check_unqualified_field_context(class, field, name, is_simple_assign)?;
         let is_enclosing = class != self.class.this_class() && !self.class.all.is_static(field);
         let (access, permission) = if is_enclosing {
-            let through = self.class.access_through(SourceType::erased(owner))?;
+            let through = self.class.access_through(UpperType::erased(owner))?;
             (FieldAccess::Enclosing(class), through)
         } else {
             (FieldAccess::Direct, self.scope.access)
@@ -1314,11 +1314,11 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     /// subclass of the selector's type (JLS 25 §14.11.1).
     fn is_unsupported_selector(
         &self,
-        ty: SourceType,
+        ty: UpperType,
         groups: &[SwitchGroup],
         exprs: &ExprArena,
     ) -> SemaResult<bool> {
-        if uses_library(ty) || matches!(ty, SourceType::Intersection(_)) {
+        if uses_library(ty) || ty.as_intersection().is_some() {
             return Ok(true);
         }
         if ty.as_class().is_none_or(|it| it.class != ClassType::Object) {
@@ -1594,7 +1594,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                             (SourceType::Primitive(p), Some(CompileConstant::Primitive(val))) => {
                                 Some(CompileConstant::Primitive(val.convert(p)))
                             }
-                            (t, Some(CompileConstant::String(s))) if t.is_string() => {
+                            (t, Some(CompileConstant::String(s))) if t == SourceType::string() => {
                                 Some(CompileConstant::String(s.clone()))
                             }
                             _ => None,
@@ -2196,18 +2196,20 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
 
                 let declared_ty = self.validate_expr_value(*selector, exprs)?;
                 self.require_no_type_variable(*selector, "a switch over", exprs)?;
-                let selector_ty = match unboxed_type(self.class.classes, declared_ty) {
-                    Some(
+                let selector_ty = match boxed_value(self.class.classes, declared_ty) {
+                    Some((
+                        _,
                         PrimitiveType::Byte
                         | PrimitiveType::Short
                         | PrimitiveType::Char
                         | PrimitiveType::Int,
-                    ) => self.unboxed(*selector, declared_ty),
+                    )) => self.unboxed(*selector, declared_ty),
                     _ => declared_ty,
                 };
-                let selector_kind = if selector_ty.is_string() {
+                let upper = self.class.classes.upper(selector_ty);
+                let selector_kind = if upper.is_string() {
                     SwitchSelector::String
-                } else if self.is_unsupported_selector(selector_ty, groups, exprs)? {
+                } else if self.is_unsupported_selector(upper, groups, exprs)? {
                     return Err(Diagnostic::unsupported_semantic(
                         exprs.span(*selector),
                         "a switch over this type is unsupported",
@@ -2352,7 +2354,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                                         }
                                     }
                                     SwitchSelector::String => {
-                                        if !case_ty.is_string() {
+                                        if case_ty != SourceType::string() {
                                             return Err(Diagnostic::semantic(
                                                 span,
                                                 "switch case label must be a String constant expression",

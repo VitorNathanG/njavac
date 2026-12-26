@@ -3178,7 +3178,10 @@ mod tests {
             PrimitiveType::Boolean,
         ];
         let array = |element: PrimitiveType, dims| SourceType::with_dims(element.into(), dims);
-        let bound = |types: &[SourceType]| least_upper_bound(&classes, types).unwrap().unwrap();
+        let bound = |types: &[SourceType]| {
+            let types: Vec<_> = types.iter().map(|&it| classes.upper(it)).collect();
+            least_upper_bound(&classes, &types).unwrap().unwrap().ty()
+        };
         let value = |ty: SourceType| StackValue::from_type(ty.erasure(&classes)).unwrap();
         let widens =
             |from: SourceType, to: SourceType| value(from).is_assignable_to(&value(to), &classes);
