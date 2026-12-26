@@ -110,7 +110,7 @@ pub(super) fn check_type_arguments(
     types: &[Supertype],
 ) -> SemaResult<()> {
     let has_interfaces = !classes.parents(id).interfaces.is_empty();
-    if has_interfaces && let Some(ty) = conflicting_supertype(types) {
+    if has_interfaces && let Some(ty) = conflicting_supertype(classes.types(), types) {
         let message = format!(
             "{} `{}` inherits `{}` with different type arguments",
             class.noun(),

@@ -1321,9 +1321,12 @@ fn analyze_declared<'l>(
 ) -> Result<(ClassTable<'l>, Pass), CompileError> {
     let pass = analyze_classes(program, &mut classes, superclasses, scope_of_pass);
     // An error of the analysis can follow from this.
+    let library = classes.library().library();
     if classes.types().lacks_place() {
-        let library = classes.library().library();
         return Err(library.too_many_classes().into());
+    }
+    if classes.types().lacks_arguments() {
+        return Err(library.too_many_type_arguments().into());
     }
     Ok((classes, pass?))
 }
@@ -3326,6 +3329,7 @@ mod tests {
         MethodModifiers, ReturnTypeSyntax, Stmt, StmtKind, VarInit,
     };
     use crate::primitive::PrimitiveType;
+    use crate::source_type::TypeTable;
     use crate::source_type::{ClassType, SourceElement, SourceType};
     use crate::types::{ClassTable, Type};
 
@@ -3385,13 +3389,12 @@ mod tests {
                get(Lp/Other;)V",
         );
         let analyzed = |source: &str, places: u16| {
-            let program = crate::parser::parse(vec![crate::lexer::lex(source).unwrap()]).unwrap();
-            let superclasses = QualifiedSuperclasses::unknown(&program.classes);
-            let classes = declare_classes(&program, &["X.java".to_owned()], &library).unwrap();
-            for _ in places..u16::MAX {
-                classes.types().add_unnamed_class("A");
-            }
-            analyze_declared(&program, classes, &superclasses, Bodies::All).map(|_| ())
+            let fill = |types: &TypeTable| {
+                (places..u16::MAX).for_each(|_| {
+                    types.add_unnamed_class("A");
+                });
+            };
+            analyze_with(&library, source, fill).map(|_| ())
         };
         let valid = "class X { void f(p.Lib a) { a.get(); } }";
         let invalid = "class X { void f(p.Lib a) { a.get(); int b = true; } }";
@@ -3403,6 +3406,82 @@ mod tests {
         }
         assert_eq!(analyzed(valid, 2), Ok(()));
         assert!(matches!(analyzed(invalid, 2), Err(CompileError::Source(_))));
+    }
+
+    /// Analyze `source` with the table of types that `prepare` changes first.
+    fn analyze_with<'l>(
+        library: &'l crate::library::Library,
+        source: &str,
+        prepare: impl Fn(&TypeTable),
+    ) -> Result<ClassTable<'l>, CompileError> {
+        let program = crate::parser::parse(vec![crate::lexer::lex(source).unwrap()]).unwrap();
+        let superclasses = QualifiedSuperclasses::unknown(&program.classes);
+        let classes = declare_classes(&program, &["X.java".to_owned()], library).unwrap();
+        prepare(classes.types());
+        let analyzed = analyze_declared(&program, classes, &superclasses, Bodies::All);
+        analyzed.map(|(classes, _)| classes)
+    }
+
+    #[test]
+    fn a_list_of_type_arguments_without_a_place_ends_the_analysis() {
+        let (_root, library) = class_path(
+            "class p/Box = <T:{O}>{O}
+             interface p/Of = <T:{O}>{O}
+             interface p/Texts : - p/Of = {O}Lp/Of<Lp/Box<{S}>;>;
+             interface p/Boxes : - p/Of = {O}Lp/Of<Lp/Box<{I}>;>;
+             class p/Lib
+               all()Lp/Box; = ()Lp/Box<{S}>;",
+        );
+        let valid = "class X { void f(p.Lib a) { a.all(); } }";
+        let invalid = "class X { void f(p.Lib a) { a.all(); int b = true; } }";
+        let contradictory = "class X implements p.Texts, p.Boxes { }";
+        let with_places = |source: &str, places| {
+            let classes = analyze_with(&library, source, |types| types.fill_arguments(places))?;
+            Ok(classes.types().count_of_arguments())
+        };
+        for source in [valid, invalid, contradictory] {
+            let error = with_places(source, 0).unwrap_err();
+            let expected = "the program uses too many type arguments";
+            let CompileError::Library(error) = error else {
+                panic!("{source}: {error:?}");
+            };
+            assert_eq!(error.reason, expected, "{source}");
+        }
+        assert_eq!(with_places(valid, 1), Ok(1 << 24));
+        for source in [invalid, contradictory] {
+            let error = analyze_with(&library, source, |_| {}).unwrap_err();
+            assert!(matches!(error, CompileError::Source(_)), "{source}");
+        }
+    }
+
+    #[test]
+    fn the_captures_of_a_statement_do_not_count_for_the_next_one() {
+        let (_root, library) = class_path(
+            "interface Pair = <A:{O}B:{O}>{O}
+             class Wide = <T:{O}>{O}
+               static of()LWide; = ()LWide<*>;
+               m(LPair;)I = (LPair<TT;{S}>;)I
+             class Base
+               <init>(I)V",
+        );
+        let count = |source: &str| {
+            let classes = analyze_with(&library, source, |_| {}).unwrap();
+            classes.types().count_of_arguments()
+        };
+        let call = "Wide.of().m(null)";
+        let one = count(&format!("class X {{ int f = {call}; }}"));
+        let two = count(&format!("class X {{ int f = {call} + {call}; }}"));
+        assert!(one < two);
+        for class in [
+            "class X# { void f() { CALL; CALL; } } ",
+            "class X# { int f = CALL; } ",
+            "class X# extends Base { X#() { super(CALL); } } ",
+            "class X# { X#(int a) { } X#() { this(CALL); } } ",
+        ] {
+            let copy = |number: &str| class.replace('#', number).replace("CALL", call);
+            let counts = [copy("1"), copy("1") + &copy("2")].map(|it| count(&it));
+            assert_eq!(counts, [one, one], "{class}");
+        }
     }
 
     /// A table with one source class.
@@ -3629,6 +3708,7 @@ mod tests {
     fn dense_fact_layouts_stay_compact() {
         assert!(std::mem::size_of::<SourceType>() <= 8);
         assert!(std::mem::size_of::<Option<SourceType>>() <= 8);
+        assert!(std::mem::size_of::<crate::source_type::TypeArgument>() <= 9);
         assert_eq!(std::mem::size_of::<ExprKind>(), 48);
         assert_eq!(std::mem::size_of::<ExpressionAttribution>(), 8);
     }

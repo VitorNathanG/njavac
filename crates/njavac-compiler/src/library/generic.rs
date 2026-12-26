@@ -6,8 +6,9 @@ use std::sync::Arc;
 use super::signature::{Element, ErasedType};
 use crate::primitive::PrimitiveType;
 use crate::source_type::{
-    Certain, JAVA_LANG_OBJECT, LevelArguments, MAX_PRODUCED, ResolvedElement, ResolvedType,
-    Substitution, TypeArgument, TypeTable, Unknown, all_equal, all_hold, any_holds, take_work,
+    Certain, ClassUse, JAVA_LANG_OBJECT, LevelArguments, MAX_PRODUCED, SourceElement, SourceType,
+    Substitution, TypeArgument, TypeArguments, TypeTable, Unknown, Variable, all_equal, all_hold,
+    any_holds, take_work,
 };
 
 /// A type as a signature has it, with names.
@@ -177,7 +178,7 @@ impl Substitution {
     /// A type argument of an enclosing class is unknown if it has a type variable. A class file has
     /// these arguments also where the source does not write them, and then the `T` in
     /// `Outer<T>.Base` can belong to any class. Nothing tells it from a `T` in scope.
-    pub(crate) fn resolve(&self, table: &TypeTable, ty: &GenericType) -> ResolvedType {
+    pub(crate) fn resolve(&self, table: &TypeTable, ty: &GenericType) -> SourceType {
         self.resolve_argument(table, ty, false)
     }
 
@@ -187,7 +188,7 @@ impl Substitution {
         table: &TypeTable,
         ty: &GenericType,
         left: &mut usize,
-    ) -> Result<ResolvedType, Unknown> {
+    ) -> Result<SourceType, Unknown> {
         self.translate(table, ty, false, left)
     }
 
@@ -197,17 +198,17 @@ impl Substitution {
         table: &TypeTable,
         ty: &GenericType,
         is_outer: bool,
-    ) -> ResolvedType {
+    ) -> SourceType {
         self.translate(table, ty, is_outer, &mut { MAX_PRODUCED })
             .unwrap_or_else(|_| match &ty.element {
-                GenericElement::Class { name, .. } => ResolvedType {
-                    element: ResolvedElement::Class {
+                GenericElement::Class { name, .. } => {
+                    let class = ClassUse {
                         class: table.class_named(name),
-                        arguments: None,
-                    },
-                    dims: ty.dims,
-                },
-                _ => ResolvedType::UNKNOWN,
+                        arguments: TypeArguments::Given,
+                    };
+                    SourceType::with_dims(class.into(), ty.dims)
+                }
+                _ => SourceType::Unknown,
             })
     }
 
@@ -218,22 +219,27 @@ impl Substitution {
         ty: &GenericType,
         is_outer: bool,
         left: &mut usize,
-    ) -> Result<ResolvedType, Unknown> {
+    ) -> Result<SourceType, Unknown> {
         if is_outer && ty.has_type_parameter() {
             take_work(left)?;
-            return Ok(ResolvedType::UNKNOWN);
+            return Ok(SourceType::Unknown);
         }
         if let GenericElement::Named(name) = &ty.element {
             let position = self.parameters().position(|it| it.name == *name);
             return match position {
-                Some(position) => self.at(position).in_place_of(ty.dims, left),
-                None => Ok(ResolvedType::unknown(ty.dims)),
+                Some(position) => table.in_place_of(self.at(position), ty.dims, left),
+                None => Ok(SourceType::with_dims(SourceElement::Unknown, ty.dims)),
             };
         }
         take_work(left)?;
         let element = match &ty.element {
-            GenericElement::Primitive(primitive) => ResolvedElement::Primitive(*primitive),
-            GenericElement::OfMethod(position) => ResolvedElement::OfMethod(*position),
+            GenericElement::Primitive(primitive) => (*primitive).into(),
+            GenericElement::OfMethod(position) => {
+                table
+                    .type_variable(Variable::OfMethod(*position))
+                    .element()
+                    .0
+            }
             GenericElement::Class { name, arguments } => {
                 let mut levels = Vec::with_capacity(arguments.len());
                 for level in arguments {
@@ -246,17 +252,15 @@ impl Substitution {
                             .collect::<Result<_, _>>()?,
                     });
                 }
-                ResolvedElement::Class {
+                let class = ClassUse {
                     class: table.class_named(name),
-                    arguments: Some(levels),
-                }
+                    arguments: table.type_arguments(levels),
+                };
+                class.into()
             }
             GenericElement::Named(_) => unreachable!("a name is looked up above"),
         };
-        Ok(ResolvedType {
-            element,
-            dims: ty.dims,
-        })
+        Ok(SourceType::with_dims(element, ty.dims))
     }
 
     /// `translate` for a type argument, which is one of an enclosing class if `is_outer`.
@@ -306,47 +310,48 @@ impl Eq for MemberTypes {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct GenericSignature {
     /// The bounds of each type parameter.
-    pub(super) bounds: Vec<Vec<ResolvedType>>,
-    pub(super) parameters: Vec<ResolvedType>,
+    pub(super) bounds: Vec<Vec<SourceType>>,
+    pub(super) parameters: Vec<SourceType>,
     /// `None` for `void`.
-    pub(super) result: Option<ResolvedType>,
+    pub(super) result: Option<SourceType>,
 }
 
 impl GenericSignature {
-    pub(super) fn substitute(&self, substitution: &Substitution) -> Self {
-        let all = |types: &[ResolvedType]| {
+    pub(super) fn substitute(&self, table: &TypeTable, substitution: &Substitution) -> Self {
+        let all = |types: &[SourceType]| {
             let types = types.iter();
-            types.map(|it| substitution.replace(it)).collect()
+            types.map(|it| table.replace(substitution, *it)).collect()
         };
         Self {
             bounds: self.bounds.iter().map(|it| all(it)).collect(),
             parameters: all(&self.parameters),
-            result: self.result.as_ref().map(|it| substitution.replace(it)),
+            result: self.result.map(|it| table.replace(substitution, it)),
         }
     }
 
     /// Whether the signature is a subsignature of `other` (JLS 25 §8.4.2).
-    pub(super) fn is_subsignature_of(&self, other: &Self) -> Certain {
+    pub(super) fn is_subsignature_of(&self, table: &TypeTable, other: &Self) -> Certain {
+        let equals = |a: &SourceType, b: &SourceType| table.equals(*a, *b);
         let is_equal = all_hold([
-            all_equal(&self.parameters, &other.parameters, ResolvedType::equals),
+            all_equal(&self.parameters, &other.parameters, equals),
             all_equal(&self.bounds, &other.bounds, |a, b| {
-                all_hold([contains_all(a, b), contains_all(b, a)])
+                all_hold([contains_all(table, a, b), contains_all(table, b, a)])
             }),
         ]);
         if is_equal == Ok(true) || !self.bounds.is_empty() {
             return is_equal;
         }
         let is_erasure = all_equal(&self.parameters, &other.parameters, |own, parameter| {
-            let erasure = parameter.erasure(&other.bounds);
-            let unknown = ResolvedType::unknown(parameter.dims);
-            own.equals(&erasure.map_or(unknown, ResolvedType::of_erased))
+            let erasure = table.erasure(*parameter, &other.bounds);
+            let unknown = SourceType::with_dims(SourceElement::Unknown, parameter.dims());
+            table.equals(*own, erasure.unwrap_or(unknown))
         });
         any_holds([is_equal, is_erasure])
     }
 }
 
 /// Whether `all` contains each of `types`. The order of bounds has no meaning (JLS 25 §4.4).
-fn contains_all(all: &[ResolvedType], types: &[ResolvedType]) -> Certain {
-    let is_contained = |ty: &ResolvedType| any_holds(all.iter().map(|it| it.equals(ty)));
+fn contains_all(table: &TypeTable, all: &[SourceType], types: &[SourceType]) -> Certain {
+    let is_contained = |ty: &SourceType| any_holds(all.iter().map(|it| table.equals(*it, *ty)));
     all_hold(types.iter().map(is_contained))
 }

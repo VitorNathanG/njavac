@@ -106,9 +106,14 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
                 vec![self.class.classes.intersection(id).class.class]
             }
             (None, SourceType::Null) => Vec::new(),
-            (None, SourceType::Void | SourceType::Primitive(_) | SourceType::Array(_)) => {
-                unreachable!("the value is a `Throwable`")
-            }
+            (
+                None,
+                SourceType::Void
+                | SourceType::Primitive(_)
+                | SourceType::Variable(_)
+                | SourceType::Unknown
+                | SourceType::Array(_),
+            ) => unreachable!("the value is a `Throwable`"),
         };
         for exception in thrown {
             self.check_exception(exception, statement, &"`throw`")?;

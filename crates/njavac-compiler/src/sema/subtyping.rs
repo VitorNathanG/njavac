@@ -11,7 +11,7 @@ use crate::library::{
 use crate::primitive::PrimitiveType;
 use crate::source_type::{
     ClassType, ClassUse, Intersection, IntersectionId, JAVA_LANG_OBJECT, LibraryClassId,
-    SourceElement, SourceType, TypeArgument, TypeArguments,
+    SourceElement, SourceType, TypeArgument, TypeArguments, arguments_of,
 };
 use crate::types::{ArrayElement, ClassTable, Type};
 
@@ -130,12 +130,17 @@ pub(super) fn class_of(ty: SourceType) -> Option<ClassType> {
         SourceType::Class(class, _) => Some(class),
         SourceType::Array(array) => match array.element() {
             SourceElement::Class(class) => Some(class.class),
-            SourceElement::Primitive(_) | SourceElement::Intersection(_) => None,
+            SourceElement::Primitive(_)
+            | SourceElement::Intersection(_)
+            | SourceElement::Variable(_)
+            | SourceElement::Unknown => None,
         },
         SourceType::Void
         | SourceType::Null
         | SourceType::Primitive(_)
-        | SourceType::Intersection(_) => None,
+        | SourceType::Intersection(_)
+        | SourceType::Variable(_)
+        | SourceType::Unknown => None,
     }
 }
 
@@ -298,6 +303,10 @@ pub(super) fn is_castable(classes: &ClassTable<'_>, from: SourceType, to: Source
         | (_, SourceType::Intersection(_))
         | (SourceType::Void | SourceType::Null | SourceType::Primitive(_), _)
         | (_, SourceType::Void | SourceType::Null | SourceType::Primitive(_)) => Ok(false),
+        (SourceType::Variable(_) | SourceType::Unknown, _)
+        | (_, SourceType::Variable(_) | SourceType::Unknown) => {
+            unreachable!("no expression has the type")
+        }
     }
 }
 
@@ -388,6 +397,10 @@ pub(super) fn is_loosely_applicable(
         | (SourceType::Primitive(_), SourceType::Primitive(_))
         | (SourceType::Class(_, _), SourceType::Class(_, _) | SourceType::Intersection(_)) => {
             is_strict_applicable(classes, arg, param)
+        }
+        (SourceType::Variable(_) | SourceType::Unknown, _)
+        | (_, SourceType::Variable(_) | SourceType::Unknown) => {
+            unreachable!("no expression has the type")
         }
     }
 }
@@ -506,9 +519,8 @@ pub(super) fn type_of_two_values(
         let TypeArguments::Known(id) = ty.arguments() else {
             return ty;
         };
-        let levels = classes.arguments(id);
-        let mut arguments = levels.iter().flat_map(|it| &it.arguments);
-        if arguments.all(|it| !matches!(it, TypeArgument::Super(_))) {
+        let levels = classes.types().arguments(id);
+        if arguments_of(&levels).all(|it| !matches!(it, TypeArgument::Super(_))) {
             ty
         } else {
             ty.with_arguments(TypeArguments::Given)

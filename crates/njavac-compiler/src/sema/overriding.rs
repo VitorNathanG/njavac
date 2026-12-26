@@ -21,7 +21,9 @@ use crate::library::{
     ClassFileRecord, LibraryError, Member, MethodRecord, NamedMethods, Origin, SearchStart,
     Supertype, is_overridable, is_supertype, methods,
 };
-use crate::source_type::{Certain, ClassId, ClassType, Unknown, any_holds, known_if};
+use crate::source_type::{
+    Certain, ClassId, ClassType, SourceElement, TypeArguments, Unknown, any_holds, known_if,
+};
 use crate::span::Span;
 use crate::types::{ClassTable, Type};
 
@@ -418,12 +420,17 @@ pub(super) fn has_result_for(
     };
     let has_equal_erasure = own.erased == other.erased;
     // Only the erasure can take the place of a type parameter of the method itself.
-    if other.ty.is_of_method() {
+    if classes.types().is_of_method(other.ty) {
         let is_erasure = has_equal_erasure && !own.is_of_generic && !own.ty.has_arguments();
-        if is_erasure || own.ty.equals(&other.ty) == Ok(true) {
+        if is_erasure || classes.types().equals(own.ty, other.ty) == Ok(true) {
             return Ok(Ok(true));
         }
-        return Ok(known_if(own.ty.arguments().is_some(), false));
+        let is_known = matches!(own.ty.element().0, SourceElement::Class(_))
+            && matches!(
+                own.ty.arguments(),
+                TypeArguments::None | TypeArguments::Known(_)
+            );
+        return Ok(known_if(is_known, false));
     }
     if !has_equal_erasure {
         let erased = read_erasure(classes, other.erased)?;
@@ -431,13 +438,13 @@ pub(super) fn has_result_for(
             && is_erased_subtype(classes, read_erasure(classes, own.erased)?, erased)?;
         if !is_subtype {
             // The erasure of a type parameter is that of its first bound only.
-            return Ok(known_if(!own.ty.is_of_method(), false));
+            return Ok(known_if(!classes.types().is_of_method(own.ty), false));
         }
     }
     if !other.ty.has_arguments() || has_equal_erasure && !own.ty.has_arguments() {
         return Ok(Ok(true));
     }
-    converts_unchecked(classes, &own.ty, &other.ty)
+    converts_unchecked(classes, own.ty, other.ty)
 }
 
 fn access_rank(flags: u16) -> u8 {

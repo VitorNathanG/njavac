@@ -386,6 +386,10 @@ impl Library {
         self.error("the program uses too many classes".to_owned())
     }
 
+    pub(crate) fn too_many_type_arguments(&self) -> LibraryError {
+        self.error("the program uses too many type arguments".to_owned())
+    }
+
     /// A class that another class names, so that its absence is a failure.
     pub(crate) fn require(&self, name: &str) -> Result<Arc<ClassFileRecord>, LibraryError> {
         self.find(name)?.ok_or_else(|| self.missing_class(name))

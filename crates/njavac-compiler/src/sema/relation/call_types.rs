@@ -18,8 +18,7 @@ use crate::sema::subtyping::{
     unboxed_type,
 };
 use crate::source_type::{
-    Capture, CaptureId, Certain, ResolvedElement, ResolvedType, SourceType, TypeArgument,
-    TypeArguments, Unknown, captures_in,
+    Capture, CaptureId, Certain, SourceType, TypeArgument, TypeArguments, Unknown, arguments_of,
 };
 use crate::types::ClassTable;
 
@@ -239,6 +238,12 @@ enum End {
     Unknown,
 }
 
+/// What the search for pairs has not looked at yet.
+enum Open {
+    Type(SourceType),
+    Capture(Capture),
+}
+
 /// The pairs that count for a comparison.
 pub(super) struct Pairs {
     found: Vec<Pair>,
@@ -259,7 +264,7 @@ pub(super) struct Mark {
 
 impl Pairs {
     /// The pairs for a comparison outside a call with `ty` on the left.
-    pub(super) fn of_type(classes: &ClassTable<'_>, ty: ResolvedType) -> Self {
+    pub(super) fn of_type(classes: &ClassTable<'_>, ty: SourceType) -> Self {
         let mut pairs = Self::new(Vec::new());
         pairs.add(classes, ty);
         pairs
@@ -292,14 +297,14 @@ impl Pairs {
     /// variable. Whether the steps between them connect is left open.
     fn has_path(&self, classes: &ClassTable<'_>, from: End, to: End) -> bool {
         let from_dims = match from {
-            End::Type(from) => dims(from),
+            End::Type(from) => from.dims(),
             End::Variable | End::Unknown => 0,
         };
         let is_start = |pair: &Pair| match (pair.lower, from) {
             (None, _) | (_, End::Unknown) => true,
             (_, End::Variable) => false,
             (Some(lower), End::Type(from)) => {
-                (0..=from_dims).any(|it| fits(classes, Some(from), array_of(lower, it)))
+                (0..=from_dims).any(|it| fits(classes, Some(from), lower.array(it).ok()))
             }
         };
         if !self.found.iter().any(is_start) {
@@ -321,11 +326,11 @@ impl Pairs {
                 }
                 // An array with more dimensions fits only if one more is enough.
                 let most = if can_grow {
-                    dims(to).saturating_add(1)
+                    to.dims().saturating_add(1)
                 } else {
                     from_dims
                 };
-                (0..=most).any(|it| fits(classes, array_of(upper, it), Some(to)))
+                (0..=most).any(|it| fits(classes, upper.array(it).ok(), Some(to)))
             }
         };
         self.found.iter().any(is_end)
@@ -335,28 +340,26 @@ impl Pairs {
     pub(super) fn has_path_between(
         &self,
         question: &Question<'_, '_>,
-        from: &ResolvedType,
-        to: &ResolvedType,
+        from: SourceType,
+        to: SourceType,
     ) -> bool {
         let classes = question.classes;
-        let end = |ty: &ResolvedType| known_erasure(classes, ty).map_or(End::Unknown, End::Type);
-        let from = if from.is_of_captured_variable() {
+        let end = |ty| known_erasure(classes, ty).map_or(End::Unknown, End::Type);
+        let from = if question.variable(from).is_some() {
             End::Variable
         } else {
             end(from)
         };
-        let to = match &to.element {
-            ResolvedElement::Captured(capture, position) => {
-                match question.wildcard(capture, *position) {
-                    Ok(TypeArgument::Super(lower)) => {
-                        let lower = lower.array(to.dims);
-                        lower.map_or(End::Unknown, |lower| end(&lower))
-                    }
-                    Ok(_) => End::Variable,
-                    Err(_) => End::Unknown,
+        let to = match question.variable(to) {
+            Some((capture, position)) => match question.wildcard(&capture, position) {
+                Ok(TypeArgument::Super(lower)) => {
+                    let lower = lower.array(to.dims());
+                    lower.map_or(End::Unknown, end)
                 }
-            }
-            _ => end(to),
+                Ok(_) => End::Variable,
+                Err(_) => End::Unknown,
+            },
+            None => end(to),
         };
         self.has_path(classes, from, to)
     }
@@ -369,42 +372,40 @@ impl Pairs {
             }
             return;
         }
-        if let (TypeArguments::Known(id), Some(class)) = (ty.arguments(), class_of(ty)) {
-            let element = ResolvedElement::Class {
-                class,
-                arguments: Some(classes.arguments(id).to_vec()),
-            };
-            self.add(classes, ResolvedType { element, dims: 0 });
-        }
+        self.add(classes, ty);
     }
 
     /// Add the pairs of the capture of `ty`, of those that it mentions, and of the bounds in the
     /// pairs. The bounds can have ever larger types. If that is too much work, a pair of
     /// unknown types stands for the others.
-    pub(super) fn add(&mut self, classes: &ClassTable<'_>, ty: ResolvedType) {
-        let mut open = vec![ty];
+    pub(super) fn add(&mut self, classes: &ClassTable<'_>, ty: SourceType) {
+        let mut open = vec![Open::Type(ty)];
+        let table = classes.types();
         let mut seen = FxHashSet::default();
-        while let Some(ty) = open.pop() {
-            let capture = match ty.element {
-                ResolvedElement::Class {
-                    class,
-                    arguments: Some(arguments),
-                } if !arguments.is_empty() => {
-                    self.captures += 1;
-                    Capture {
-                        id: CaptureId::Comparison(self.captures),
-                        class,
-                        arguments,
+        while let Some(next) = open.pop() {
+            let capture = match next {
+                Open::Capture(capture) => capture,
+                Open::Type(ty) => match (class_of(ty), ty.arguments()) {
+                    (Some(class), TypeArguments::Known(arguments)) => {
+                        self.captures += 1;
+                        Capture {
+                            id: CaptureId::Comparison(self.captures),
+                            class,
+                            arguments,
+                        }
                     }
-                }
-                ResolvedElement::Captured(capture, _) => (*capture).clone(),
-                _ => continue,
+                    _ => match table.captured_variable(ty) {
+                        Some((capture, _)) => capture,
+                        None => continue,
+                    },
+                },
             };
             if !seen.insert(capture.id) {
                 continue;
             }
-            let mut arguments = capture.arguments.iter().flat_map(|it| &it.arguments);
-            let has_lower_bound = arguments.any(|it| matches!(it, TypeArgument::Super(_)));
+            let levels = table.arguments(capture.arguments);
+            let has_lower_bound =
+                arguments_of(&levels).any(|it| matches!(it, TypeArgument::Super(_)));
             // Two captures of one type have the same pairs.
             let is_same =
                 |it: &Capture| it.class == capture.class && it.arguments == capture.arguments;
@@ -416,11 +417,8 @@ impl Pairs {
                 return;
             };
             self.work = work;
-            let mentioned = captures_in(&capture.arguments).into_iter();
-            open.extend(mentioned.map(|it| ResolvedType {
-                element: ResolvedElement::Captured(it, 0),
-                dims: 0,
-            }));
+            let mentioned = table.captures_in(capture.arguments).into_iter();
+            open.extend(mentioned.map(Open::Capture));
             if has_lower_bound {
                 self.add_capture(classes, &capture, &mut open);
                 self.visited.push(capture);
@@ -437,15 +435,11 @@ impl Pairs {
     }
 
     /// Add the pairs of `capture`, which has a lower bound, and the bounds in them to `open`.
-    fn add_capture(
-        &mut self,
-        classes: &ClassTable<'_>,
-        capture: &Capture,
-        open: &mut Vec<ResolvedType>,
-    ) {
+    fn add_capture(&mut self, classes: &ClassTable<'_>, capture: &Capture, open: &mut Vec<Open>) {
+        let levels = classes.types().arguments(capture.arguments);
         let class = known_class(classes, capture.class);
         let in_scope = class.ok().and_then(|class| {
-            let arguments = arguments_in_scope(class, &capture.arguments).ok()?;
+            let arguments = arguments_in_scope(class, &levels).ok()?;
             Some((class, arguments))
         });
         let Some((class, arguments)) = in_scope else {
@@ -456,11 +450,10 @@ impl Pairs {
             let TypeArgument::Super(lower) = argument else {
                 continue;
             };
-            let levels = &capture.arguments;
             let bounds = bounds_of_parameter(
                 classes.types(),
                 class,
-                levels,
+                TypeArguments::Known(capture.arguments),
                 position,
                 capture.id,
                 &mut self.work,
@@ -471,10 +464,10 @@ impl Pairs {
                 return;
             };
             for bound in bounds {
-                let upper = known_erasure(classes, &bound);
+                let upper = known_erasure(classes, bound);
                 // `Object` needs no class file of the lower bound.
                 if upper == Some(SourceType::object())
-                    || self.is_certain_subtype(classes, lower, &bound)
+                    || self.is_certain_subtype(classes, lower, bound)
                 {
                     continue;
                 }
@@ -482,7 +475,7 @@ impl Pairs {
                     lower: known_erasure(classes, lower),
                     upper,
                 });
-                open.push(bound);
+                open.push(Open::Type(bound));
             }
         }
     }
@@ -491,8 +484,8 @@ impl Pairs {
     fn is_certain_subtype(
         &mut self,
         classes: &ClassTable<'_>,
-        ty: &ResolvedType,
-        other: &ResolvedType,
+        ty: SourceType,
+        other: SourceType,
     ) -> bool {
         let mut question = Question {
             captures: self.captures,
@@ -512,7 +505,7 @@ fn can_have_wildcards(ty: SourceType) -> bool {
 
 /// The erasure of `ty`. Nothing for a type variable of a capture, and if a class file is missing
 /// or damaged.
-fn known_erasure(classes: &ClassTable<'_>, ty: &ResolvedType) -> Option<SourceType> {
+fn known_erasure(classes: &ClassTable<'_>, ty: SourceType) -> Option<SourceType> {
     erased(classes, ty).ok()?.ok()
 }
 
@@ -522,14 +515,4 @@ fn fits(classes: &ClassTable<'_>, from: Option<SourceType>, to: Option<SourceTyp
         return true;
     };
     is_reference_subtype(classes, from, to) != Ok(false)
-}
-
-fn dims(ty: SourceType) -> u8 {
-    ty.as_array().map_or(0, |it| it.dims().get())
-}
-
-/// The array of `ty` with `more` dimensions more. Nothing if these are too many.
-fn array_of(ty: SourceType, more: u8) -> Option<SourceType> {
-    dims(ty).checked_add(more)?;
-    Some((0..more).fold(ty, |ty, _| SourceType::array_of(ty)))
 }

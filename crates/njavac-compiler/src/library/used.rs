@@ -184,7 +184,7 @@ impl<'l> UsedClasses<'l> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_library::standard;
+    use crate::test_library::{ClassSpec, PUBLIC, STATIC, library_of, standard};
 
     #[test]
     fn a_full_table_is_a_library_failure() {
@@ -199,5 +199,31 @@ mod tests {
         let error = classes.find(&types, "java/lang/Throwable").unwrap_err();
         assert_eq!(error.reason, "the program uses too many classes");
         assert_eq!(classes.find(&types, "java/lang/Math"), Ok(Some(last)));
+    }
+
+    #[test]
+    fn the_class_that_was_read_first_describes_a_nested_class() {
+        let nested = |flags: u16, name: &str| {
+            let binary = format!("p/A$N${name}");
+            ClassSpec::new(PUBLIC, &binary)
+                .inner(flags, "p/A$N", Some("p/A"), Some("N"))
+                .inner(PUBLIC | STATIC, &binary, Some("p/A$N"), Some(name))
+        };
+        // The class files are of different versions of `p.A.N`.
+        let specs = [nested(PUBLIC, "One"), nested(PUBLIC | STATIC, "Two")];
+        let library = library_of(&specs);
+        for (first, second, flags) in [
+            ("p/A$N$One", "p/A$N$Two", PUBLIC),
+            ("p/A$N$Two", "p/A$N$One", PUBLIC | STATIC),
+        ] {
+            let (classes, types) = (UsedClasses::new(&library), TypeTable::default());
+            let named = types.library_class(second);
+            let read = classes.find(&types, first).unwrap().unwrap();
+            assert_eq!(classes.find(&types, second), Ok(Some(named)));
+            assert!(named.index() < read.index());
+            let entries = classes.nested_classes();
+            let entry = entries.iter().find(|it| it.class == "p/A$N").unwrap();
+            assert_eq!(entry.flags, flags, "{first}");
+        }
     }
 }

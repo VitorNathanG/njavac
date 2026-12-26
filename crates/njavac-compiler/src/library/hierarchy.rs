@@ -10,9 +10,9 @@ use super::{
     LibraryError, Origin,
 };
 use crate::source_type::{
-    Capture, CaptureId, Certain, ClassType, JAVA_LANG_OBJECT, LevelArguments, LibraryClassId,
-    ResolvedElement, ResolvedType, SourceType, Substitution, TypeArgument, TypeParameterId,
-    TypeTable, Unknown,
+    ArgumentsId, Capture, CaptureId, Certain, ClassType, JAVA_LANG_OBJECT, LevelArguments,
+    LibraryClassId, SourceType, Substitution, TypeArgument, TypeArguments, TypeParameterId,
+    TypeTable, Unknown, Variable, arguments_of,
 };
 
 /// A class or one of its supertypes.
@@ -29,13 +29,17 @@ pub(crate) struct Supertype {
 
 impl Supertype {
     /// Whether `ty` is a type parameter in scope in the class that has no bound but `Object`.
-    pub(crate) fn is_unbounded_parameter(&self, ty: &ResolvedType) -> bool {
-        let ResolvedElement::Variable { parameter, .. } = &ty.element else {
+    pub(crate) fn is_unbounded_parameter(&self, table: &TypeTable, ty: SourceType) -> bool {
+        let Some(parameter) = table.type_parameter(ty) else {
             return false;
         };
-        let position = self.scope.types.parameters().position(|it| it == parameter);
+        let position = self
+            .scope
+            .types
+            .parameters()
+            .position(|it| *it == parameter);
         let declared = position.and_then(|it| self.scope.parameters().nth(it));
-        ty.dims == 0 && declared.is_some_and(|it| it.bounds.iter().all(GenericType::is_object))
+        declared.is_some_and(|it| it.bounds.iter().all(GenericType::is_object))
     }
 }
 
@@ -60,7 +64,7 @@ pub(crate) enum Link {
 impl Link {
     /// The type that a class has for `supertype`, if a type of the class names it in this way
     /// and the class has the type `subtype` for that one.
-    pub(super) fn through(&self, supertype: &Supertype, subtype: &Self) -> Self {
+    pub(super) fn through(&self, table: &TypeTable, supertype: &Supertype, subtype: &Self) -> Self {
         if !supertype.scope.has_raw_type() {
             return Self::Typed(Substitution::new());
         }
@@ -69,17 +73,19 @@ impl Link {
             (Self::Raw, _) | (_, Self::Raw) => Self::Raw,
             (Self::NotKnown(a), Self::NotKnown(b)) => Self::NotKnown((*a).min(*b)),
             (Self::NotKnown(reason), _) | (_, Self::NotKnown(reason)) => Self::NotKnown(*reason),
-            (Self::Typed(own), Self::Typed(subtype)) => Self::Typed(own.replaced_by(subtype)),
+            (Self::Typed(own), Self::Typed(subtype)) => {
+                Self::Typed(own.replaced_by(table, subtype))
+            }
         }
     }
 
     /// Whether both are one type, if the known parts decide this.
-    fn equals(&self, other: &Self) -> Certain {
+    fn equals(&self, table: &TypeTable, other: &Self) -> Certain {
         match (self, other) {
             (Self::NotKnown(reason), _) | (_, Self::NotKnown(reason)) => Err(*reason),
             (Self::Raw, Self::Raw) => Ok(true),
             (Self::Raw, Self::Typed(_)) | (Self::Typed(_), Self::Raw) => Ok(false),
-            (Self::Typed(own), Self::Typed(other)) => own.equals(other),
+            (Self::Typed(own), Self::Typed(other)) => own.equals(table, other),
         }
     }
 }
@@ -236,17 +242,18 @@ pub(crate) struct InducedPart<'a> {
     /// How the type of the part sees its class.
     pub(crate) view: View,
     /// The type arguments, if they are known.
-    pub(crate) levels: Option<Arc<Vec<LevelArguments>>>,
+    pub(crate) arguments: Option<ArgumentsId>,
 }
 
 impl InducedPart<'_> {
     /// The type for each type parameter in scope after the capture `id` of the part.
-    pub(crate) fn types(&self, id: CaptureId) -> Substitution {
-        let levels = self.levels.as_ref();
-        let types = levels.and_then(|levels| types_of_parameters(self.class, levels, id).ok());
+    pub(crate) fn types(&self, table: &TypeTable, id: CaptureId) -> Substitution {
+        let types = self.arguments.and_then(|arguments| {
+            types_of_parameters(table, self.class, TypeArguments::Known(arguments), id).ok()
+        });
         types.unwrap_or_else(|| {
             let parameters = self.class.scope.types.parameters().cloned();
-            parameters.map(|it| (it, ResolvedType::UNKNOWN)).collect()
+            parameters.map(|it| (it, SourceType::Unknown)).collect()
         })
     }
 
@@ -260,14 +267,15 @@ impl InducedPart<'_> {
         position: usize,
         is_subtype: &dyn Fn(SourceType, SourceType) -> bool,
     ) -> Option<SourceType> {
-        let argument = arguments_in_scope(self.class, self.levels.as_ref()?).ok()?[position];
+        let levels = table.arguments(self.arguments?);
+        let argument = arguments_in_scope(self.class, &levels).ok()?[position];
         let parameter = self.class.scope.parameters().nth(position)?;
         // Another type parameter as the bound can have a type argument.
         let declared = parameter.bounds.iter().map(|it| it.erasure(&[]));
         let mut declared = declared.map(|it| it.map(|it| it.resolve(table)));
         match argument {
             TypeArgument::Extends(bound) => {
-                let bound = bound.erasure(&[])?;
+                let bound = table.erasure(bound, &[])?;
                 let is_below = |it: Option<SourceType>| it.is_some_and(|it| is_subtype(bound, it));
                 declared.all(is_below).then_some(bound)
             }
@@ -297,19 +305,18 @@ impl InducedTypes {
             let link = match part.view {
                 View::Raw => Link::Raw,
                 View::NotRaw if part.class.scope.missing.is_none() => {
-                    let mut types = part.types(id);
+                    let mut types = part.types(table, id);
                     for (position, ty) in types.types_mut().enumerate() {
-                        let is_captured = matches!(&ty.element,
-                            ResolvedElement::Captured(capture, _) if capture.id == id);
-                        if !is_captured {
+                        let captured = table.captured_variable(*ty);
+                        if captured.is_none_or(|(capture, _)| capture.id != id) {
                             continue;
                         }
                         let erasure = part.erasure_in_class(table, position, is_subtype);
-                        *ty = erasure.map_or(ResolvedType::UNKNOWN, |it| {
+                        *ty = erasure.map_or(SourceType::Unknown, |it| {
                             induced
                                 .captured
                                 .push(CapturedParameter { part: at, position });
-                            induced.add_parameter(it)
+                            induced.add_parameter(table, it)
                         });
                     }
                     Link::Typed(types)
@@ -322,21 +329,18 @@ impl InducedTypes {
         induced
     }
 
-    fn add_parameter(&mut self, erased: SourceType) -> ResolvedType {
+    fn add_parameter(&mut self, table: &TypeTable, erased: SourceType) -> SourceType {
         let position = self.parameters.len();
         let name: Arc<str> = position.to_string().into();
         self.parameters.push((Arc::clone(&name), erased));
-        ResolvedType {
-            element: ResolvedElement::Variable {
-                parameter: Arc::new(TypeParameterId {
-                    class: ClassType::Library(self.class),
-                    position,
-                    name,
-                }),
-                erased,
+        table.type_variable(Variable::OfClass {
+            parameter: TypeParameterId {
+                class: ClassType::Library(self.class),
+                position,
+                name,
             },
-            dims: 0,
-        }
+            erased,
+        })
     }
 }
 
@@ -376,7 +380,7 @@ fn link(
             // No supertype has such an argument (JLS 25 §8.1.4, §8.1.5).
             ParsedTypeArgument::Unbounded
             | ParsedTypeArgument::Extends(_)
-            | ParsedTypeArgument::Super(_) => ResolvedType::UNKNOWN,
+            | ParsedTypeArgument::Super(_) => SourceType::Unknown,
         }));
     }
     let parameters = scope.types.parameters().cloned();
@@ -419,7 +423,7 @@ pub(crate) struct SeenSupertype {
 
 /// The different types that the class at the start of `types` has for each of `types` on the ways
 /// to it (JLS 25 §4.10.2), if it has the type `itself`.
-fn ways(types: &[Supertype], itself: Link) -> Vec<Vec<Link>> {
+fn ways(table: &TypeTable, types: &[Supertype], itself: Link) -> Vec<Vec<Link>> {
     let mut ways: Vec<Vec<Link>> = types.iter().map(|_| Vec::new()).collect();
     ways[0].push(itself);
     for (position, ty) in types.iter().enumerate() {
@@ -428,7 +432,7 @@ fn ways(types: &[Supertype], itself: Link) -> Vec<Vec<Link>> {
         for (&parent, link) in ty.parents.iter().zip(&ty.links) {
             let of_parent = &mut above[parent - position - 1];
             for subtype in &known[position] {
-                add_way(of_parent, link.through(&types[parent], subtype));
+                add_way(of_parent, link.through(table, &types[parent], subtype));
             }
         }
     }
@@ -459,14 +463,22 @@ fn add_way(ways: &mut Vec<Link>, found: Link) {
 }
 
 /// Whether two of the types are certainly different.
-fn certainly_differ(ways: &[Link]) -> bool {
+fn certainly_differ(table: &TypeTable, ways: &[Link]) -> bool {
     let mut pairs = ways.iter().enumerate();
-    pairs.any(|(index, a)| ways[..index].iter().any(|b| a.equals(b) == Ok(false)))
+    pairs.any(|(index, a)| {
+        ways[..index]
+            .iter()
+            .any(|b| a.equals(table, b) == Ok(false))
+    })
 }
 
 /// How a type of the class at the start of `types` sees each of `types`. It is raw if the class
 /// or one of its enclosing instances has type parameters and `has_arguments` does not hold.
-pub(super) fn views_of(types: &[Supertype], has_arguments: bool) -> Vec<SeenSupertype> {
+pub(super) fn views_of(
+    table: &TypeTable,
+    types: &[Supertype],
+    has_arguments: bool,
+) -> Vec<SeenSupertype> {
     let seen = |mut ways: Vec<Link>| {
         // Two ways to the type can differ.
         let views = ways.iter().map(|it| match it {
@@ -479,32 +491,33 @@ pub(super) fn views_of(types: &[Supertype], has_arguments: bool) -> Vec<SeenSupe
         let substitution = match (view, &mut ways[..]) {
             (View::Undecided(reason), _) => Err(reason),
             (_, [Link::Typed(substitution)]) => Ok(std::mem::take(substitution)),
-            (View::NotRaw, ways) if certainly_differ(ways) => Err(Unknown::Mismatch),
+            (View::NotRaw, ways) if certainly_differ(table, ways) => Err(Unknown::Mismatch),
             (View::NotRaw | View::Raw, _) => Err(Unknown::TypeArguments),
         };
         SeenSupertype { view, substitution }
     };
     let itself = types[0].scope.named(&types[0].record, has_arguments);
-    ways(types, itself).into_iter().map(seen).collect()
+    ways(table, types, itself).into_iter().map(seen).collect()
 }
 
 /// The types that a type of the class at the start of `types` gives the type parameters in scope in
-/// its supertype at `position`, or nothing if each way to that has a raw type. `levels` are the
-/// type arguments of the type, whose wildcards are captured as `id`. Without type arguments, the
+/// its supertype at `position`, or nothing if each way to that has a raw type. `arguments` are
+/// those of the type, whose wildcards are captured as `id`. Without type arguments, the
 /// class keeps its own type parameters.
 pub(crate) fn types_in_supertype(
+    table: &TypeTable,
     types: &[Supertype],
-    levels: &[LevelArguments],
+    arguments: TypeArguments,
     position: usize,
     id: CaptureId,
 ) -> Result<Option<Substitution>, Unknown> {
     let class = &types[0];
-    let itself = if levels.is_empty() {
+    let itself = if arguments == TypeArguments::None {
         class.scope.named(&class.record, true)
     } else {
-        Link::Typed(types_of_parameters(class, levels, id)?)
+        Link::Typed(types_of_parameters(table, class, arguments, id)?)
     };
-    let mut ways = ways(types, itself).swap_remove(position);
+    let mut ways = ways(table, types, itself).swap_remove(position);
     match (ways.pop(), ways.is_empty()) {
         (Some(Link::Raw), true) => Ok(None),
         (Some(Link::Typed(types)), true) => Ok(Some(types)),
@@ -514,35 +527,35 @@ pub(crate) fn types_in_supertype(
     }
 }
 
-/// The types that a type of `class` with the type arguments `levels` gives the type parameters in
-/// its scope. For a wildcard this is the type variable of the capture `id` (JLS 25 §5.1.10), or an
-/// unknown type if the capture tells more of several type variables. There are none if the numbers
-/// differ, as for class files of different versions.
+/// The types that a type of `class` with the type arguments `arguments` gives the type parameters
+/// in its scope. For a wildcard this is the type variable of the capture `id` (JLS 25 §5.1.10), or
+/// an unknown type if the capture tells more of several type variables. There are none if the
+/// arguments are not known, or if the numbers differ, as for class files of different versions.
 pub(crate) fn types_of_parameters(
+    table: &TypeTable,
     class: &Supertype,
-    levels: &[LevelArguments],
+    arguments: TypeArguments,
     id: CaptureId,
 ) -> Result<Substitution, Unknown> {
-    let arguments = arguments_in_scope(class, levels)?;
-    let is_known = has_known_variables(class, levels) == Ok(true);
-    let mut capture = None;
-    let arguments = arguments.into_iter().enumerate();
-    let types = arguments.map(|(position, argument)| match argument {
-        TypeArgument::Exact(ty) if is_known || !ty.has_captured_variable() => ty.clone(),
-        TypeArgument::Unbounded | TypeArgument::Extends(_) | TypeArgument::Super(_) if is_known => {
-            let capture = capture.get_or_insert_with(|| {
-                Arc::new(Capture {
-                    id,
-                    class: class.scope.class.expect("the class is in its scope"),
-                    arguments: levels.to_vec(),
-                })
-            });
-            ResolvedType {
-                element: ResolvedElement::Captured(Arc::clone(capture), position),
-                dims: 0,
-            }
+    let levels = table.levels_of(arguments)?;
+    let in_scope = arguments_in_scope(class, &levels)?;
+    let is_known = has_known_variables(table, class, &levels) == Ok(true);
+    let types = in_scope.into_iter().enumerate();
+    let types = types.map(|(position, argument)| match (argument, arguments) {
+        (TypeArgument::Exact(ty), _) if is_known || !table.has_captured_variable(ty) => ty,
+        (
+            TypeArgument::Unbounded | TypeArgument::Extends(_) | TypeArgument::Super(_),
+            TypeArguments::Known(arguments),
+        ) if is_known => {
+            let class = class.scope.class.expect("the class is in its scope");
+            let capture = Capture {
+                id,
+                class,
+                arguments,
+            };
+            table.type_variable(Variable::Captured(capture, position))
         }
-        _ => ResolvedType::UNKNOWN,
+        _ => SourceType::Unknown,
     });
     let parameters = class.scope.types.parameters().cloned();
     Ok(parameters.zip(types).collect())
@@ -555,17 +568,21 @@ pub(crate) fn types_of_parameters(
 /// subtype of the first variable of `Par<?, ? super Integer>`. If a part of the types is not known,
 /// it can do so. Few types need the class to tell this.
 pub(crate) fn is_simple_capture<'c>(
+    table: &TypeTable,
     class: impl FnOnce() -> Result<&'c Supertype, Unknown>,
     levels: &[LevelArguments],
 ) -> Certain {
-    lower_bounds_allow(class, levels, |_, bound| bound.is_closed_except_for(None))
+    lower_bounds_allow(table, class, levels, |_, bound| {
+        bound.is_closed_except_for(None)
+    })
 }
 
 /// Whether the type variables in the capture of a type of `class` with the type arguments `levels`
 /// are known. No lower bound that counts has a type variable, and the bounds of its type parameter
 /// mention no other one, as with `T extends Comparable<T>`.
-fn has_known_variables(class: &Supertype, levels: &[LevelArguments]) -> Certain {
+fn has_known_variables(table: &TypeTable, class: &Supertype, levels: &[LevelArguments]) -> Certain {
     lower_bounds_allow(
+        table,
         || Ok(class),
         levels,
         |own, bound| bound.is_closed_except_for(Some(own)),
@@ -575,12 +592,12 @@ fn has_known_variables(class: &Supertype, levels: &[LevelArguments]) -> Certain 
 /// Whether the bounds of each type parameter with an argument `? super L` are `Object`, or `L` has
 /// no type variable and `holds` for the name of the type parameter and each bound.
 fn lower_bounds_allow<'c>(
+    table: &TypeTable,
     class: impl FnOnce() -> Result<&'c Supertype, Unknown>,
     levels: &[LevelArguments],
     holds: fn(&str, &GenericType) -> bool,
 ) -> Certain {
-    let mut arguments = levels.iter().flat_map(|it| &it.arguments);
-    if !arguments.any(|it| matches!(it, TypeArgument::Super(_))) {
+    if !arguments_of(levels).any(|it| matches!(it, TypeArgument::Super(_))) {
         return Ok(true);
     }
     let class = class()?;
@@ -589,7 +606,7 @@ fn lower_bounds_allow<'c>(
     Ok(pairs.all(|(argument, parameter)| {
         !matches!(argument, TypeArgument::Super(_))
             || parameter.bounds.iter().all(GenericType::is_object)
-            || argument.is_closed()
+            || table.is_closed(argument)
                 && parameter
                     .bounds
                     .iter()
@@ -598,28 +615,27 @@ fn lower_bounds_allow<'c>(
 }
 
 /// The type arguments that a type of `class` has for the supertype that it sees as `seen`, for
-/// each type parameter in scope there. `levels` are those of the type, if they are known. A
-/// wildcard that the class passes on stays one, and comes with the position of its type parameter
-/// among all in the scope of `class`. Other types have the type variables of the capture `id`.
-/// They are not known if those of `seen` are not, or if this takes more than `left`.
+/// each type parameter in scope there. `arguments` are those of the type. A wildcard that the class
+/// passes on stays one, and comes with the position of its type parameter among all in the scope of
+/// `class`. Other types have the type variables of the capture `id`. They are not known if those of
+/// `seen` are not, or if this takes more than `left`.
 pub(crate) fn arguments_of_supertype(
+    table: &TypeTable,
     class: &Supertype,
-    levels: Option<&[LevelArguments]>,
+    arguments: TypeArguments,
     seen: &SeenSupertype,
     id: CaptureId,
     left: &mut usize,
 ) -> Result<Vec<(TypeArgument, Option<usize>)>, Unknown> {
-    let own = levels.and_then(|levels| {
-        let types = types_of_parameters(class, levels, id).ok()?;
-        Some((arguments_in_scope(class, levels).ok()?, types))
-    });
-    let (own, own_types) = own.unwrap_or_default();
-    let passed_on = |ty: &ResolvedType| {
-        let ResolvedElement::Variable { parameter, .. } = &ty.element else {
-            return None;
-        };
-        let position = own_types.parameters().position(|it| it == parameter);
-        position.filter(|_| ty.dims == 0)
+    let own = || {
+        let types = types_of_parameters(table, class, arguments, id).ok()?;
+        let levels = table.levels_of(arguments).ok()?;
+        Some((arguments_in_scope(class, &levels).ok()?, types))
+    };
+    let (own, own_types) = own().unwrap_or_default();
+    let passed_on = |ty| {
+        let parameter = table.type_parameter(ty)?;
+        own_types.parameters().position(|it| *it == parameter)
     };
     let types = seen.substitution.as_ref().map_err(|it| *it)?.types();
     types
@@ -627,9 +643,9 @@ pub(crate) fn arguments_of_supertype(
             let position = passed_on(ty);
             let argument = match position {
                 Some(position) => {
-                    Substitution::new().replace_argument_within(own[position], left)?
+                    table.replace_argument_within(&Substitution::new(), own[position], left)?
                 }
-                None => TypeArgument::Exact(own_types.replace_within(ty, left)?),
+                None => TypeArgument::Exact(table.replace_within(&own_types, ty, left)?),
             };
             Ok((argument, position))
         })
@@ -637,18 +653,18 @@ pub(crate) fn arguments_of_supertype(
 }
 
 /// The declared bounds of the type parameter at `position` of all in the scope of `class`, with
-/// the types that a type with the type arguments `levels` and the capture `id` gives the type
+/// the types that a type with the type arguments `arguments` and the capture `id` gives the type
 /// parameters in them. There are none if the numbers differ, as for class files of different
 /// versions, or if this takes more than `left`.
 pub(crate) fn bounds_of_parameter(
     table: &TypeTable,
     class: &Supertype,
-    levels: &[LevelArguments],
+    arguments: TypeArguments,
     position: usize,
     id: CaptureId,
     left: &mut usize,
-) -> Result<Vec<ResolvedType>, Unknown> {
-    let types = types_of_parameters(class, levels, id)?;
+) -> Result<Vec<SourceType>, Unknown> {
+    let types = types_of_parameters(table, class, arguments, id)?;
     let mut inner = 0;
     for Level { parameters, .. } in &class.scope.levels {
         if let Some(parameter) = parameters.get(position - inner) {
@@ -671,19 +687,32 @@ pub(crate) fn position_in_scope(
     levels: &[LevelArguments],
     position: usize,
 ) -> Result<usize, Unknown> {
-    let mut all = levels.iter().flat_map(|it| &it.arguments);
-    let argument = all.nth(position).ok_or(Unknown::Mismatch)?;
-    let mut in_scope = arguments_in_scope(class, levels)?.into_iter();
-    let position = in_scope.position(|it| std::ptr::eq(it, argument));
-    position.ok_or(Unknown::Mismatch)
+    let mut rest = position;
+    let level = levels.iter().find(|it| {
+        let is_in = rest < it.arguments.len();
+        if !is_in {
+            rest -= it.arguments.len();
+        }
+        is_in
+    });
+    let name_length = level.ok_or(Unknown::Mismatch)?.name_length;
+    arguments_in_scope(class, levels)?;
+    let mut inner = 0;
+    for level in &class.scope.levels {
+        if level.name.len() == name_length {
+            return Ok(inner + rest);
+        }
+        inner += level.parameters.len();
+    }
+    Err(Unknown::Mismatch)
 }
 
 /// The type arguments `levels` of a type of `class` for each type parameter in its scope. There
 /// are none if the numbers differ, as for class files of different versions.
-pub(crate) fn arguments_in_scope<'a>(
+pub(crate) fn arguments_in_scope(
     class: &Supertype,
-    levels: &'a [LevelArguments],
-) -> Result<Vec<&'a TypeArgument>, Unknown> {
+    levels: &[LevelArguments],
+) -> Result<Vec<TypeArgument>, Unknown> {
     let scope = &class.scope;
     if scope.missing.is_some() {
         return Err(Unknown::ClassFile);
@@ -826,20 +855,17 @@ impl Scope {
         let mut types = Vec::new();
         for (level, declaring) in self.levels.iter().enumerate() {
             for (position, parameter) in declaring.parameters.iter().enumerate() {
-                let id = Arc::new(TypeParameterId {
+                let id = TypeParameterId {
                     class: declaring.class,
                     position,
                     name: Arc::clone(&parameter.name),
-                });
+                };
                 let ty = match self.erasure(level, parameter) {
-                    Some(erased) => ResolvedType {
-                        element: ResolvedElement::Variable {
-                            parameter: Arc::clone(&id),
-                            erased: erased.resolve(table),
-                        },
-                        dims: 0,
-                    },
-                    None => ResolvedType::UNKNOWN,
+                    Some(erased) => table.type_variable(Variable::OfClass {
+                        parameter: id.clone(),
+                        erased: erased.resolve(table),
+                    }),
+                    None => SourceType::Unknown,
                 };
                 types.push((id, ty));
             }
@@ -913,11 +939,14 @@ pub(super) fn is_in_generic_class(
 
 /// A supertype that others give different type arguments, or of which one names the raw type
 /// (JLS 25 §8.1.5).
-pub(crate) fn conflicting_supertype(types: &[Supertype]) -> Option<&Supertype> {
-    let ways = ways(types, Link::Typed(types[0].scope.types.clone()));
+pub(crate) fn conflicting_supertype<'t>(
+    table: &TypeTable,
+    types: &'t [Supertype],
+) -> Option<&'t Supertype> {
+    let ways = ways(table, types, Link::Typed(types[0].scope.types.clone()));
     let mut supertypes = types.iter().zip(&ways);
     let conflicting =
-        supertypes.find(|(ty, ways)| ty.record.is_generic() && certainly_differ(ways));
+        supertypes.find(|(ty, ways)| ty.record.is_generic() && certainly_differ(table, ways));
     conflicting.map(|(ty, _)| ty)
 }
 
@@ -993,8 +1022,8 @@ pub(crate) fn is_supertype(types: &[Supertype], supertype: usize, of: usize) -> 
 #[cfg(test)]
 mod tests {
     use super::Unknown::{ClassFile, Limit, Mismatch};
-    use super::{Arc, Link, MAX_WAYS, Scope, TypeParameterId, View, add_way};
-    use crate::source_type::{ClassType, ResolvedType, TypeTable};
+    use super::{Link, MAX_WAYS, Scope, TypeParameterId, View, add_way};
+    use crate::source_type::{ClassType, SourceElement, SourceType, TypeTable};
     use crate::test_library::class_files::class_path;
 
     #[test]
@@ -1016,31 +1045,24 @@ mod tests {
              class Outer$In = <T:{O}>{O}",
         );
         let class = library.require("Outer$In").unwrap();
-        let types = Scope::of(&library, &class, &TypeTable::default())
-            .unwrap()
-            .types;
-        let given = [1, 2].map(|dims| ResolvedType {
-            dims,
-            ..ResolvedType::UNKNOWN
-        });
+        let table = TypeTable::default();
+        let types = Scope::of(&library, &class, &table).unwrap().types;
+        let given = [1, 2].map(|dims| SourceType::with_dims(SourceElement::Unknown, dims));
         let arguments = types.parameters().cloned().zip(given).collect();
-        assert_eq!(types.replaced_by(&arguments), arguments);
-        assert_eq!(types.at(0).equals(types.at(1)), Ok(false));
+        assert_eq!(types.replaced_by(&table, &arguments), arguments);
+        assert_eq!(table.equals(types.at(0), types.at(1)), Ok(false));
     }
 
     #[test]
     fn too_many_ways_are_a_limit() {
         let way = |dims| {
-            let ty = ResolvedType {
-                dims,
-                ..ResolvedType::UNKNOWN
-            };
+            let ty = SourceType::with_dims(SourceElement::Unknown, dims);
             let parameter = TypeParameterId {
                 class: ClassType::Object,
                 position: 0,
                 name: "T".into(),
             };
-            Link::Typed([(Arc::new(parameter), ty)].into_iter().collect())
+            Link::Typed([(parameter, ty)].into_iter().collect())
         };
         let mut ways = Vec::new();
         for dims in 0..=MAX_WAYS {

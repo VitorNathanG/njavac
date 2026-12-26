@@ -18,8 +18,7 @@ use crate::library::{
     types_of_parameters,
 };
 use crate::source_type::{
-    Capture, CaptureId, ClassType, ClassUse, ResolvedElement, ResolvedType, SourceType,
-    Substitution, TypeArguments, Unknown,
+    Capture, CaptureId, ClassType, ClassUse, SourceType, Substitution, TypeArguments, Unknown,
 };
 use crate::span::Span;
 use crate::types::{ArrayElement, ClassTable, Type, erased_type};
@@ -149,23 +148,21 @@ impl MemberView<'_> {
         self,
         classes: &ClassTable<'_>,
         ty: &GenericType,
-    ) -> Result<ResolvedType, LibraryError> {
-        let ty = self
-            .substitution
-            .unwrap_or(NO_TYPES)
-            .resolve(classes.types(), ty);
-        if !ty.has_type_parameter() {
+    ) -> Result<SourceType, LibraryError> {
+        let table = classes.types();
+        let ty = self.substitution.unwrap_or(NO_TYPES).resolve(table, ty);
+        if !table.has_type_parameter(ty) {
             return Ok(ty);
         }
         let own_types = if let Some((receiver, capture)) = self.receiver
-            && let TypeArguments::Known(id) = receiver.arguments
+            && let TypeArguments::Known(_) = receiver.arguments
         {
             let class = &classes.supertypes(receiver.class)?[0];
-            types_of_parameters(class, &classes.arguments(id), capture).unwrap_or_default()
+            types_of_parameters(table, class, receiver.arguments, capture).unwrap_or_default()
         } else {
             Substitution::new()
         };
-        Ok(own_types.replace(&ty))
+        Ok(table.replace(&own_types, ty))
     }
 
     /// Why the type of a type parameter is not known.
@@ -214,7 +211,7 @@ fn type_of_parameter(
     classes: &ClassTable<'_>,
     ty: &TypeUse,
     view: MemberView<'_>,
-) -> Result<Option<ResolvedType>, LibraryError> {
+) -> Result<Option<SourceType>, LibraryError> {
     let generic = ty.generic.as_ref();
     let generic = generic.filter(|it| it.is_of_parameter() && view.view == View::NotRaw);
     generic.map(|it| view.substitute(classes, it)).transpose()
@@ -225,7 +222,7 @@ fn type_of_parameter(
 fn used_type(
     classes: &ClassTable<'_>,
     ty: &TypeUse,
-    given: Option<&ResolvedType>,
+    given: Option<SourceType>,
     view: MemberView<'_>,
 ) -> Result<SourceType, TypeError> {
     let substituted = match &ty.generic {
@@ -260,10 +257,13 @@ fn used_type(
 fn substituted_type(
     classes: &ClassTable<'_>,
     declared: &TypeUse,
-    ty: &ResolvedType,
+    ty: SourceType,
     view: MemberView<'_>,
 ) -> Result<(SourceType, bool), TypeError> {
-    let erased = ty.erasure(&[]).ok_or_else(|| view.missing_type())?;
+    let erased = classes
+        .types()
+        .erasure(ty, &[])
+        .ok_or_else(|| view.missing_type())?;
     let bound = to_type(classes, &declared.erased)?;
     if !is_erased_subtype(classes, read_erasure(classes, erased)?, bound)? {
         return Err(Unknown::Mismatch.into());
@@ -276,7 +276,7 @@ fn substituted_type(
 fn known_type(
     classes: &ClassTable<'_>,
     ty: &TypeUse,
-    given: Option<&ResolvedType>,
+    given: Option<SourceType>,
     view: MemberView<'_>,
 ) -> Result<SourceType, TypeError> {
     let used = used_type(classes, ty, given, view)?;
@@ -287,16 +287,14 @@ fn known_type(
     else {
         return Ok(used);
     };
-    let substituted;
-    let known = if let Some(given) = given {
-        given
-    } else {
-        substituted = view.substitute(classes, generic)?;
-        &substituted
+    let known = match given {
+        Some(given) => given,
+        None => view.substitute(classes, generic)?,
     };
+    // An unknown type has none that are known.
     Ok(match known.arguments() {
-        Some(arguments) => used.with_arguments(classes.add_arguments(arguments.to_vec())?),
-        None => used,
+        arguments @ TypeArguments::Known(_) => used.with_arguments(arguments),
+        TypeArguments::None | TypeArguments::Given | TypeArguments::Perhaps => used,
     })
 }
 
@@ -324,19 +322,19 @@ fn value_type(
     view: MemberView<'_>,
 ) -> Result<ValueType, TypeError> {
     let given = type_of_parameter(classes, ty, view)?;
-    if let Some(given) = &given
-        && let ResolvedElement::Captured(capture, position) = &given.element
+    if let Some(given) = given
+        && let Some((capture, position)) = classes.types().captured_variable(given)
     {
-        if given.dims != 0 {
+        if given.is_array() {
             return Err(NoType::Unsupported.into());
         }
-        let bounds = bounds_of_variable(classes, ty, given.dims, capture, *position)?;
+        let bounds = bounds_of_variable(classes, ty, 0, &capture, position)?;
         return Ok(ValueType {
             ty: type_of_bounds(classes, bounds)?,
             is_variable: true,
         });
     }
-    Ok(known_type(classes, ty, given.as_ref(), view)?.into())
+    Ok(known_type(classes, ty, given, view)?.into())
 }
 
 /// The upper bounds of a captured type variable, first that of its wildcard, without those of which
@@ -357,7 +355,7 @@ fn bounds_of_variable(
     let declared = declared_type(classes, &declared.erased)?;
     let mut is_in_bound = false;
     let mut parts = Vec::with_capacity(bounds.len());
-    for bound in &bounds {
+    for bound in bounds {
         let part = bound_type(classes, bound)?;
         let erased = SourceType::with_dims(part.class.into(), dims);
         is_in_bound |= is_reference_subtype(classes, erased, declared)?;
@@ -383,20 +381,26 @@ fn type_of_bounds(
 }
 
 /// The class type of a bound.
-fn bound_type(classes: &ClassTable<'_>, bound: &ResolvedType) -> Result<ClassUse, TypeError> {
-    let erased = bound.erasure(&[]).ok_or(Unknown::TypeArguments)?;
+fn bound_type(classes: &ClassTable<'_>, bound: SourceType) -> Result<ClassUse, TypeError> {
+    let erased = classes
+        .types()
+        .erasure(bound, &[])
+        .ok_or(Unknown::TypeArguments)?;
     if erased.is_array() {
         return Err(NoType::Unsupported.into());
     }
-    let arguments = bound.arguments().ok_or(Unknown::TypeArguments)?;
+    let arguments = match bound {
+        SourceType::Class(_, arguments) if arguments != TypeArguments::Given => arguments,
+        _ => return Err(Unknown::TypeArguments.into()),
+    };
     require_supported(classes, erased)?;
     let ty = erased.as_class();
     let ty = ty.expect("a bound is a class or interface");
-    let has_arguments = !arguments.is_empty() && classes.has_raw_type(ty.class)?;
+    let has_arguments = arguments != TypeArguments::None && classes.has_raw_type(ty.class)?;
     Ok(ClassUse {
         class: ty.class,
         arguments: if has_arguments {
-            classes.add_arguments(arguments.to_vec())?
+            arguments
         } else {
             TypeArguments::None
         },
@@ -611,10 +615,8 @@ impl ParameterType {
         match self {
             ParameterType::Type(ty) => ParameterType::Type(component_type(*ty)),
             ParameterType::Variable(variable) => {
-                let mut ty = variable.ty.clone();
-                ty.dims -= 1;
                 ParameterType::Variable(Box::new(VariableParameter {
-                    ty,
+                    ty: component_type(variable.ty),
                     upper: component_type(variable.upper),
                     lower: match variable.lower {
                         LowerBound::Type(lower) => LowerBound::Type(component_type(lower)),
@@ -643,7 +645,7 @@ pub(super) enum LowerBound {
 #[derive(Clone, Debug)]
 pub(super) struct VariableParameter {
     /// The variable, or the array of it.
-    pub(super) ty: ResolvedType,
+    pub(super) ty: SourceType,
     /// The upper bounds as one type, with the dimensions of the array.
     pub(super) upper: SourceType,
     /// The lower bound, with the dimensions of the array.
@@ -668,18 +670,17 @@ impl Eq for VariableParameter {}
 fn lower_bound_of_variable(
     classes: &ClassTable<'_>,
     declared: &TypeUse,
-    ty: &ResolvedType,
+    ty: SourceType,
     upper: SourceType,
     view: MemberView<'_>,
 ) -> Result<LowerBound, TypeError> {
-    let ResolvedElement::Captured(capture, position) = &ty.element else {
-        unreachable!("the type is a captured type variable")
-    };
-    let Some(lower) = lower_bound(classes, capture, *position)? else {
+    let captured = classes.types().captured_variable(ty);
+    let (capture, position) = captured.expect("the type is a captured type variable");
+    let Some(lower) = lower_bound(classes, &capture, position)? else {
         return Ok(LowerBound::Null);
     };
-    let lower = lower.array(ty.dims)?;
-    let lower = match type_or_reason(known_type(classes, declared, Some(&lower), view))? {
+    let lower = lower.array(ty.dims())?;
+    let lower = match type_or_reason(known_type(classes, declared, Some(lower), view))? {
         Ok(lower) if is_reference_subtype(classes, lower, upper)? => lower,
         Ok(_) | Err(NoType::Unknown(_)) => return Err(Unknown::LowerBound.into()),
         Err(reason) => return Err(reason.into()),
@@ -698,7 +699,7 @@ pub(super) fn lower_bound_of_field(
 ) -> Result<Option<LowerBound>, LibraryError> {
     let ty = type_of_parameter(classes, &field.ty, view)?;
     let ty = ty.expect("the type of the field is a type variable");
-    let lower = lower_bound_of_variable(classes, &field.ty, &ty, upper, view);
+    let lower = lower_bound_of_variable(classes, &field.ty, ty, upper, view);
     Ok(type_or_reason(lower)?.ok())
 }
 
@@ -708,21 +709,17 @@ pub(super) fn lower_bound_of_field(
 fn variable_parameter(
     classes: &ClassTable<'_>,
     declared: &TypeUse,
-    ty: ResolvedType,
+    ty: SourceType,
     view: MemberView<'_>,
 ) -> Result<ParameterType, TypeError> {
-    let ResolvedElement::Captured(capture, position) = &ty.element else {
-        unreachable!("the type is a captured type variable")
-    };
-    let dims = ty.dims;
-    let bounds = bounds_of_variable(classes, declared, dims, capture, *position)?;
+    let captured = classes.types().captured_variable(ty);
+    let (capture, position) = captured.expect("the type is a captured type variable");
+    let dims = ty.dims();
+    let bounds = bounds_of_variable(classes, declared, dims, &capture, position)?;
     let declared_ty = declared_type(classes, &declared.erased)?;
-    let erasure = erasure_of_variable(classes, declared_ty, dims, capture, *position)?;
-    let mut upper = type_of_bounds(classes, bounds)?;
-    for _ in 0..dims {
-        upper = SourceType::array_of(upper);
-    }
-    let lower = lower_bound_of_variable(classes, declared, &ty, upper, view)?;
+    let erasure = erasure_of_variable(classes, declared_ty, dims, &capture, position)?;
+    let upper = type_of_bounds(classes, bounds)?.array(dims)?;
+    let lower = lower_bound_of_variable(classes, declared, ty, upper, view)?;
     Ok(ParameterType::Variable(Box::new(VariableParameter {
         ty,
         upper,
@@ -769,12 +766,12 @@ fn parameter_type(
         return Err(reason.into());
     }
     let given = match type_of_parameter(classes, ty, view)? {
-        Some(given) if given.is_of_captured_variable() => {
+        Some(given) if classes.types().captured_variable(given).is_some() => {
             return variable_parameter(classes, ty, given, view);
         }
         given => given,
     };
-    let value = known_type(classes, ty, given.as_ref(), view)?;
+    let value = known_type(classes, ty, given, view)?;
     if value.arguments() != TypeArguments::Given {
         return Ok(ParameterType::Type(value));
     }
@@ -855,12 +852,12 @@ fn thrown_class(
         receiver: Some((receiver, classes.new_capture(receiver))),
     };
     let ty = view.substitute(classes, parameter)?;
-    if ty.dims == 0
-        && let ResolvedElement::Captured(capture, position) = &ty.element
+    if !ty.is_array()
+        && let Some((capture, position)) = classes.types().captured_variable(ty)
     {
-        let bounds = type_or_reason(bounds_of_value(classes, capture, *position))?;
+        let bounds = type_or_reason(bounds_of_value(classes, &capture, position))?;
         for bound in bounds.into_iter().flatten() {
-            if let Ok(ClassUse { class, .. }) = type_or_reason(bound_type(classes, &bound))?
+            if let Ok(ClassUse { class, .. }) = type_or_reason(bound_type(classes, bound))?
                 && !is_interface(classes, class)
             {
                 return Ok(Some(class.internal_name(classes).to_owned()));
@@ -868,7 +865,10 @@ fn thrown_class(
         }
         return Ok(None);
     }
-    let class = ty.erasure(&[]).and_then(SourceType::as_class);
+    let class = classes
+        .types()
+        .erasure(ty, &[])
+        .and_then(SourceType::as_class);
     Ok(class.map(|it| it.class.internal_name(classes).to_owned()))
 }
 

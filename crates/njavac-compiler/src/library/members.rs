@@ -10,7 +10,7 @@ use super::signature::MethodSignature;
 use super::{ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, ClassFileRecord, MethodRecord};
 use crate::fxhash::FxHashMap;
 use crate::source_type::{
-    Certain, ResolvedType, SourceType, Substitution, TypeTable, Unknown, all_hold, any_holds, both,
+    Certain, SourceType, Substitution, TypeTable, Unknown, all_hold, any_holds, both,
 };
 
 /// A method and the position of the type that declares it.
@@ -54,9 +54,14 @@ impl Hierarchy {
 
     /// How a type of the class sees the one at `position`. It is raw if the class or one of its
     /// enclosing instances has type parameters and `has_arguments` does not hold.
-    pub(crate) fn seen(&self, has_arguments: bool, position: usize) -> &SeenSupertype {
+    pub(crate) fn seen(
+        &self,
+        table: &TypeTable,
+        has_arguments: bool,
+        position: usize,
+    ) -> &SeenSupertype {
         let views = &self.views[usize::from(has_arguments)];
-        &views.get_or_init(|| views_of(&self.types, has_arguments))[position]
+        &views.get_or_init(|| views_of(table, &self.types, has_arguments))[position]
     }
 
     /// The methods named `name` that the class has, in the order of the types and then of the
@@ -155,13 +160,13 @@ impl Ways {
         }
     }
 
-    fn substitute(&self, substitution: &Substitution) -> Self {
+    fn substitute(&self, table: &TypeTable, substitution: &Substitution) -> Self {
         if substitution.is_empty() {
             return self.clone();
         }
         let substitute = |types: &MemberTypes| match types {
             MemberTypes::Generic(signature) => {
-                MemberTypes::Generic(Arc::new(signature.substitute(substitution)))
+                MemberTypes::Generic(Arc::new(signature.substitute(table, substitution)))
             }
             types => types.clone(),
         };
@@ -176,7 +181,7 @@ impl Ways {
 /// A type in a class, and its erasure.
 pub(crate) struct SeenType {
     pub(crate) erased: SourceType,
-    pub(crate) ty: ResolvedType,
+    pub(crate) ty: SourceType,
     /// Whether the method of the type has type parameters in the class.
     pub(crate) is_of_generic: bool,
 }
@@ -280,11 +285,11 @@ fn declared_types(table: &TypeTable, signature: &MethodSignature, scope: &Scope)
         types.map(|it| scope.types.resolve(table, it)).collect()
     };
     let parameters = of_method.iter();
-    let bounds: Vec<Vec<ResolvedType>> = parameters.map(|it| all(&it.bounds)).collect();
+    let bounds: Vec<Vec<SourceType>> = parameters.map(|it| all(&it.bounds)).collect();
     let mut unreadable: Option<Unknown> = None;
     let mut read = |it: &super::TypeUse| {
         let ty = scope.types.resolve(table, &it.to_generic());
-        let erasure = ty.erasure(&bounds);
+        let erasure = table.erasure(ty, &bounds);
         if erasure != Some(it.erased.resolve(table)) {
             let reason = match erasure {
                 // The missing class can declare the type parameter.
@@ -324,9 +329,7 @@ fn is_subsignature(
         let parameters = it.parameters.iter();
         Arc::new(GenericSignature {
             bounds: Vec::new(),
-            parameters: parameters
-                .map(|it| ResolvedType::of_erased(it.erased.resolve(table)))
-                .collect(),
+            parameters: parameters.map(|it| it.erased.resolve(table)).collect(),
             result: None,
         })
     };
@@ -337,18 +340,24 @@ fn is_subsignature(
             let mut pairs = a.parameters.iter().zip(&b.parameters);
             Ok(pairs.all(|(a, b)| a.erased == b.erased))
         }
-        (MemberTypes::Generic(own), MemberTypes::Generic(other)) => own.is_subsignature_of(other),
-        (MemberTypes::Erased, MemberTypes::Generic(other)) => erased(a).is_subsignature_of(other),
-        (MemberTypes::Generic(own), MemberTypes::Erased) => own.is_subsignature_of(&erased(b)),
+        (MemberTypes::Generic(own), MemberTypes::Generic(other)) => {
+            own.is_subsignature_of(table, other)
+        }
+        (MemberTypes::Erased, MemberTypes::Generic(other)) => {
+            erased(a).is_subsignature_of(table, other)
+        }
+        (MemberTypes::Generic(own), MemberTypes::Erased) => {
+            own.is_subsignature_of(table, &erased(b))
+        }
     }
 }
 
 impl<'t> Seen<'t> {
     /// The types of the method in a class that has the type `link` for the one that sees it.
-    fn in_subtype(&self, link: &Link) -> Ways {
+    fn in_subtype(&self, table: &TypeTable, link: &Link) -> Ways {
         match link {
             Link::Raw => self.raw.clone(),
-            Link::Typed(substitution) => self.types.substitute(substitution),
+            Link::Typed(substitution) => self.types.substitute(table, substitution),
             Link::NotKnown(_) if self.types == self.raw => self.types.clone(),
             Link::NotKnown(reason) => Ways::one(MemberTypes::Unreadable(*reason)),
         }
@@ -427,7 +436,7 @@ impl<'t> NamedMethods<'t> {
         let class = &self.types[position];
         let mut inherited: Vec<Seen<'t>> = Vec::new();
         for (&parent, link) in class.parents.iter().zip(&class.links) {
-            let of_raw = link.through(&self.types[parent], &Link::Raw);
+            let of_raw = link.through(self.table, &self.types[parent], &Link::Raw);
             // One supertype sees each method once.
             let of_others = inherited.len();
             for seen in &self.seen[parent] {
@@ -440,8 +449,8 @@ impl<'t> NamedMethods<'t> {
                     } else {
                         Ok(false)
                     },
-                    types: seen.in_subtype(link),
-                    raw: seen.in_subtype(&of_raw),
+                    types: seen.in_subtype(self.table, link),
+                    raw: seen.in_subtype(self.table, &of_raw),
                 };
                 let mut known = inherited[..of_others].iter_mut();
                 let Some(known) = known.find(|it| it.member.is_same(&found.member)) else {
@@ -763,13 +772,13 @@ impl<'t> NamedMethods<'t> {
                 let erased = declared.erased.resolve(self.table);
                 Some(SeenType {
                     erased,
-                    ty: ResolvedType::of_erased(erased),
+                    ty: erased,
                     is_of_generic: false,
                 })
             }
             MemberTypes::Generic(signature) => {
-                let ty = signature.result.clone()?;
-                let erased = ty.erasure(&signature.bounds)?;
+                let ty = signature.result?;
+                let erased = self.table.erasure(ty, &signature.bounds)?;
                 Some(SeenType {
                     erased,
                     ty,

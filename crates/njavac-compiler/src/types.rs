@@ -249,12 +249,18 @@ impl SourceType {
             SourceType::Primitive(ty) => Type::Primitive(ty),
             SourceType::Class(class, _) => Type::Class(class),
             SourceType::Intersection(id) => Type::Class(intersection_class(classes, id)),
+            SourceType::Variable(_) | SourceType::Unknown => {
+                unreachable!("no expression has the type")
+            }
             SourceType::Array(array) => {
                 let element = match array.element() {
                     SourceElement::Primitive(ty) => ArrayElement::Primitive(ty),
                     SourceElement::Class(class) => ArrayElement::Class(class.class),
                     SourceElement::Intersection(id) => {
                         ArrayElement::Class(intersection_class(classes, id))
+                    }
+                    SourceElement::Variable(_) | SourceElement::Unknown => {
+                        unreachable!("no expression has the type")
                     }
                 };
                 Type::Array(ArrayType::new(element, array.dims()))

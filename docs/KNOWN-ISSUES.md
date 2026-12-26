@@ -10,19 +10,19 @@ Evidence: static inspection across `crates/njavac-compiler/src/{ast.rs,parser/,s
 
 | Shape | Release | Debug |
 | --- | --- | --- |
-| Concatenation in nested call arguments `q(q("s" + 1) + 1)` | 1,400 | 180 |
-| Plain nested calls `q(q(s))` | 1,650 | 260 |
-| Nested object creations `new X(new X(null))` | 2,120 | 410 |
+| Concatenation in nested call arguments `q(q("s" + 1) + 1)` | 1,580 | 180 |
+| Plain nested calls `q(q(s))` | 1,860 | 260 |
+| Nested object creations `new X(new X(null))` | 2,490 | 410 |
 | Nested `try` statements with `catch` and `finally` | 2,800 | 160 |
-| Flat `a.clone().clone()` chain | 2,930 | 510 |
-| Nested array creations `new int[]{new int[]{1}[0]}[0]` | 3,080 | 290 |
-| `else if` chain, nested blocks | 3,670 | 390 |
+| Flat `a.clone().clone()` chain | 3,750 | 510 |
+| `else if` chain, nested blocks | 3,830 | 390 |
 | Nested `try` statements with `catch`, `finally`, or a resource; each resource of a list counts | 3,980 | 320 |
 | Nested `synchronized` statements | 3,980 | 380 |
-| Chained `?:` | 5,550 | 510 |
-| Flat `&&` chain | 5,860 | 570 |
-| Nested parenthesized `(a - (a - ...))` | 6,530 | 870 |
-| Nested indexing `a[a[0]]` | 8,860 | 510 |
+| Nested array creations `new int[]{new int[]{1}[0]}[0]` | 4,050 | 290 |
+| Chained `?:` | 5,860 | 510 |
+| Flat `&&` chain | 5,920 | 570 |
+| Nested parenthesized `(a - (a - ...))` | 6,700 | 870 |
+| Nested indexing `a[a[0]]` | 9,160 | 510 |
 | Flat `a + a + ...` | 20,100 | 4,040 |
 | Nested array initializer braces `{{...}}` | 37,300 | 4,860 |
 
@@ -383,7 +383,7 @@ Affected scope and observable limit: these valid calls return `NJS1001`:
 - The value has an argument `? super X`, or one that is a type variable of a capture with the lower bound `X`, as `list()` with the result `List<T>` for a `Box<? super X>`, and the parameter has the argument `X`. The same holds if the value has the argument `X` and the parameter has such a type variable, or has `? super X` inside another type argument, per `SuperObjectAsObject` in [Known `javac` Bugs](JAVAC-BUGS.md) (Impact 4, Frequency 1).
 - The value has a wildcard inside a type argument, and the parameter has the bound of the type parameter there, as for a `List<Q<?>>` and the parameters `List<Q<? extends Number>>` and `Object` of two methods, with `class Q<T extends Number>`. Only the second method applies (JLS 25 §4.5.1), and the reference compiler selects the first, per `BoundAsWildcard` in [Known `javac` Bugs](JAVAC-BUGS.md). Two different arguments with `? extends` are not told apart there either, as in a `List<List<? extends String>>` for a parameter `List<List<? extends CharSequence>>` (Impact 4, Frequency 1).
 - The file of a class that the comparison needs is missing or damaged, and the types are not equal. That is the class of a type argument, one of its supertypes, or, for a value with a wildcard, a bound of the type parameter or a supertype of the class of the value (Impact 4, Frequency 1).
-- The comparison visits more than 4,096 types, as for some recursive type arguments or bounds with `? super`, or a type has more than 1,024 types as arguments. A part of it with more than 50 supertypes inside each other has no answer either, and the call is refused if no other part decides. The 4,096 types can come first, as when each such supertype leads to two more or the types grow fast. Then the order of the type arguments can decide whether the call is refused (Impact 4, Frequency 1).
+- The comparison visits more than 4,096 types, as for some recursive type arguments or bounds with `? super`, or a type has more than 1,024 types as arguments, or more than 255 dimensions after types take the place of its type variables. A part of it with more than 50 supertypes inside each other has no answer either, and the call is refused if no other part decides. The 4,096 types can come first, as when each such supertype leads to two more or the types grow fast. Then the order of the type arguments can decide whether the call is refused (Impact 4, Frequency 1).
 - The call selects a `default` method, the class has an `abstract` one with equal erased parameters, and the class files do not tell whether both have one signature, as for a parameter `Outer<T>.In` (Impact 4, Frequency 1).
 
 Evidence: compiler tests, but an execution for the order of the type arguments, and a static trace for a damaged file and for the `default` method. Frequencies are estimates over supported compilations.
@@ -748,7 +748,7 @@ Mitigation: the refusals are deterministic. Remove each entry when the case is h
 - A class whose method overrides, only for the JVM, a `final` method of a superclass returns `NJS1001` (Impact 2, Frequency 1).
 - More than 65,536 classes in one compilation return `NJS1001` (Impact 2, Frequency 1).
 - A program ends with the error "the program uses too many classes" if it needs the names of more than 65,535 classes of the library (Impact 4, Frequency 1). The generic supertypes of the used classes, the generic classes around them, and the classes that these name in type parameters, type arguments and types of members can count, also if the program does not use them.
-- A program that uses more than 65,536 different lists of type arguments ends with the error "the program uses too many type arguments" (Impact 4, Frequency 1). The lists of all parameters of the methods that it names count. A list with a type variable of a capture counts for each position that the capture has among those of its statement.
+- A program that uses more than 16,777,216 different lists of type arguments, or as many type variables, ends with the error "the program uses too many type arguments" (Impact 4, Frequency 1). The lists of all parameters of the methods that it names count, those inside other lists, and those that the comparison of types makes. A list with a type variable of a capture counts for each position that the capture has among those of its statement. By calculation, a list takes about 150 bytes, so a program near the limit needs more than 2 GB of memory, and without it the compiler ends before this error (Impact 8, Frequency 1).
 
 Evidence: compiler tests for the names of classes and for the lists of type arguments, and a static trace of `check_final_methods` in `sema/overriding.rs` and of `declare_class` in `sema.rs`. The frequencies are estimates over supported programs.
 

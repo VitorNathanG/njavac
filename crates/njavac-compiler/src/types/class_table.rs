@@ -12,8 +12,8 @@ use crate::library::{
     SeenSupertype, SourceClasses, Supertype, TypeParameter, UsedClasses, View,
 };
 use crate::source_type::{
-    ArgumentsId, CaptureId, ClassId, ClassType, ClassUse, Intersection, IntersectionId,
-    JAVA_LANG_STRING, LevelArguments, SourceType, TypeArgument, TypeArguments, TypeTable, Unknown,
+    CaptureId, ClassId, ClassType, ClassUse, Intersection, IntersectionId, JAVA_LANG_STRING,
+    LevelArguments, SourceType, TypeArgument, TypeArguments, TypeTable, Unknown,
 };
 
 /// The classes of one compilation: those declared in source, in the order of the
@@ -231,19 +231,23 @@ impl<'l> ClassTable<'l> {
         if induced.captured.is_empty() {
             return Ok(ClassUse::erased(induced.class));
         }
-        let capture = |part| Ok(self.induced_part(part)?.types(self.new_capture(part)));
+        let capture = |part| {
+            Ok(self
+                .induced_part(part)?
+                .types(&self.types, self.new_capture(part)))
+        };
         let intersection = self.intersection(id);
         let types = intersection.parts().map(capture);
         let types = types.collect::<Result<Vec<_>, LibraryError>>()?;
         let captured = induced.captured.iter();
-        let arguments = captured.map(|it| types[it.part].at(it.position).clone());
+        let arguments = captured.map(|it| types[it.part].at(it.position));
         let level = LevelArguments {
             name_length: induced.class.internal_name(self).len(),
             arguments: arguments.map(TypeArgument::Exact).collect(),
         };
         Ok(ClassUse {
             class: induced.class,
-            arguments: self.add_arguments(vec![level])?,
+            arguments: self.types.type_arguments(vec![level]),
         })
     }
 
@@ -251,27 +255,10 @@ impl<'l> ClassTable<'l> {
         Ok(InducedPart {
             class: &self.supertypes(part.class)?[0],
             view: self.own_view(part)?,
-            levels: match part.arguments {
-                TypeArguments::Known(id) => Some(self.arguments(id)),
+            arguments: match part.arguments {
+                TypeArguments::Known(id) => Some(id),
                 TypeArguments::None | TypeArguments::Given | TypeArguments::Perhaps => None,
             },
-        })
-    }
-
-    pub(crate) fn arguments(&self, id: ArgumentsId) -> Arc<Vec<LevelArguments>> {
-        self.types.arguments(id)
-    }
-
-    /// The type arguments `arguments`, which have the same identifier as equal ones. Too many
-    /// different ones are an error, because a call could select another method without them.
-    pub(crate) fn add_arguments(
-        &self,
-        arguments: Vec<LevelArguments>,
-    ) -> Result<TypeArguments, LibraryError> {
-        let id = self.types.add_arguments(arguments);
-        id.map(TypeArguments::Known).ok_or_else(|| {
-            let reason = "the program uses too many type arguments";
-            self.library.library().error(reason.to_owned())
         })
     }
 
@@ -311,8 +298,8 @@ impl<'l> ClassTable<'l> {
         position: usize,
     ) -> Result<(View, &SeenSupertype), LibraryError> {
         let hierarchy = self.hierarchy(ty.class)?;
-        let raw = || hierarchy.seen(false, position);
-        let with_arguments = || hierarchy.seen(true, position);
+        let raw = || hierarchy.seen(&self.types, false, position);
+        let with_arguments = || hierarchy.seen(&self.types, true, position);
         Ok(match ty.arguments {
             TypeArguments::None => (raw().view, raw()),
             TypeArguments::Given | TypeArguments::Known(_) => {
@@ -902,7 +889,6 @@ impl<'l> ClassTable<'l> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source_type::{ResolvedElement, ResolvedType};
     use crate::test_library::class_files::class_path;
 
     #[test]
@@ -920,7 +906,7 @@ mod tests {
         };
         let captured = ClassUse {
             class: class("p/A"),
-            arguments: classes.add_arguments(vec![level]).unwrap(),
+            arguments: classes.types().type_arguments(vec![level]),
         };
         let [first, second] = ["p/B", "p/C"].map(|other| {
             let intersection = classes.add_intersection(Intersection {
@@ -937,11 +923,10 @@ mod tests {
                 arguments: TypeArguments::Given,
             };
             let (_, seen) = classes.seen(given, position.unwrap()).unwrap();
-            seen.substitution.as_ref().unwrap().at(0).clone()
+            seen.substitution.as_ref().unwrap().at(0)
         });
-        let is_variable =
-            |ty: &ResolvedType| matches!(ty.element, ResolvedElement::Variable { .. });
-        assert!(is_variable(&first) && is_variable(&second));
-        assert_eq!(first.equals(&second), Ok(false));
+        let is_variable = |ty| classes.types().type_parameter(ty).is_some();
+        assert!(is_variable(first) && is_variable(second));
+        assert_eq!(classes.types().equals(first, second), Ok(false));
     }
 }

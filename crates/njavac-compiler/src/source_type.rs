@@ -1,18 +1,19 @@
 //! The identifiers of classes, the types of the source language over them, and what is known about
 //! these types.
 
-mod resolved;
+mod arguments;
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::num::NonZeroU8;
 use std::sync::Arc;
 
+use self::arguments::Facts;
 use crate::fxhash::FxHashMap;
 use crate::primitive::PrimitiveType;
 
-pub(crate) use self::resolved::{
-    Capture, CaptureId, LevelArguments, MAX_PRODUCED, ResolvedElement, ResolvedType, Substitution,
-    TypeArgument, TypeParameterId, captures_in, has_variable_of,
+pub(crate) use self::arguments::{
+    Capture, CaptureId, LevelArguments, MAX_PRODUCED, Substitution, TypeArgument, TypeParameterId,
+    Variable, arguments_of,
 };
 
 pub(crate) const JAVA_LANG_OBJECT: &str = "java/lang/Object";
@@ -122,14 +123,15 @@ impl Intersection {
     }
 }
 
-/// The different values of one kind in a compilation, in the order of their first use.
+/// The different values of one kind in a compilation, in the order of their first use. Their
+/// identifiers have `BYTES` bytes.
 #[derive(Debug)]
-pub(crate) struct Interned<T> {
+pub(crate) struct Interned<T, const BYTES: usize> {
     values: Vec<Arc<T>>,
-    ids: FxHashMap<Arc<T>, InternedId>,
+    ids: FxHashMap<Arc<T>, InternedId<BYTES>>,
 }
 
-impl<T> Default for Interned<T> {
+impl<T, const BYTES: usize> Default for Interned<T, BYTES> {
     fn default() -> Self {
         Self {
             values: Vec::new(),
@@ -138,18 +140,18 @@ impl<T> Default for Interned<T> {
     }
 }
 
-impl<T: Eq + std::hash::Hash> Interned<T> {
-    pub(crate) fn get(&self, id: InternedId) -> Arc<T> {
-        Arc::clone(&self.values[usize::from(u16::from_ne_bytes(id.0))])
+impl<T: Eq + std::hash::Hash, const BYTES: usize> Interned<T, BYTES> {
+    pub(crate) fn get(&self, id: InternedId<BYTES>) -> Arc<T> {
+        Arc::clone(&self.values[id.index()])
     }
 
     /// The identifier of `value`, which is the same for equal ones. Nothing for a new value if
     /// there are too many.
-    pub(crate) fn add(&mut self, value: T) -> Option<InternedId> {
+    pub(crate) fn add(&mut self, value: T) -> Option<InternedId<BYTES>> {
         if let Some(&id) = self.ids.get(&value) {
             return Some(id);
         }
-        let id = InternedId(u16::try_from(self.values.len()).ok()?.to_ne_bytes());
+        let id = InternedId::new(self.values.len())?;
         let value = Arc::new(value);
         self.values.push(Arc::clone(&value));
         self.ids.insert(value, id);
@@ -159,15 +161,34 @@ impl<T: Eq + std::hash::Hash> Interned<T> {
 
 /// Stored as bytes so that it does not raise the alignment of the types that hold it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) struct InternedId([u8; 2]);
+pub(crate) struct InternedId<const BYTES: usize>([u8; BYTES]);
+
+impl<const BYTES: usize> InternedId<BYTES> {
+    /// Nothing if the index needs more bytes.
+    fn new(index: usize) -> Option<Self> {
+        let bytes = index.to_le_bytes();
+        let (low, high) = bytes.split_at(BYTES);
+        let id = Self(low.try_into().expect("an index has more bytes"));
+        high.iter().all(|&it| it == 0).then_some(id)
+    }
+
+    fn index(self) -> usize {
+        let bytes = self.0.iter().rev();
+        bytes.fold(0, |index, &byte| index << 8 | usize::from(byte))
+    }
+}
 
 /// Identity of an intersection type in the `TypeTable` that issued it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) struct IntersectionId(InternedId);
+pub(crate) struct IntersectionId(InternedId<2>);
 
 /// Identity of a list of type arguments in the `TypeTable` that issued it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) struct ArgumentsId(InternedId);
+pub(crate) struct ArgumentsId(InternedId<3>);
+
+/// Identity of a type variable in the `TypeTable` that issued it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct TypeVariableId(InternedId<3>);
 
 const FIRST_BLOCK_BITS: u32 = 3;
 /// Blocks of 8, 16, 32, and so on hold every index of 16 bits.
@@ -215,9 +236,10 @@ impl<T> Blocks<T> {
     }
 }
 
-/// Issues the identifiers of classes, intersection types and lists of type arguments in one
-/// analysis, and holds the number of the next capture. Binary names, which have slashes, find all
-/// classes but those that intersection types induce. No function reads a class file.
+/// Issues the identifiers of classes, intersection types, type variables and lists of type
+/// arguments in one analysis, and holds the number of the next capture. Binary names, which have
+/// slashes, find all classes but those that intersection types induce. No function reads a class
+/// file.
 #[derive(Debug, Default)]
 pub(crate) struct TypeTable {
     source_names: Vec<Arc<str>>,
@@ -227,8 +249,13 @@ pub(crate) struct TypeTable {
     library_count: Cell<u16>,
     /// Whether a name of the library had no place.
     lacks_place: Cell<bool>,
-    intersections: RefCell<Interned<Intersection>>,
-    arguments: RefCell<Interned<Vec<LevelArguments>>>,
+    intersections: RefCell<Interned<Intersection, 2>>,
+    arguments: RefCell<Interned<Vec<LevelArguments>, 3>>,
+    /// What is known about each list of type arguments, by the indices of their identifiers.
+    facts: RefCell<Vec<Facts>>,
+    variables: RefCell<Interned<Variable, 3>>,
+    /// Whether a list of type arguments or a type variable had no place.
+    lacks_arguments: Cell<bool>,
     /// The number of the next capture of an expression.
     next_capture: Cell<u32>,
 }
@@ -337,11 +364,79 @@ impl TypeTable {
         self.arguments.borrow().get(id.0)
     }
 
-    /// The identifier of a list of type arguments, which is the same for equal ones. Nothing for a
-    /// new one if there are too many.
-    pub(crate) fn add_arguments(&self, arguments: Vec<LevelArguments>) -> Option<ArgumentsId> {
-        let id = self.arguments.borrow_mut().add(arguments);
-        id.map(ArgumentsId)
+    /// The type arguments of all levels. A type without type arguments has no level.
+    pub(crate) fn levels_of(
+        &self,
+        arguments: TypeArguments,
+    ) -> Result<Arc<Vec<LevelArguments>>, Unknown> {
+        match arguments {
+            TypeArguments::None => Ok(Arc::default()),
+            TypeArguments::Known(id) => Ok(self.arguments(id)),
+            TypeArguments::Given | TypeArguments::Perhaps => Err(Unknown::TypeArguments),
+        }
+    }
+
+    /// The identifier `id` of a list of type arguments or of a type variable, if it has a place.
+    fn placed<T>(&self, id: Option<T>) -> Option<T> {
+        if id.is_none() {
+            self.lacks_arguments.set(true);
+        }
+        id
+    }
+
+    /// The type arguments `levels`, which have the same identifier as equal ones. There are none
+    /// without a level. They are not known if there are too many different ones.
+    pub(crate) fn type_arguments(&self, levels: Vec<LevelArguments>) -> TypeArguments {
+        if levels.is_empty() {
+            return TypeArguments::None;
+        }
+        let id = self.arguments.borrow_mut().add(levels);
+        let Some(id) = self.placed(id).map(ArgumentsId) else {
+            return TypeArguments::Given;
+        };
+        let is_new = id.0.index() == self.facts.borrow().len();
+        if is_new {
+            let facts = self.facts_of_levels(&self.arguments(id));
+            self.facts.borrow_mut().push(facts);
+        }
+        TypeArguments::Known(id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn count_of_arguments(&self) -> usize {
+        self.facts.borrow().len()
+    }
+
+    /// Leave places for only `places` lists of type arguments.
+    #[cfg(test)]
+    pub(crate) fn fill_arguments(&self, places: usize) {
+        let count = (1 << 24) - places;
+        let list = Arc::new(Vec::new());
+        self.arguments.borrow_mut().values.resize(count, list);
+        self.facts.borrow_mut().resize(count, Facts::NONE);
+    }
+
+    fn facts_of_arguments(&self, id: ArgumentsId) -> Facts {
+        self.facts.borrow()[id.0.index()]
+    }
+
+    pub(crate) fn variable(&self, id: TypeVariableId) -> Arc<Variable> {
+        self.variables.borrow().get(id.0)
+    }
+
+    /// The type that `variable` is, which is the same for equal ones. It is not known if there are
+    /// too many different ones.
+    pub(crate) fn type_variable(&self, variable: Variable) -> SourceType {
+        let id = self.variables.borrow_mut().add(variable);
+        self.placed(id).map_or(SourceType::Unknown, |id| {
+            SourceType::Variable(TypeVariableId(id))
+        })
+    }
+
+    /// Whether a list of type arguments or a type variable had no place. The analysis can then have
+    /// a wrong result.
+    pub(crate) fn lacks_arguments(&self) -> bool {
+        self.lacks_arguments.get()
     }
 
     pub(crate) fn next_capture(&self) -> u32 {
@@ -355,8 +450,8 @@ impl TypeTable {
     }
 }
 
-/// The type of a variable, member, or expression (JLS 25 §4.1). Descriptors, frames, and
-/// instructions use its erasure.
+/// The type of a variable, member, or expression (JLS 25 §4.1), and a type in type arguments,
+/// bounds, and signatures. Descriptors, frames, and instructions use its erasure.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum SourceType {
     Void,
@@ -364,7 +459,11 @@ pub(crate) enum SourceType {
     Primitive(PrimitiveType),
     Class(ClassType, TypeArguments),
     Intersection(IntersectionId),
+    /// No expression has this type.
+    Variable(TypeVariableId),
     Array(SourceArray),
+    /// A type that is not known. No expression has it, and it can be an array.
+    Unknown,
 }
 
 /// The type of the innermost components of an array.
@@ -373,6 +472,8 @@ pub(crate) enum SourceElement {
     Primitive(PrimitiveType),
     Class(ClassUse),
     Intersection(IntersectionId),
+    Variable(TypeVariableId),
+    Unknown,
 }
 
 /// An array type with `1..=255` dimensions.
@@ -405,6 +506,8 @@ impl SourceType {
             SourceType::Primitive(ty) => (ty.into(), 0),
             SourceType::Class(class, arguments) => (ClassUse { class, arguments }.into(), 0),
             SourceType::Intersection(id) => (SourceElement::Intersection(id), 0),
+            SourceType::Variable(id) => (SourceElement::Variable(id), 0),
+            SourceType::Unknown => (SourceElement::Unknown, 0),
             SourceType::Array(array) => (array.element, array.dims.get()),
             SourceType::Void | SourceType::Null => unreachable!("the type has no values"),
         }
@@ -427,6 +530,8 @@ impl SourceType {
             | SourceType::Null
             | SourceType::Primitive(_)
             | SourceType::Intersection(_)
+            | SourceType::Variable(_)
+            | SourceType::Unknown
             | SourceType::Array(_) => self,
         }
     }
@@ -443,6 +548,8 @@ impl SourceType {
             | SourceType::Null
             | SourceType::Primitive(_)
             | SourceType::Intersection(_)
+            | SourceType::Variable(_)
+            | SourceType::Unknown
             | SourceType::Array(_) => TypeArguments::None,
         }
     }
@@ -462,6 +569,8 @@ impl SourceType {
             (None, SourceElement::Primitive(ty)) => SourceType::Primitive(ty),
             (None, SourceElement::Class(class)) => class.into(),
             (None, SourceElement::Intersection(id)) => SourceType::Intersection(id),
+            (None, SourceElement::Variable(id)) => SourceType::Variable(id),
+            (None, SourceElement::Unknown) => SourceType::Unknown,
         }
     }
 
@@ -473,6 +582,36 @@ impl SourceType {
         SourceType::with_dims(element, dims + 1)
     }
 
+    pub(crate) fn dims(self) -> u8 {
+        self.as_array().map_or(0, |it| it.dims.get())
+    }
+
+    /// The array of the type with `more` dimensions more.
+    pub(crate) fn array(self, more: u8) -> Result<Self, Unknown> {
+        let (element, dims) = self.element();
+        let dims = dims.checked_add(more).ok_or(Unknown::Limit)?;
+        Ok(SourceType::with_dims(element, dims))
+    }
+
+    /// The type of the components after `dims` dimensions, if the type has as many.
+    pub(crate) fn component(self, dims: u8) -> Option<Self> {
+        let (element, own_dims) = self.element();
+        Some(SourceType::with_dims(element, own_dims.checked_sub(dims)?))
+    }
+
+    /// The type as it is known if its type arguments are beyond a limit.
+    pub(crate) fn without_known_arguments(self) -> Self {
+        match self.element().0 {
+            SourceElement::Class(_) => self.with_arguments(TypeArguments::Given),
+            _ => SourceType::Unknown,
+        }
+    }
+
+    /// Whether the type has type arguments or could have some.
+    pub(crate) fn has_arguments(self) -> bool {
+        self.element().0 == SourceElement::Unknown || self.arguments() != TypeArguments::None
+    }
+
     /// The intersection type that this type is or has as array element, and the dimensions of the
     /// array.
     #[inline]
@@ -481,11 +620,16 @@ impl SourceType {
             SourceType::Intersection(id) => Some((id, 0)),
             SourceType::Array(array) => match array.element {
                 SourceElement::Intersection(id) => Some((id, array.dims.get())),
-                SourceElement::Primitive(_) | SourceElement::Class(_) => None,
+                SourceElement::Primitive(_)
+                | SourceElement::Class(_)
+                | SourceElement::Variable(_)
+                | SourceElement::Unknown => None,
             },
             SourceType::Void
             | SourceType::Null
             | SourceType::Primitive(_)
+            | SourceType::Variable(_)
+            | SourceType::Unknown
             | SourceType::Class(_, _) => None,
         }
     }
@@ -497,6 +641,8 @@ impl SourceType {
             | SourceType::Class(_, _)
             | SourceType::Intersection(_)
             | SourceType::Array(_)
+            | SourceType::Variable(_)
+            | SourceType::Unknown
             | SourceType::Null => None,
         }
     }
@@ -514,6 +660,8 @@ impl SourceType {
             | SourceType::Null
             | SourceType::Primitive(_)
             | SourceType::Intersection(_)
+            | SourceType::Variable(_)
+            | SourceType::Unknown
             | SourceType::Array(_) => None,
         }
     }
@@ -525,6 +673,8 @@ impl SourceType {
             | SourceType::Null
             | SourceType::Primitive(_)
             | SourceType::Class(_, _)
+            | SourceType::Variable(_)
+            | SourceType::Unknown
             | SourceType::Intersection(_) => None,
         }
     }
@@ -552,7 +702,11 @@ impl SourceType {
 
     pub(crate) fn is_reference(self) -> bool {
         match self {
-            SourceType::Class(_, _) | SourceType::Intersection(_) | SourceType::Array(_) => true,
+            SourceType::Class(_, _)
+            | SourceType::Intersection(_)
+            | SourceType::Variable(_)
+            | SourceType::Unknown
+            | SourceType::Array(_) => true,
             SourceType::Void | SourceType::Null | SourceType::Primitive(_) => false,
         }
     }
@@ -665,7 +819,7 @@ pub(crate) fn all_equal<T>(a: &[T], b: &[T], is_equal: impl Fn(&T, &T) -> Certai
 #[cfg(test)]
 mod tests {
     use super::Unknown::{ClassFile, Limit, LowerBound, Mismatch, TypeArguments};
-    use super::{Interned, all_hold, any_holds, both};
+    use super::{Interned, InternedId, all_hold, any_holds, both};
 
     #[test]
     fn an_answer_that_decides_wins_and_then_the_first_reason() {
@@ -710,12 +864,14 @@ mod tests {
 
     #[test]
     fn equal_values_have_one_identifier_also_in_a_full_table() {
-        let mut table = Interned::default();
+        let mut table = Interned::<_, 2>::default();
         let ids: Vec<_> = (0..=65_535).map(|it| table.add(it)).collect();
         assert!(ids.iter().all(Option::is_some));
         assert_eq!(table.add(65_536), None);
         assert_eq!(table.add(7), ids[7]);
         assert_eq!(*table.get(ids[7].unwrap()), 7);
         assert_ne!(ids[7], ids[8]);
+        assert!(InternedId::<3>::new((1 << 24) - 1).is_some());
+        assert!(InternedId::<3>::new(1 << 24).is_none());
     }
 }

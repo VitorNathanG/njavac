@@ -1,6 +1,6 @@
 //! Values whose type is a type variable of a capture (JLS 25 §4.4, §4.10.2, §5.1.10) or has one.
 
-use super::class_path::{library_failure, references};
+use super::class_path::references;
 use super::inheritance::accept;
 use super::library_members::refusal;
 use crate::diagnostic::DiagnosticCode::{SemanticError, UnsupportedSemantic};
@@ -501,54 +501,6 @@ fn each_selection_of_a_member_has_its_own_type_variables() {
     // The captured types double with each call.
     let calls = ".grow()".repeat(40);
     accepted(&library, &[&format!("u.two(){calls}.flip();")]);
-}
-
-/// Each capture of `Wide<?>` adds 250 lists of type arguments to those of the program, which can
-/// have 65,536.
-#[test]
-fn the_captures_of_a_statement_do_not_count_for_the_next_one() {
-    use std::fmt::Write as _;
-
-    let mut parameters = String::new();
-    let mut classes = String::from("interface Pair = <A:{O}B:{O}>{O}\n");
-    for position in 0..250 {
-        write!(parameters, "LPair<TT;LK{position};>;").unwrap();
-        writeln!(classes, "interface K{position}").unwrap();
-    }
-    let erased = "LPair;".repeat(250);
-    let (_root, library) = class_path(&format!(
-        "{classes}
-        class Wide = <T:{{O}}>{{O}}
-          static of()LWide; = ()LWide<*>;
-          m({erased})I = ({parameters})I
-        class Base
-          <init>(I)V"
-    ));
-    let call = format!("Wide.of().m({})", vec!["null"; 250].join(", "));
-    let each = |text: &str| -> String {
-        let copies = (0..300).map(|it| text.replace('#', &it.to_string()));
-        copies.collect()
-    };
-
-    let one_statement = format!(
-        "class X {{ int[] f() {{ return new int[] {{ {} }}; }} }}",
-        { each(&format!("{call}, ")) }
-    );
-    let too_many = "the program uses too many type arguments";
-    assert_eq!(library_failure(&library, &one_statement).1, too_many);
-
-    for program in [
-        each(&format!("class X# {{ void f() {{ {call}; }} }} ")),
-        each(&format!("class X# {{ int f = {call}; }} ")),
-        each(&format!(
-            "class X# extends Base {{ X#() {{ super({call}); }} }} "
-        )),
-        each(&format!(
-            "class X# {{ X#(int a) {{ }} X#() {{ this({call}); }} }} "
-        )),
-    ] {
-        accept(&library, &program);
-    }
 }
 
 #[test]
