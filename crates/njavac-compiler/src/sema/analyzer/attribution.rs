@@ -2021,6 +2021,25 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 chosen.phase
             };
             let context = Context::Invocation(call, phase);
+            if !param.ty.is_of_type_variable() {
+                for operand in operands.iter().filter(|it| call.can_have_path(it.ty)) {
+                    let step = step_of_permitted(classes, operand.ty, param.ty, context)?;
+                    if fits_after(classes, step, operand.ty, param.target)? {
+                        continue;
+                    }
+                    let is_open = is_polymorphic
+                        || chosen.method.is_element(position, chosen.phase)
+                        || chosen
+                            .method
+                            .has_other_declared_parameter(classes, position)?;
+                    if is_open {
+                        let message = "an argument that only a lower bound of a wildcard permits \
+                                       is unsupported for this parameter";
+                        let span = exprs.span(operand.expr);
+                        return Err(Diagnostic::unsupported_semantic(span, message).into());
+                    }
+                }
+            }
             let given = self.convert_to_place(arg, operands, param.ty, context, place, exprs)?;
             if is_conditional {
                 types[position] = given;
@@ -2047,7 +2066,6 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             let mut step = step_of_permitted(classes, operand.ty, ty, context)?;
             let mut accepted = place.kept;
             if !fits_after(classes, step, operand.ty, place.required)? {
-                assert!(ty.is_of_type_variable(), "the value converts to the type");
                 let target = place.required.erasure(classes);
                 if !self.class.is_accessible_erasure(target)? {
                     let name = place.required.source_name(classes);
@@ -3683,6 +3701,19 @@ impl MethodCandidate<'_> {
             unreachable!("only a library method has a type variable as parameter type")
         };
         declared_type(classes, &method.signature.parameters[position].erased)
+    }
+
+    /// Whether the parameter at `position` has another erasure in the declaration than in the call.
+    fn has_other_declared_parameter(
+        &self,
+        classes: &ClassTable<'_>,
+        position: usize,
+    ) -> Result<bool, LibraryError> {
+        if let MethodCandidate::Declared { .. } = self {
+            return Ok(false);
+        }
+        let declared = self.declared_parameter(classes, position)?.erasure(classes);
+        Ok(declared != self.parameter(position).target.erasure(classes))
     }
 
     /// Whether the argument at `position` is an element of the array that a call with variable arity

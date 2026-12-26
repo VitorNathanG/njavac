@@ -383,6 +383,13 @@ fn a_lower_bound_counts_beside_a_bound_that_mentions_only_its_variable() {
             ("u.beside().put(u.day())", own),
             // Only a subclass of the lower bound has the bounds of the type variable.
             ("u.orderLate().same(u.day())", OBJECT),
+            // The argument is a subtype of the type variable, and so of its bounds.
+            ("u.orderLate().same(u.late())", own),
+            ("u.order().below(u.late())", own),
+            // It is a `Cmp` of the second type variable, which is above the first one.
+            ("u.chain().below(u.day())", own),
+            // The type variable is in the capture of the receiver.
+            ("u.orderLate().peers().with(u.late())", own),
             ("u.orderLate().peers().with(u.day())", OBJECT),
         ],
     );
@@ -402,20 +409,6 @@ fn a_lower_bound_counts_beside_a_bound_that_mentions_only_its_variable() {
     assert!(
         message.contains("a type argument whose effect is not known in the result of method"),
         "{message}"
-    );
-    refuse(
-        &library,
-        UnsupportedSemantic,
-        "a lower bound whose effect is not known in a call of method",
-        &[
-            // The argument is a subtype of the type variable, and so of its bounds.
-            "u.orderLate().same(u.late())",
-            "u.order().below(u.late())",
-            // It is a `Cmp` of the second type variable, which is above the first one.
-            "u.chain().below(u.day())",
-            // The type variable is in the capture of the receiver.
-            "u.orderLate().peers().with(u.late())",
-        ],
     );
     refuse(
         &library,

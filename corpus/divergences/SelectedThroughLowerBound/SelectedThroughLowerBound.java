@@ -1,0 +1,57 @@
+import selected.Outer;
+import selected.Source;
+
+public class SelectedThroughLowerBound {
+    public static void main(String[] args) {
+        // A `List<String>` is a subtype of `List<Integer>` through the wildcard, and the virtual
+        // machine sees no difference.
+        Source.strings().lists().over(Source.words());
+        // `Number` is no supertype of the class `String`, so the value is cast.
+        try {
+            Source.text().numbers().over("a");
+        } catch (ClassCastException e) {
+            System.out.println("argument");
+        }
+        Source.text().numbers().over((String) null);
+        // Two wildcards lead to the parameter.
+        try {
+            Source.text().tasks().over("a");
+        } catch (ClassCastException e) {
+            System.out.println("two wildcards");
+        }
+        // The value is boxed, and the parameter has the type of an interface.
+        try {
+            Source.text().tasks().over(1);
+        } catch (ClassCastException e) {
+            System.out.println("boxed");
+        }
+        // Only one operand needs the cast.
+        try {
+            Source.text().numbers().over(args.length == 0 ? "a" : 1);
+        } catch (ClassCastException e) {
+            System.out.println("operand");
+        }
+        // The value is the argument of a constructor.
+        try {
+            Source.text().numbers().new Item("a");
+        } catch (ClassCastException e) {
+            System.out.println("constructor");
+        }
+        try {
+            Source.text().outer().new Inner("a") { };
+        } catch (ClassCastException e) {
+            System.out.println("anonymous class");
+        }
+        try {
+            new Sub();
+        } catch (ClassCastException e) {
+            System.out.println("constructor of the superclass");
+        }
+    }
+
+    static class Sub extends Outer.Inner {
+        Sub() {
+            Source.text().outer().super("a");
+        }
+    }
+}

@@ -31,11 +31,15 @@ static LIBRARY: LazyLock<Library> = LazyLock::new(|| {
             .signed("()TT;")
             .method(PUBLIC, "all", "()[Ljava/lang/Object;")
             .signed("()[TT;"),
-        // The type variable of `B` is above `Below` and below an array.
+        // The type variable of `B` is above another `Below` or `Object`, and below an array.
         ClassSpec::new(PUBLIC, "java/lang/Below")
             .signed("<A:Ljava/lang/Object;B:TA;>Ljava/lang/Object;")
             .method(PUBLIC | STATIC, "any", "()Ljava/lang/Below;")
-            .signed("()Ljava/lang/Below<[Ljava/lang/String;-Ljava/lang/Below;>;"),
+            .signed(
+                "()Ljava/lang/Below<[Ljava/lang/String;-Ljava/lang/Below<Ljava/lang/Object;*>;>;",
+            )
+            .method(PUBLIC | STATIC, "object", "()Ljava/lang/Below;")
+            .signed("()Ljava/lang/Below<[Ljava/lang/String;-Ljava/lang/Object;>;"),
         ClassSpec::new(PUBLIC, "java/lang/Natives")
             .method(
                 PUBLIC | NATIVE | VARARGS,
@@ -251,6 +255,11 @@ fn other_calls_follow_the_ordinary_rules() {
                 UnsupportedSemantic,
                 "a conditional expression that perhaps is an array as the argument of a signature polymorphic method is unsupported",
                 &[&row("v.set(c ¦? Below.any() : null);")],
+            ),
+            (
+                UnsupportedSemantic,
+                "an argument that only a lower bound of a wildcard permits is unsupported for this parameter",
+                &[&row("v.set(c ? Below.object¦() : null);")],
             ),
             (
                 SemanticError,

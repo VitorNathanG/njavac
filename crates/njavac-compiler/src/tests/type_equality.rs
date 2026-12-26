@@ -128,12 +128,14 @@ fn a_program_without_an_applicable_or_best_method_is_an_error() {
 #[test]
 fn a_different_type_can_still_be_below_through_a_lower_bound() {
     let (_root, library) = class_path(CLASSES);
-    for call in [
-        "u.holder().over(u.cmps())",
-        "Take.both(u.hidden().self(), u.cmps())",
-    ] {
-        let (_, message) = refusal(&library, &in_method(call));
-        let expected = "a lower bound whose effect is not known in a call of";
-        assert!(message.starts_with(expected), "{call}: {message}");
-    }
+    let found = references(&library, &in_method("u.holder().over(u.cmps())"));
+    assert!(
+        found.last().unwrap().ends_with("over:(LList;)V"),
+        "{found:?}"
+    );
+    // The bound of the type variable is another one.
+    let call = "Take.both(u.hidden().self(), u.cmps())";
+    let (_, message) = refusal(&library, &in_method(call));
+    let expected = "a lower bound whose effect is not known in a call of";
+    assert!(message.starts_with(expected), "{call}: {message}");
 }

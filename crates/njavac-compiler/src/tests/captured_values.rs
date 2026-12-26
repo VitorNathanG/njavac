@@ -861,10 +861,6 @@ fn a_field_takes_the_values_within_the_lower_bound() {
         &[
             "u.ints().sup().v = integer;",
             "u.supList().v = (d ? raws : u.all())[0];",
-            // Only the bounds of the other type variable permit it.
-            "u.chained().v = 1;",
-            "u.chained().v++;",
-            "u.chained().v += 1;",
         ],
     );
     accepted(
@@ -874,6 +870,10 @@ fn a_field_takes_the_values_within_the_lower_bound() {
             "Object o = u.ints().sup().v;",
             "Object o = u.supGone().v;",
             "u.supGone().v += \"a\";",
+            // Only the bounds of the other type variable permit it.
+            "u.chained().v = 1;",
+            "u.chained().v++;",
+            "u.chained().v += 1;",
         ],
     );
     check(&[
