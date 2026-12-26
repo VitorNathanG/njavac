@@ -68,8 +68,6 @@ const CLASSES: &str = "
       varargs any([LCmp;)V = ([TT;)V
     class Lists = <T::LList<{S}>;>{O}
       set(LList;)LList; = (TT;)LList<{S}>;
-    class Meet = <T:LBox<*>;:LRuns;>{O}
-      get()LBox; = ()TT;
     class Three = <A:{O}B:TA;D:TB;>{O}
       up([{O}{O})V = ([TA;{O})V
       up([{O}{S})V = ([TD;{S})V
@@ -136,7 +134,6 @@ const CLASSES: &str = "
       numText()LNum; = ()LNum<-{S}>;
       sorted()LSorted; = ()LSorted<+LRuns;>;
       rawNames()LLists; = ()LLists<-LRawNames;>;
-      meet()LMeet; = ()LMeet<*>;
       three()LThree; = ()LThree<***>;
       threeInts()LThree; = ()LThree<+{I}**>;
       pair()LPair; = ()LPair<**>;
@@ -350,8 +347,6 @@ fn parameters_with_unknown_bounds_are_refused() {
             // The lower bound is a type variable of another capture, or an array of one.
             "u.ext().sup().set(null)",
             "u.ext().supArray().set(null)",
-            // The receiver has two classes as its type.
-            "u.meet().get().set(null)",
             // The value can have a raw type.
             "u.strings().set((c ? raws : u.strsArray())[0])",
         ],

@@ -2,8 +2,8 @@
 
 use super::generic::{GenericElement, GenericType};
 use super::signature::{
-    ClassSignature, Element, ErasedType, MethodSignature, ParsedMethod, Primitive, TypeUse,
-    parse_class, parse_field, parse_method,
+    ClassSignature, Element, ErasedType, MethodSignature, ParsedMethod, Primitive, TypeParameter,
+    TypeUse, parse_class, parse_field, parse_method,
 };
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -388,6 +388,15 @@ impl ClassFileRecord {
             permitted: Vec::new(),
             preview: false,
         }
+    }
+
+    /// The class with these type parameters.
+    pub(crate) fn with_parameters(mut self, parameters: Vec<TypeParameter>) -> Self {
+        self.signature = Some(ClassSignature {
+            parameters,
+            supertypes: Vec::new(),
+        });
+        self
     }
 
     /// The access and other flags of the declaration, which for a nested class differ from

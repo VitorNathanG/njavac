@@ -3902,6 +3902,63 @@ public class CloneOfIntersection {
 - Required `njavac` behavior: refuse the call (`NJS0001`).
 - Current `njavac` status: implemented (`corpus/divergences/CloneOfIntersection.java`).
 
+### Class Method Taken in Place of an Interface Method on an Intersection Type (JLS 25 §4.9, §8.4.2, §8.4.8, §15.12.2.5)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: the class that an intersection type induces (JLS 25 §4.9) inherits a `default` method of an interface unless a concrete method of its superclass has a subsignature (§8.4.8): an equal signature, or the erasure of the signature that the interface method has in the parameterized type (§8.4.2). `name(Object)` is neither for `name(String)`, a member of `Named<String>`. So both methods are members, and `name(String)` is the more specific one for a `String` (§15.12.2.5). As a declaration, the induced class would break §8.4.8.3, for which §4.9 has no rule. `javac` accepts `Both`, which breaks that rule, too, per `ErasureClashDefault`.
+- Minimal reproducer (`DefaultMethodBesideClassMethod.java`, with a library class):
+
+```java
+package beside;
+
+public class Values {
+    public static class Base {
+        public String name(Object value) {
+            return "class";
+        }
+    }
+
+    public interface Named<T> {
+        default Object name(T value) {
+            return "interface";
+        }
+    }
+
+    static class Both extends Base implements Named<String> {}
+
+    public static class Hold<T extends Base> {
+        private final T value;
+
+        Hold(T value) {
+            this.value = value;
+        }
+
+        public T get() {
+            return value;
+        }
+    }
+
+    public static Hold<? extends Named<String>> named() {
+        return new Hold<Both>(new Both());
+    }
+}
+```
+
+```java
+import beside.Values;
+
+public class DefaultMethodBesideClassMethod {
+    public static void main(String[] args) {
+        Object name = Values.named().get().name("a");
+        System.out.println(name);
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, calls `Base.name(Object)`, and the program prints `class`. The call has the type `String`. It does the same for a type argument `? extends Runnable`. In all observed cases, `javac` leaves out an interface method whose descriptor has the same parameters as the one of the class. It also keeps one that the class method replaces (§8.4.8) if the result of the class method cannot take its place: for `Object m(Runnable)` in the class and `default String m(T)` in an interface with the type argument `? extends Runnable`, a call has the type `String`. If the bound of a wildcard and that of the type parameter are unrelated, as `Runnable` and `Number`, it uses the erasure of the class, and not of the leftmost bound (§4.6, §5.1.10).
+- Required `njavac` behavior: call `Named.name`, so that the program prints `interface`. Give the call of `m` the type `Object`.
+- Current `njavac` status: implemented (`corpus/divergences/DefaultMethodBesideClassMethod`), except that a call returns `NJS1001` if the bounds are unrelated, or if both methods have the same descriptor. It is planned with the bounds of captured type variables in [Roadmap](ROADMAP.md).
+
 ## Paired JDK `25.0.2` Runtime, Reflection, CLI, and Spec-Gap Divergences
 
 Items below are not classified as standalone JLS 25 / JVMS 25 `javac` bytecode-legality violations: they involve core-library reflection bugs paired with JVMS-permitted classfile layouts, CLI-flag asymmetries outside JLS, compiler convention gaps, diagnostic wording defects, or literal-text JLS specification gaps.

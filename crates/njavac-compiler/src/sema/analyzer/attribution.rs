@@ -2183,13 +2183,12 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     fn find_candidates(
         &self,
         qualifier: MethodQualifier,
-        class: ClassType,
+        searched: ClassUse,
         name: &Name,
         argument_count: usize,
     ) -> SemaResult<Candidates<'c>> {
         let access = self.method_access(qualifier)?;
-        let class = qualifier.searched(class);
-        let mut candidates = self.method_candidates(class, name, argument_count, access)?;
+        let mut candidates = self.method_candidates(searched, name, argument_count, access)?;
         if let MethodQualifier::Expression(SourceType::Intersection(id)) = qualifier {
             self.retain_accessible_methods(id, &mut candidates, name, access)?;
         }
@@ -2415,7 +2414,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     ) -> SemaResult<(ResolvedCall, ValueType)> {
         let this_class = self.class.this_class();
         let mut is_imported = false;
-        let class = match qualifier {
+        // One capture of the type of a value serves the whole call.
+        let searched = match qualifier {
             MethodQualifier::None => {
                 let has_other_scopes = self.scope.unit.has_static_imports()
                     || self.class.classes.outer(this_class).is_some();
@@ -2425,29 +2425,30 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     Some(this_class)
                 };
                 is_imported = class.is_none() && self.scope.unit.has_static_imports();
-                ClassType::Source(class.unwrap_or(this_class))
+                ClassUse::named(ClassType::Source(class.unwrap_or(this_class)))
             }
-            MethodQualifier::Super => self.class.classes.superclass(this_class),
-            MethodQualifier::EnclosingSuper(object) => self.class.classes.superclass(object),
-            MethodQualifier::SuperOf(class)
-            | MethodQualifier::ClassName(class)
-            | MethodQualifier::Expression(SourceType::Class(class, _)) => class,
+            MethodQualifier::Super => ClassUse::named(self.class.classes.superclass(this_class)),
+            MethodQualifier::EnclosingSuper(object) => {
+                ClassUse::named(self.class.classes.superclass(object))
+            }
+            MethodQualifier::SuperOf(class) | MethodQualifier::ClassName(class) => {
+                ClassUse::named(class)
+            }
             // The members of an array are those of `Object`, apart from its own.
-            MethodQualifier::Expression(SourceType::Array(_)) => ClassType::Object,
-            MethodQualifier::Expression(SourceType::Intersection(id)) => {
-                self.class.induced_type(id)?.class
+            MethodQualifier::Expression(SourceType::Array(_)) => ClassUse::named(ClassType::Object),
+            MethodQualifier::Expression(ty) => {
+                let searched = self.class.searched_class(ty)?;
+                searched.expect("a method is called on a class or array")
             }
-            MethodQualifier::Expression(
-                SourceType::Void | SourceType::Null | SourceType::Primitive(_),
-            ) => unreachable!("a method is called on a class or array"),
         };
+        let class = searched.class;
         let candidates = if is_imported {
             Candidates {
                 usable: self.imported_candidates(name, args.len())?,
                 denied: None,
             }
         } else {
-            self.find_candidates(qualifier, class, name, args.len())?
+            self.find_candidates(qualifier, searched, name, args.len())?
         };
         let callee = Callee {
             kind: "method",
@@ -2563,7 +2564,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
         let classes = self.class.classes;
         self.check_resolution(qualifier, name, &chosen, part)?;
-        self.check_exceptions(&chosen, qualifier.searched(class), callee)?;
+        self.check_exceptions(&chosen, searched, callee)?;
         let is_polymorphic = chosen.method.is_signature_polymorphic(classes)?;
         let owner = part.unwrap_or(chosen.method.owner());
         let call_type = chosen.result;
@@ -3327,18 +3328,6 @@ pub(super) enum MethodQualifier {
     ClassName(ClassType),
     /// An expression of this type.
     Expression(SourceType),
-}
-
-impl MethodQualifier {
-    /// `class`, in which the call searches the method, as the qualifier names it.
-    fn searched(self, class: ClassType) -> ClassUse {
-        if let MethodQualifier::Expression(ty) = self
-            && let Some(named) = ty.as_class()
-        {
-            return ClassUse { class, ..named };
-        }
-        ClassUse::named(class)
-    }
 }
 
 /// The methods or constructors that a call can select, whatever the types are.

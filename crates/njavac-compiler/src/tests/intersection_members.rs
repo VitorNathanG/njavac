@@ -1,0 +1,153 @@
+//! The members of a value whose type is a type variable with several bounds (JLS 25 §4.4, §4.9). The
+//! bounds have type arguments.
+
+use super::class_path::references;
+use super::library_members::refusal;
+use crate::diagnostic::DiagnosticCode::{SemanticError, UnsupportedSemantic};
+use crate::test_library::class_files::class_path;
+
+const CLASSES: &str = "
+    interface Coll = <E:{O}>{O}
+    interface List : - Coll = <E:{O}>{O}LColl<TE;>;
+    interface Cmp = <T:{O}>{O}
+    interface Runs
+    class Top = <T:{O}>{O}
+      field v {O} = TT;
+      first(){O} = ()TT;
+      put({O})V = (TT;)V
+      own({O}){S}
+      over(Ljava/lang/Number;){S}
+      runs(LRuns;){S}
+    interface Of = <T:{O}>{O}
+      abstract second(){O} = ()TT;
+      abstract sink({O})V = (TT;)V
+      abstract all()LList; = ()LList<TT;>;
+      abstract eat(LList;)V = (LList<TT;>;)V
+      abstract two(LColl;)V = (LColl<TT;>;)V
+      abstract two(LList;)V = (LList<TT;>;)V
+      runs({O}){O} = (TT;){O}
+      own({O}){O} = (TT;){O}
+    interface Mix = <A:{O}B:{O}>{O}
+      abstract mix({O}{O})V = (TA;TB;)V
+    interface OfNumber = <T:Ljava/lang/Number;>{O}
+      own(Ljava/lang/Number;){O} = (TT;){O}
+      over(Ljava/lang/Number;){O} = (TT;){O}
+      abstract size()I
+    interface OfSeveral = <T:{O}:LCmp<TT;>;>{O}
+      runs({O}){O} = (TT;){O}
+    interface Par = <A:{O}B:TA;>{O}
+      abstract a(){O} = ()TA;
+      runs({O}){O} = (TB;){O}
+    interface Common = <T:{O}>{O}
+      abstract item(){O} = ()TT;
+    interface Left : - Common = <T:{O}>{O}LCommon<TT;>;
+    interface Right : - Common = <T:{O}>{O}LCommon<TT;>;
+    class Hold = <X:LTop<{I}>;>{O}
+      get()LTop; = ()TX;
+    class HoldAny = <X:LTop<+Ljava/lang/Number;>;>{O}
+      get()LTop; = ()TX;
+    class HoldLeft = <X::LLeft<{S}>;>{O}
+      get()LLeft; = ()TX;
+    class Use
+      exact()LHold; = ()LHold<+LOf<{S}>;>;
+      raw()LHold; = ()LHold<+LOf;>;
+      wild()LHoldAny; = ()LHoldAny<+LOf<+LRuns;>;>;
+      mix()LHold; = ()LHold<+LMix<{S}*>;>;
+      above()LHold; = ()LHold<+LOfNumber<-{I}>;>;
+      other()LHold; = ()LHold<+LOfNumber<+LRuns;>;>;
+      gone()LHold; = ()LHold<+LOfNumber<+LGone;>;>;
+      several()LHold; = ()LHold<+LOfSeveral<+LRuns;>;>;
+      par()LHold; = ()LHold<+LPar<LRuns;*>;>;
+      shared()LHoldLeft; = ()LHoldLeft<+LRight<{S}>;>;";
+
+fn in_method(code: &str) -> String {
+    format!(
+        "class X {{ void o(Object o) {{}} void o(String s) {{}} void o(Integer i) {{}} \
+         void o(Number n) {{}} void o(Runs r) {{}} void f(Use u, List list) {{ {code}; }} }}"
+    )
+}
+
+#[test]
+fn the_members_have_the_type_arguments_of_the_bounds() {
+    let (_root, library) = class_path(CLASSES);
+    for (code, descriptor) in [
+        ("o(u.exact().get().first())", "(Ljava/lang/Integer;)V"),
+        ("o(u.exact().get().v)", "(Ljava/lang/Integer;)V"),
+        ("o(u.exact().get().second())", "(Ljava/lang/String;)V"),
+        ("u.exact().get().sink(\"\")", "(Ljava/lang/Object;)V"),
+        ("u.exact().get().eat(u.exact().get().all())", "(LList;)V"),
+        // Each bound has its own type variable.
+        ("o(u.wild().get().first())", "(Ljava/lang/Number;)V"),
+        ("o(u.wild().get().second())", "(LRuns;)V"),
+        ("u.wild().get().sink(null)", "(Ljava/lang/Object;)V"),
+        // Both candidates have the type variable of one capture.
+        ("u.wild().get().two(list)", "(LList;)V"),
+        // The second type variable has no known erasure.
+        ("o(u.par().get().a())", "(LRuns;)V"),
+        (
+            "u.mix().get().mix(\"\", null)",
+            "(Ljava/lang/Object;Ljava/lang/Object;)V",
+        ),
+        // The members of a raw type are erased, but not those of the other bound.
+        ("o(u.raw().get().second())", "(Ljava/lang/Object;)V"),
+        ("u.raw().get().sink(1)", "(Ljava/lang/Object;)V"),
+        ("o(u.raw().get().first())", "(Ljava/lang/Integer;)V"),
+        // Both bounds give their common supertype the same type argument.
+        ("o(u.shared().get().item())", "(Ljava/lang/String;)V"),
+    ] {
+        let found = references(&library, &in_method(code));
+        let last = found.last().unwrap();
+        assert!(last.ends_with(descriptor), "{code}: {last}");
+    }
+    for (code, message) in [
+        ("u.exact().get().put(\"\")", "no suitable overload"),
+        ("u.exact().get().v = \"\"", "cannot assign"),
+        ("u.exact().get().sink(1)", "no suitable overload"),
+        ("u.wild().get().sink(\"\")", "no suitable overload"),
+        ("u.mix().get().mix(\"\", \"\")", "no suitable overload"),
+        // Each selection has type variables of its own.
+        (
+            "u.wild().get().eat(u.wild().get().all())",
+            "no suitable overload",
+        ),
+    ] {
+        let (found, text) = refusal(&library, &in_method(code));
+        assert_eq!(found, SemanticError, "{code}: {text}");
+        assert!(text.contains(message), "{code}: {text}");
+    }
+}
+
+#[test]
+fn a_method_of_the_class_replaces_one_with_the_same_erased_signature() {
+    let (_root, library) = class_path(CLASSES);
+    for (code, descriptor) in [
+        // The type variable has the erasure `Number`.
+        ("o(u.above().get().over(1))", "(Ljava/lang/String;)V"),
+        ("o(u.above().get().own(1))", "(Ljava/lang/Object;)V"),
+        // It has the erasure `Runs`.
+        ("o(u.wild().get().runs(null))", "(Ljava/lang/String;)V"),
+        // A type argument is not erased.
+        ("o(u.exact().get().own(\"\"))", "(Ljava/lang/Object;)V"),
+        // The bound of the wildcard has no class file, but the method does not need it.
+        ("o(u.gone().get().size())", "(Ljava/lang/Integer;)V"),
+    ] {
+        let found = references(&library, &in_method(code));
+        let last = found.last().unwrap();
+        assert!(last.ends_with(descriptor), "{code}: {last}");
+    }
+    for call in [
+        // The bound of the wildcard is no subtype of each bound of the type parameter.
+        "other().get().over(null)",
+        "several().get().runs(null)",
+        "gone().get().over(null)",
+        // The bound of the type parameter is another one.
+        "par().get().runs(null)",
+    ] {
+        let (code, message) = refusal(&library, &in_method(&format!("u.{call}")));
+        assert_eq!(code, UnsupportedSemantic, "{call}: {message}");
+        assert!(
+            message.contains("leave open which methods"),
+            "{call}: {message}"
+        );
+    }
+}

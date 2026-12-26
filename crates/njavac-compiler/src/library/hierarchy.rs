@@ -32,7 +32,7 @@ pub(super) const MAX_WAYS: usize = 8;
 
 /// The type that a class has for one of its supertypes.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Link {
+pub(crate) enum Link {
     Raw,
     /// With these types for the type parameters in scope in the supertype, or without type
     /// parameters.
@@ -87,13 +87,13 @@ pub(crate) struct SourceClasses<'f> {
 
 /// The class and its supertypes, each once and before its own supertypes. The last one is
 /// `Object`. For an interface it has the implicit members of an interface that has no direct
-/// superinterface (JLS 25 §9.2). The interfaces of a class do not have it as a parent. `views`, if
+/// superinterface (JLS 25 §9.2). The interfaces of a class do not have it as a parent. `links`, if
 /// given, tells how the class names each direct supertype, in place of its signature.
 pub(super) fn supertypes(
     library: &Library,
     class: &Arc<ClassFileRecord>,
     source: SourceClasses<'_>,
-    views: Option<&[View]>,
+    links: Option<&[Link]>,
 ) -> Result<Vec<Supertype>, LibraryError> {
     struct Visit {
         record: Arc<ClassFileRecord>,
@@ -176,8 +176,8 @@ pub(super) fn supertypes(
             let Some(parent) = types.iter().position(|it| it.record.name == name) else {
                 continue;
             };
-            let link = match views {
-                Some(views) if position == 0 => types[parent].scope.seen_as(views[nth]),
+            let link = match links {
+                Some(links) if position == 0 => links[nth].clone(),
                 _ => {
                     let arguments = declared.and_then(|it| it.supertypes.get(nth));
                     let arguments = arguments.map_or(&[][..], |it| it.as_slice());
@@ -189,6 +189,125 @@ pub(super) fn supertypes(
         }
     }
     Ok(types)
+}
+
+/// How the class that an intersection type induces names its direct supertypes, the parts.
+pub(crate) struct InducedTypes {
+    pub(crate) links: Vec<Link>,
+    /// The type parameters of the class. Each stands for a type variable that the capture of a part
+    /// has, because each selection of a member captures the parts anew (JLS 25 §5.1.10).
+    pub(crate) parameters: Vec<TypeParameter>,
+    /// For each type parameter the one of a part whose type variable it stands for.
+    pub(crate) captured: Vec<CapturedParameter>,
+}
+
+/// A type parameter that is in scope in the class of a part.
+#[derive(Debug)]
+pub(crate) struct CapturedParameter {
+    pub(crate) part: usize,
+    /// The position among all in scope.
+    pub(crate) position: usize,
+}
+
+/// A part of an intersection type.
+pub(crate) struct InducedPart<'a> {
+    pub(crate) class: &'a Supertype,
+    /// How the type of the part sees its class.
+    pub(crate) view: View,
+    /// The type arguments, if they are known.
+    pub(crate) levels: Option<Arc<Vec<LevelArguments>>>,
+}
+
+impl InducedPart<'_> {
+    /// The type for each type parameter in scope after the capture `id` of the part.
+    pub(crate) fn types(&self, id: CaptureId) -> Substitution {
+        let levels = self.levels.as_ref();
+        let types = levels.and_then(|levels| types_of_parameters(self.class, levels, id));
+        types.unwrap_or_else(|| {
+            let parameters = self.class.scope.parameters();
+            let unknown = |it: &TypeParameter| (Arc::clone(&it.name), GenericType::UNKNOWN);
+            parameters.map(unknown).collect()
+        })
+    }
+
+    /// The erasure of the type variable that the capture has at `position` (JLS 25 §4.6, §5.1.10):
+    /// that of the bound of the wildcard, or else of the first declared bound. Nothing if it is not
+    /// known, or if the wildcard has a bound that is not known to be a subtype of each declared one.
+    /// The reference compiler can then take another one as the leftmost bound.
+    fn erasure_in_class(
+        &self,
+        position: usize,
+        is_subtype: &dyn Fn(&ErasedType, &ErasedType) -> bool,
+    ) -> Option<ErasedType> {
+        let argument = arguments_in_scope(self.class, self.levels.as_ref()?)?[position];
+        let parameter = self.class.scope.parameters().nth(position)?;
+        // Another type parameter as the bound can have a type argument.
+        let mut declared = parameter.bounds.iter().map(|it| it.erasure(&[]));
+        match argument {
+            TypeArgument::Extends(bound) => {
+                let bound = bound.erasure(&[])?;
+                let is_below =
+                    |it: Option<ErasedType>| it.is_some_and(|it| is_subtype(&bound, &it));
+                declared.all(is_below).then_some(bound)
+            }
+            TypeArgument::Unbounded | TypeArgument::Super(_) | TypeArgument::Exact(_) => {
+                declared.next()?
+            }
+        }
+    }
+}
+
+impl InducedTypes {
+    pub(crate) fn of(
+        parts: &[InducedPart<'_>],
+        is_subtype: &dyn Fn(&ErasedType, &ErasedType) -> bool,
+    ) -> Self {
+        let mut induced = Self {
+            links: Vec::with_capacity(parts.len()),
+            parameters: Vec::new(),
+            captured: Vec::new(),
+        };
+        // It is in no type of the class.
+        let id = CaptureId::Comparison(0);
+        for (at, part) in parts.iter().enumerate() {
+            let link = match part.view {
+                View::Raw => Link::Raw,
+                View::NotRaw if part.class.scope.missing.is_none() => {
+                    let mut types = part.types(id);
+                    for (position, (_, ty)) in types.iter_mut().enumerate() {
+                        let is_captured = matches!(&ty.element,
+                            GenericElement::Captured(capture, _) if capture.id == id);
+                        if !is_captured {
+                            continue;
+                        }
+                        let erasure = part.erasure_in_class(position, is_subtype);
+                        *ty = erasure.map_or(GenericType::UNKNOWN, |it| {
+                            induced
+                                .captured
+                                .push(CapturedParameter { part: at, position });
+                            induced.add_parameter(it)
+                        });
+                    }
+                    Link::Typed(types)
+                }
+                View::NotRaw | View::Undecided => Link::NotKnown,
+            };
+            induced.links.push(link);
+        }
+        induced
+    }
+
+    fn add_parameter(&mut self, erased: ErasedType) -> GenericType {
+        let name: Arc<str> = self.parameters.len().to_string().into();
+        self.parameters.push(TypeParameter {
+            name: Arc::clone(&name),
+            bounds: vec![GenericType::of_erased(&erased)],
+        });
+        GenericType {
+            element: GenericElement::Variable { name, erased },
+            dims: 0,
+        }
+    }
 }
 
 /// How a class with the type parameters `own` in scope names a direct supertype with
@@ -604,18 +723,6 @@ impl Scope {
             Link::NotKnown
         } else {
             Link::Typed(self.types.clone())
-        }
-    }
-
-    /// The type of the class with this scope, of which only `view` is known.
-    fn seen_as(&self, view: View) -> Link {
-        match view {
-            View::Raw => Link::Raw,
-            View::NotRaw if self.missing.is_none() => {
-                let names = self.types.iter().map(|(name, _)| Arc::clone(name));
-                Link::Typed(names.map(|name| (name, GenericType::UNKNOWN)).collect())
-            }
-            View::NotRaw | View::Undecided => Link::NotKnown,
         }
     }
 

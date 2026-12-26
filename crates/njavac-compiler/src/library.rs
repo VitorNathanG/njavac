@@ -36,10 +36,10 @@ pub(crate) use generic::{
     all_hold, any_holds, has_variable_of,
 };
 pub(crate) use hierarchy::{
-    SeenSupertype, SourceClasses, Supertype, View, arguments_in_scope, arguments_of_supertype,
-    bounds_of_parameter, certainly_converts, conflicting_supertype, direct_supertypes,
-    is_inherited, is_overridable, is_simple_capture, is_supertype, position_in_scope,
-    types_of_parameters,
+    CapturedParameter, InducedPart, InducedTypes, Link, SeenSupertype, SourceClasses, Supertype,
+    View, arguments_in_scope, arguments_of_supertype, bounds_of_parameter, certainly_converts,
+    conflicting_supertype, direct_supertypes, is_inherited, is_overridable, is_simple_capture,
+    is_supertype, position_in_scope, types_of_parameters,
 };
 #[cfg(test)]
 pub(crate) use inflate::{checksum, inflate};
@@ -349,15 +349,15 @@ impl Library {
         hierarchy::supertypes(self, class, source, None)
     }
 
-    /// The class and its supertypes, where the class names its direct supertypes as `views` tells:
-    /// first the superclass and then the interfaces.
-    pub(crate) fn supertypes_with_views(
+    /// The class that an intersection type induces, and its supertypes, which it names as `links`
+    /// tell: first the superclass and then the interfaces.
+    pub(crate) fn supertypes_of_induced(
         &self,
         class: &Arc<ClassFileRecord>,
         source: SourceClasses<'_>,
-        views: &[View],
+        links: &[Link],
     ) -> Result<Vec<Supertype>, LibraryError> {
-        hierarchy::supertypes(self, class, source, Some(views))
+        hierarchy::supertypes(self, class, source, Some(links))
     }
 
     /// How a type of `class` without type arguments sees its class (JLS 25 §4.8): as raw if the

@@ -205,6 +205,7 @@ mod tests {
     mod inner_classes;
     mod interface_methods;
     mod interfaces;
+    mod intersection_members;
     mod intersections;
     mod library_members;
     mod library_reader;

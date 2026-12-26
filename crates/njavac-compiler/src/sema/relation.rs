@@ -5,10 +5,10 @@ use super::library_member::{VariableParameter, can_be_in_class_file, declared_ty
 use super::subtyping::{class_of, is_interface, is_reference_subtype, parts, unboxed_type};
 use crate::ast::{ClassTable, ClassType, ClassUse, TypeArguments};
 use crate::library::{
-    Capture, CaptureId, GenericElement, GenericType, LevelArguments, LibraryError, Substitution,
-    Supertype, TypeArgument, View, all_hold, any_holds, arguments_in_scope, arguments_of_supertype,
-    bounds_of_parameter, has_variable_of, is_simple_capture, position_in_scope,
-    types_of_parameters,
+    Capture, CaptureId, ErasedType, GenericElement, GenericType, LevelArguments, LibraryError,
+    Substitution, Supertype, TypeArgument, View, all_hold, any_holds, arguments_in_scope,
+    arguments_of_supertype, bounds_of_parameter, has_variable_of, is_simple_capture,
+    position_in_scope, types_of_parameters,
 };
 
 /// How many types one question can compare and produce. The supertypes of a class can have ever
@@ -839,7 +839,36 @@ fn erased(classes: &ClassTable<'_>, ty: &GenericType) -> Result<Option<SourceTyp
     let Some(erasure) = ty.erasure(&[]) else {
         return Ok(None);
     };
-    let found = declared_type(classes, &erasure)?;
+    class_file_type(classes, &erasure)
+}
+
+/// Whether it is known that the erased type `ty` is a subtype of `other`. It is not if a class file
+/// is missing or damaged.
+pub(super) fn is_known_subtype(
+    classes: &ClassTable<'_>,
+    ty: &ErasedType,
+    other: &ErasedType,
+) -> bool {
+    let is_subtype = || {
+        let other = class_file_type(classes, other)?;
+        // This needs no class file of `ty`.
+        if other == Some(SourceType::object()) {
+            return Ok(true);
+        }
+        let types = class_file_type(classes, ty)?.zip(other);
+        types.map_or(Ok(false), |(ty, other)| {
+            is_reference_subtype(classes, ty, other)
+        })
+    };
+    ty == other || is_subtype().is_ok_and(|it: bool| it)
+}
+
+/// The type that a class file names. Nothing for a source class that it cannot mean.
+fn class_file_type(
+    classes: &ClassTable<'_>,
+    ty: &ErasedType,
+) -> Result<Option<SourceType>, LibraryError> {
+    let found = declared_type(classes, ty)?;
     Ok(match class_of(found) {
         Some(ClassType::Source(class)) if !can_be_in_class_file(classes, class)? => None,
         _ => Some(found),

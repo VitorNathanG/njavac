@@ -27,10 +27,10 @@ use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::java_string::JavaString;
 use crate::library::{
     ACC_ABSTRACT, ACC_FINAL, ACC_INTERFACE, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC,
-    Access, Body, CaptureId, ClassFileRecord, FieldRecord, Hierarchy, InnerClassRecord,
-    JAVA_LANG_OBJECT, JAVA_LANG_STRING, LevelArguments, Library, LibraryClassId, LibraryError,
-    MethodNames, MethodRecord, Nesting, Origin, SeenSupertype, SourceClasses, Supertype,
-    UsedClasses, View,
+    Access, Body, CaptureId, CapturedParameter, ClassFileRecord, ErasedType, FieldRecord,
+    Hierarchy, InducedPart, InducedTypes, InnerClassRecord, JAVA_LANG_OBJECT, JAVA_LANG_STRING,
+    LevelArguments, Library, LibraryClassId, LibraryError, MethodNames, MethodRecord, Nesting,
+    Origin, SeenSupertype, SourceClasses, Supertype, TypeArgument, UsedClasses, View,
 };
 use crate::span::{Anchor, Span};
 
@@ -1003,7 +1003,7 @@ pub struct ClassTable<'l> {
     object: OnceCell<Hierarchy>,
     intersections: RefCell<Interned<Intersection>>,
     /// The class or interface that an intersection type induces in a package.
-    induced: RefCell<FxHashMap<(IntersectionId, String), ClassType>>,
+    induced: RefCell<FxHashMap<(IntersectionId, String), Arc<InducedClass>>>,
     arguments: RefCell<Interned<Vec<LevelArguments>>>,
     /// The number of the next capture.
     next_capture: Cell<u32>,
@@ -1192,26 +1192,27 @@ impl<'l> ClassTable<'l> {
     }
 
     /// The class or interface that the intersection type induces in `package` (JLS 25 §4.9). It has
-    /// the parts as its direct supertypes and declares nothing. No name finds it.
-    pub(crate) fn induced_type(
+    /// the parts as its direct supertypes and declares nothing. No name finds it. `is_subtype` tells
+    /// whether it is known that one erased type is a subtype of another one.
+    pub(crate) fn induced_class(
         &self,
         id: IntersectionId,
         package: &str,
-    ) -> Result<ClassType, LibraryError> {
+        is_subtype: &dyn Fn(&ErasedType, &ErasedType) -> bool,
+    ) -> Result<Arc<InducedClass>, LibraryError> {
         let key = (id, package.to_owned());
-        if let Some(&known) = self.induced.borrow().get(&key) {
-            return Ok(known);
+        if let Some(known) = self.induced.borrow().get(&key) {
+            return Ok(Arc::clone(known));
         }
         let intersection = self.intersection(id);
-        let mut views = Vec::with_capacity(1 + intersection.interfaces.len());
-        for part in intersection.parts() {
-            views.push(self.own_view(part)?);
-        }
+        let parts = intersection.parts().map(|it| self.induced_part(it));
+        let parts = parts.collect::<Result<Vec<_>, _>>()?;
+        let induced = InducedTypes::of(&parts, is_subtype);
         // No class has such a name (JVMS 25 §4.2.2).
         let name = join_package(package, ";");
         let name_of = |part: &ClassUse| part.class.internal_name(self).to_owned();
         let is_interface = intersection.class.class == ClassType::Object;
-        let record = Arc::new(ClassFileRecord::declared(
+        let record = ClassFileRecord::declared(
             name.clone(),
             if is_interface { ACC_INTERFACE } else { 0 },
             name_of(&intersection.class),
@@ -1220,13 +1221,55 @@ impl<'l> ClassTable<'l> {
                 top_level: name,
                 inner_classes: Vec::new(),
             },
-        ));
+        );
+        let record = Arc::new(record.with_parameters(induced.parameters));
         let library = self.library.library();
-        let types = self.with_sources(|it| library.supertypes_with_views(&record, it, &views))?;
+        let links = &induced.links;
+        let types = self.with_sources(|it| library.supertypes_of_induced(&record, it, links))?;
         let class = self.library.add_unnamed(record, Hierarchy::new(types))?;
-        let class = ClassType::Library(class);
-        self.induced.borrow_mut().insert(key, class);
+        let class = Arc::new(InducedClass {
+            class: ClassType::Library(class),
+            captured: induced.captured,
+        });
+        self.induced.borrow_mut().insert(key, Arc::clone(&class));
         Ok(class)
+    }
+
+    /// The type in which an expression of the intersection type selects members: `induced`, the class
+    /// that it induces, with the type variables of a new capture of each part.
+    pub(crate) fn induced_type(
+        &self,
+        id: IntersectionId,
+        induced: &InducedClass,
+    ) -> Result<ClassUse, LibraryError> {
+        if induced.captured.is_empty() {
+            return Ok(ClassUse::named(induced.class));
+        }
+        let capture = |part| Ok(self.induced_part(part)?.types(self.new_capture(part)));
+        let intersection = self.intersection(id);
+        let types = intersection.parts().map(capture);
+        let types = types.collect::<Result<Vec<_>, LibraryError>>()?;
+        let captured = induced.captured.iter();
+        let arguments = captured.map(|it| types[it.part][it.position].1.clone());
+        let level = LevelArguments {
+            name_length: induced.class.internal_name(self).len(),
+            arguments: arguments.map(TypeArgument::Exact).collect(),
+        };
+        Ok(ClassUse {
+            class: induced.class,
+            arguments: self.add_arguments(vec![level]),
+        })
+    }
+
+    fn induced_part(&self, part: ClassUse) -> Result<InducedPart<'_>, LibraryError> {
+        Ok(InducedPart {
+            class: &self.supertypes(part.class)?[0],
+            view: self.own_view(part)?,
+            levels: match part.arguments {
+                TypeArguments::Known(id) => Some(self.arguments(id)),
+                TypeArguments::None | TypeArguments::Given | TypeArguments::Perhaps => None,
+            },
+        })
     }
 
     pub(crate) fn arguments(&self, id: ArgumentsId) -> Arc<Vec<LevelArguments>> {
@@ -1909,6 +1952,14 @@ impl Intersection {
 /// Stored as bytes so that it does not raise the alignment of the types that hold it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct InternedId([u8; 2]);
+
+/// The class or interface that an intersection type induces.
+#[derive(Debug)]
+pub(crate) struct InducedClass {
+    pub(crate) class: ClassType,
+    /// For each of its type parameters the one of a part whose type variable it stands for.
+    captured: Vec<CapturedParameter>,
+}
 
 /// Identity of an intersection type in the [`ClassTable`] that issued it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
