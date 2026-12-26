@@ -10,21 +10,21 @@ Evidence: static inspection across `crates/njavac-compiler/src/{ast.rs,parser/,s
 
 | Shape | Release | Debug |
 | --- | --- | --- |
-| Concatenation in nested call arguments `q(q("s" + 1) + 1)` | 1,760 | 220 |
-| Plain nested calls `q(q(s))` | 2,040 | 340 |
-| Nested object creations `new X(new X(null))` | 2,580 | 460 |
-| Nested `try` statements with `catch` and `finally` | 2,880 | 180 |
-| Nested array creations `new int[]{new int[]{1}[0]}[0]` | 3,180 | 320 |
-| Nested `try` statements with `catch`, `finally`, or a resource; each resource of a list counts | 3,300 | 340 |
-| `else if` chain, nested blocks | 3,960 | 440 |
-| Flat `a.clone().clone()` chain | 4,000 | 580 |
-| Nested `synchronized` statements | 5,140 | 420 |
-| Chained `?:` | 5,640 | 540 |
-| Flat `&&` chain | 5,720 | 620 |
-| Nested indexing `a[a[0]]` | 6,100 | 580 |
-| Nested parenthesized `(a - (a - ...))` | 7,720 | 1,020 |
-| Flat `a + a + ...` | 18,160 | 4,080 |
-| Nested array initializer braces `{{...}}` | 37,520 | 4,936 |
+| Concatenation in nested call arguments `q(q("s" + 1) + 1)` | 1,400 | 180 |
+| Plain nested calls `q(q(s))` | 1,650 | 260 |
+| Nested object creations `new X(new X(null))` | 2,120 | 410 |
+| Nested `try` statements with `catch` and `finally` | 2,800 | 160 |
+| Flat `a.clone().clone()` chain | 2,930 | 510 |
+| Nested array creations `new int[]{new int[]{1}[0]}[0]` | 3,080 | 290 |
+| `else if` chain, nested blocks | 3,670 | 390 |
+| Nested `try` statements with `catch`, `finally`, or a resource; each resource of a list counts | 3,980 | 320 |
+| Nested `synchronized` statements | 3,980 | 380 |
+| Chained `?:` | 5,550 | 510 |
+| Flat `&&` chain | 5,860 | 570 |
+| Nested parenthesized `(a - (a - ...))` | 6,530 | 870 |
+| Nested indexing `a[a[0]]` | 8,860 | 510 |
+| Flat `a + a + ...` | 20,100 | 4,040 |
+| Nested array initializer braces `{{...}}` | 37,300 | 4,860 |
 
 A `finally` block whose jump runs the next outer `finally` block adds up the depth of all of them. `try` statements whose `finally` blocks hold a `return` in 20 nested blocks abort from about 980 nested statements on in a release build, and from about 116 in a debug build.
 
