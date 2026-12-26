@@ -1508,10 +1508,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         if !is_reference_subtype(classes, string, upper)? {
             return Ok(Ok(false));
         }
-        Ok(match relation(classes, string, upper)? {
-            Relation::Subtype => Ok(true),
-            Relation::Unchecked | Relation::No => Err(Unknown::TypeArguments),
-            Relation::Either(reason) | Relation::Undecided(reason) => Err(reason),
+        Ok(match relation(classes, string, upper)?.is_subtype() {
+            Ok(false) => Err(Unknown::TypeArguments),
+            found => found,
         })
     }
 
@@ -2120,7 +2119,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             && candidate.is_signature_polymorphic(classes)?
         {
             let method = candidates.swap_remove(0);
-            return Ok(Chosen::only(method, Phase::Strict, Relation::Subtype));
+            return Ok(Chosen::only(method, Phase::Strict, Relation::SUBTYPE));
         }
         let mut phase = Phase::Strict;
         let mut selected = most_specific(classes, call, &candidates, operands, phase)?;
@@ -2639,7 +2638,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             MethodCandidate::Library { method, .. } => {
                 let result = library_result.expect("the result of a library method is known");
                 let mut result = call_type.unwrap_or(result);
-                let is_erased = matches!(conversion, Relation::Unchecked | Relation::Either(_));
+                let is_erased = conversion.is_subtype() != Ok(true);
                 if result.is_of_type_variable() && is_erased {
                     return Err(Diagnostic::unsupported_semantic(
                         name.span,
@@ -2648,13 +2647,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     .into());
                 }
                 // An unchecked conversion erases the type of the call (JLS 25 §15.12.2.6).
-                if conversion == Relation::Unchecked {
-                    result = result.with_arguments(TypeArguments::None);
-                } else if matches!(conversion, Relation::Either(_))
-                    && result.arguments() != TypeArguments::None
-                {
-                    let hidden = hidden_in(classes, [result]);
-                    result = result.with_arguments(TypeArguments::Perhaps(hidden));
+                match conversion.is_subtype() {
+                    Ok(true) => {}
+                    Ok(false) => result = result.with_arguments(TypeArguments::None),
+                    Err(_) if result.arguments() == TypeArguments::None => {}
+                    Err(_) => {
+                        let hidden = hidden_in(classes, [result]);
+                        result = result.with_arguments(TypeArguments::Perhaps(hidden));
+                    }
                 }
                 if is_polymorphic {
                     // The descriptor has the erasure of the type variable, which is that of its
@@ -3720,7 +3720,7 @@ impl MethodCandidate<'_> {
         {
             let is_excluded = is_excluded_by_erasure(classes, method, call, operands, phase);
             return Ok(if is_excluded {
-                Ok(Relation::No)
+                Ok(Relation::NO)
             } else {
                 Err(*reason)
             });
@@ -3733,14 +3733,14 @@ impl MethodCandidate<'_> {
             }
         };
         if !fits {
-            return Ok(Ok(Relation::No));
+            return Ok(Ok(Relation::NO));
         }
-        let mut all = Relation::Subtype;
+        let mut all = Relation::SUBTYPE;
         for operand in operands {
             let param = self.parameter_for(operand.position, phase);
             let found = argument_relation(call, operand.ty, param.ty, phase)?;
             all = all.and(found);
-            if all == Relation::No {
+            if all == Relation::NO {
                 break;
             }
         }
@@ -4134,19 +4134,19 @@ fn preferred_candidate(
             let found = if other.is_reference() {
                 relation(classes, from, to)?
             } else if result == other {
-                Relation::Subtype
+                Relation::SUBTYPE
             } else {
-                Relation::No
+                Relation::NO
             };
-            if found == Relation::No {
+            if found == Relation::NO {
                 can_change |= result.is_reference()
                     && other.is_reference()
-                    && call.relation(from.ty(), to.ty())? != Relation::No;
+                    && call.relation(from.ty(), to.ty())? != Relation::NO;
                 continue 'results;
             }
             // A result that can be raw can have any type arguments.
             let is_known = !matches!(to.arguments(), TypeArguments::Perhaps(_));
-            is_certain &= found == Relation::Subtype && is_known;
+            is_certain &= found == Relation::SUBTYPE && is_known;
         }
         if is_certain {
             return Ok(Ok((position, result)));

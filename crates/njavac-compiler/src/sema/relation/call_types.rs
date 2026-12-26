@@ -86,7 +86,7 @@ impl<'c, 'l> CallTypes<'c, 'l> {
         };
         // The last step of a path leads to one part of an intersection type.
         if let Some(parts) = parts(self.classes, to_upper) {
-            let mut found = Relation::Subtype;
+            let mut found = Relation::SUBTYPE;
             for part in parts {
                 found = found.and(self.relation(from, part.ty())?);
             }
@@ -94,7 +94,7 @@ impl<'c, 'l> CallTypes<'c, 'l> {
         }
         let pairs = || Some(self.pairs_for(from));
         let mut found = relation_in(self.classes, self.classes.upper(from), to_upper, &pairs)?;
-        if found != Relation::Subtype && to_upper.arguments() != TypeArguments::None {
+        if found != Relation::SUBTYPE && to_upper.arguments() != TypeArguments::None {
             found = found.or(self.relation_of_raw_bounds(from, to_upper)?);
         }
         Ok(if self.can_have_path(from) {
@@ -113,14 +113,14 @@ impl<'c, 'l> CallTypes<'c, 'l> {
         to: UpperType,
     ) -> Result<Relation, LibraryError> {
         let Some((capture, position)) = self.classes.types().captured_variable(from) else {
-            return Ok(Relation::No);
+            return Ok(Relation::NO);
         };
         let bounds = Question::new(self.classes).written_bounds(&capture, position);
         let bounds = match bounds {
             Ok(bounds) => bounds,
-            Err(reason) => return Ok(Relation::Undecided(reason)),
+            Err(reason) => return Ok(Relation::unknown(reason)),
         };
-        let mut found = Relation::No;
+        let mut found = Relation::NO;
         for bound in bounds {
             if own_view(self.classes, bound) == View::NotRaw {
                 continue;
@@ -131,7 +131,7 @@ impl<'c, 'l> CallTypes<'c, 'l> {
             };
             found = found.or(match bound {
                 Ok(bound) => relation_in(self.classes, self.classes.upper(bound), to, &|| None)?,
-                Err(reason) => Relation::Undecided(reason),
+                Err(reason) => Relation::unknown(reason),
             });
         }
         Ok(found)
@@ -146,7 +146,7 @@ impl<'c, 'l> CallTypes<'c, 'l> {
         to: SourceType,
     ) -> Result<Relation, LibraryError> {
         if from == SourceType::Null {
-            return Ok(Relation::Subtype);
+            return Ok(Relation::SUBTYPE);
         }
         let is_below_lower_bound = match self.classes.types().lower_type(to) {
             Ok(Some(lower)) => self.relation(from, lower)?.is_subtype(),
@@ -176,7 +176,7 @@ impl<'c, 'l> CallTypes<'c, 'l> {
         from: SourceType,
         to: UpperType,
     ) -> Relation {
-        if from == SourceType::Null || found == Relation::Subtype {
+        if from == SourceType::Null || found == Relation::SUBTYPE {
             return found;
         }
         let pairs = self.pairs_for(from);
@@ -184,11 +184,10 @@ impl<'c, 'l> CallTypes<'c, 'l> {
         if !pairs.has_path(self.classes, start, end) {
             return found;
         }
-        match (found, self.path(pairs, from, to.ty())) {
-            (_, Ok(true)) => Relation::Subtype,
-            (Relation::No, Err(reason)) => Relation::Undecided(reason),
-            (Relation::Unchecked, Err(reason)) => Relation::Either(reason),
-            _ => found,
+        match self.path(pairs, from, to.ty()) {
+            Ok(true) => Relation::SUBTYPE,
+            Err(reason) if found.is_subtype() == Ok(false) => found.or(Relation::unknown(reason)),
+            Ok(false) | Err(_) => found,
         }
     }
 
@@ -335,8 +334,8 @@ impl<'c, 'l> Search<'c, 'l> {
                 self.compared[position] = None;
                 self.reached.push(upper);
                 match self.question.step(upper, to) {
-                    Relation::Subtype => return Ok(true),
-                    Relation::No => {}
+                    Relation::SUBTYPE => return Ok(true),
+                    Relation::NO => {}
                     _ => found = Err(Unknown::LowerBound),
                 }
                 // The pairs of a component leave the answer open, as at the start.

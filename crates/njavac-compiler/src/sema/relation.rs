@@ -29,74 +29,65 @@ const MAX_DEPTH: usize = 50;
 /// How a type converts to another one: as a reference without a cast (JLS 25 §5.3), or by the step
 /// that is found with this answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Relation {
-    /// It is a subtype.
-    Subtype,
-    /// It is no subtype, and an unchecked conversion of a raw type is needed.
-    Unchecked,
-    /// It is a subtype or needs an unchecked conversion.
-    Either(Unknown),
-    No,
-    Undecided(Unknown),
+pub(super) struct Relation {
+    is_subtype: Certain,
+    /// Whether it is a subtype, or an unchecked conversion of a raw type leads to one.
+    converts: Certain,
 }
 
 impl Relation {
-    /// The relation if only a subtype converts, and `is_subtype` tells whether it is one.
-    fn of_subtype(is_subtype: Certain) -> Self {
-        match is_subtype {
-            Ok(true) => Relation::Subtype,
-            Ok(false) => Relation::No,
-            Err(reason) => Relation::Undecided(reason),
+    pub(super) const SUBTYPE: Self = Self::of_subtype(Ok(true));
+    /// No subtype, but an unchecked conversion of a raw type leads to one.
+    pub(super) const UNCHECKED: Self = Self {
+        is_subtype: Ok(false),
+        converts: Ok(true),
+    };
+    pub(super) const NO: Self = Self::of_subtype(Ok(false));
+
+    /// The relation if only a subtype converts.
+    const fn of_subtype(is_subtype: Certain) -> Self {
+        Self {
+            is_subtype,
+            converts: is_subtype,
+        }
+    }
+
+    const fn unknown(reason: Unknown) -> Self {
+        Self::of_subtype(Err(reason))
+    }
+
+    /// That of a type that converts, but it is not known whether it is a subtype.
+    const fn converting(reason: Unknown) -> Self {
+        Self {
+            is_subtype: Err(reason),
+            converts: Ok(true),
         }
     }
 
     /// Whether the type is a subtype.
     pub(super) fn is_subtype(self) -> Certain {
-        match self {
-            Relation::Subtype => Ok(true),
-            Relation::Unchecked | Relation::No => Ok(false),
-            Relation::Either(reason) | Relation::Undecided(reason) => Err(reason),
-        }
+        self.is_subtype
     }
 
     /// Whether the type converts.
     pub(super) fn converts(self) -> Certain {
-        match self {
-            Relation::Subtype | Relation::Unchecked | Relation::Either(_) => Ok(true),
-            Relation::No => Ok(false),
-            Relation::Undecided(reason) => Err(reason),
-        }
+        self.converts
     }
 
     /// That of an intersection type of which two parts convert like this. One part is enough.
     fn or(self, other: Self) -> Self {
-        use Relation::{Either, No, Subtype, Unchecked, Undecided};
-        match (self, other) {
-            (Subtype, _) | (_, Subtype) => Subtype,
-            (Either(a), Either(b) | Undecided(b)) | (Undecided(a), Either(b)) => Either(a.min(b)),
-            (Either(reason), _)
-            | (_, Either(reason))
-            | (Unchecked, Undecided(reason))
-            | (Undecided(reason), Unchecked) => Either(reason),
-            (Unchecked, _) | (_, Unchecked) => Unchecked,
-            (Undecided(a), Undecided(b)) => Undecided(a.min(b)),
-            (Undecided(reason), No) | (No, Undecided(reason)) => Undecided(reason),
-            (No, No) => No,
+        Self {
+            is_subtype: any_holds([self.is_subtype, other.is_subtype]),
+            converts: any_holds([self.converts, other.converts]),
         }
     }
 
     /// That of two conversions together, both of which are needed: to two parts of an intersection
     /// type, or of two arguments.
     pub(super) fn and(self, other: Self) -> Self {
-        use Relation::{Either, No, Subtype, Unchecked, Undecided};
-        match (self, other) {
-            (No, _) | (_, No) => No,
-            (Undecided(a), Undecided(b)) => Undecided(a.min(b)),
-            (Undecided(reason), _) | (_, Undecided(reason)) => Undecided(reason),
-            (Unchecked, _) | (_, Unchecked) => Unchecked,
-            (Either(a), Either(b)) => Either(a.min(b)),
-            (Either(reason), Subtype) | (Subtype, Either(reason)) => Either(reason),
-            (Subtype, Subtype) => Subtype,
+        Self {
+            is_subtype: all_hold([self.is_subtype, other.is_subtype]),
+            converts: all_hold([self.converts, other.converts]),
         }
     }
 }
@@ -118,16 +109,16 @@ fn relation_in(
     pairs: &dyn Fn() -> Option<Pairs>,
 ) -> Result<Relation, LibraryError> {
     if !is_reference_subtype(classes, from, to)? {
-        return Ok(Relation::No);
+        return Ok(Relation::NO);
     }
     if from == UpperType::NULL {
-        return Ok(Relation::Subtype);
+        return Ok(Relation::SUBTYPE);
     }
     if to.arguments() == TypeArguments::None {
         return match parts(classes, to) {
             Some(parts) => relation_to_parts(classes, from, &parts),
             // The type is raw or not generic.
-            None => Ok(Relation::Subtype),
+            None => Ok(Relation::SUBTYPE),
         };
     }
     relation_to_arguments(classes, from, to, pairs)
@@ -139,7 +130,7 @@ fn relation_to_parts(
     from: UpperType,
     parts: &[UpperType],
 ) -> Result<Relation, LibraryError> {
-    let mut found = Relation::Subtype;
+    let mut found = Relation::SUBTYPE;
     for &part in parts {
         found = found.and(relation(classes, from, part)?);
     }
@@ -169,7 +160,7 @@ fn relation_to_arguments(
     let Some(parts) = parts(classes, from) else {
         return of_part(from);
     };
-    let mut found = Relation::No;
+    let mut found = Relation::NO;
     for part in parts {
         if is_reference_subtype(classes, part, to)? {
             found = found.or(of_part(part)?);
@@ -359,19 +350,19 @@ impl<'c, 'l> Question<'c, 'l> {
         };
         let relation = match view {
             View::Raw if matches!(to.arguments, TypeArguments::Perhaps(_)) => {
-                Relation::Either(Unknown::TypeArguments)
+                Relation::converting(Unknown::TypeArguments)
             }
-            View::Raw => Relation::Unchecked,
+            View::Raw => Relation::UNCHECKED,
             View::NotRaw => Relation::of_subtype(self.has_contained_arguments(from, position, to)?),
             View::Undecided(reason) => match self.has_contained_arguments(from, position, to)? {
-                Ok(true) => Relation::Either(reason),
-                Ok(false) => Relation::Undecided(reason),
-                Err(other) => Relation::Undecided(reason.min(other)),
+                Ok(true) => Relation::converting(reason),
+                Ok(false) => Relation::unknown(reason),
+                Err(other) => Relation::unknown(reason.min(other)),
             },
         };
         Ok(match relation {
-            Relation::No if self.can_be_below_variable(from, to) || self.has_captured(from, to) => {
-                Relation::Undecided(Unknown::LowerBound)
+            Relation::NO if self.can_be_below_variable(from, to) || self.has_captured(from, to) => {
+                Relation::unknown(Unknown::LowerBound)
             }
             _ => relation,
         })
@@ -904,30 +895,30 @@ impl<'c, 'l> Question<'c, 'l> {
     /// open.
     fn step(&mut self, from: SourceType, to: SourceType) -> Relation {
         if self.work == 0 {
-            return Relation::Undecided(Unknown::Limit);
+            return Relation::unknown(Unknown::Limit);
         }
         if let Some(parts) = UpperType::of(from).and_then(|it| parts(self.classes, it)) {
-            let mut found = Relation::No;
+            let mut found = Relation::NO;
             for part in parts {
                 found = found.or(self.step(part.ty(), to));
             }
             return found;
         }
         if self.are_equal(from, to) == Ok(true) {
-            return Relation::Subtype;
+            return Relation::SUBTYPE;
         }
         if self.variable(from).is_some() || self.variable(to).is_some() {
             return Relation::of_subtype(self.is_variable_subtype(from, to));
         }
         let found = self.of_types(from, to);
-        found.unwrap_or(Relation::Undecided(Unknown::ClassFile))
+        found.unwrap_or(Relation::unknown(Unknown::ClassFile))
     }
 
     fn of_types(&mut self, from: SourceType, to: SourceType) -> Result<Relation, LibraryError> {
         let classes = self.classes;
         let to_erased = match erased(classes, to)? {
             Ok(ty) => ty,
-            Err(reason) => return Ok(Relation::Undecided(reason)),
+            Err(reason) => return Ok(Relation::unknown(reason)),
         };
         let from_erased = match erased(classes, from)? {
             Ok(ty) => ty,
@@ -936,25 +927,25 @@ impl<'c, 'l> Question<'c, 'l> {
                 // and an array of it only of what an array of `Object` is one of.
                 let objects = array_of_objects(from.dims());
                 return Ok(if is_reference_subtype(classes, objects, to_erased)? {
-                    Relation::Subtype
+                    Relation::SUBTYPE
                 } else {
-                    Relation::Undecided(reason)
+                    Relation::unknown(reason)
                 });
             }
         };
         if !is_reference_subtype(classes, from_erased, to_erased)? {
-            return Ok(Relation::No);
+            return Ok(Relation::NO);
         }
         if !to.has_arguments() {
-            return Ok(Relation::Subtype);
+            return Ok(Relation::SUBTYPE);
         }
         // A class file can give a class type arguments that has no type parameters.
         let (Some(from_class), Some(to_class)) = (class_of(from_erased), class_of(to_erased))
         else {
-            return Ok(Relation::Undecided(Unknown::Mismatch));
+            return Ok(Relation::unknown(Unknown::Mismatch));
         };
         if !classes.has_raw_type(to_class)? {
-            return Ok(Relation::Undecided(Unknown::Mismatch));
+            return Ok(Relation::unknown(Unknown::Mismatch));
         }
         self.of_classes(class_use(from_class, from), class_use(to_class, to))
     }
@@ -1087,7 +1078,7 @@ fn type_in_file(
 #[cfg(test)]
 mod tests {
     use super::Question;
-    use super::Relation::{self, Either, No, Subtype, Unchecked, Undecided};
+    use super::{Relation, Unknown};
     use crate::library::Library;
     use crate::sema::library_member::{MemberView, parameter_types};
     use crate::source_type::Unknown::{
@@ -1096,6 +1087,18 @@ mod tests {
     use crate::source_type::{ClassUse, Hidden, Intersection, SourceType, TypeArguments};
     use crate::test_library::class_files::{class_path, erased};
     use crate::types::ClassTable;
+
+    const SUBTYPE: Relation = Relation::SUBTYPE;
+    const UNCHECKED: Relation = Relation::UNCHECKED;
+    const NO: Relation = Relation::NO;
+
+    fn unknown(reason: Unknown) -> Relation {
+        Relation::unknown(reason)
+    }
+
+    fn converting(reason: Unknown) -> Relation {
+        Relation::converting(reason)
+    }
 
     fn relation(classes: &ClassTable<'_>, from: SourceType, to: SourceType) -> Relation {
         super::relation(classes, classes.upper(from), classes.upper(to)).unwrap()
@@ -1171,205 +1174,205 @@ mod tests {
     fn type_arguments_decide_how_a_type_converts() {
         let rows = [
             // Each cell of containment.
-            ("LList<{S}>;", "LList<*>;", Subtype),
-            ("LList<+{S}>;", "LList<*>;", Subtype),
-            ("LList<-{S}>;", "LList<*>;", Subtype),
-            ("LList<{S}>;", "LList<{S}>;", Subtype),
-            ("LList<{S}>;", "LList<{I}>;", No),
-            ("LList<{S}>;", "LList<{C}>;", No),
-            ("LList<+{S}>;", "LList<{S}>;", No),
-            ("LList<*>;", "LList<{S}>;", No),
-            ("LList<-{S}>;", "LList<{S}>;", No),
-            ("LList<-{S}>;", "LList<{C}>;", No),
-            ("LList<{S}>;", "LList<+{C}>;", Subtype),
-            ("LList<{I}>;", "LList<+{C}>;", No),
-            ("LList<+{S}>;", "LList<+{C}>;", Subtype),
-            ("LList<+{I}>;", "LList<+{C}>;", No),
-            ("LList<*>;", "LList<+{C}>;", No),
-            ("LList<-{S}>;", "LList<+{C}>;", No),
-            ("LList<{C}>;", "LList<-{S}>;", Subtype),
-            ("LList<{I}>;", "LList<-{S}>;", No),
-            ("LList<+{C}>;", "LList<-{S}>;", No),
-            ("LList<*>;", "LList<-{S}>;", No),
-            ("LList<-{S}>;", "LList<-{S}>;", Subtype),
-            ("LList<-{C}>;", "LList<-{S}>;", Subtype),
-            ("LList<-{S}>;", "LList<-{C}>;", No),
+            ("LList<{S}>;", "LList<*>;", SUBTYPE),
+            ("LList<+{S}>;", "LList<*>;", SUBTYPE),
+            ("LList<-{S}>;", "LList<*>;", SUBTYPE),
+            ("LList<{S}>;", "LList<{S}>;", SUBTYPE),
+            ("LList<{S}>;", "LList<{I}>;", NO),
+            ("LList<{S}>;", "LList<{C}>;", NO),
+            ("LList<+{S}>;", "LList<{S}>;", NO),
+            ("LList<*>;", "LList<{S}>;", NO),
+            ("LList<-{S}>;", "LList<{S}>;", NO),
+            ("LList<-{S}>;", "LList<{C}>;", NO),
+            ("LList<{S}>;", "LList<+{C}>;", SUBTYPE),
+            ("LList<{I}>;", "LList<+{C}>;", NO),
+            ("LList<+{S}>;", "LList<+{C}>;", SUBTYPE),
+            ("LList<+{I}>;", "LList<+{C}>;", NO),
+            ("LList<*>;", "LList<+{C}>;", NO),
+            ("LList<-{S}>;", "LList<+{C}>;", NO),
+            ("LList<{C}>;", "LList<-{S}>;", SUBTYPE),
+            ("LList<{I}>;", "LList<-{S}>;", NO),
+            ("LList<+{C}>;", "LList<-{S}>;", NO),
+            ("LList<*>;", "LList<-{S}>;", NO),
+            ("LList<-{S}>;", "LList<-{S}>;", SUBTYPE),
+            ("LList<-{C}>;", "LList<-{S}>;", SUBTYPE),
+            ("LList<-{S}>;", "LList<-{C}>;", NO),
             // A wildcard also has the bounds of the type parameter.
-            ("LNum<*>;", "LNum<+Ljava/lang/Number;>;", Subtype),
-            ("LNum<-{I}>;", "LNum<+Ljava/lang/Number;>;", Subtype),
-            ("LNum<+{C}>;", "LNum<+Ljava/lang/Number;>;", Subtype),
-            ("LNum<*>;", "LNum<+Ljava/io/Serializable;>;", Subtype),
-            ("LNum<*>;", "LNum<+{I}>;", No),
-            ("LTwo<*>;", "LTwo<+Ljava/lang/Number;>;", Subtype),
-            ("LTwo<*>;", "LTwo<+{C}>;", Subtype),
-            ("LTwo<*>;", "LTwo<+{S}>;", No),
-            ("LLists<*>;", "LLists<+LColl<+{C}>;>;", Subtype),
-            ("LLists<+LList<*>;>;", "LLists<+LList<{S}>;>;", Subtype),
-            ("LLists<*>;", "LLists<+LList<{I}>;>;", No),
+            ("LNum<*>;", "LNum<+Ljava/lang/Number;>;", SUBTYPE),
+            ("LNum<-{I}>;", "LNum<+Ljava/lang/Number;>;", SUBTYPE),
+            ("LNum<+{C}>;", "LNum<+Ljava/lang/Number;>;", SUBTYPE),
+            ("LNum<*>;", "LNum<+Ljava/io/Serializable;>;", SUBTYPE),
+            ("LNum<*>;", "LNum<+{I}>;", NO),
+            ("LTwo<*>;", "LTwo<+Ljava/lang/Number;>;", SUBTYPE),
+            ("LTwo<*>;", "LTwo<+{C}>;", SUBTYPE),
+            ("LTwo<*>;", "LTwo<+{S}>;", NO),
+            ("LLists<*>;", "LLists<+LColl<+{C}>;>;", SUBTYPE),
+            ("LLists<+LList<*>;>;", "LLists<+LList<{S}>;>;", SUBTYPE),
+            ("LLists<*>;", "LLists<+LList<{I}>;>;", NO),
             // The type parameters in a bound have the types of the capture.
-            ("LRecs<*>;", "LRecs<+Ljava/lang/Comparable<*>;>;", Subtype),
-            ("LRecs<*>;", "LRecs<+Ljava/lang/Comparable<{I}>;>;", No),
-            ("LRecs<*>;", "LRecs<+{I}>;", No),
-            ("LPar<**>;", "LPar<*+Ljava/lang/Number;>;", Subtype),
-            ("LPar<**>;", "LPar<*+{I}>;", No),
+            ("LRecs<*>;", "LRecs<+Ljava/lang/Comparable<*>;>;", SUBTYPE),
+            ("LRecs<*>;", "LRecs<+Ljava/lang/Comparable<{I}>;>;", NO),
+            ("LRecs<*>;", "LRecs<+{I}>;", NO),
+            ("LPar<**>;", "LPar<*+Ljava/lang/Number;>;", SUBTYPE),
+            ("LPar<**>;", "LPar<*+{I}>;", NO),
             // A capture that says more than its type variables.
-            ("LPar<*-{I}>;", "LPar<-{I}*>;", Undecided(LowerBound)),
-            ("LPar<*-{I}>;", "LPar<{S}*>;", No),
-            ("LPar<{I}-{I}>;", "LPar<{S}*>;", No),
-            ("LPar<*-{I}>;", "LPar<*-{I}>;", Subtype),
-            ("LPar<*-{I}>;", "LPar<+Ljava/lang/Number;*>;", Subtype),
-            ("LBroken<-{S}>;", "LBroken<-{I}>;", Undecided(ClassFile)),
-            ("LSink<{O}*>;", "LSink<{O}+LList<-LColl<*>;>;>;", Subtype),
+            ("LPar<*-{I}>;", "LPar<-{I}*>;", unknown(LowerBound)),
+            ("LPar<*-{I}>;", "LPar<{S}*>;", NO),
+            ("LPar<{I}-{I}>;", "LPar<{S}*>;", NO),
+            ("LPar<*-{I}>;", "LPar<*-{I}>;", SUBTYPE),
+            ("LPar<*-{I}>;", "LPar<+Ljava/lang/Number;*>;", SUBTYPE),
+            ("LBroken<-{S}>;", "LBroken<-{I}>;", unknown(ClassFile)),
+            ("LSink<{O}*>;", "LSink<{O}+LList<-LColl<*>;>;>;", SUBTYPE),
             // The bounds are those of the class that names the wildcard.
-            ("LFlip<**>;", "LN<+{C}+Ljava/lang/Number;>;", Subtype),
-            ("LFlip<**>;", "LN<+Ljava/lang/Number;*>;", No),
-            ("LWide<*>;", "LNum<+Ljava/lang/Number;>;", No),
+            ("LFlip<**>;", "LN<+{C}+Ljava/lang/Number;>;", SUBTYPE),
+            ("LFlip<**>;", "LN<+Ljava/lang/Number;*>;", NO),
+            ("LWide<*>;", "LNum<+Ljava/lang/Number;>;", NO),
             (
                 "LOut<**>.In<*>;",
                 "LOut<+Ljava/lang/Number;+{C}>.In<+LList<*>;>;",
-                Subtype,
+                SUBTYPE,
             ),
-            ("LOut<**>.In<*>;", "LOut<+{C}*>.In<*>;", No),
+            ("LOut<**>.In<*>;", "LOut<+{C}*>.In<*>;", NO),
             // The bound names the type parameter that the inner class hides.
             (
                 "LHide<{S}*>.In<{I}>;",
                 "LHide<{S}+LList<{S}>;>.In<{I}>;",
-                Subtype,
+                SUBTYPE,
             ),
             (
                 "LHide<{S}*>.In<{I}>;",
                 "LHide<{S}+LList<{I}>;>.In<{I}>;",
-                No,
+                NO,
             ),
             // Each nested type and each element of an array is captured.
             (
                 "LList<LNum<*>;>;",
                 "LList<+LNum<+Ljava/lang/Number;>;>;",
-                Subtype,
+                SUBTYPE,
             ),
             (
                 "LList<LNum<+Ljava/lang/Number;>;>;",
                 "LList<-LNum<*>;>;",
-                Subtype,
+                SUBTYPE,
             ),
-            ("[LNum<*>;", "[LNum<+Ljava/lang/Number;>;", Subtype),
+            ("[LNum<*>;", "[LNum<+Ljava/lang/Number;>;", SUBTYPE),
             // The bound repeats the question.
             (
                 "LLoop<*>;",
                 "LLoop<+Ljava/lang/Comparable<-LLoop<*>;>;>;",
-                Undecided(Limit),
+                unknown(Limit),
             ),
             // Equal types inside an argument.
-            ("LList<LList<{S}>;>;", "LList<LList<{S}>;>;", Subtype),
-            ("LList<LList<{S}>;>;", "LList<LList<*>;>;", No),
-            ("LList<LList<*>;>;", "LList<LList<{S}>;>;", No),
-            ("LList<LList<{S}>;>;", "LList<LColl<{S}>;>;", No),
-            ("LList<LList<+{S}>;>;", "LList<LList<+{S}>;>;", Subtype),
-            ("LList<LList<+{S}>;>;", "LList<LList<+{C}>;>;", No),
-            ("LList<LList<*>;>;", "LList<LList<+{C}>;>;", No),
-            ("LList<LList<+{C}>;>;", "LList<LList<*>;>;", No),
-            ("LList<LList<*>;>;", "LList<LList<-{S}>;>;", No),
-            ("LList<LList<-{S}>;>;", "LList<LList<-{C}>;>;", No),
-            ("LList<LList<-{S}>;>;", "LList<LList<{S}>;>;", No),
-            ("LList<LList<{S}>;>;", "LList<LList<-{S}>;>;", No),
-            ("LList<LList<{I}>;>;", "LList<LList<-{S}>;>;", No),
-            ("LList<LList;>;", "LList<LList<{S}>;>;", No),
-            ("LList<LList<{S}>;>;", "LList<LList;>;", No),
+            ("LList<LList<{S}>;>;", "LList<LList<{S}>;>;", SUBTYPE),
+            ("LList<LList<{S}>;>;", "LList<LList<*>;>;", NO),
+            ("LList<LList<*>;>;", "LList<LList<{S}>;>;", NO),
+            ("LList<LList<{S}>;>;", "LList<LColl<{S}>;>;", NO),
+            ("LList<LList<+{S}>;>;", "LList<LList<+{S}>;>;", SUBTYPE),
+            ("LList<LList<+{S}>;>;", "LList<LList<+{C}>;>;", NO),
+            ("LList<LList<*>;>;", "LList<LList<+{C}>;>;", NO),
+            ("LList<LList<+{C}>;>;", "LList<LList<*>;>;", NO),
+            ("LList<LList<*>;>;", "LList<LList<-{S}>;>;", NO),
+            ("LList<LList<-{S}>;>;", "LList<LList<-{C}>;>;", NO),
+            ("LList<LList<-{S}>;>;", "LList<LList<{S}>;>;", NO),
+            ("LList<LList<{S}>;>;", "LList<LList<-{S}>;>;", NO),
+            ("LList<LList<{I}>;>;", "LList<LList<-{S}>;>;", NO),
+            ("LList<LList;>;", "LList<LList<{S}>;>;", NO),
+            ("LList<LList<{S}>;>;", "LList<LList;>;", NO),
             // Subtypes inside an argument. An unchecked conversion does not count.
-            ("LList<LNames;>;", "LList<+LColl<{S}>;>;", Subtype),
-            ("LList<LNames;>;", "LList<+LColl<{I}>;>;", No),
-            ("LList<LList;>;", "LList<+LList<{S}>;>;", No),
-            ("LList<LList<{S}>;>;", "LList<+LList;>;", Subtype),
-            ("LList<LColl<{S}>;>;", "LList<-LNames;>;", Subtype),
-            ("LList<[I>;", "LList<+[I>;", Subtype),
-            ("LList<[{S}>;", "LList<+[{C}>;", Subtype),
-            ("LList<[{S}>;", "LList<+[I>;", No),
+            ("LList<LNames;>;", "LList<+LColl<{S}>;>;", SUBTYPE),
+            ("LList<LNames;>;", "LList<+LColl<{I}>;>;", NO),
+            ("LList<LList;>;", "LList<+LList<{S}>;>;", NO),
+            ("LList<LList<{S}>;>;", "LList<+LList;>;", SUBTYPE),
+            ("LList<LColl<{S}>;>;", "LList<-LNames;>;", SUBTYPE),
+            ("LList<[I>;", "LList<+[I>;", SUBTYPE),
+            ("LList<[{S}>;", "LList<+[{C}>;", SUBTYPE),
+            ("LList<[{S}>;", "LList<+[I>;", NO),
             // Supertypes name, pass on, and wrap type arguments.
-            ("LNames;", "LColl<{S}>;", Subtype),
-            ("LNames;", "LColl<{I}>;", No),
-            ("LList<{S}>;", "LColl<{S}>;", Subtype),
-            ("LList<+{S}>;", "LColl<+{C}>;", Subtype),
-            ("LList<-{C}>;", "LColl<-{S}>;", Subtype),
-            ("LList<*>;", "LColl<{S}>;", No),
-            ("LFixed<{I}>;", "LColl<{S}>;", Subtype),
+            ("LNames;", "LColl<{S}>;", SUBTYPE),
+            ("LNames;", "LColl<{I}>;", NO),
+            ("LList<{S}>;", "LColl<{S}>;", SUBTYPE),
+            ("LList<+{S}>;", "LColl<+{C}>;", SUBTYPE),
+            ("LList<-{C}>;", "LColl<-{S}>;", SUBTYPE),
+            ("LList<*>;", "LColl<{S}>;", NO),
+            ("LFixed<{I}>;", "LColl<{S}>;", SUBTYPE),
             // The type arguments do not fit the class, and it needs none of them for this.
-            ("LFixed<{S}{S}>;", "LColl<{S}>;", Subtype),
-            ("LRows<{S}>;", "LColl<LList<{S}>;>;", Subtype),
-            ("LRows<{S}>;", "LColl<LList<{I}>;>;", No),
-            ("LRows<+{S}>;", "LColl<LList<{S}>;>;", No),
-            ("LRows<+{S}>;", "LColl<LColl<{S}>;>;", No),
-            ("LRows<+{S}>;", "LColl<+LColl<*>;>;", Subtype),
-            ("LGrid<{S}>;", "LColl<[{S}>;", Subtype),
-            ("LGrid<+{S}>;", "LColl<+[{C}>;", Subtype),
-            ("LGrid<+{S}>;", "LColl<+[{O}>;", Subtype),
-            ("LGrid<+{S}>;", "LColl<+Ljava/io/Serializable;>;", Subtype),
-            ("LSwap<{S}{I}>;", "LN<{I}{S}>;", Subtype),
-            ("LSwap<{S}{I}>;", "LN<{S}{I}>;", No),
+            ("LFixed<{S}{S}>;", "LColl<{S}>;", SUBTYPE),
+            ("LRows<{S}>;", "LColl<LList<{S}>;>;", SUBTYPE),
+            ("LRows<{S}>;", "LColl<LList<{I}>;>;", NO),
+            ("LRows<+{S}>;", "LColl<LList<{S}>;>;", NO),
+            ("LRows<+{S}>;", "LColl<LColl<{S}>;>;", NO),
+            ("LRows<+{S}>;", "LColl<+LColl<*>;>;", SUBTYPE),
+            ("LGrid<{S}>;", "LColl<[{S}>;", SUBTYPE),
+            ("LGrid<+{S}>;", "LColl<+[{C}>;", SUBTYPE),
+            ("LGrid<+{S}>;", "LColl<+[{O}>;", SUBTYPE),
+            ("LGrid<+{S}>;", "LColl<+Ljava/io/Serializable;>;", SUBTYPE),
+            ("LSwap<{S}{I}>;", "LN<{I}{S}>;", SUBTYPE),
+            ("LSwap<{S}{I}>;", "LN<{S}{I}>;", NO),
             // Every type argument counts.
-            ("LN<{I}{S}>;", "LN<*{S}>;", Subtype),
-            ("LN<{S}{S}>;", "LN<{S}{I}>;", No),
-            ("LN<+{I}{S}>;", "LN<+{C}{I}>;", No),
+            ("LN<{I}{S}>;", "LN<*{S}>;", SUBTYPE),
+            ("LN<{S}{S}>;", "LN<{S}{I}>;", NO),
+            ("LN<+{I}{S}>;", "LN<+{C}{I}>;", NO),
             // Two ways give one supertype different type arguments.
-            ("LTwoWays;", "LColl<{S}>;", Undecided(Mismatch)),
-            ("LTwoWays;", "LColl<*>;", Subtype),
+            ("LTwoWays;", "LColl<{S}>;", unknown(Mismatch)),
+            ("LTwoWays;", "LColl<*>;", SUBTYPE),
             // Raw types.
-            ("LList;", "LList<{S}>;", Unchecked),
-            ("LList;", "LList<*>;", Unchecked),
-            ("LList;", "LColl<{S}>;", Unchecked),
-            ("LRawNames;", "LColl<{S}>;", Unchecked),
-            ("LMid<{I}>;", "LColl<{S}>;", Unchecked),
-            ("LFixed;", "LColl<{S}>;", Unchecked),
-            ("LList<{S}>;", "LList;", Subtype),
-            ("LColl;", "LList<{S}>;", No),
+            ("LList;", "LList<{S}>;", UNCHECKED),
+            ("LList;", "LList<*>;", UNCHECKED),
+            ("LList;", "LColl<{S}>;", UNCHECKED),
+            ("LRawNames;", "LColl<{S}>;", UNCHECKED),
+            ("LMid<{I}>;", "LColl<{S}>;", UNCHECKED),
+            ("LFixed;", "LColl<{S}>;", UNCHECKED),
+            ("LList<{S}>;", "LList;", SUBTYPE),
+            ("LColl;", "LList<{S}>;", NO),
             // Arrays.
-            ("[LNames;", "[LColl<{S}>;", Subtype),
-            ("[LList<{I}>;", "[LList<{S}>;", No),
-            ("[LList;", "[LList<{S}>;", Unchecked),
-            ("[[LList<{S}>;", "[LList<{S}>;", No),
+            ("[LNames;", "[LColl<{S}>;", SUBTYPE),
+            ("[LList<{I}>;", "[LList<{S}>;", NO),
+            ("[LList;", "[LList<{S}>;", UNCHECKED),
+            ("[[LList<{S}>;", "[LList<{S}>;", NO),
             // Inner classes.
-            ("LOuter<{S}>.In;", "LOuter<{S}>.In;", Subtype),
-            ("LOuter<{I}>.In;", "LOuter<{S}>.In;", No),
-            ("LOuter$In;", "LOuter<{S}>.In;", Unchecked),
-            ("LOfIn;", "LOuter<{S}>.In;", Subtype),
-            ("LOfIn;", "LOuter<{I}>.In;", No),
-            ("LRawIn;", "LOuter<{S}>.In;", Unchecked),
-            ("LOuter<{S}>.Gen<{I}>;", "LOuter<{S}>.Gen<{I}>;", Subtype),
-            ("LOuter<{S}>.Gen<{I}>;", "LOuter<{S}>.Gen<{S}>;", No),
-            ("LOfGen;", "LOuter<{S}>.Gen<{I}>;", Subtype),
-            ("LOfGen;", "LOuter<{I}>.Gen<{S}>;", No),
+            ("LOuter<{S}>.In;", "LOuter<{S}>.In;", SUBTYPE),
+            ("LOuter<{I}>.In;", "LOuter<{S}>.In;", NO),
+            ("LOuter$In;", "LOuter<{S}>.In;", UNCHECKED),
+            ("LOfIn;", "LOuter<{S}>.In;", SUBTYPE),
+            ("LOfIn;", "LOuter<{I}>.In;", NO),
+            ("LRawIn;", "LOuter<{S}>.In;", UNCHECKED),
+            ("LOuter<{S}>.Gen<{I}>;", "LOuter<{S}>.Gen<{I}>;", SUBTYPE),
+            ("LOuter<{S}>.Gen<{I}>;", "LOuter<{S}>.Gen<{S}>;", NO),
+            ("LOfGen;", "LOuter<{S}>.Gen<{I}>;", SUBTYPE),
+            ("LOfGen;", "LOuter<{I}>.Gen<{S}>;", NO),
             // A class file is needed only if the types are not equal.
-            ("LList<LGone;>;", "LList<LGone;>;", Subtype),
-            ("LList<LGone;>;", "LList<+LGone;>;", Subtype),
-            ("LList<LGone;>;", "LList<{S}>;", No),
-            ("LList<LGone;>;", "LList<+{C}>;", Undecided(ClassFile)),
-            ("LList<LLost;>;", "LList<+{C}>;", Undecided(ClassFile)),
+            ("LList<LGone;>;", "LList<LGone;>;", SUBTYPE),
+            ("LList<LGone;>;", "LList<+LGone;>;", SUBTYPE),
+            ("LList<LGone;>;", "LList<{S}>;", NO),
+            ("LList<LGone;>;", "LList<+{C}>;", unknown(ClassFile)),
+            ("LList<LLost;>;", "LList<+{C}>;", unknown(ClassFile)),
             // The bounds are needed only if that of the wildcard is no subtype.
-            ("LBroken<{S}>;", "LBroken<{S}>;", Subtype),
-            ("LBroken<+{S}>;", "LBroken<+{C}>;", Subtype),
-            ("LBroken<*>;", "LBroken<+{C}>;", Undecided(ClassFile)),
-            ("LFar<+{S}>;", "LFar<+{C}>;", Subtype),
-            ("LFar<*>;", "LFar<+{C}>;", Undecided(ClassFile)),
+            ("LBroken<{S}>;", "LBroken<{S}>;", SUBTYPE),
+            ("LBroken<+{S}>;", "LBroken<+{C}>;", SUBTYPE),
+            ("LBroken<*>;", "LBroken<+{C}>;", unknown(ClassFile)),
+            ("LFar<+{S}>;", "LFar<+{C}>;", SUBTYPE),
+            ("LFar<*>;", "LFar<+{C}>;", unknown(ClassFile)),
             (
                 "LNum<**>;",
                 "LNum<+Ljava/lang/Number;*>;",
-                Undecided(Mismatch),
+                unknown(Mismatch),
             ),
             // The class has two larger types as supertypes in each step.
             (
                 "LDeep<{S}>;",
                 "LN<-LDeep<LDeep<{S}>;>;-LDeep<LDeep<{S}>;>;>;",
-                Undecided(Limit),
+                unknown(Limit),
             ),
             // The class has one such supertype. What is beside it still decides.
             (
                 "LChain<{S}>;",
                 "LColl<-LChain<LChain<{S}>;>;>;",
-                Undecided(Limit),
+                unknown(Limit),
             ),
             (
                 "LN<LChain<{S}>;{I}>;",
                 "LN<+LColl<-LChain<LChain<{S}>;>;>;{S}>;",
-                No,
+                NO,
             ),
         ];
         let pairs = rows.map(|(from, to, _)| (from, to));
@@ -1416,31 +1419,31 @@ mod tests {
         ];
         with_types(&pairs, |classes, types| {
             for (at, own, other, expected) in [
-                (0, GIVEN, None, Undecided(Arguments)),
-                (0, GIVEN, Some(PERHAPS), Subtype),
-                (0, GIVEN, Some(RAW), Subtype),
-                (0, RAW, Some(PERHAPS), Either(Arguments)),
-                (0, RAW, Some(GIVEN), Unchecked),
-                (0, PERHAPS, None, Undecided(Arguments)),
-                (0, PERHAPS, Some(GIVEN), Undecided(Arguments)),
-                (0, PERHAPS, Some(PERHAPS), Either(Arguments)),
-                (0, PERHAPS, Some(RAW), Subtype),
-                (1, GIVEN, None, Subtype),
-                (1, PERHAPS, None, Either(Arguments)),
+                (0, GIVEN, None, unknown(Arguments)),
+                (0, GIVEN, Some(PERHAPS), SUBTYPE),
+                (0, GIVEN, Some(RAW), SUBTYPE),
+                (0, RAW, Some(PERHAPS), converting(Arguments)),
+                (0, RAW, Some(GIVEN), UNCHECKED),
+                (0, PERHAPS, None, unknown(Arguments)),
+                (0, PERHAPS, Some(GIVEN), unknown(Arguments)),
+                (0, PERHAPS, Some(PERHAPS), converting(Arguments)),
+                (0, PERHAPS, Some(RAW), SUBTYPE),
+                (1, GIVEN, None, SUBTYPE),
+                (1, PERHAPS, None, converting(Arguments)),
                 // The raw type sees a raw supertype, and each other one `Coll<String>`.
-                (2, GIVEN, None, Subtype),
-                (2, PERHAPS, None, Either(Arguments)),
-                (3, GIVEN, None, No),
-                (3, PERHAPS, None, Undecided(Arguments)),
+                (2, GIVEN, None, SUBTYPE),
+                (2, PERHAPS, None, converting(Arguments)),
+                (3, GIVEN, None, NO),
+                (3, PERHAPS, None, unknown(Arguments)),
                 // The class passes on an argument that is not known.
-                (4, GIVEN, None, Undecided(Arguments)),
+                (4, GIVEN, None, unknown(Arguments)),
             ] {
                 let (from, to) = types[at];
                 let to = other.map_or(to, |it| to.with_arguments(it));
                 let found = relation(classes, from.with_arguments(own), to);
                 assert_eq!(found, expected, "{at}: {own:?} {other:?}");
             }
-            assert_eq!(relation(classes, SourceType::Null, types[0].1), Subtype);
+            assert_eq!(relation(classes, SourceType::Null, types[0].1), SUBTYPE);
         });
     }
 
@@ -1449,11 +1452,11 @@ mod tests {
         let raw = "LRawNames;";
         let integers = "LColl<+Ljava/lang/Comparable<{I}>;>;";
         let rows: &[(&str, &str, &str, Relation)] = &[
-            (raw, "LNames;", "LColl<{S}>;", Subtype),
-            (raw, "LNames;", "LColl<{I}>;", Unchecked),
-            (raw, "LFarColl<*>;", integers, Either(ClassFile)),
-            ("LNames;", "LFarColl<*>;", integers, Undecided(ClassFile)),
-            ("LNames;", "LList<{I}>;", "LColl<{C}>;", No),
+            (raw, "LNames;", "LColl<{S}>;", SUBTYPE),
+            (raw, "LNames;", "LColl<{I}>;", UNCHECKED),
+            (raw, "LFarColl<*>;", integers, converting(ClassFile)),
+            ("LNames;", "LFarColl<*>;", integers, unknown(ClassFile)),
+            ("LNames;", "LList<{I}>;", "LColl<{C}>;", NO),
         ];
         let pairs: Vec<_> = rows
             .iter()
@@ -1481,10 +1484,10 @@ mod tests {
         let raw = "LRawNames;";
         let integers = "LColl<+Ljava/lang/Comparable<{I}>;>;";
         let rows: &[(&str, &str, &str, Relation)] = &[
-            ("LNames;", "LColl<{S}>;", "LColl<*>;", Subtype),
-            (raw, "LColl<{S}>;", "LColl<{I}>;", Unchecked),
-            ("LNames;", "LColl<{S}>;", "LColl<{I}>;", No),
-            ("LFarColl<*>;", "LColl<*>;", integers, Undecided(ClassFile)),
+            ("LNames;", "LColl<{S}>;", "LColl<*>;", SUBTYPE),
+            (raw, "LColl<{S}>;", "LColl<{I}>;", UNCHECKED),
+            ("LNames;", "LColl<{S}>;", "LColl<{I}>;", NO),
+            ("LFarColl<*>;", "LColl<*>;", integers, unknown(ClassFile)),
         ];
         let pairs: Vec<_> = rows
             .iter()
@@ -1503,7 +1506,7 @@ mod tests {
                     let found = relation(classes, types[0].0, to);
                     assert_eq!(found, row.3, "{row:?}");
                     // Each part of the target has its own part of the source.
-                    assert_eq!(relation(classes, to, to), Subtype, "{row:?}");
+                    assert_eq!(relation(classes, to, to), SUBTYPE, "{row:?}");
                 }
             }
         });
@@ -1511,41 +1514,39 @@ mod tests {
 
     #[test]
     fn the_answers_for_two_parts_give_one() {
+        let is_no_subtype = Relation {
+            is_subtype: Ok(false),
+            converts: Err(Limit),
+        };
         for (a, b, or, and) in [
-            (Subtype, Subtype, Subtype, Subtype),
-            (Subtype, Unchecked, Subtype, Unchecked),
-            (Subtype, Either(Limit), Subtype, Either(Limit)),
-            (Subtype, Undecided(Limit), Subtype, Undecided(Limit)),
-            (Subtype, No, Subtype, No),
-            (Either(Limit), Unchecked, Either(Limit), Unchecked),
-            (Either(Limit), No, Either(Limit), No),
-            (Unchecked, Undecided(Limit), Either(Limit), Undecided(Limit)),
-            (Unchecked, No, Unchecked, No),
-            (Undecided(Limit), No, Undecided(Limit), No),
+            (SUBTYPE, SUBTYPE, SUBTYPE, SUBTYPE),
+            (SUBTYPE, UNCHECKED, SUBTYPE, UNCHECKED),
+            (SUBTYPE, converting(Limit), SUBTYPE, converting(Limit)),
+            (SUBTYPE, unknown(Limit), SUBTYPE, unknown(Limit)),
+            (SUBTYPE, NO, SUBTYPE, NO),
+            (converting(Limit), UNCHECKED, converting(Limit), UNCHECKED),
+            (converting(Limit), NO, converting(Limit), NO),
+            (UNCHECKED, unknown(Limit), converting(Limit), is_no_subtype),
+            (UNCHECKED, NO, UNCHECKED, NO),
+            (unknown(Limit), NO, unknown(Limit), NO),
             // Of two reasons, the first one counts that leaves the answer open.
             (
-                Either(Limit),
-                Either(Arguments),
-                Either(Limit),
-                Either(Limit),
+                converting(Limit),
+                converting(Arguments),
+                converting(Limit),
+                converting(Limit),
             ),
             (
-                Undecided(Mismatch),
-                Undecided(ClassFile),
-                Undecided(ClassFile),
-                Undecided(ClassFile),
+                unknown(Mismatch),
+                unknown(ClassFile),
+                unknown(ClassFile),
+                unknown(ClassFile),
             ),
             (
-                Either(Arguments),
-                Undecided(Limit),
-                Either(Limit),
-                Undecided(Limit),
-            ),
-            (
-                Either(ClassFile),
-                Undecided(Limit),
-                Either(ClassFile),
-                Undecided(Limit),
+                converting(Arguments),
+                unknown(Limit),
+                converting(Limit),
+                unknown(Limit),
             ),
         ] {
             assert_eq!((a.or(b), a.and(b)), (or, and), "{a:?} {b:?}");

@@ -35,15 +35,15 @@ pub(super) enum Context<'a, 'c, 'l> {
 /// How a value converts to a type.
 #[derive(Clone, Copy)]
 pub(super) struct Converted {
-    /// `Subtype` if the value converts by boxing, unboxing or a checked cast, too: no unchecked
-    /// conversion is needed.
+    /// `Relation::SUBTYPE` if the value converts by boxing, unboxing or a checked cast, too: no
+    /// unchecked conversion is needed.
     relation: Relation,
     /// What happens to the value if it converts. Nothing for a reference that stays as it is.
     pub(super) step: Option<UseConversion>,
 }
 
 impl Converted {
-    const NO: Self = Self::without_step(Relation::No);
+    const NO: Self = Self::without_step(Relation::NO);
 
     const fn without_step(relation: Relation) -> Self {
         Self {
@@ -54,7 +54,7 @@ impl Converted {
 
     const fn by(step: UseConversion) -> Self {
         Self {
-            relation: Relation::Subtype,
+            relation: Relation::SUBTYPE,
             step: Some(step),
         }
     }
@@ -228,13 +228,13 @@ fn boxing(
             erased_relation(classes, own, UpperType::of_target(target))?
         }
     };
-    if relation == Relation::No
+    if relation == Relation::NO
         && let Context::Assignment(constant) = context
         && let Some(value) = upper.and_then(|it| unboxed_type(classes, it))
         && narrows_constant(source, value, constant)
     {
         let wrapper = classes.class_type(value.wrapper_name())?;
-        return Ok(boxed(value, wrapper, Relation::Subtype));
+        return Ok(boxed(value, wrapper, Relation::SUBTYPE));
     }
     Ok(boxed(source, wrapper, relation))
 }
@@ -246,9 +246,9 @@ fn erased_relation(
     to: UpperType,
 ) -> Result<Relation, LibraryError> {
     Ok(if is_reference_subtype(classes, classes.upper(from), to)? {
-        Relation::Subtype
+        Relation::SUBTYPE
     } else {
-        Relation::No
+        Relation::NO
     })
 }
 
@@ -274,7 +274,7 @@ fn unboxing(
     }
     match context {
         Context::Invocation(call, _) if call.can_have_path(source) => Ok(Converted::without_step(
-            call.with_paths(Relation::No, source, target.into()),
+            call.with_paths(Relation::NO, source, target.into()),
         )),
         // A cast can narrow the reference to the wrapper class first.
         Context::Cast if own.is_none() && source != SourceType::Null => {
@@ -307,7 +307,7 @@ fn of_reference(
     let found = erased_relation(classes, source, to)?;
     // The verifier gives `null` no class, so its cast is kept.
     if matches!(context, Context::Cast)
-        && (found == Relation::No || source == SourceType::Null)
+        && (found == Relation::NO || source == SourceType::Null)
         && is_castable(classes, classes.upper(source), to)?
     {
         return Ok(Converted::by(UseConversion::Cast(target.erasure(classes))));
