@@ -1,9 +1,9 @@
 use std::collections::VecDeque;
 
-use super::SourceType;
 use crate::ast::{BinOp, CmpOp, ExprArena, ExprId, ExprKind, LogOp, UnaryOp};
 use crate::java_string::JavaString;
 use crate::primitive::PrimitiveType;
+use crate::source_type::SourceType;
 
 use super::schubfach;
 

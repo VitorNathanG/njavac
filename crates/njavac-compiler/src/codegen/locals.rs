@@ -199,7 +199,7 @@ impl Locals {
 mod tests {
     use super::*;
     use crate::codegen::stack::StackTy;
-    use crate::types::ClassType;
+    use crate::source_type::ClassType;
 
     const INT: StackValue = StackValue::Primitive(StackTy::Int);
     const LONG: StackValue = StackValue::Primitive(StackTy::Long);

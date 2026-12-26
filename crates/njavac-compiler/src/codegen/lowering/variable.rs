@@ -3,7 +3,8 @@ use crate::sema::{
     AccessedFieldId, CompileConstant, FieldAccess, FieldId, LibraryFieldId, LocalId, ResolvedVar,
     VariableId,
 };
-use crate::types::{ClassId, ClassType, Type};
+use crate::source_type::{ClassId, ClassType};
+use crate::types::Type;
 
 use super::super::CodegenError;
 use super::super::instruction::*;

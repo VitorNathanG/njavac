@@ -17,11 +17,12 @@ use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::library::{
     ACC_ABSTRACT, ACC_FINAL, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, BridgeCall,
-    Certain, ClassFileRecord, LibraryError, Member, MethodRecord, NamedMethods, Origin,
-    SearchStart, Supertype, Unknown, any_holds, is_overridable, is_supertype, known_if, methods,
+    ClassFileRecord, LibraryError, Member, MethodRecord, NamedMethods, Origin, SearchStart,
+    Supertype, is_overridable, is_supertype, methods,
 };
+use crate::source_type::{Certain, ClassId, ClassType, Unknown, any_holds, known_if};
 use crate::span::Span;
-use crate::types::{ClassId, ClassTable, ClassType, Type};
+use crate::types::{ClassTable, Type};
 
 /// A synthetic method that calls another one, whose parameters or result have other types,
 /// or that a class with less access declares.

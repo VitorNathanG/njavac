@@ -36,7 +36,6 @@ mod qualified;
 mod relation;
 mod schubfach;
 mod scope;
-mod source_type;
 mod static_import;
 pub(crate) mod subtyping;
 
@@ -72,11 +71,13 @@ use crate::library::{
     LibraryError, MethodRecord, Origin, SERIALIZABLE, Selection, Supertype,
 };
 use crate::primitive::PrimitiveType;
+use crate::source_type::{
+    ClassId, ClassType, ClassUse, IntersectionId, SourceElement, SourceType, TypeArguments,
+};
 use crate::span::Span;
 use crate::types::{
-    ArrayElement, ArrayType, ClassId, ClassTable, ClassTableError, ClassType, ClassUse,
-    InducedClass, IntersectionId, LocalContext, LocalScope, SourceMembers, Type, TypeArguments,
-    join_package,
+    ArrayElement, ArrayType, ClassTable, ClassTableError, InducedClass, LocalContext, LocalScope,
+    SourceMembers, Type, join_package,
 };
 use accessor::{Accessors, NAME_PREFIX};
 use analyzer::AnalyzedConstructor;
@@ -87,8 +88,6 @@ use member::{FoundField, Members, NamedVariable};
 use qualified::{FoundSuperclasses, QualifiedSuperclasses};
 use relation::is_known_subtype;
 use scope::{Scope, UnitScope};
-use source_type::SourceElement;
-pub(crate) use source_type::SourceType;
 use static_import::ImportedField;
 use subtyping::{Support, is_interface, least_upper_bound, reference_comparison};
 
@@ -3303,12 +3302,12 @@ mod tests {
         MethodModifiers, ReturnTypeSyntax, Stmt, StmtKind, VarInit,
     };
     use crate::primitive::PrimitiveType;
-    use crate::types::{ClassTable, ClassType, Type};
+    use crate::source_type::{ClassType, SourceElement, SourceType};
+    use crate::types::{ClassTable, Type};
 
-    use super::source_type::SourceElement;
     use super::subtyping::{Support, least_upper_bound};
     use super::{
-        ClassMembers, Conversion, ExpressionAttribution, Implementation, MethodHeader, SourceType,
+        ClassMembers, Conversion, ExpressionAttribution, Implementation, MethodHeader,
         UseConversion, analyze,
     };
     use crate::span::Anchor;

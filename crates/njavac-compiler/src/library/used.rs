@@ -6,17 +6,7 @@ use std::sync::Arc;
 
 use super::{ClassFileRecord, Hierarchy, InnerClassRecord, Library, LibraryError, SourceClasses};
 use crate::fxhash::FxHashMap;
-
-/// A class of the library, valid in the [`UsedClasses`] that issued it. Stored as
-/// bytes so that it does not raise the alignment of the types that hold it.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct LibraryClassId([u8; 2]);
-
-impl LibraryClassId {
-    fn index(self) -> usize {
-        usize::from(u16::from_ne_bytes(self.0))
-    }
-}
+use crate::source_type::LibraryClassId;
 
 #[derive(Debug)]
 struct UsedClass {
@@ -104,7 +94,7 @@ impl<'l> UsedClasses<'l> {
                 .error("the program uses too many classes".to_owned()));
         };
         self.len.set(next);
-        let id = LibraryClassId(index.to_ne_bytes());
+        let id = LibraryClassId::new(index);
         let (block, position) = locate(id.index());
         let entries = self.blocks[block].get_or_init(|| {
             (0..1usize << (block as u32 + FIRST_BLOCK_BITS))
@@ -164,7 +154,7 @@ impl<'l> UsedClasses<'l> {
         // Each key has the names of the enclosing classes and then that of the class.
         let mut found: BTreeMap<Vec<&str>, &InnerClassRecord> = BTreeMap::new();
         for index in 0..self.len.get() {
-            let record = self.record(LibraryClassId(index.to_ne_bytes()));
+            let record = self.record(LibraryClassId::new(index));
             let mut chain: Vec<&InnerClassRecord> = Vec::new();
             let mut next = record.own_inner_class();
             while let Some(entry) =

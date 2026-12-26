@@ -6,7 +6,8 @@ use crate::classfile::{
 };
 use crate::fxhash::FxHashMap;
 use crate::primitive::PrimitiveType;
-use crate::types::{ClassTable, ClassType, Type};
+use crate::source_type::ClassType;
+use crate::types::{ClassTable, Type};
 
 use super::CodegenError;
 use super::instruction::{
@@ -1626,8 +1627,8 @@ mod tests {
         ISTORE, ISTORE_0, LALOAD, LASTORE, LCONST_0, LDC2_W, LNEG, LRETURN, LSHL, POP, POP2,
         PrimitiveArrayCode, RETURN, SALOAD, SASTORE,
     };
-    use crate::sema::SourceType;
     use crate::sema::subtyping::least_upper_bound;
+    use crate::source_type::SourceType;
     use crate::test_library::standard;
     use crate::types::{ArrayElement, ArrayType};
 

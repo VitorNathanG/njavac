@@ -5,8 +5,8 @@ use super::MethodAnalyzer;
 use crate::ast::{ExprArena, ExprId, Name, Visibility};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::ACC_PRIVATE;
-use crate::sema::SourceType;
 use crate::sema::subtyping::unboxed_type;
+use crate::source_type::SourceType;
 
 /// The kind of member that an expression selects.
 #[derive(Clone, Copy)]

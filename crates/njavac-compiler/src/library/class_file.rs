@@ -9,8 +9,9 @@ use std::cell::Cell;
 use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
-use super::{CLONEABLE, JAVA_LANG_OBJECT, JAVA_LANG_STRING, SERIALIZABLE};
+use super::{CLONEABLE, SERIALIZABLE};
 use crate::primitive::PrimitiveType;
+use crate::source_type::{JAVA_LANG_OBJECT, JAVA_LANG_STRING};
 
 pub(crate) const ACC_PUBLIC: u16 = 0x0001;
 pub(crate) const ACC_PRIVATE: u16 = 0x0002;

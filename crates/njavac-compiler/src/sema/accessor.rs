@@ -5,7 +5,8 @@ use super::{FieldAccess, LibraryField, ResolvedCall, ResolvedInvocation, Resolve
 use crate::ast::ExprId;
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::library::LibraryError;
-use crate::types::{ClassId, ClassTable, ClassType, Type};
+use crate::source_type::{ClassId, ClassType};
+use crate::types::{ClassTable, Type};
 
 use super::subtyping::is_class_subtype;
 

@@ -2,8 +2,9 @@
 
 use crate::ast::{CatchClause, ExprId, Stmt};
 use crate::diagnostic::CompileResult;
+use crate::source_type::ClassType;
 use crate::span::Span;
-use crate::types::{ClassType, Type};
+use crate::types::Type;
 
 use super::super::CodegenError;
 use super::super::assembler::TryRange;

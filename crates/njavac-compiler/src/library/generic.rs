@@ -2,9 +2,11 @@
 
 use std::sync::Arc;
 
-use super::JAVA_LANG_OBJECT;
 use super::signature::{Element, ErasedType};
 use crate::primitive::PrimitiveType;
+use crate::source_type::{
+    Certain, JAVA_LANG_OBJECT, Unknown, all_equal, all_hold, any_holds, known_if, take_work,
+};
 
 /// How many types and wildcards a substitution can produce for one type.
 const MAX_PRODUCED: usize = 1024;
@@ -321,71 +323,6 @@ impl Substitution {
             }
         })
     }
-}
-
-/// Why there is no answer. If there are several reasons, the first one in this order counts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Unknown {
-    /// A class file is missing or damaged.
-    ClassFile,
-    /// The class files do not fit each other, because they come from different versions.
-    Mismatch,
-    /// The question is beyond a limit of the compiler.
-    Limit,
-    /// The lower bound of a type variable can change the answer.
-    LowerBound,
-    /// Type arguments leave the answer open. This also stands for each reason without a name.
-    TypeArguments,
-}
-
-/// Whether something holds, or why this is not known.
-pub(crate) type Certain = Result<bool, Unknown>;
-
-/// `answer` if it `is_known`, where nothing else has the reason.
-pub(crate) fn known_if(is_known: bool, answer: bool) -> Certain {
-    is_known.then_some(answer).ok_or(Unknown::TypeArguments)
-}
-
-/// Take one from the work that is `left`.
-pub(crate) fn take_work(left: &mut usize) -> Result<(), Unknown> {
-    *left = left.checked_sub(1).ok_or(Unknown::Limit)?;
-    Ok(())
-}
-
-/// Whether all parts hold, where a part without an answer matters only if no part fails.
-pub(crate) fn all_hold(answers: impl IntoIterator<Item = Certain>) -> Certain {
-    let mut known = Ok(true);
-    for answer in answers {
-        match (answer, known) {
-            (Ok(true), _) => {}
-            (Ok(false), _) => return answer,
-            (Err(reason), Err(other)) => known = Err(reason.min(other)),
-            (Err(_), Ok(_)) => known = answer,
-        }
-    }
-    known
-}
-
-/// Whether one of the parts holds, where a part without an answer matters only if none does.
-pub(crate) fn any_holds(answers: impl IntoIterator<Item = Certain>) -> Certain {
-    all_hold(answers.into_iter().map(|it| it.map(|it| !it))).map(|it| !it)
-}
-
-/// Both values, unless one is not known.
-pub(crate) fn both<A, B>(a: Result<A, Unknown>, b: Result<B, Unknown>) -> Result<(A, B), Unknown> {
-    match (a, b) {
-        (Ok(a), Ok(b)) => Ok((a, b)),
-        (Err(a), Err(b)) => Err(a.min(b)),
-        (Err(reason), Ok(_)) | (Ok(_), Err(reason)) => Err(reason),
-    }
-}
-
-/// Whether the elements of two lists are equal in pairs.
-pub(super) fn all_equal<T>(a: &[T], b: &[T], is_equal: impl Fn(&T, &T) -> Certain) -> Certain {
-    if a.len() != b.len() {
-        return Ok(false);
-    }
-    all_hold(a.iter().zip(b).map(|(a, b)| is_equal(a, b)))
 }
 
 impl GenericElement {
@@ -778,51 +715,4 @@ impl GenericSignature {
 fn contains_all(all: &[GenericType], types: &[GenericType]) -> Certain {
     let is_contained = |ty: &GenericType| any_holds(all.iter().map(|it| it.equals(ty)));
     all_hold(types.iter().map(is_contained))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Unknown::{ClassFile, Limit, LowerBound, Mismatch, TypeArguments};
-    use super::{all_hold, any_holds, both};
-
-    #[test]
-    fn an_answer_that_decides_wins_and_then_the_first_reason() {
-        for (a, b, all, any) in [
-            (Ok(true), Ok(false), Ok(false), Ok(true)),
-            (Ok(true), Err(Limit), Err(Limit), Ok(true)),
-            (Ok(false), Err(Limit), Ok(false), Err(Limit)),
-            (
-                Err(ClassFile),
-                Err(Mismatch),
-                Err(ClassFile),
-                Err(ClassFile),
-            ),
-            (Err(Mismatch), Err(Limit), Err(Mismatch), Err(Mismatch)),
-            (Err(Limit), Err(LowerBound), Err(Limit), Err(Limit)),
-            (
-                Err(LowerBound),
-                Err(TypeArguments),
-                Err(LowerBound),
-                Err(LowerBound),
-            ),
-        ] {
-            for answers in [[a, b], [b, a]] {
-                assert_eq!(
-                    (all_hold(answers), any_holds(answers)),
-                    (all, any),
-                    "{answers:?}"
-                );
-            }
-        }
-        assert_eq!((all_hold([]), any_holds([])), (Ok(true), Ok(false)));
-        for (a, b, expected) in [
-            (Ok(1), Ok(2), Ok((1, 2))),
-            (Ok(1), Err(Limit), Err(Limit)),
-            (Err(Limit), Ok(2), Err(Limit)),
-            (Err(Mismatch), Err(ClassFile), Err(ClassFile)),
-            (Err(ClassFile), Err(Mismatch), Err(ClassFile)),
-        ] {
-            assert_eq!(both(a, b), expected);
-        }
-    }
 }

@@ -3,8 +3,8 @@
 
 use super::MethodAnalyzer;
 use crate::ast::{ExprArena, ExprId, ExprKind, UnaryOp};
-use crate::sema::source_type::SourceElement;
 use crate::sema::{FieldAccess, ResolvedVar};
+use crate::source_type::SourceElement;
 
 impl MethodAnalyzer<'_, '_, '_> {
     /// Whether each of `args` has a primitive type, or is an array with primitive elements, and

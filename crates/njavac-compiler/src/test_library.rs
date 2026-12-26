@@ -8,7 +8,8 @@ use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::diagnostic::{CompileError, Diagnostic};
-use crate::library::{JAVA_LANG_OBJECT, Library};
+use crate::library::Library;
+use crate::source_type::JAVA_LANG_OBJECT;
 
 pub(crate) const PUBLIC: u16 = 0x0001;
 pub(crate) const PRIVATE: u16 = 0x0002;

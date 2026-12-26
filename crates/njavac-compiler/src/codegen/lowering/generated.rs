@@ -7,7 +7,8 @@ use super::Gen;
 use super::variable::{FieldReference, SelectedField};
 use crate::desugar::{Body, Field, GeneratedField, Operation, Parameter, Target, Value};
 use crate::library::{ACC_STATIC, JAVA_LANG_CLASS};
-use crate::types::{ClassType, Type};
+use crate::source_type::ClassType;
+use crate::types::Type;
 
 impl<'m> Gen<'_, 'm> {
     /// Emit an operation of `body`.

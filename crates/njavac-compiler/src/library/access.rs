@@ -1,9 +1,9 @@
 //! Which members of a class some code can use (JLS 25 §6.6).
 
 use super::{
-    ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, ClassFileRecord, JAVA_LANG_OBJECT, Origin,
-    Supertype,
+    ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, ClassFileRecord, Origin, Supertype,
 };
+use crate::source_type::JAVA_LANG_OBJECT;
 
 /// How code selects a member.
 #[derive(Clone, Copy, Debug)]

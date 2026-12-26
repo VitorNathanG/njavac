@@ -2,9 +2,9 @@ use crate::ast::ExprId;
 use crate::classfile::{BootstrapArg, BootstrapMethod, ClassfileError, ReferenceKind};
 use crate::desugar::{ConcatCall, concat_calls};
 use crate::java_string::JavaString;
-use crate::library::JAVA_LANG_STRING;
 use crate::primitive::PrimitiveType;
-use crate::types::{ClassType, Type};
+use crate::source_type::{ClassType, JAVA_LANG_STRING};
+use crate::types::Type;
 
 use super::super::CodegenError;
 use super::super::instruction::{Emission, INVOKESTATIC};

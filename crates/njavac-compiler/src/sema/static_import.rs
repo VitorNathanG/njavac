@@ -5,7 +5,7 @@ use super::scope::Scope;
 use crate::ast::Name;
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::Access;
-use crate::types::{ClassType, ClassUse};
+use crate::source_type::{ClassType, ClassUse};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct StaticImport {

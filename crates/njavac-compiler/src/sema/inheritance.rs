@@ -10,11 +10,14 @@ use crate::ast::{Class, ClassKind};
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::library::{
-    ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, Access, Certain, ErasedType,
-    JAVA_LANG_OBJECT, JvmMethod, LibraryError, Member, NamedMethods, Origin, Selection, Supertype,
-    Unknown, any_holds, conflicting_supertype, is_supertype, known_if,
+    ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, Access, ErasedType, JvmMethod,
+    LibraryError, Member, NamedMethods, Origin, Selection, Supertype, conflicting_supertype,
+    is_supertype,
 };
-use crate::types::{ArrayElement, ClassId, ClassTable, ClassType, Type};
+use crate::source_type::{
+    Certain, ClassId, ClassType, JAVA_LANG_OBJECT, Unknown, any_holds, known_if,
+};
+use crate::types::{ArrayElement, ClassTable, Type};
 use std::cell::LazyCell;
 use std::ops::Deref;
 

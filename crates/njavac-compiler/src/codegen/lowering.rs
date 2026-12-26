@@ -28,8 +28,9 @@ use crate::fxhash::FxHashMap;
 use crate::sema::{
     Analysis, EnclosingInstance, FieldInfo, MethodInfo, ResolvedInvocation, all_parameter_types,
 };
+use crate::source_type::ClassType;
 use crate::span::Span;
-use crate::types::{ClassType, Type};
+use crate::types::Type;
 
 use self::variable::SelectedField;
 use super::CodegenError;

@@ -26,8 +26,9 @@ use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::java_string::JavaString;
 use crate::primitive::PrimitiveType;
+use crate::source_type::{ClassId, ClassType, SourceType};
 use crate::span::Span;
-use crate::types::{ClassId, ClassType, Type};
+use crate::types::Type;
 
 use super::accessor::FieldUse;
 use super::capture::{AnonymousCreation, Environment, OuterVariable, VariableId, VisibleVariable};
@@ -41,7 +42,7 @@ use super::{
     ASSERTIONS_DISABLED, Arguments, CallReceiver, ClassContext, ClosedResource, ConstructorCall,
     ConstructorId, ConstructorInfo, EnclosingInstance, ExprFacts, FieldAccess, FieldId, Finality,
     LibraryFieldId, LocalId, LocalInfo, MemberOrder, MethodHeader, MethodInfo, ResolvedCall,
-    ResolvedInvocation, ResolvedVar, SourceType, SwitchDispatch, SwitchPlan, UseConversion,
+    ResolvedInvocation, ResolvedVar, SwitchDispatch, SwitchPlan, UseConversion,
     fits_integral_target, java_string_hash, resolve_declared_type,
 };
 
@@ -2472,9 +2473,10 @@ mod tests {
     use crate::primitive::PrimitiveType;
     use crate::sema::member::Members;
     use crate::sema::scope::{Scope, UnitScope};
-    use crate::sema::{ClassContext, ClassMembers, ExprFacts, Finality, SourceType};
+    use crate::sema::{ClassContext, ClassMembers, ExprFacts, Finality};
+    use crate::source_type::{ClassType, SourceType};
     use crate::span::Span;
-    use crate::types::{ClassTable, ClassType};
+    use crate::types::ClassTable;
 
     fn string_array() -> SourceType {
         SourceType::with_dims(ClassType::String.into(), 1)

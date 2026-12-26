@@ -11,7 +11,8 @@ use crate::sema::{
     ASSERTIONS_DISABLED, Accessor, AccessorOperation, Analysis, Bridge, CallReceiver,
     ClassAnalysis, ResolvedInvocation, ResolvedVar,
 };
-use crate::types::{ClassId, ClassType, Type};
+use crate::source_type::{ClassId, ClassType};
+use crate::types::Type;
 
 /// What a generated statement does. An object is evaluated before the value or the arguments.
 pub(crate) enum Operation<'a> {

@@ -3,18 +3,18 @@
 use std::cmp::Ordering;
 use std::mem::discriminant;
 
-use super::source_type::SourceElement;
-use super::{SourceType, primitive_widens_to};
+use super::primitive_widens_to;
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::library::{
-    ACC_FINAL, Access, CLONEABLE, ClassFileRecord, JAVA_LANG_OBJECT, LibraryClassId, LibraryError,
-    Origin, SERIALIZABLE, TypeArgument, View,
+    ACC_FINAL, Access, CLONEABLE, ClassFileRecord, LibraryError, Origin, SERIALIZABLE,
+    TypeArgument, View,
 };
 use crate::primitive::PrimitiveType;
-use crate::types::{
-    ArrayElement, ClassTable, ClassType, ClassUse, Intersection, IntersectionId, Type,
-    TypeArguments,
+use crate::source_type::{
+    ClassType, ClassUse, Intersection, IntersectionId, JAVA_LANG_OBJECT, LibraryClassId,
+    SourceElement, SourceType, TypeArguments,
 };
+use crate::types::{ArrayElement, ClassTable, Type};
 
 type Answer = Result<bool, LibraryError>;
 

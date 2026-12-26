@@ -10,9 +10,10 @@ use crate::sema::overriding::erased_exceptions;
 use crate::sema::subtyping::is_class_subtype;
 use crate::sema::{
     Arguments, CONSTRUCTOR_NAME, CallReceiver, DirectAttribution, EnclosingInstance, ResolvedCall,
-    ResolvedInvocation, SourceType, constructor_header,
+    ResolvedInvocation, constructor_header,
 };
-use crate::types::{ClassId, ClassType, LocalContext, Type};
+use crate::source_type::{ClassId, ClassType, SourceType};
+use crate::types::{LocalContext, Type};
 
 /// The constructor that the one of an anonymous class calls.
 struct SuperclassConstructor {

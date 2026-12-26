@@ -3,16 +3,19 @@ use crate::ast::{
     NewObjectExpr, QualifiedName, ReturnTypeSyntax, TypeSyntax, UnaryOp, Visibility,
 };
 use crate::primitive::PrimitiveType;
-use crate::types::{ClassId, ClassTable, ClassType, ClassUse, Type, TypeArguments};
+use crate::source_type::{
+    Certain, ClassId, ClassType, ClassUse, JAVA_LANG_OBJECT, SourceType, TypeArguments, Unknown,
+    all_hold, known_if,
+};
+use crate::types::{ClassTable, Type};
 use std::borrow::Cow;
 use std::fmt;
 
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::{
-    ACC_PRIVATE, ACC_PROTECTED, ACC_STATIC, Access, CLONEABLE, Certain, ClassFileRecord,
-    JAVA_LANG_CLASS, JAVA_LANG_OBJECT, JvmMethod, LibraryError, Member, MethodRecord, NamedMethods,
-    Origin, SERIALIZABLE, Selection, Supertype, Unknown, all_hold, is_inherited, is_supertype,
-    known_if,
+    ACC_PRIVATE, ACC_PROTECTED, ACC_STATIC, Access, CLONEABLE, ClassFileRecord, JAVA_LANG_CLASS,
+    JvmMethod, LibraryError, Member, MethodRecord, NamedMethods, Origin, SERIALIZABLE, Selection,
+    Supertype, is_inherited, is_supertype,
 };
 use crate::span::Span;
 
@@ -38,7 +41,7 @@ use super::super::{
     Arguments, ArrayType, CONSTRUCTOR_NAME, CallReceiver, ConditionalKind, ConstructorId,
     Conversion, DirectAttribution, EnclosingInstance, ExprFacts, FieldAccess, Implementation,
     LibraryFieldId, MemberValue, MethodHeader, ResolvedCall, ResolvedInvocation, ResolvedVar,
-    SourceType, UseConversion, binary_promote, conditional_numeric_type, erasures,
+    UseConversion, binary_promote, conditional_numeric_type, erasures,
     is_implicit_constant_narrowing, is_integral, is_numeric, primitive_widens_to, resolve_type,
     select_chain_root, unary_promote,
 };

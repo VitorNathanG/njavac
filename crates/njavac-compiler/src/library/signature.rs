@@ -2,10 +2,10 @@
 
 use std::sync::Arc;
 
-use super::JAVA_LANG_OBJECT;
 use super::class_file::MAX_NESTING;
 use super::generic::{GenericElement, GenericType, LevelArguments, TypeArgument};
 use crate::primitive::PrimitiveType;
+use crate::source_type::JAVA_LANG_OBJECT;
 
 /// The element type of an erased type.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

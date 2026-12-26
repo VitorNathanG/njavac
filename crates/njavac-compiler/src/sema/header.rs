@@ -9,12 +9,13 @@ use crate::ast::{Class, QualifiedName};
 use crate::diagnostic::{CompileError, Diagnostic, SemaError, SemaResult};
 use crate::fxhash::FxHashSet;
 use crate::library::{
-    ACC_FINAL, Body, ClassFileRecord, JAVA_LANG_OBJECT, Kind, LibraryError, Origin, SourceClasses,
-    Supertype, direct_supertypes,
+    ACC_FINAL, Body, ClassFileRecord, Kind, LibraryError, Origin, SourceClasses, Supertype,
+    direct_supertypes,
 };
 use crate::sema::qualified::QualifiedSuperclasses;
+use crate::source_type::{ClassId, ClassType, JAVA_LANG_OBJECT};
 use crate::span::Span;
-use crate::types::{ClassId, ClassTable, ClassType, Parents};
+use crate::types::{ClassTable, Parents};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {

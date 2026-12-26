@@ -10,7 +10,8 @@ use crate::sema::{
     AccessorId, CapturedVariable, CompileConstant, Conversion, PrimitiveConstant,
     ResolvedInvocation, VariableId,
 };
-use crate::types::{ClassId, ClassType, Type};
+use crate::source_type::{ClassId, ClassType};
+use crate::types::Type;
 
 use super::super::instruction::*;
 use super::super::ops::*;

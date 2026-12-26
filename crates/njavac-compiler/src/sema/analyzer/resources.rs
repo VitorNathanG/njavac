@@ -6,10 +6,11 @@ use crate::library::{JAVA_LANG_AUTO_CLOSEABLE, JAVA_LANG_THROWABLE};
 use crate::span::Span;
 
 use super::super::subtyping::is_reference_subtype;
-use super::super::{ClosedResource, Finality, ResolvedVar, SourceType};
+use super::super::{ClosedResource, Finality, ResolvedVar};
 use super::attribution::{MethodQualifier, ResultUse};
 use super::type_variables::MemberKind;
 use super::{Assignments, MethodAnalyzer};
+use crate::source_type::SourceType;
 
 impl<'m> MethodAnalyzer<'_, '_, 'm> {
     /// Validate a `try` statement with a resource. Return whether it can complete normally.

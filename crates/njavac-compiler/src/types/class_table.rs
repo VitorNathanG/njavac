@@ -4,17 +4,17 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
-use super::{
-    ArgumentsId, ClassId, ClassType, ClassUse, InducedClass, Interned, Intersection,
-    IntersectionId, TypeArguments,
-};
+use super::InducedClass;
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::library::{
     ACC_FINAL, ACC_INTERFACE, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, Access, Body,
     CaptureId, ClassFileRecord, ErasedType, FieldRecord, Hierarchy, InducedPart, InducedTypes,
-    InnerClassRecord, JAVA_LANG_OBJECT, JAVA_LANG_STRING, LevelArguments, Library, LibraryError,
-    MethodNames, MethodRecord, Nesting, Origin, SeenSupertype, SourceClasses, Supertype,
-    TypeArgument, Unknown, UsedClasses, View,
+    InnerClassRecord, LevelArguments, Library, LibraryError, MethodNames, MethodRecord, Nesting,
+    Origin, SeenSupertype, SourceClasses, Supertype, TypeArgument, UsedClasses, View,
+};
+use crate::source_type::{
+    ArgumentsId, ClassId, ClassType, ClassUse, Interned, Intersection, IntersectionId,
+    JAVA_LANG_OBJECT, JAVA_LANG_STRING, TypeArguments, Unknown,
 };
 
 /// The classes of one compilation: those declared in source, in the order of the
@@ -675,7 +675,7 @@ impl<'l> ClassTable<'l> {
         let Entry::Vacant(entry) = self.by_name.entry(name.clone()) else {
             return Err(ClassTableError::Duplicate);
         };
-        let id = *entry.insert(ClassId(index.to_ne_bytes()));
+        let id = *entry.insert(ClassId::new(index));
         self.entries.push(ClassEntry {
             name,
             source_name,
@@ -715,7 +715,7 @@ impl<'l> ClassTable<'l> {
     pub(crate) fn at(&self, position: usize) -> ClassId {
         assert!(position < self.entries.len(), "the class is declared");
         let index = u16::try_from(position).expect("the table has no more classes");
-        ClassId(index.to_ne_bytes())
+        ClassId::new(index)
     }
 
     /// The class whose body declares `class`, if it is a nested class.

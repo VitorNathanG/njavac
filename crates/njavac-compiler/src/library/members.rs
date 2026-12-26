@@ -4,14 +4,12 @@ use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use super::generic::{
-    Certain, GenericSignature, GenericType, MemberTypes, Substitution, Unknown, all_hold,
-    any_holds, both,
-};
+use super::generic::{GenericSignature, GenericType, MemberTypes, Substitution};
 use super::hierarchy::{Link, MAX_WAYS, Scope, SeenSupertype, Supertype, is_inherited, views_of};
 use super::signature::{ErasedType, MethodSignature};
 use super::{ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, ClassFileRecord, MethodRecord};
 use crate::fxhash::FxHashMap;
+use crate::source_type::{Certain, Unknown, all_hold, any_holds, both};
 
 /// A method and the position of the type that declares it.
 #[derive(Clone, Copy)]

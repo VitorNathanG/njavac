@@ -2,7 +2,8 @@
 
 use crate::primitive::PrimitiveType;
 use crate::sema::ResolvedInvocation;
-use crate::types::{ClassTable, ClassType, Type};
+use crate::source_type::ClassType;
+use crate::types::{ClassTable, Type};
 
 /// The static method of `wrapper` that boxes a value (JLS 25 §5.1.7).
 pub(crate) fn boxing_call(

@@ -3,12 +3,12 @@
 use crate::ast::{CatchClause, ExprArena, ExprId, ExprKind, Stmt, Synchronized};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::JAVA_LANG_THROWABLE;
+use crate::source_type::{ClassType, SourceType};
 use crate::span::Span;
-use crate::types::ClassType;
 
 use super::super::library_member::{is_checked, is_permitted, is_throwable};
 use super::super::subtyping::{is_class_subtype, least_upper_bound};
-use super::super::{Finality, LocalId, ResolvedVar, SourceType, resolve_exception};
+use super::super::{Finality, LocalId, ResolvedVar, resolve_exception};
 use super::{DaDuState, Jump, LocalBitSet, MethodAnalyzer, Permitted, intersect};
 
 /// A `try` block that is being analyzed.

@@ -8,8 +8,9 @@ use crate::ast::{Class, ExprArena, ExprId, ExprKind, Import, Name, QualifiedName
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::fxhash::FxHashMap;
 use crate::library::{ACC_STATIC, Access, Body, InnerClassRecord, Library, Selection, View};
+use crate::source_type::{ClassId, ClassType, ClassUse, TypeArguments};
 use crate::span::Span;
-use crate::types::{ClassId, ClassTable, ClassType, ClassUse, TypeArguments, join_package};
+use crate::types::{ClassTable, join_package};
 
 const JAVA_LANG: &str = "java/lang";
 

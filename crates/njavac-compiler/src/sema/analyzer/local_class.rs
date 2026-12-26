@@ -6,9 +6,10 @@ use super::{
 };
 use crate::ast::{ExprArena, ExprId, Name};
 use crate::diagnostic::{Diagnostic, SemaResult};
-use crate::sema::{ResolvedVar, SourceType};
+use crate::sema::ResolvedVar;
+use crate::source_type::{ClassId, SourceType};
 use crate::span::Span;
-use crate::types::{ClassId, LocalContext};
+use crate::types::LocalContext;
 
 impl<'c> MethodAnalyzer<'_, 'c, '_> {
     /// Analyze the local class at `position` of the program, which is in scope from here on.

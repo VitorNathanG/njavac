@@ -1,128 +1,17 @@
-//! The classes of one compilation and the types over them.
+//! The classes of one compilation and the erased types over them.
 
 mod class_table;
 
 use std::num::NonZeroU8;
-use std::sync::Arc;
 
-use crate::fxhash::FxHashMap;
-use crate::library::{CapturedParameter, JAVA_LANG_OBJECT, JAVA_LANG_STRING, LibraryClassId};
+use crate::library::CapturedParameter;
 use crate::primitive::PrimitiveType;
+use crate::source_type::{
+    ClassType, IntersectionId, JAVA_LANG_OBJECT, JAVA_LANG_STRING, SourceElement, SourceType,
+};
 
 pub use class_table::{ClassTable, ClassTableError, join_package};
 pub(crate) use class_table::{LocalContext, LocalScope, Parents, SourceMembers};
-
-/// Index of a class declared in source, valid in the `ClassTable` that issued it.
-/// Stored as bytes so that it does not raise the alignment of `Type`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct ClassId([u8; 2]);
-
-impl ClassId {
-    pub(crate) fn index(self) -> usize {
-        usize::from(u16::from_ne_bytes(self.0))
-    }
-}
-
-/// The different values of one kind in a compilation, in the order of their first use.
-#[derive(Debug)]
-struct Interned<T> {
-    values: Vec<Arc<T>>,
-    ids: FxHashMap<Arc<T>, InternedId>,
-}
-
-impl<T> Default for Interned<T> {
-    fn default() -> Self {
-        Self {
-            values: Vec::new(),
-            ids: FxHashMap::default(),
-        }
-    }
-}
-
-impl<T: Eq + std::hash::Hash> Interned<T> {
-    fn get(&self, id: InternedId) -> Arc<T> {
-        Arc::clone(&self.values[usize::from(u16::from_ne_bytes(id.0))])
-    }
-
-    /// The identifier of `value`, which is the same for equal ones. Nothing for a new value if
-    /// there are too many.
-    fn add(&mut self, value: T) -> Option<InternedId> {
-        if let Some(&id) = self.ids.get(&value) {
-            return Some(id);
-        }
-        let id = InternedId(u16::try_from(self.values.len()).ok()?.to_ne_bytes());
-        let value = Arc::new(value);
-        self.values.push(Arc::clone(&value));
-        self.ids.insert(value, id);
-        Some(id)
-    }
-}
-
-/// A reference class type of the supported subset.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum ClassType {
-    Object,
-    String,
-    /// A class declared in source.
-    Source(ClassId),
-    /// A class or interface of the library other than `Object` and `String`, or one that an
-    /// intersection type induces.
-    Library(LibraryClassId),
-}
-
-/// What is certain about the type arguments of a type (JLS 25 §4.5). A class for which
-/// [`ClassTable::has_raw_type`] does not hold has none.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum TypeArguments {
-    /// The type is raw (JLS 25 §4.8) or an erasure (§4.6), or neither the class nor one of its
-    /// enclosing instances has type parameters. If the class file of one is missing, it is not
-    /// known which.
-    None,
-    /// The type has type arguments, which are not known.
-    Given,
-    /// The type has these type arguments, of which parts can be unknown.
-    Known(ArgumentsId),
-    /// The type is raw or has type arguments.
-    Perhaps,
-}
-
-/// A class or interface with the type arguments of the type that names it.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) struct ClassUse {
-    pub(crate) class: ClassType,
-    pub(crate) arguments: TypeArguments,
-}
-
-impl ClassUse {
-    /// The class without type arguments: the erasure of its types (JLS 25 §4.6), the only type of a
-    /// class without type parameters, or a class of which only the declaration matters.
-    pub(crate) fn erased(class: ClassType) -> Self {
-        Self {
-            class,
-            arguments: TypeArguments::None,
-        }
-    }
-}
-
-/// An intersection type (JLS 25 §4.9) of a class and interfaces, of which none is a supertype of
-/// another one, except that `Object` stands for a missing class.
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub(crate) struct Intersection {
-    pub(crate) class: ClassUse,
-    /// In the order of the binary names.
-    pub(crate) interfaces: Vec<ClassUse>,
-}
-
-impl Intersection {
-    /// The class and the interfaces.
-    pub(crate) fn parts(&self) -> impl Iterator<Item = ClassUse> {
-        std::iter::once(self.class).chain(self.interfaces.iter().copied())
-    }
-}
-
-/// Stored as bytes so that it does not raise the alignment of the types that hold it.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-struct InternedId([u8; 2]);
 
 /// The class or interface that an intersection type induces.
 #[derive(Debug)]
@@ -132,22 +21,7 @@ pub(crate) struct InducedClass {
     captured: Vec<CapturedParameter>,
 }
 
-/// Identity of an intersection type in the [`ClassTable`] that issued it.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) struct IntersectionId(InternedId);
-
-/// Identity of a list of type arguments in the [`ClassTable`] that issued it.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) struct ArgumentsId(InternedId);
-
 impl ClassType {
-    pub fn as_source(self) -> Option<ClassId> {
-        match self {
-            ClassType::Source(id) => Some(id),
-            _ => None,
-        }
-    }
-
     /// The binary name with slashes.
     pub fn internal_name<'t>(self, classes: &'t ClassTable<'_>) -> &'t str {
         match self {
@@ -346,18 +220,59 @@ impl From<ArrayElement> for Type {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::Interned;
+impl SourceType {
+    /// The erasure (JLS 25 §4.6), which class files use. That of an intersection is its class,
+    /// which each value has.
+    #[inline]
+    pub(crate) fn erasure(self, classes: &ClassTable<'_>) -> Type {
+        match self {
+            SourceType::Void => Type::Void,
+            SourceType::Null => Type::Null,
+            SourceType::Primitive(ty) => Type::Primitive(ty),
+            SourceType::Class(class, _) => Type::Class(class),
+            SourceType::Intersection(id) => Type::Class(intersection_class(classes, id)),
+            SourceType::Array(array) => {
+                let element = match array.element() {
+                    SourceElement::Primitive(ty) => ArrayElement::Primitive(ty),
+                    SourceElement::Class(class) => ArrayElement::Class(class),
+                    SourceElement::Intersection(id) => {
+                        ArrayElement::Class(intersection_class(classes, id))
+                    }
+                };
+                Type::Array(ArrayType::new(element, array.dims()))
+            }
+        }
+    }
 
-    #[test]
-    fn equal_values_have_one_identifier_also_in_a_full_table() {
-        let mut table = Interned::default();
-        let ids: Vec<_> = (0..=65_535).map(|it| table.add(it)).collect();
-        assert!(ids.iter().all(Option::is_some));
-        assert_eq!(table.add(65_536), None);
-        assert_eq!(table.add(7), ids[7]);
-        assert_eq!(*table.get(ids[7].unwrap()), 7);
-        assert_ne!(ids[7], ids[8]);
+    /// The type as a diagnostic writes it.
+    pub(crate) fn source_name(self, classes: &ClassTable<'_>) -> String {
+        let Some((id, dims)) = self.intersection() else {
+            return self.erasure(classes).source_name(classes);
+        };
+        let intersection = classes.intersection(id);
+        let parts = intersection.parts().map(|it| it.class);
+        let named = parts.filter(|&it| it != ClassType::Object);
+        let names: Vec<_> = named.map(|it| it.source_name(classes)).collect();
+        let names = names.join(" & ");
+        match dims {
+            0 => names,
+            _ => format!("({names}){}", "[]".repeat(usize::from(dims))),
+        }
+    }
+}
+
+/// The class of an intersection type. A function of its own keeps `erasure` small enough to be
+/// inlined.
+#[inline(never)]
+fn intersection_class(classes: &ClassTable<'_>, id: IntersectionId) -> ClassType {
+    classes.intersection(id).class.class
+}
+
+impl From<ArrayElement> for SourceElement {
+    fn from(value: ArrayElement) -> Self {
+        match value {
+            ArrayElement::Primitive(ty) => ty.into(),
+            ArrayElement::Class(class) => class.into(),
+        }
     }
 }

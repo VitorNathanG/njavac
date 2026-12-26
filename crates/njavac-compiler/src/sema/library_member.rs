@@ -3,7 +3,6 @@
 use std::borrow::Cow;
 use std::num::NonZeroU8;
 
-use super::SourceType;
 use super::constants::{CompileConstant, PrimitiveConstant};
 use super::relation::{bounds_of_value, erasure_of_variable, lower_bound};
 use super::subtyping::{
@@ -15,12 +14,15 @@ use crate::java_string::JavaString;
 use crate::library::{
     ACC_ABSTRACT, ACC_FINAL, ACC_NATIVE, ACC_SYNTHETIC, Access, Capture, CaptureId,
     ClassFileRecord, ConstantRecord, Element, ErasedType, FieldRecord, GenericElement, GenericType,
-    InnerClassRecord, JAVA_LANG_OBJECT, JAVA_LANG_STRING, JAVA_LANG_THROWABLE, LibraryError,
-    MethodRecord, MethodSignature, Origin, Substitution, Supertype, TypeUse, Unknown, View,
-    is_inherited, types_of_parameters,
+    InnerClassRecord, JAVA_LANG_THROWABLE, LibraryError, MethodRecord, MethodSignature, Origin,
+    Substitution, Supertype, TypeUse, View, is_inherited, types_of_parameters,
+};
+use crate::source_type::{
+    ClassId, ClassType, ClassUse, JAVA_LANG_OBJECT, JAVA_LANG_STRING, SourceType, TypeArguments,
+    Unknown,
 };
 use crate::span::Span;
-use crate::types::{ArrayElement, ClassId, ClassTable, ClassType, ClassUse, Type, TypeArguments};
+use crate::types::{ArrayElement, ClassTable, Type};
 
 /// Why a member does not have a type that this compiler can use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

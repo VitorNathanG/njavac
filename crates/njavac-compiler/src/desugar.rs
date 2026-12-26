@@ -27,8 +27,9 @@ use crate::sema::{
     Accessor, Analysis, Bridge, ClassAnalysis, ConstructorCall, ConstructorInfo, EnclosingInstance,
     FieldInfo, MethodHeader, MethodInfo, ResolvedCall, ResolvedInvocation,
 };
+use crate::source_type::ClassId;
 use crate::span::Span;
-use crate::types::{ClassId, Type};
+use crate::types::Type;
 
 /// A class with the methods of its class file.
 pub struct LoweredClass<'a> {

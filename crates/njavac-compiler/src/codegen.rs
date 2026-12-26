@@ -1852,7 +1852,8 @@ public class X {
         use crate::classfile::{BootstrapArg, ConstantValueEntry, Cursor, DecodedPool};
         use crate::java_string::JavaString;
         use crate::primitive::PrimitiveType;
-        use crate::types::{ArrayElement, ClassType, Type};
+        use crate::source_type::ClassType;
+        use crate::types::{ArrayElement, Type};
 
         // Decoder rejects non-zero invokedynamic trailing bytes in either position.
         for bad_indy in [

@@ -3,14 +3,14 @@ use crate::ast::{
     SwitchForm, SwitchGroup, UnaryOp, UpdateForm, UpdateOp,
 };
 use crate::diagnostic::CompileResult;
-use crate::library::JAVA_LANG_STRING;
 use crate::primitive::PrimitiveType;
 use crate::sema::{
     BooleanFlow, CallReceiver, CompileConstant, Conversion, EnclosingInstance, LocalId,
     PrimitiveConstant, ResolvedCall, ResolvedInvocation, SwitchDispatch, UseConversion,
 };
+use crate::source_type::{ClassType, JAVA_LANG_STRING};
 use crate::span::Span;
-use crate::types::{ClassType, Type};
+use crate::types::Type;
 
 use super::super::CodegenError;
 use super::super::instruction::*;

@@ -4,14 +4,15 @@ use std::sync::Arc;
 
 use super::class_file::MAX_NESTING;
 use super::generic::{
-    Capture, CaptureId, Certain, GenericElement, GenericType, LevelArguments, Substitution,
-    TypeArgument, TypeParameterId, Unknown,
+    Capture, CaptureId, GenericElement, GenericType, LevelArguments, Substitution, TypeArgument,
+    TypeParameterId,
 };
 use super::signature::TypeParameter;
 use super::{
-    ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ClassFileRecord, ErasedType, JAVA_LANG_OBJECT, Kind,
-    Library, LibraryError, Origin,
+    ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ClassFileRecord, ErasedType, Kind, Library,
+    LibraryError, Origin,
 };
+use crate::source_type::{Certain, JAVA_LANG_OBJECT, Unknown};
 
 /// A class or one of its supertypes.
 #[derive(Debug)]

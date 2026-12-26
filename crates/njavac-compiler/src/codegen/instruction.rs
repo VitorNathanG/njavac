@@ -185,7 +185,8 @@ pub(super) const RETURN: u8 = 0xb1;
 use std::num::NonZeroU8;
 
 use crate::primitive::PrimitiveType;
-use crate::types::{ArrayElement, ArrayType, ClassType};
+use crate::source_type::ClassType;
+use crate::types::{ArrayElement, ArrayType};
 
 use super::stack::{StackArrayType, StackTy, StackValue};
 

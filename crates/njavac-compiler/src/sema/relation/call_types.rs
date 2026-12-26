@@ -11,16 +11,17 @@ use std::cell::OnceCell;
 use super::{MAX_WORK, Question, Relation, erased, relation_in};
 use crate::fxhash::FxHashSet;
 use crate::library::{
-    Capture, CaptureId, Certain, GenericElement, GenericType, LibraryError, TypeArgument, Unknown,
+    Capture, CaptureId, GenericElement, GenericType, LibraryError, TypeArgument,
     arguments_in_scope, bounds_of_parameter, captures_in,
 };
 use crate::sema::library_member::LowerBound;
+use crate::sema::primitive_widens_to;
 use crate::sema::subtyping::{
     class_of, is_loosely_applicable, is_reference_subtype, is_strict_applicable, parts,
     unboxed_type,
 };
-use crate::sema::{SourceType, primitive_widens_to};
-use crate::types::{ClassTable, TypeArguments};
+use crate::source_type::{Certain, SourceType, TypeArguments, Unknown};
+use crate::types::ClassTable;
 
 /// The numbers of the types that a search for pairs captures are above this one. The comparison that
 /// needs the pairs counts from one and can be about types that it has captured.
@@ -518,7 +519,7 @@ fn fits(classes: &ClassTable<'_>, from: Option<SourceType>, to: Option<SourceTyp
 }
 
 fn dims(ty: SourceType) -> u8 {
-    ty.as_array().map_or(0, |it| it.dims())
+    ty.as_array().map_or(0, |it| it.dims().get())
 }
 
 /// The array of `ty` with `more` dimensions more. Nothing if these are too many.

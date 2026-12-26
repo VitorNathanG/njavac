@@ -4,19 +4,21 @@ mod call_types;
 
 use self::call_types::Pairs;
 pub(super) use self::call_types::{CallTypes, Phase};
-use super::SourceType;
 use super::library_member::{
     NoType, TypeError, VariableParameter, can_be_in_class_file, declared_type,
 };
 use super::subtyping::{class_of, is_interface, is_reference_subtype, parts, unboxed_type};
 use crate::library::{
-    Capture, CaptureId, Certain, ErasedType, GenericElement, GenericType, LevelArguments,
-    LibraryError, Substitution, Supertype, TypeArgument, Unknown, View, all_hold, any_holds,
-    arguments_in_scope, arguments_of_supertype, both, bounds_of_parameter, has_variable_of,
-    is_simple_capture, known_if, position_in_scope, take_work, types_in_supertype,
+    Capture, CaptureId, ErasedType, GenericElement, GenericType, LevelArguments, LibraryError,
+    Substitution, Supertype, TypeArgument, View, arguments_in_scope, arguments_of_supertype,
+    bounds_of_parameter, has_variable_of, is_simple_capture, position_in_scope, types_in_supertype,
     types_of_parameters,
 };
-use crate::types::{ClassTable, ClassType, ClassUse, TypeArguments};
+use crate::source_type::{
+    Certain, ClassType, ClassUse, SourceType, TypeArguments, Unknown, all_hold, any_holds, both,
+    known_if, take_work,
+};
+use crate::types::ClassTable;
 
 /// How many types one question can compare and produce. The supertypes of a class can have ever
 /// larger type arguments, so that a comparison need not end.
@@ -1110,13 +1112,13 @@ mod tests {
     use super::Relation::{self, Either, No, Subtype, Unchecked, Undecided};
     use super::relation;
     use crate::library::Library;
-    use crate::library::Unknown::{
+    use crate::sema::library_member::{MemberView, ParameterType, parameter_types};
+    use crate::source_type::Unknown::{
         ClassFile, Limit, LowerBound, Mismatch, TypeArguments as Arguments,
     };
-    use crate::sema::SourceType;
-    use crate::sema::library_member::{MemberView, ParameterType, parameter_types};
+    use crate::source_type::{ClassUse, Intersection, SourceType, TypeArguments};
     use crate::test_library::class_files::{class_path, erased};
-    use crate::types::{ClassTable, ClassUse, Intersection, TypeArguments};
+    use crate::types::ClassTable;
 
     const CLASSES: &str = "
         interface Coll = <E:{O}>{O}

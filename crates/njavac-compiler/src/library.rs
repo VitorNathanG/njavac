@@ -23,6 +23,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use class_path::{ClassPath, FoundClass};
 use image::Image;
 
+use crate::source_type::JAVA_LANG_OBJECT;
+
 pub(crate) use access::{Access, Body, Selection};
 pub(crate) use class_file::{
     ACC_ABSTRACT, ACC_BRIDGE, ACC_FINAL, ACC_INTERFACE, ACC_MANDATED, ACC_NATIVE, ACC_PRIVATE,
@@ -32,9 +34,8 @@ pub(crate) use class_file::{
 };
 pub(crate) use dispatch::JvmMethod;
 pub(crate) use generic::{
-    Capture, CaptureId, Certain, GenericElement, GenericType, LevelArguments, Substitution,
-    TypeArgument, Unknown, all_hold, any_holds, both, captures_in, has_variable_of, known_if,
-    take_work,
+    Capture, CaptureId, GenericElement, GenericType, LevelArguments, Substitution, TypeArgument,
+    captures_in, has_variable_of,
 };
 pub(crate) use hierarchy::{
     CapturedParameter, InducedPart, InducedTypes, Link, SeenSupertype, SourceClasses, Supertype,
@@ -46,12 +47,9 @@ pub(crate) use hierarchy::{
 pub(crate) use inflate::{checksum, inflate};
 pub(crate) use members::{Hierarchy, Member, NamedMethods, methods};
 pub(crate) use signature::{Element, ErasedType, MethodSignature, TypeUse};
-pub use used::LibraryClassId;
 pub(crate) use used::UsedClasses;
 
-pub(crate) const JAVA_LANG_OBJECT: &str = "java/lang/Object";
 pub(crate) const JAVA_LANG_CLASS: &str = "java/lang/Class";
-pub(crate) const JAVA_LANG_STRING: &str = "java/lang/String";
 pub(crate) const JAVA_LANG_ASSERTION_ERROR: &str = "java/lang/AssertionError";
 pub(crate) const JAVA_LANG_AUTO_CLOSEABLE: &str = "java/lang/AutoCloseable";
 pub(crate) const JAVA_LANG_ITERABLE: &str = "java/lang/Iterable";

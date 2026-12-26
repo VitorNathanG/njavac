@@ -6,9 +6,10 @@ use crate::library::JAVA_LANG_ITERABLE;
 use crate::span::Span;
 
 use super::super::subtyping::is_reference_subtype;
-use super::super::{Finality, SourceType, resolve_declared_type};
+use super::super::{Finality, resolve_declared_type};
 use super::attribution::LooseConversion;
 use super::{DaDuState, LoopClose, MethodAnalyzer, merge_with_opt};
+use crate::source_type::SourceType;
 
 impl<'m> MethodAnalyzer<'_, '_, 'm> {
     /// Validate a statement that can be reached. It can always complete normally.

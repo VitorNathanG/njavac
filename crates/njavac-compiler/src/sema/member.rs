@@ -8,10 +8,11 @@ use crate::ast::Name;
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::library::{
     ACC_PRIVATE, ACC_PROTECTED, ACC_STATIC, Access, CaptureId, ClassFileRecord, FieldRecord,
-    JAVA_LANG_OBJECT, LibraryError, MethodRecord, Origin, Supertype, Unknown, View, is_inherited,
+    LibraryError, MethodRecord, Origin, Supertype, View, is_inherited,
 };
+use crate::source_type::{ClassId, ClassType, ClassUse, JAVA_LANG_OBJECT, Unknown};
 use crate::span::Span;
-use crate::types::{ClassId, ClassTable, ClassType, ClassUse};
+use crate::types::ClassTable;
 
 /// The classes of a program and the members that the source declares.
 #[derive(Clone, Copy)]

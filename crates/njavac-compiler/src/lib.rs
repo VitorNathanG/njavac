@@ -19,6 +19,7 @@ pub mod library;
 pub mod parser;
 pub mod primitive;
 pub mod sema;
+pub mod source_type;
 pub mod span;
 #[cfg(test)]
 mod test_library;

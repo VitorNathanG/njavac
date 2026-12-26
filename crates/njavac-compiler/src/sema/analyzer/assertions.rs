@@ -5,7 +5,8 @@ use crate::ast::{ExprArena, ExprId};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::{JAVA_LANG_ASSERTION_ERROR, JAVA_LANG_THROWABLE};
 use crate::primitive::PrimitiveType;
-use crate::sema::{ASSERTIONS_DISABLED, ResolvedInvocation, SourceType};
+use crate::sema::{ASSERTIONS_DISABLED, ResolvedInvocation};
+use crate::source_type::SourceType;
 use crate::span::Span;
 use crate::types::Type;
 

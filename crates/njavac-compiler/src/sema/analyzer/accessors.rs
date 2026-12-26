@@ -11,8 +11,8 @@ use crate::library::{
 };
 use crate::sema::accessor::{AccessedMember, FieldUse};
 use crate::sema::member::FoundField;
-use crate::sema::{FieldAccess, MethodHeader, ResolvedCall, ResolvedVar, SourceType};
-use crate::types::{ClassId, ClassType, ClassUse};
+use crate::sema::{FieldAccess, MethodHeader, ResolvedCall, ResolvedVar};
+use crate::source_type::{ClassId, ClassType, ClassUse, SourceType};
 
 /// The declaration of a static member.
 #[derive(Clone, Copy)]
