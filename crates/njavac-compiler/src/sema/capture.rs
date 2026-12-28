@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 use super::constants::CompileConstant;
+use super::throws::Thrown;
 use crate::ast::{Class, Name};
 use crate::diagnostic::{CompileError, Diagnostic, SemaError};
 use crate::fxhash::FxHashMap;
@@ -26,7 +27,7 @@ pub(super) struct OuterVariable {
     /// The class in whose member it is declared.
     pub(super) class: ClassId,
     /// What `throw` with an exception parameter can throw (JLS 25 §11.2.2).
-    pub(super) rethrown: Option<Vec<SourceType>>,
+    pub(super) rethrown: Option<Vec<Thrown>>,
 }
 
 /// The variables of the enclosing code that are in scope at a local or anonymous class.

@@ -3,12 +3,12 @@
 use crate::ast::{CatchClause, ExprArena, ExprId, ExprKind, Stmt, Synchronized};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::JAVA_LANG_THROWABLE;
-use crate::source_type::{ClassType, SourceType, UpperType};
+use crate::source_type::{ClassType, SourceType, UpperType, any_holds, known_if};
 use crate::span::Span;
 
 use super::super::subtyping::{is_class_subtype, least_upper_bound};
 use super::super::throws::{
-    is_checked, is_permitted, is_subclass, is_throwable, resolve_exception,
+    Knowledge, Thrown, is_checked, is_permitted, is_subclass, is_throwable, resolve_exception,
 };
 use super::super::{Finality, LocalId, ResolvedVar};
 use super::{DaDuState, Jump, LocalBitSet, MethodAnalyzer, Permitted, intersect};
@@ -26,7 +26,7 @@ enum Clauses {
         /// The classes that the clauses catch.
         caught: Vec<ClassType>,
         /// The types of the checked exceptions that the block can throw.
-        thrown: Vec<SourceType>,
+        thrown: Vec<Thrown>,
     },
     Finally(Finally),
 }
@@ -40,7 +40,7 @@ pub(super) struct Finally {
     /// The `return` statements before which not every blank `final` field is assigned.
     pub(super) returns: Vec<(Span, DaDuState)>,
     /// The checked exceptions, each with the first expression that throws it and its name.
-    exceptions: Vec<(SourceType, Span, String)>,
+    exceptions: Vec<(Thrown, Span, String)>,
 }
 
 impl Finally {
@@ -69,7 +69,7 @@ pub(super) struct Handler<'m> {
     is_assigned: Option<bool>,
     /// The types of the checked exceptions that `throw` throws, if its operand is the parameter and
     /// that is `final` or effectively final.
-    rethrown: Vec<SourceType>,
+    rethrown: Vec<Thrown>,
 }
 
 impl Handler<'_> {
@@ -78,7 +78,7 @@ impl Handler<'_> {
         self.parameter == local
     }
 
-    pub(super) fn rethrown(&self) -> &[SourceType] {
+    pub(super) fn rethrown(&self) -> &[Thrown] {
         &self.rethrown
     }
 }
@@ -104,11 +104,11 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         let thrown = if let Some(rethrown) = self.rethrown(expr, exprs) {
             rethrown
         } else if let Some(class) = ty.as_class() {
-            vec![SourceType::erased(class.class)]
+            vec![Thrown::exact(SourceType::erased(class.class))]
         } else if let Some(id) = ty.as_intersection() {
             // No interface is a `Throwable`.
             let class = self.class.classes.intersection(id).class.class;
-            vec![SourceType::erased(class)]
+            vec![Thrown::exact(SourceType::erased(class))]
         } else {
             assert!(ty == UpperType::NULL, "the value is a `Throwable`");
             Vec::new()
@@ -139,7 +139,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
 
     /// The checked exceptions of `throw expr`, if `expr` is an exception parameter that is
     /// `final` or effectively final (JLS 25 §11.2.2).
-    fn rethrown(&mut self, expr: ExprId, exprs: &ExprArena) -> Option<Vec<SourceType>> {
+    fn rethrown(&mut self, expr: ExprId, exprs: &ExprArena) -> Option<Vec<Thrown>> {
         let inner = exprs.unwrap_parens(expr);
         let ExprKind::Name(name) = &exprs[inner] else {
             return None;
@@ -166,12 +166,12 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
     /// catches it or a `throws` clause permits it (JLS 25 §11.2.3).
     pub(super) fn check_exception(
         &mut self,
-        exception: SourceType,
+        mut exception: Thrown,
         span: Span,
         thrower: &dyn std::fmt::Display,
     ) -> SemaResult<()> {
         let classes = self.class.classes;
-        if !is_checked(classes, exception)? {
+        if !is_checked(classes, exception.class)? {
             return Ok(());
         }
         for block in self.try_blocks.iter_mut().rev() {
@@ -181,8 +181,12 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
                         thrown.push(exception);
                     }
                     for &caught in &*caught {
-                        if is_subclass(classes, exception, SourceType::erased(caught))? {
+                        let caught = SourceType::erased(caught);
+                        if is_subclass(classes, exception.class, caught)? {
                             return Ok(());
+                        }
+                        if is_subclass(classes, caught, exception.class)? {
+                            exception = exception.after_subclass();
                         }
                     }
                 }
@@ -196,21 +200,27 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
             }
         }
         let is_reported = match self.permitted {
-            Permitted::Clause(clause) => is_permitted(classes, exception, clause)?,
+            Permitted::Clause(clause) => is_permitted(classes, exception.class, clause)?,
             Permitted::Constructors(headers) => {
                 let mut is_reported = true;
                 for header in headers {
-                    is_reported &= is_permitted(classes, exception, &header.exceptions)?;
+                    is_reported &= is_permitted(classes, exception.class, &header.exceptions)?;
                 }
                 is_reported
             }
+            // The constructor declares the exceptions, so each must be known.
             Permitted::All(thrown) => {
-                thrown.borrow_mut().push(exception);
-                true
+                thrown.borrow_mut().push(exception.class);
+                exception.is_exact()
             }
         };
         if is_reported {
             return Ok(());
+        }
+        if !exception.is_exact() {
+            let message =
+                format!("an exception of an unknown type thrown by {thrower} is unsupported");
+            return Err(Diagnostic::unsupported_semantic(span, message).into());
         }
         let message = format!("unreported checked exception thrown by {thrower}");
         Err(Diagnostic::semantic(span, message).into())
@@ -316,7 +326,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         &mut self,
         clause: &'m CatchClause,
         caught: Vec<ClassType>,
-        rethrown: Vec<SourceType>,
+        rethrown: Vec<Thrown>,
         exprs: &ExprArena,
     ) -> SemaResult<bool> {
         let ty = self.exception_parameter_type(clause, &caught)?;
@@ -381,7 +391,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         &self,
         clause: &CatchClause,
         caught: &[ClassType],
-        thrown: &[SourceType],
+        thrown: &[Thrown],
     ) -> SemaResult<()> {
         let classes = self.class.classes;
         for (name, &class) in clause.classes.iter().zip(caught) {
@@ -393,12 +403,25 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
             if is_common || !is_checked(classes, class)? {
                 continue;
             }
-            let mut is_thrown = false;
+            let mut is_thrown = Ok(false);
             for &exception in thrown {
-                is_thrown |= is_subclass(classes, exception, class)?
-                    || is_subclass(classes, class, exception)?;
+                let is_known = if is_subclass(classes, exception.class, class)? {
+                    exception.knowledge != Knowledge::Perhaps
+                } else if is_subclass(classes, class, exception.class)? {
+                    exception.is_exact()
+                } else {
+                    continue;
+                };
+                is_thrown = any_holds([is_thrown, known_if(is_known, true)]);
             }
-            if !is_thrown {
+            if is_thrown.is_err() {
+                let (name, span) = (&name.name.text, name.span());
+                let message = format!(
+                    "a `catch` clause for `{name}` is unsupported here, because a thrown type is not known"
+                );
+                return Err(Diagnostic::unsupported_semantic(span, message).into());
+            }
+            if is_thrown == Ok(false) {
                 let message = format!("the `try` block never throws `{}`", name.name.text);
                 return Err(Diagnostic::semantic(name.span(), message).into());
             }
@@ -410,20 +433,22 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
     /// Remove those that no later clause can catch.
     fn take_caught(
         &self,
-        uncaught: &mut Vec<SourceType>,
+        uncaught: &mut Vec<Thrown>,
         caught: &[ClassType],
-    ) -> SemaResult<Vec<SourceType>> {
+    ) -> SemaResult<Vec<Thrown>> {
         let classes = self.class.classes;
         let mut arriving = Vec::new();
         let mut remaining = Vec::with_capacity(uncaught.len());
-        for &exception in &*uncaught {
+        for mut exception in uncaught.iter().copied() {
             let mut is_caught = false;
             for class in caught.iter().map(|&it| SourceType::erased(it)) {
-                if is_subclass(classes, exception, class)? {
+                if is_subclass(classes, exception.class, class)? {
                     arriving.push(exception);
                     is_caught = true;
-                } else if is_subclass(classes, class, exception)? {
-                    arriving.push(class);
+                } else if is_subclass(classes, class, exception.class)? {
+                    exception = exception.after_subclass();
+                    // Another subclass can be the one that is thrown.
+                    arriving.push(Thrown { class, ..exception });
                 }
             }
             if !is_caught {

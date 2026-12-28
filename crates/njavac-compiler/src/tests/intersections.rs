@@ -496,10 +496,10 @@ fn parts_with_one_signature_are_one_method() {
            abstract n()V throws java/lang/Exception = ()V^TX;
          interface J
            abstract m()V
-         class A : S I J = LS;LI<Ljava/lang/Exception;>;LJ;
+         class A : S I J = LS;LI<Ljava/lang/RuntimeException;>;LJ;
            m()V
            n()V
-         class B : S I J = LS;LI<Ljava/lang/Exception;>;LJ;
+         class B : S I J = LS;LI<Ljava/lang/RuntimeException;>;LJ;
            m()V
            n()V",
     );
@@ -507,9 +507,9 @@ fn parts_with_one_signature_are_one_method() {
         references(&library, "(c ? a : b).m();", ""),
         ["interface J.m:()V"]
     );
-    let message = "unreported checked exception thrown by method `n`";
+    let message = "an exception of an unknown type thrown by method `n` is unsupported";
     let program = "class X { void f(boolean c, A a, B b) { (c ? a : b).¦n(); } }";
-    refuse(&library, &[(SemanticError, message, &[program])]);
+    refuse(&library, &[(UnsupportedSemantic, message, &[program])]);
 }
 
 #[test]

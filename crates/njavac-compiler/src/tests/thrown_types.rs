@@ -1,7 +1,7 @@
 use super::class_path::compile;
 use super::decode_full_class;
 use super::library_members::refusal;
-use crate::diagnostic::DiagnosticCode::SemanticError;
+use crate::diagnostic::DiagnosticCode::{SemanticError, UnsupportedSemantic};
 use crate::library::Library;
 use crate::test_library::class_files::{Root, class_path};
 
@@ -105,11 +105,6 @@ fn a_call_throws_the_class_that_the_type_argument_gives() {
         // The raw type of a class has erased members of its generic supertypes only.
         ("Generic", "a.m()", Some(UNREPORTED)),
         ("AboveB", "a.m()", None),
-        // The class files leave the exception open or do not fit together.
-        ("Missing", "a.m()", Some(UNREPORTED)),
-        ("Array", "a.m()", Some(UNREPORTED)),
-        ("Count", "a.m()", Some(UNREPORTED)),
-        ("Twice", "a.m()", Some(UNREPORTED)),
         // One of two inherited methods permits less than the other.
         ("Both", "a.m()", None),
         // The signature leaves a parameter out.
@@ -136,8 +131,6 @@ fn thrown_types_reach_each_kind_of_call_and_catch_clauses() {
         (handled("Io", "java.io.IOException"), None),
         (handled("B", "java.io.IOException"), Some(NEVER_THROWN)),
         (handled("A", "java.io.IOException"), Some(UNREPORTED)),
-        // `String` is no exception.
-        (handled("Other", "Exception"), None),
         // A constructor does not need the superclass, whose class file is missing.
         (
             "class X { void f() { try { new Lost(1); } catch (Exception e) { } } }".into(),
@@ -193,8 +186,6 @@ fn a_value_throws_what_its_type_arguments_give() {
         ("v.odd().m()", io, None),
         // Another type parameter with a lower bound has this one as its bound.
         ("v.lower().m()", io, None),
-        // The bounds have different type arguments, so that they give no type.
-        ("v.odder().m()", io, Some(UNREPORTED)),
         ("v.any().m()", io, Some(UNREPORTED)),
         ("v.sup().m()", io, Some(UNREPORTED)),
         // An unchecked conversion of an argument keeps the class, which has no type arguments.
@@ -213,6 +204,195 @@ fn a_value_throws_what_its_type_arguments_give() {
         };
         let source = format!("class X {{ void f(boolean c, V v, A raw) {{ {code} }} }}");
         check(&library, &source, expected);
+    }
+}
+
+#[test]
+fn an_exception_that_is_not_known_is_no_language_error() {
+    let (_root, library) = library();
+    let thrown = "an exception of an unknown type thrown by method `m` is unsupported";
+    let rethrown = "an exception of an unknown type thrown by `throw` is unsupported";
+    let caught = "a `catch` clause for `IOException` is unsupported here, because a thrown type is \
+                  not known";
+    for class in ["Missing", "Array", "Count", "Other", "Twice", "Odder"] {
+        let value = if class == "Odder" { "v.odder()" } else { "a" };
+        let program = |code: &str| {
+            let code = code.replace("CALL", &format!("{value}.m()"));
+            format!("class X {{ void f({class} a, V v) {{ {code} }} }}")
+        };
+        compile(
+            &library,
+            &[&program("try { CALL; } catch (Exception e) { }")],
+        )
+        .unwrap();
+        for (code, message) in [
+            ("CALL;", thrown),
+            // The exception can be another one than that of the clause.
+            ("try { CALL; } catch (java.io.IOException e) { }", thrown),
+            (
+                "try { CALL; } catch (java.io.IOException e) { } catch (Exception e) { }",
+                caught,
+            ),
+            // The exception stays unknown.
+            ("try { CALL; } catch (Exception e) { throw e; }", rethrown),
+            // The constructor of the class declares it.
+            (
+                "try { new Object() { { CALL; } }; } catch (Exception e) { }",
+                thrown,
+            ),
+        ] {
+            let source = program(code);
+            let found = refusal(&library, &source);
+            assert_eq!(found, (UnsupportedSemantic, message.to_owned()), "{source}");
+        }
+        // Another exception makes the clause reachable.
+        let both = "try { CALL; if (v == null) throw new java.io.IOException(); } \
+                    catch (java.io.IOException e) { } catch (Exception e) { }";
+        compile(&library, &[&program(both)]).unwrap();
+    }
+    compile(&library, &["class X extends Missing implements K { }"]).unwrap();
+    let source = "class X extends Missing implements I { }";
+    let message = "implementing `m` of `I` with a thrown type that is not known is unsupported";
+    assert_eq!(
+        refusal(&library, source),
+        (UnsupportedSemantic, message.to_owned())
+    );
+}
+
+/// `P`, `P2` and `PIo` throw their type parameters, and the interfaces that extend several others
+/// inherit several methods `m()`. The methods of `V` return values with type arguments.
+const SEVERAL: &str = "
+    interface P = <X:Ljava/lang/Exception;>{O}
+      abstract m()V throws java/lang/Exception = ()V^TX;
+    interface P2 = <X:Ljava/lang/Exception;>{O}
+      abstract m()V throws java/lang/Exception = ()V^TX;
+    interface Q
+      abstract m()V throws java/io/IOException
+    class File : java/io/IOException
+    interface R : - P Q = <X:Ljava/lang/Exception;>{O}LP<TX;>;LQ;
+    interface Sub : - P Q = <X:Ljava/io/IOException;>{O}LP<TX;>;LQ;
+    interface Same : - P P2 = <X:Ljava/lang/Exception;>{O}LP<TX;>;LP2<TX;>;
+    interface Two : - P P2 = <X:Ljava/lang/Exception;Y:Ljava/lang/Exception;>{O}LP<TX;>;LP2<TY;>;
+    interface Below : - P P2 = <X:Ljava/lang/Exception;Y:TX;>{O}LP<TX;>;LP2<TY;>;
+    interface Three : - P P2 Q = <X:Ljava/lang/Exception;>{O}LP<TX;>;LP2<TX;>;LQ;
+    interface PIo = <X:Ljava/io/IOException;>{O}
+      abstract m()V throws java/io/IOException = ()V^TX;
+    interface Beside : - PIo P2 = <X:Ljava/io/IOException;Y:Ljava/io/IOException;>{O}LPIo<TX;>;LP2<TY;>;
+    interface Both3 : - P P2 Q = <X:Ljava/lang/Exception;Y:Ljava/lang/Exception;>{O}LP<TX;>;LP2<TY;>;LQ;
+    interface All
+      abstract m()V throws java/lang/Exception
+    interface Narrow : - PIo All = <X:Ljava/io/IOException;>{O}LPIo<TX;>;LAll;
+    class V
+      any()LR; = ()LR<*>;
+      io()LR; = ()LR<+Ljava/io/IOException;>;
+      sup()LR; = ()LR<-Ljava/io/IOException;>;
+      file()LR; = ()LR<-LFile;>;
+      lost()LR; = ()LR<-LGone;>;
+      all()LR; = ()LR<Ljava/lang/Exception;>;
+      sub()LSub; = ()LSub<*>;
+      same()LSame; = ()LSame<*>;
+      two()LTwo; = ()LTwo<**>;
+      below()LBelow; = ()LBelow<**>;
+      three()LThree; = ()LThree<*>;
+      threeIo()LThree; = ()LThree<+Ljava/io/IOException;>;
+      goneIo()LPIo; = ()LPIo<LGone;>;
+      goneNarrow()LNarrow; = ()LNarrow<LGone;>;
+      gone()LR; = ()LR<LGone;>;
+      goneTwo()LBoth3; = ()LBoth3<LGone;Ljava/lang/Exception;>;
+      goneBeside()LBeside; = ()LBeside<LGone;*>;";
+
+#[test]
+fn several_inherited_methods_throw_what_each_clause_has_a_supertype_of() {
+    let (_root, library) = class_path(SEVERAL);
+    for (value, throws_io, throws_other) in [
+        // No type of one clause is a subtype of one of the other clause.
+        ("v.any()", false, false),
+        ("v.two()", false, false),
+        ("v.three()", false, false),
+        // The bound or the type argument is a subtype of the class, or the class one of it.
+        ("v.threeIo()", true, false),
+        ("v.io()", true, false),
+        ("v.sub()", true, false),
+        ("v.all()", true, false),
+        // Both clauses have one type variable, or one that has the other one as its bound.
+        ("v.same()", true, true),
+        ("v.below()", true, true),
+        // A subclass of the lower bound is a subtype of the type variable.
+        ("v.sup()", true, false),
+        ("v.file()", false, false),
+    ] {
+        let program = |code: &str| format!("class X {{ void f(V v) {{ {code} }} }}");
+        let call = format!("{value}.m();");
+        let handled = |exception| format!("try {{ {call} }} catch ({exception} e) {{ }}");
+        let is_thrown = throws_io || throws_other;
+        let unreported = Some(UNREPORTED);
+        check(&library, &program(&call), unreported.filter(|_| is_thrown));
+        let expected = match (throws_io, throws_other) {
+            (false, _) => Some(NEVER_THROWN),
+            (true, false) => None,
+            (true, true) => unreported,
+        };
+        check(
+            &library,
+            &program(&handled("java.io.IOException")),
+            expected,
+        );
+    }
+}
+
+#[test]
+fn an_exception_that_is_not_known_has_a_bound() {
+    let (_root, library) = class_path(SEVERAL);
+    let program = |call: &str, clause: &str| {
+        format!("class X {{ void f(V v) {clause} {{ v.{call}().m(); }} }}")
+    };
+    let handled = |call: &str| {
+        format!(
+            "class X {{ void f(V v) {{ try {{ v.{call}().m(); }} catch (java.io.IOException e) {{ }} }} }}"
+        )
+    };
+    for call in [
+        "lost",
+        "gone",
+        "goneTwo",
+        "goneBeside",
+        "goneIo",
+        "goneNarrow",
+    ] {
+        let refused = refusal(&library, &program(call, ""));
+        assert_eq!(refused.0, UnsupportedSemantic, "{call}");
+        // One clause permits no other checked exception than an `IOException`.
+        check(&library, &program(call, "throws java.io.IOException"), None);
+    }
+    // The type parameter has the bound `IOException`, so that the call throws one.
+    for call in ["goneIo", "goneNarrow"] {
+        check(&library, &handled(call), None);
+    }
+    // The missing class need not fit the other clause, and then the call throws nothing.
+    for call in ["lost", "gone", "goneTwo", "goneBeside"] {
+        assert_eq!(
+            refusal(&library, &handled(call)).0,
+            UnsupportedSemantic,
+            "{call}"
+        );
+    }
+    // The inner clause can catch each exception of the call, so that the outer one is reached only
+    // if the type is another one.
+    let caught = "a `catch` clause for `IOException` is unsupported here, because a thrown type is \
+                  not known";
+    for inner in [
+        "try { v.goneIo().m(); throw new File(); } catch (File e) { }",
+        "try { v.goneIo().m(); throw new File(); } catch (File e) { } \
+         catch (java.io.IOException e) { throw e; }",
+    ] {
+        let source = format!(
+            "class X {{ void f(V v) {{ try {{ {inner} }} catch (java.io.IOException e) {{ }} }} }}"
+        );
+        assert_eq!(
+            refusal(&library, &source),
+            (UnsupportedSemantic, caught.to_owned()),
+            "{source}"
+        );
     }
 }
 

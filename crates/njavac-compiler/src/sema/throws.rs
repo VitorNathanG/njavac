@@ -1,15 +1,20 @@
 //! The types of `throws` clauses (JLS 25 §8.4.6): what a method declares and throws, which
 //! exceptions are checked, and which a clause permits (§11.1.1, §11.2).
 
-use super::library_member::{MemberView, bound_type, declaring_position, type_or_reason};
-use super::relation::bounds_of_value;
+use super::library_member::{
+    MemberView, declaring_position, record_bounds, record_lower_bound, type_or_reason,
+};
+use super::relation::CallTypes;
 use super::scope::Scope;
-use super::subtyping::{is_class_subtype, is_interface, is_reference_subtype};
+use super::subtyping::{is_class_subtype, is_reference_subtype};
 use crate::ast::QualifiedName;
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::{GenericType, JAVA_LANG_THROWABLE, LibraryError, MethodRecord, View};
-use crate::source_type::{ClassType, ClassUse, SourceType, UpperType};
-use crate::types::ClassTable;
+use crate::source_type::{
+    CaptureId, Certain, ClassType, ClassUse, SourceType, UpperType, known_if,
+};
+use crate::types::{ClassTable, Type};
+use std::iter;
 
 /// The types of a `throws` clause of the source.
 pub(super) fn resolve_clause(
@@ -30,8 +35,7 @@ pub(super) fn resolve_exception(name: &QualifiedName, scope: Scope<'_>) -> SemaR
     Ok(class)
 }
 
-/// The class of the exception type `ty`. Each one is a class without type arguments: a thrown type
-/// variable stands here as the class of its bound.
+/// The class of the exception `ty`, which is no type variable.
 fn class_of_exception(ty: SourceType) -> ClassType {
     match ty {
         SourceType::Class(class, _) => class,
@@ -70,88 +74,282 @@ pub(super) fn read_exceptions(
     Ok(exceptions)
 }
 
-/// The types of the exceptions that `method` throws as a member of the type `receiver`
-/// (JLS 25 §8.2). One that the type or the class files leave open counts as the erasure of its
-/// declaration, as in a raw type.
-pub(super) fn thrown_exceptions(
+/// An exception that a call or a statement can throw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Thrown {
+    /// The class of the exception. A type variable counts as the class of its bound.
+    pub(super) class: SourceType,
+    pub(super) knowledge: Knowledge,
+}
+
+/// What is known of an exception with a class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Knowledge {
+    /// The code can throw it.
+    Exact,
+    /// The code can throw it or a subclass, and it is not known which.
+    AtMost,
+    /// The code can throw it, a subclass, or nothing.
+    Perhaps,
+}
+
+impl Thrown {
+    pub(super) fn exact(class: SourceType) -> Self {
+        Self {
+            class,
+            knowledge: Knowledge::Exact,
+        }
+    }
+
+    fn perhaps(class: SourceType) -> Self {
+        Self {
+            class,
+            knowledge: Knowledge::Perhaps,
+        }
+    }
+
+    /// The exception after a handler for a subclass, which can be the only one that is thrown if
+    /// the type is not known.
+    pub(super) fn after_subclass(self) -> Self {
+        if self.is_exact() {
+            self
+        } else {
+            Self::perhaps(self.class)
+        }
+    }
+
+    pub(super) fn is_exact(self) -> bool {
+        self.knowledge == Knowledge::Exact
+    }
+}
+
+/// An exception in the `throws` clause of a method, as a member of the type that has it.
+#[derive(Clone, Copy)]
+struct Exception {
+    /// The type, or nothing if the type or the class files leave it open.
+    ty: Option<SourceType>,
+    /// The class of the type or of its bound. An open type is this class or a subclass.
+    class: SourceType,
+}
+
+impl Exception {
+    fn of_class(class: SourceType) -> Self {
+        Self {
+            ty: Some(class),
+            class,
+        }
+    }
+
+    fn thrown(self) -> Thrown {
+        Thrown {
+            class: self.class,
+            knowledge: match self.ty {
+                Some(_) => Knowledge::Exact,
+                None => Knowledge::AtMost,
+            },
+        }
+    }
+}
+
+/// A `throws` clause of one of the methods that a call selects.
+#[derive(Clone, Copy)]
+pub(super) enum Clause<'c> {
+    Declared(&'c [SourceType]),
+    /// That of a method of a class file.
+    Library(&'c MethodRecord),
+}
+
+impl Clause<'_> {
+    pub(super) fn is_empty(self) -> bool {
+        match self {
+            Clause::Declared(clause) => clause.is_empty(),
+            Clause::Library(method) => method.exceptions.is_empty(),
+        }
+    }
+}
+
+/// The exceptions that a call can throw which selects a method with the first one of `clauses` in
+/// the type `receiver`. The others are those of the other inherited methods with the signature. A
+/// type of one clause counts if each other clause has a supertype of it (JLS 25 §15.12.2.5).
+pub(super) fn exceptions_of_call(
     classes: &ClassTable<'_>,
     receiver: ClassUse,
-    method: &MethodRecord,
-) -> Result<Vec<SourceType>, LibraryError> {
-    let mut thrown = Vec::with_capacity(method.exceptions.len());
-    for exception in &method.exceptions {
-        let class = match exception.type_parameter() {
-            Some(parameter) => thrown_class(classes, receiver, method, &parameter)?,
-            None => None,
+    clauses: &[Clause<'_>],
+) -> Result<Vec<Thrown>, LibraryError> {
+    // The type variables of all clauses belong to one capture. No other type names them.
+    let id = classes.new_capture(receiver);
+    let mut types = Vec::with_capacity(clauses.len());
+    for clause in clauses {
+        let clause = match clause {
+            Clause::Declared(clause) => clause.iter().map(|&it| Exception::of_class(it)).collect(),
+            Clause::Library(method) => exceptions_of(classes, receiver, id, method)?,
         };
-        let erased = erased_exception(classes, &exception.class);
-        thrown.push(match class.map(SourceType::erased) {
-            Some(ty) if is_known_subclass(classes, ty, erased)? => ty,
-            _ => erased,
-        });
+        if clause.is_empty() {
+            return Ok(Vec::new());
+        }
+        types.push(clause);
+    }
+    if let [clause] = &types[..] {
+        return Ok(clause.iter().map(|it| it.thrown()).collect());
+    }
+    let view = MemberView {
+        receiver: Some((receiver, id)),
+        ..MemberView::DECLARED
+    };
+    let capture = view.capture().into_iter().collect();
+    let call = CallTypes::new(classes, None, capture, iter::empty());
+    let mut thrown = Vec::new();
+    for (position, clause) in types.iter().enumerate() {
+        for &exception in clause {
+            let mut found = vec![exception.thrown()];
+            for (other, clause) in types.iter().enumerate() {
+                if other != position {
+                    found = below_clause(&call, exception.ty, &found, clause)?;
+                }
+            }
+            thrown.append(&mut found);
+        }
     }
     Ok(thrown)
 }
 
-/// The class that `parameter`, which the declaration of `method` throws, has in a method of the
-/// type `receiver`, if it is known. It need not be an exception if the class files come from
-/// different versions of the source.
-fn thrown_class(
+/// What a call can throw of `thrown` if a method with the exceptions `clause` is inherited, too.
+/// `thrown` has one exception of the type `ty`, or several that an open type can be.
+fn below_clause(
+    call: &CallTypes<'_, '_>,
+    ty: Option<SourceType>,
+    thrown: &[Thrown],
+    clause: &[Exception],
+) -> Result<Vec<Thrown>, LibraryError> {
+    let mut found = Vec::new();
+    for &exception in thrown {
+        let mut possible = Vec::new();
+        let mut is_permitted = false;
+        for &other in clause {
+            match is_below(call, ty, exception.class, other)? {
+                Ok(true) => is_permitted = true,
+                Err(_) => possible.push(Thrown::perhaps(exception.class)),
+                // An open type can be the class of the other one or a subclass of that.
+                Ok(false)
+                    if ty.is_none()
+                        && is_subclass(call.classes(), other.class, exception.class)? =>
+                {
+                    possible.push(Thrown::perhaps(other.class));
+                }
+                Ok(false) => {}
+            }
+        }
+        if is_permitted {
+            found.push(exception);
+        } else {
+            found.append(&mut possible);
+        }
+    }
+    Ok(found)
+}
+
+/// Whether the type `ty`, or an open type with the bound `class`, is a subtype of that of `other`.
+fn is_below(
+    call: &CallTypes<'_, '_>,
+    ty: Option<SourceType>,
+    class: SourceType,
+    other: Exception,
+) -> Result<Certain, LibraryError> {
+    if let (Some(ty), Some(other)) = (ty, other.ty)
+        && (ty.is_of_type_variable() || other.is_of_type_variable())
+    {
+        return Ok(call.relation(ty, other)?.is_subtype());
+    }
+    if !is_subclass(call.classes(), class, other.class)? {
+        return Ok(Ok(false));
+    }
+    // An open type or a type variable can be a subtype of its bound that is not above this one.
+    let is_class = other.ty.is_some_and(|it| !it.is_of_type_variable());
+    Ok(known_if(is_class, true))
+}
+
+/// The exceptions that `method`, which a class of the type `receiver` inherits, can throw there
+/// (JLS 25 §8.2).
+pub(super) fn exceptions_of_member(
     classes: &ClassTable<'_>,
     receiver: ClassUse,
     method: &MethodRecord,
+) -> Result<Vec<Thrown>, LibraryError> {
+    exceptions_of_call(classes, receiver, &[Clause::Library(method)])
+}
+
+/// The exceptions in the `throws` clause of `method` as a member of the type `receiver` with the
+/// capture `id` (JLS 25 §8.2).
+fn exceptions_of(
+    classes: &ClassTable<'_>,
+    receiver: ClassUse,
+    id: CaptureId,
+    method: &MethodRecord,
+) -> Result<Vec<Exception>, LibraryError> {
+    let mut exceptions = Vec::with_capacity(method.exceptions.len());
+    let erased = read_exceptions(classes, method)?;
+    for (exception, erased) in method.exceptions.iter().zip(erased) {
+        exceptions.push(match exception.type_parameter() {
+            None => Exception::of_class(erased),
+            Some(parameter) => {
+                let found = given_exception(classes, receiver, id, method, &parameter, erased)?;
+                found.unwrap_or(Exception {
+                    ty: None,
+                    class: erased,
+                })
+            }
+        });
+    }
+    Ok(exceptions)
+}
+
+/// The exception that the type `receiver` gives for `parameter`, which the declaration of `method`
+/// throws and whose erasure is `erased`, if it is known. The type need not be an exception if the
+/// class files come from different versions of the source.
+fn given_exception(
+    classes: &ClassTable<'_>,
+    receiver: ClassUse,
+    id: CaptureId,
+    method: &MethodRecord,
     parameter: &GenericType,
-) -> Result<Option<ClassType>, LibraryError> {
+    erased: SourceType,
+) -> Result<Option<Exception>, LibraryError> {
     let position = declaring_position(classes.supertypes(receiver.class)?, method);
     let (view, seen) = classes.seen(receiver, position)?;
-    if view != View::NotRaw {
-        return Ok(None);
+    match view {
+        View::Raw => return Ok(Some(Exception::of_class(erased))),
+        View::Undecided(_) => return Ok(None),
+        View::NotRaw => {}
     }
     let view = MemberView {
         view,
         substitution: seen.substitution.as_ref().map_err(|it| *it),
-        receiver: Some((receiver, classes.new_capture(receiver))),
+        receiver: Some((receiver, id)),
     };
     let ty = view.substitute(classes, parameter)?;
-    if !ty.is_array()
-        && let Some((capture, position)) = classes.types().captured_variable(ty)
-    {
-        let bounds = type_or_reason(bounds_of_value(classes, &capture, position))?;
-        for bound in bounds.into_iter().flatten() {
-            if let Ok(ClassUse { class, .. }) = type_or_reason(bound_type(classes, bound))?
-                && !is_interface(classes, class)
-            {
-                return Ok(Some(class));
-            }
-        }
+    let is_variable = ty.is_of_type_variable();
+    let upper = if is_variable {
+        let Ok(upper) = type_or_reason(record_bounds(classes, classes.upper(erased), ty))? else {
+            return Ok(None);
+        };
+        // A lower bound whose class file is missing stays without a record, so it is not known.
+        record_lower_bound(classes, ty).ok();
+        Some(upper)
+    } else {
+        classes.types().erasure(ty, &[]).and_then(UpperType::of)
+    };
+    let Some(Type::Class(class)) = upper.map(|it| it.ty().erasure(classes)) else {
+        return Ok(None);
+    };
+    let class = SourceType::erased(class);
+    if !is_known_subclass(classes, class, erased)? {
         return Ok(None);
     }
-    let class = classes
-        .types()
-        .erasure(ty, &[])
-        .and_then(|it| UpperType::of(it)?.as_class());
-    Ok(class.map(|it| it.class))
-}
-
-/// The exceptions in one of `clauses` that each other one permits, which a call of one of several
-/// inherited methods can throw (JLS 25 §15.12.2.5).
-pub(super) fn permitted_by_all(
-    classes: &ClassTable<'_>,
-    clauses: &[Vec<SourceType>],
-) -> Result<Vec<SourceType>, LibraryError> {
-    let mut thrown = Vec::new();
-    for (position, clause) in clauses.iter().enumerate() {
-        'exceptions: for &exception in clause {
-            classes.read(class_of_exception(exception))?;
-            for (other, clause) in clauses.iter().enumerate() {
-                if other != position && !is_permitted(classes, exception, clause)? {
-                    continue 'exceptions;
-                }
-            }
-            thrown.push(exception);
-        }
-    }
-    Ok(thrown)
+    let ty = if is_variable { ty } else { class };
+    Ok(Some(Exception {
+        ty: Some(ty),
+        class,
+    }))
 }
 
 /// Whether the class of `ty` is that of `other` or a subclass.
@@ -170,7 +368,6 @@ fn is_known_subclass(
     ty: SourceType,
     superclass: SourceType,
 ) -> Result<bool, LibraryError> {
-    classes.read(class_of_exception(superclass))?;
     let is_read = classes.read(class_of_exception(ty));
     let is_subclass = is_read.and_then(|()| is_subclass(classes, ty, superclass));
     Ok(is_subclass.unwrap_or(false))
@@ -180,10 +377,10 @@ fn is_known_subclass(
 /// exceptions `permitted`, does not permit (JLS 25 §8.4.8.3).
 pub(super) fn has_unpermitted_exception(
     classes: &ClassTable<'_>,
-    exceptions: &[SourceType],
+    exceptions: impl IntoIterator<Item = SourceType>,
     permitted: &[SourceType],
 ) -> Result<bool, LibraryError> {
-    for &exception in exceptions {
+    for exception in exceptions {
         classes.read(class_of_exception(exception))?;
         if is_checked(classes, exception)? && !is_permitted(classes, exception, permitted)? {
             return Ok(true);

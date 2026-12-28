@@ -396,7 +396,7 @@ fn check_override(
         return refuse("has weaker access than the method");
     }
     let permitted = erased_exceptions(classes, other);
-    if has_unpermitted_exception(classes, &header.exceptions, &permitted)? {
+    if has_unpermitted_exception(classes, header.exceptions.iter().copied(), &permitted)? {
         return refuse("throws a checked exception that is not permitted by the method");
     }
     match has_result_for(classes, named, own_member, member)? {

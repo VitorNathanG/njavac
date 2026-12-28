@@ -4,7 +4,7 @@
 
 use super::member::undecided_methods;
 use super::overriding::{Bridge, has_result_for, parameters_of};
-use super::throws::{erased_exceptions, has_unpermitted_exception, thrown_exceptions};
+use super::throws::{erased_exceptions, exceptions_of_member, has_unpermitted_exception};
 use super::{CONSTRUCTOR_NAME, CallReceiver};
 use crate::ast::{Class, ClassKind};
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
@@ -534,10 +534,17 @@ impl<'a> Inheritance<'a> {
             }
         }
         let class = self.classes.type_in_body(self.id);
-        let thrown = thrown_exceptions(self.classes, class, member.method)?;
+        let thrown = exceptions_of_member(self.classes, class, member.method)?;
         let permitted = erased_exceptions(self.classes, other.method);
-        if has_unpermitted_exception(self.classes, &thrown, &permitted)? {
+        let known = thrown.iter().filter(|it| it.is_exact());
+        if has_unpermitted_exception(self.classes, known.map(|it| it.class), &permitted)? {
             return refuse("throws a checked exception that is not permitted by the method");
+        }
+        if has_unpermitted_exception(self.classes, thrown.iter().map(|it| it.class), &permitted)? {
+            return Err(self.unsupported(format!(
+                "implementing `{name}` of `{other_owner}` with a thrown type that is not known is \
+                 unsupported"
+            )));
         }
         Ok(())
     }

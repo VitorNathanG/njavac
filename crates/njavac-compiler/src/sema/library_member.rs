@@ -337,32 +337,46 @@ fn value_type(
 ) -> Result<SourceType, TypeError> {
     let given = type_of_parameter(classes, ty, view)?;
     if let Some(given) = given
-        && let Some((capture, position)) = classes.types().captured_variable(given)
+        && given.is_of_type_variable()
     {
-        let bounds = bounds_of_variable(classes, ty, given.dims(), &capture, position)?;
-        let upper = type_of_bounds(classes, bounds)?;
-        classes.types().set_upper_type(given, upper);
+        let declared = classes.upper(declared_type(classes, &ty.erased)?);
+        record_bounds(classes, declared, given)?;
         return Ok(given);
     }
     known_type(classes, ty, given, view)
+}
+
+/// Record the type that the upper bounds give `ty`, a captured type variable or an array of one,
+/// and return it. `declared` is the erasure of the declaration, of which one bound is a subtype if
+/// the class files are of one version.
+// Few values have such a type, and each call of a library method needs the functions that call
+// this.
+#[inline(never)]
+pub(super) fn record_bounds(
+    classes: &ClassTable<'_>,
+    declared: UpperType,
+    ty: SourceType,
+) -> Result<UpperType, TypeError> {
+    let captured = classes.types().captured_variable(ty);
+    let (capture, position) = captured.expect("the type is a captured type variable");
+    let bounds = bounds_of_variable(classes, declared, ty.dims(), &capture, position)?;
+    let upper = type_of_bounds(classes, bounds)?;
+    classes.types().set_upper_type(ty, upper);
+    Ok(upper)
 }
 
 /// The upper bounds of a captured type variable, first that of its wildcard, without those of which
 /// another one is a subtype. A member with the declared type `declared` has the variable, or an
 /// array of it with `dims` dimensions, as its type. With one bound at least, that is within the
 /// declared type if the class files are of one version.
-// Few values have such a type, and each call of a library method needs the functions that call
-// this.
-#[inline(never)]
 fn bounds_of_variable(
     classes: &ClassTable<'_>,
-    declared: &TypeUse,
+    declared: UpperType,
     dims: u8,
     capture: &Capture,
     position: usize,
 ) -> Result<Vec<ClassUse>, TypeError> {
     let bounds = bounds_of_value(classes, capture, position)?;
-    let declared = classes.upper(declared_type(classes, &declared.erased)?);
     let mut is_in_bound = false;
     let mut parts = Vec::with_capacity(bounds.len());
     for bound in bounds {
@@ -391,10 +405,7 @@ fn type_of_bounds(
 }
 
 /// The class type of a bound.
-pub(super) fn bound_type(
-    classes: &ClassTable<'_>,
-    bound: SourceType,
-) -> Result<ClassUse, TypeError> {
+fn bound_type(classes: &ClassTable<'_>, bound: SourceType) -> Result<ClassUse, TypeError> {
     let erased = classes
         .types()
         .erasure(bound, &[])
@@ -684,12 +695,9 @@ fn variable_parameter(
 ) -> Result<Parameter, TypeError> {
     let captured = classes.types().captured_variable(ty);
     let (capture, position) = captured.expect("the type is a captured type variable");
-    let dims = ty.dims();
-    let bounds = bounds_of_variable(classes, declared, dims, &capture, position)?;
-    let declared_ty = classes.upper(declared_type(classes, &declared.erased)?);
-    let target = erasure_of_variable(classes, declared_ty, dims, &capture, position)?;
-    let upper = type_of_bounds(classes, bounds)?;
-    classes.types().set_upper_type(ty, upper);
+    let declared = classes.upper(declared_type(classes, &declared.erased)?);
+    record_bounds(classes, declared, ty)?;
+    let target = erasure_of_variable(classes, declared, ty.dims(), &capture, position)?;
     let lower = lower_bound_of_variable(classes, ty)?;
     classes.types().set_lower_type(ty, lower);
     Ok(Parameter { ty, target })

@@ -41,7 +41,7 @@ use super::super::subtyping::{
     Support, boxed_value, is_erased_subtype, is_interface, is_of_interface, is_reference_subtype,
     least_upper_bound, reference_comparison, type_of_two_values, unboxed_type,
 };
-use super::super::throws::{permitted_by_all, thrown_exceptions};
+use super::super::throws::{Clause, Thrown, exceptions_of_call};
 use super::super::{
     Arguments, ArrayType, CONSTRUCTOR_NAME, CallReceiver, ConditionalKind, ConstructorId,
     Conversion, DirectAttribution, EnclosingInstance, ExprFacts, FieldAccess, Implementation,
@@ -4141,15 +4141,10 @@ impl MethodCandidate<'_> {
         }
     }
 
-    /// The types of the exceptions that the method throws as a member of `receiver`.
-    fn exceptions(
-        &self,
-        classes: &ClassTable<'_>,
-        receiver: ClassUse,
-    ) -> Result<Vec<SourceType>, LibraryError> {
+    fn clause(&self) -> Clause<'_> {
         match self {
-            MethodCandidate::Declared { header, .. } => Ok(header.exceptions.clone()),
-            MethodCandidate::Library { method, .. } => thrown_exceptions(classes, receiver, method),
+            MethodCandidate::Declared { header, .. } => Clause::Declared(&header.exceptions),
+            MethodCandidate::Library { method, .. } => Clause::Library(method),
         }
     }
 
@@ -4371,22 +4366,19 @@ impl<'c> Chosen<'c> {
         self.method.is_abstract() || !self.others.is_empty()
     }
 
-    /// The exceptions that the call can throw. One of several inherited methods throws what
-    /// each of them permits (JLS 25 §15.12.2.5).
+    /// The exceptions that the call on a value of the type `receiver` can throw.
     fn exceptions(
         &self,
         classes: &ClassTable<'_>,
         receiver: ClassUse,
-    ) -> Result<Vec<SourceType>, LibraryError> {
-        let first = self.method.exceptions(classes, receiver)?;
-        if first.is_empty() {
-            return Ok(first);
+    ) -> Result<Vec<Thrown>, LibraryError> {
+        // Most methods have no `throws` clause.
+        if self.method.clause().is_empty() {
+            return Ok(Vec::new());
         }
-        let mut clauses = vec![first];
-        for other in &self.others {
-            clauses.push(other.exceptions(classes, receiver)?);
-        }
-        permitted_by_all(classes, &clauses)
+        let methods = iter::once(&self.method).chain(&self.others);
+        let clauses: Vec<_> = methods.map(MethodCandidate::clause).collect();
+        exceptions_of_call(classes, receiver, &clauses)
     }
 }
 
