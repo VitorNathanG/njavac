@@ -163,30 +163,19 @@ fn relation_to_arguments(
 }
 
 /// Whether `own` is a subtype of `other`, or an unchecked conversion leads to one (JLS 25 §4.10.2,
-/// §5.1.9), for the results of two methods. The erasure of `own` is a subtype of that of `other`,
-/// which has type arguments. If both are of one class, `own` has some, too.
+/// §5.1.9), for the results of two methods. Paths through lower bounds count only inside the type
+/// arguments. The erasure of `own` is a subtype of that of `other`, which has type arguments. If
+/// both are of one class, `own` has some, too.
 pub(super) fn converts_unchecked(
     classes: &ClassTable<'_>,
     own: SourceType,
     other: SourceType,
 ) -> Result<Certain, LibraryError> {
     let mut question = Question {
-        paths: Some(Box::new(Paths::new(Pairs::of_type(classes, own)))),
+        paths: Some(Box::new(Paths::new(Pairs::none()))),
         ..Question::new(classes)
     };
-    let found = question.converts_unchecked(own, other)?;
-    let has_path = || {
-        let paths = question.paths.as_ref();
-        paths.is_some_and(|it| {
-            it.pairs
-                .can_have_path(classes, known_erasure(classes, own), true)
-        })
-    };
-    Ok(if found == Ok(false) && has_path() {
-        Err(Unknown::LowerBound)
-    } else {
-        found
-    })
+    question.converts_unchecked(own, other)
 }
 
 /// The bounds that give a value the type of a captured type variable (JLS 25 §4.4, §4.9): one, or
@@ -535,8 +524,11 @@ impl<'c, 'l> Question<'c, 'l> {
         } else {
             let name = to.class.internal_name(classes);
             let mut types = classes.supertypes(from.class)?.iter();
-            let position = types.position(|it| it.record.name == name);
-            Some(position.expect("the class is a supertype"))
+            let Some(position) = types.position(|it| it.record.name == name) else {
+                // An array has more supertypes, and a class file can give these type arguments.
+                return Ok(Relation::unknown(Unknown::Mismatch));
+            };
+            Some(position)
         };
         let view = match position {
             None => classes.own_view(from)?,
@@ -643,7 +635,7 @@ impl<'c, 'l> Question<'c, 'l> {
         }
     }
 
-    /// The function `converts_unchecked` without the paths through lower bounds.
+    /// The function `converts_unchecked`.
     fn converts_unchecked(
         &mut self,
         own: SourceType,
@@ -677,7 +669,7 @@ impl<'c, 'l> Question<'c, 'l> {
         let types = classes.supertypes(class)?;
         let other_name = other_class.internal_name(classes);
         let position = types.iter().position(|it| it.record.name == other_name);
-        // `Object` is not among them, but a class file can give it type arguments.
+        // An array has more supertypes, and a class file can give these type arguments.
         let Some(position) = position else {
             return Ok(Err(Unknown::Mismatch));
         };
@@ -1417,7 +1409,7 @@ mod tests {
             ("LRecs<*>;", "LRecs<+{I}>;", NO),
             ("LPar<**>;", "LPar<*+Ljava/lang/Number;>;", SUBTYPE),
             ("LPar<**>;", "LPar<*+{I}>;", NO),
-            // A path through the lower bound, which counts only in a call, leads to the first one.
+            // A path through the lower bound, which this question does not ask for, leads to the first one.
             ("LPar<*-{I}>;", "LPar<-{I}*>;", NO),
             ("LPar<*-{I}>;", "LPar<{S}*>;", NO),
             ("LPar<{I}-{I}>;", "LPar<{S}*>;", NO),

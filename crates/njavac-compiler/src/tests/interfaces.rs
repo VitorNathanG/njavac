@@ -332,6 +332,11 @@ fn class_files() -> (Root, Library) {
             .implements(&["l/Sink"])
             .signed("Ljava/lang/Object;Ll/Sink<Ll/Hidden;>;"),
         open("l/Store").method(PUBLIC, "put", "(Ll/Hidden;)Ljava/lang/String;"),
+        ClassSpec::new(PUBLIC, "l/Bounded").signed("<T::Ll/Hidden;>Ljava/lang/Object;"),
+        open("l/Gives")
+            .method(PUBLIC, "give", "()Ll/Bounded;")
+            .signed("()Ll/Bounded<-Ll/Bounded<*>;>;"),
+        interface("l/GivesHidden").method(PUBLIC | ABSTRACT, "give", "()Ll/Hidden;"),
         // Permission and access.
         interface("l/Sealed").permits(&["l/Only"]),
         interface("l/Mine").permits(&["X"]),
@@ -1207,6 +1212,12 @@ fn methods_that_the_jvm_would_not_find_are_refused() {
                 UnsupportedSemantic,
                 "a bridge for the inherited method `put` that needs an inaccessible class is unsupported",
                 &["class ¦X extends l.Store implements l.Hiddens {}"],
+            ),
+            // Only a lower bound makes the result an `l.Hidden`, so the bridge casts it.
+            (
+                UnsupportedSemantic,
+                "a bridge for the inherited method `give` that needs an inaccessible class is unsupported",
+                &["class ¦X extends l.Gives implements l.GivesHidden {}"],
             ),
             (
                 UnsupportedSemantic,

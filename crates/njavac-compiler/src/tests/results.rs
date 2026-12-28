@@ -18,6 +18,10 @@ const TYPES: &str = "
     class Nest : - M = <T:{O}>{O}LM<TT;LL<TT;>;>;
     class Box : - L = <T::LL<{I}>;>{O}LL<{S}>;
     interface Pair = <A:{O}B:Ljava/lang/Number;>{O}
+    class Num = <T:Ljava/lang/Number;>{O}
+    class Wrap : - L = <T:{O}>{O}LL<LNum<-LNum<*>;>;>;
+    class Outer$OfNum : - L = {O}LL<LNum<-LNum<*>;>;>;
+    class Outer$Low : - L = <T::LL<{I}>;>{O}LL<{S}>;
     class OfRaw : Free
     class SubRaw : Free = <T:{O}>LFree;
     class Text : Free = LFree<{S}>;
@@ -91,6 +95,8 @@ fn a_method_overrides_one_whose_result_its_own_converts_to() {
         ("OfRaw", "LL<{S}>;", refused),
         ("OfRaw", "LL<*>;", refused),
         ("SubRaw", "LL<{S}>;", refused),
+        // A type argument is a subtype through its own lower bound.
+        ("Wrap", "LL<+Ljava/lang/Number;>;", accepted),
         ("Text", "LL<{S}>;", accepted),
         ("Text", "LL<*>;", accepted),
         ("Text", "LL<+{C}>;", accepted),
@@ -166,11 +172,44 @@ fn inherited_results_follow_the_same_rule() {
             "()LPair<{S}-{S}>;",
             "LPair;",
             "()LPair<+Ljava/lang/Number;*>;",
-            open,
+            accepted,
         ),
         // `Box<? super Box<?>>` is a `Box<?>`, which is below the type variable, and this one is
         // below `L<Integer>`.
-        ("LBox;", "()LBox<-LBox<*>;>;", "LL;", "()LL<{I}>;", open),
+        ("LBox;", "()LBox<-LBox<*>;>;", "LL;", "()LL<{I}>;", accepted),
+        // So is `Box<? super L<String>>`, which is an `L<String>`. Without a lower bound it is not.
+        ("LBox;", "()LBox<-LL<{S}>;>;", "LL;", "()LL<{I}>;", accepted),
+        ("LBox;", "()LBox<*>;", "LL;", "()LL<{I}>;", refused),
+        // `Num<? super Num<?>>` is a `Num<?>`, which is below the type variable, and this one is
+        // below `Number`. That does not hold for `Num<? super Text>`.
+        ("LNum;", "()LNum<-LNum<*>;>;", "{N}", "(){N}", accepted),
+        ("LNum;", "()LNum<-LText;>;", "{N}", "(){N}", refused),
+        ("LNum;", "()LNum<-LNum<*>;>;", "{I}", "(){I}", refused),
+        // The class file of the lower bound is missing, also where the type argument of the
+        // enclosing class leaves the comparison open, too.
+        ("LNum;", "()LNum<-LGone;>;", "{N}", "(){N}", open),
+        (
+            "LOuter$Low;",
+            "()LOuter<{I}>.Low<-LGone;>;",
+            "LL;",
+            "()LL<{I}>;",
+            open,
+        ),
+        // The lower bound is in a type argument, or in one of the supertype.
+        (
+            "LL;",
+            "()LL<LNum<-LNum<*>;>;>;",
+            "LL;",
+            "()LL<+{N}>;",
+            accepted,
+        ),
+        (
+            "LOuter$OfNum;",
+            "()LOuter<{I}>.OfNum;",
+            "LL;",
+            "()LL<+{N}>;",
+            accepted,
+        ),
         // A type parameter of the method is equal to itself and below `Object`.
         (
             "LL;",
@@ -226,13 +265,16 @@ fn inherited_results_follow_the_same_rule() {
         ("LL;", "()LL;", "LL;", "<T::LL<{I}>;>()TT;", accepted),
         ("LL;", "()LL<{S}>;", "LL;", "<T::LL<{I}>;>()TT;", refused),
     ] {
-        let (_root, library) = class_path(&format!(
-            "{TYPES}
+        let (_root, library) = class_path(
+            &format!(
+                "{TYPES}
              class A
                m(){erased} = {own}
              interface I
                abstract m(){other_erased} = {other}"
-        ));
+            )
+            .replace("{N}", "Ljava/lang/Number;"),
+        );
         let found = compile(&library, &[source]).err().map(|_| {
             let (code, message) = refusal(&library, source);
             let expected = match code {
@@ -276,6 +318,19 @@ fn one_of_several_inherited_results_replaces_the_others() {
     let (code, message) = refusal(&library, "abstract class X implements I, J, K { }");
     assert_eq!(code, SemanticError);
     assert!(message.contains("have incompatible results"), "{message}");
+}
+
+#[test]
+fn a_lower_bound_decides_which_inherited_result_replaces_the_others() {
+    let (_root, library) = class_path(&format!(
+        "{TYPES}
+         interface I
+           abstract m()Ljava/lang/Number;
+         interface J
+           abstract m()LNum; = ()LNum<-LNum<*>;>;"
+    ));
+    let source = "abstract class X implements I, J { static void f(X x) { x.m(); } }";
+    assert_eq!(references(&library, source), ["virtual X.m:()LNum;"]);
 }
 
 /// Results of methods without parameters. `K` has a type parameter and extends one interface for

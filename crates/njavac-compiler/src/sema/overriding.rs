@@ -1,6 +1,8 @@
 //! The rules on methods that override, hide, or implement others (JLS 25 §8.4.8), and the
 //! bridge methods that a class needs.
 
+use std::iter;
+
 use super::inheritance::{
     check_inherited_methods, check_run_methods, check_type_arguments, names_of_interfaces,
     repeated_names,
@@ -10,7 +12,7 @@ use super::library_member::{
     to_type,
 };
 use super::member::{Members, undecided_methods};
-use super::relation::converts_unchecked;
+use super::relation::{CallTypes, converts_unchecked, hidden_in};
 use super::subtyping::is_erased_subtype;
 use super::{CONSTRUCTOR_NAME, CallReceiver, MethodHeader, ResolvedInvocation};
 use crate::ast::{Class, ClassKind, ClassMember, Visibility};
@@ -19,10 +21,10 @@ use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::library::{
     ACC_ABSTRACT, ACC_FINAL, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, BridgeCall,
     ClassFileRecord, LibraryError, Member, MethodRecord, NamedMethods, Origin, SearchStart,
-    Supertype, is_overridable, is_supertype, methods,
+    SeenType, Supertype, is_overridable, is_supertype, methods,
 };
 use crate::source_type::{
-    Certain, ClassId, ClassType, SourceElement, TypeArguments, Unknown, any_holds, known_if,
+    Certain, ClassId, ClassType, Hidden, SourceElement, TypeArguments, Unknown, any_holds, known_if,
 };
 use crate::span::Span;
 use crate::types::{ClassTable, Type};
@@ -418,6 +420,32 @@ pub(super) fn has_result_for(
     let (Some(own), Some(other)) = (named.result(member), named.result(other)) else {
         return Ok(Err(Unknown::TypeArguments));
     };
+    let by_class = has_result_by_class(classes, &own, &other)?;
+    if by_class == Ok(true)
+        || !own.ty.is_reference()
+        || !other.ty.is_reference()
+        || classes.types().is_of_method(own.ty)
+        || classes.types().is_of_method(other.ty)
+    {
+        return Ok(by_class);
+    }
+    // A type with a lower bound has type arguments, so no unchecked conversion starts from it.
+    let types = CallTypes::new(classes, None, Vec::new(), iter::once(own.ty));
+    let is_subtype = types.relation(own.ty, other.ty)?.is_subtype();
+    let is_open = is_subtype == Err(Unknown::TypeArguments);
+    if is_open && hidden_in(classes, [own.ty]) == Hidden::Nothing {
+        // The classes tell more about the type arguments of enclosing classes.
+        return Ok(by_class);
+    }
+    Ok(any_holds([by_class, is_subtype]))
+}
+
+/// The answer of `has_result_for` without the paths through the lower bounds of `own` itself.
+fn has_result_by_class(
+    classes: &ClassTable<'_>,
+    own: &SeenType,
+    other: &SeenType,
+) -> Result<Certain, LibraryError> {
     let has_equal_erasure = own.erased == other.erased;
     // Only the erasure can take the place of a type parameter of the method itself.
     if classes.types().is_of_method(other.ty) {

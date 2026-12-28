@@ -1,13 +1,11 @@
-//! The comparisons of types for a call, an assignment or another conversion, where the lower bound
-//! of a captured type variable counts.
+//! The comparisons of types for a call, an assignment, another conversion or the results of two
+//! methods, where the lower bound of a captured type variable counts.
 //!
 //! The type variable of `? super L` is above `L` and below the declared bounds of its type
 //! parameter (JLS 25 §4.10.2, §5.1.10). So `L` is a subtype of these bounds, also if its class
-//! tells otherwise. The comparison of two classes does not tell this. For a call, an assignment or
-//! another conversion, a path of such steps gives the answer, also inside a type argument. If it is
-//! not known whether there is one, a "no" becomes a missing answer, so that no other method is
-//! selected in its place. Where a class overrides or inherits two methods, their results are
-//! compared without the paths. One that can be there leaves the answer open if the erasures fit.
+//! tells otherwise. The comparison of two classes does not tell this. Here a path of such steps
+//! gives the answer, also inside a type argument. If it is not known whether there is one, a "no"
+//! becomes a missing answer, so that no other method is selected in its place.
 
 mod chain;
 
@@ -32,8 +30,8 @@ use crate::source_type::{
 };
 use crate::types::ClassTable;
 
-/// The types that a call, an assignment or another conversion captures, with the comparisons for
-/// it.
+/// The types that a call, an assignment, another conversion or a comparison of the results of two
+/// methods captures, with the comparisons for it.
 pub(in crate::sema) struct CallTypes<'c, 'l> {
     classes: &'c ClassTable<'l>,
     captured: Vec<SourceType>,
@@ -49,10 +47,10 @@ pub(in crate::sema) struct CallTypes<'c, 'l> {
 }
 
 impl<'c, 'l> CallTypes<'c, 'l> {
-    /// For a call, an assignment or another conversion. It captures the type of the `receiver`, the
-    /// qualifier or the object of a field, and those of `others`, which are the arguments, the
-    /// operands, or the value and the array that takes it. The types of the members name type
-    /// variables of the captures `of_receiver`.
+    /// For one such use. It captures the type of the `receiver`, the qualifier or the object of a
+    /// field, and those of `others`, which are the arguments, the operands, the value and the array
+    /// that takes it, or the result that takes the place of another. The types of the members name
+    /// type variables of the captures `of_receiver`.
     pub(in crate::sema) fn new(
         classes: &'c ClassTable<'l>,
         receiver: Option<SourceType>,
@@ -243,7 +241,7 @@ impl<'c, 'l> CallTypes<'c, 'l> {
     /// The value of `pairs`.
     fn known_pairs(&self) -> &(Pairs, Vec<(SourceType, SourceType)>) {
         self.pairs.get_or_init(|| {
-            let mut pairs = Pairs::new(Extent::Reached);
+            let mut pairs = Pairs::none();
             let captures = self.of_receiver.iter().map(|&it| Open::Capture(it));
             pairs.add_open(self.classes, captures.collect());
             let mut captured = Vec::new();
@@ -738,11 +736,9 @@ pub(super) struct Mark {
 }
 
 impl Pairs {
-    /// The pairs for a comparison outside a call with `ty` on the left.
-    pub(super) fn of_type(classes: &ClassTable<'_>, ty: SourceType) -> Self {
-        let mut pairs = Self::new(Extent::All);
-        pairs.add(classes, ty);
-        pairs
+    /// No pairs yet, for a comparison that follows the paths of the types which it captures.
+    pub(super) fn none() -> Self {
+        Self::new(Extent::Reached)
     }
 
     /// The pairs of the captures of `types`.
