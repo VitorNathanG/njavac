@@ -24,6 +24,14 @@ public class ThrownByInheritedMethods {
         } catch (IOException e) {
             System.out.println("above " + e.getMessage());
         }
+        // `IOException` is a subtype of the thrown type variable.
+        try {
+            Sources.lower().run();
+        } catch (IOException e) {
+            System.out.println("lower " + e.getMessage());
+        } catch (Exception e) {
+            System.out.println("not reached");
+        }
         // Both clauses have one type variable.
         try {
             Sources.same().run();

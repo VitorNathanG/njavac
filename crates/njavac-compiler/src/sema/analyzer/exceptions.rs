@@ -92,8 +92,8 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         statement: Span,
         exprs: &ExprArena,
     ) -> SemaResult<()> {
-        let ty = self.validate_expr_value(expr, exprs)?;
-        let ty = self.class.classes.upper(ty);
+        let value = self.validate_expr_value(expr, exprs)?;
+        let ty = self.class.classes.upper(value);
         if !is_throwable(self.class.classes, ty)? {
             return Err(Diagnostic::semantic(
                 exprs.span(expr),
@@ -103,15 +103,8 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         }
         let thrown = if let Some(rethrown) = self.rethrown(expr, exprs) {
             rethrown
-        } else if let Some(class) = ty.as_class() {
-            vec![Thrown::exact(SourceType::erased(class.class))]
-        } else if let Some(id) = ty.as_intersection() {
-            // No interface is a `Throwable`.
-            let class = self.class.classes.intersection(id).class.class;
-            vec![Thrown::exact(SourceType::erased(class))]
         } else {
-            assert!(ty == UpperType::NULL, "the value is a `Throwable`");
-            Vec::new()
+            Vec::from_iter(Thrown::of_value(self.class.classes, value))
         };
         for exception in thrown {
             self.check_exception(exception, statement, &"`throw`")?;
@@ -210,7 +203,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
             }
             // The constructor declares the exceptions, so each must be known.
             Permitted::All(thrown) => {
-                thrown.borrow_mut().push(exception.class);
+                thrown.borrow_mut().push(exception);
                 exception.is_exact()
             }
         };
@@ -405,14 +398,12 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
             }
             let mut is_thrown = Ok(false);
             for &exception in thrown {
-                let is_known = if is_subclass(classes, exception.class, class)? {
-                    exception.knowledge != Knowledge::Perhaps
-                } else if is_subclass(classes, class, exception.class)? {
-                    exception.is_exact()
+                let is_related = if is_subclass(classes, exception.class, class)? {
+                    known_if(exception.knowledge != Knowledge::Perhaps, true)
                 } else {
-                    continue;
+                    exception.is_above(classes, class)?
                 };
-                is_thrown = any_holds([is_thrown, known_if(is_known, true)]);
+                is_thrown = any_holds([is_thrown, is_related]);
             }
             if is_thrown.is_err() {
                 let (name, span) = (&name.name.text, name.span());
@@ -445,10 +436,16 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
                 if is_subclass(classes, exception.class, class)? {
                     arriving.push(exception);
                     is_caught = true;
-                } else if is_subclass(classes, class, exception.class)? {
-                    exception = exception.after_subclass();
-                    // Another subclass can be the one that is thrown.
-                    arriving.push(Thrown { class, ..exception });
+                } else {
+                    match exception.is_above(classes, class)? {
+                        Ok(true) => arriving.push(Thrown::exact(class)),
+                        Ok(false) => {}
+                        // Another subclass can be the one that is thrown.
+                        Err(_) => {
+                            arriving.push(Thrown::perhaps(class));
+                            exception = exception.after_subclass();
+                        }
+                    }
                 }
             }
             if !is_caught {

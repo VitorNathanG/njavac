@@ -41,7 +41,7 @@ A wildcard in a declared bound counts for a question once a path of that questio
 
 Each entry of this part updates the evidence and mitigation of the items that it changes in Known Issues, and the status of `LowerBoundInCapture` and `LowerBoundOutsideBound` in Known `javac` Bugs. The text there on a refused `?:` stays until the entry on least upper bounds.
 
-- Use the paths through lower bounds for thrown exceptions, also between two classes, which `is_below` in `sema/throws.rs` compares without them. The lower bounds of the captures of the call count: with `throws IOException` and `throws TimeoutException`, a call on an `R<? super IOException>` with `interface R<T extends TimeoutException>` throws `IOException`. If the value of a `throw` statement is a `Throwable` only through the lower bound of a captured type variable, the statement compiles. Its check uses the type of the expression and the paths from it to each type of the clause (JLS 14.18), and the class file has a cast to `Throwable`. Settle whether such a path also makes a `catch` clause reachable (JLS 14.22), and whether a clause for a subclass of the bound of a thrown type variable is reachable (JLS 11.2.3), which is accepted now.
+- Throw a value that only a lower bound makes a `Throwable`. If the value of a `throw` statement is a `Throwable` only through the lower bound of a captured type variable, such as `get()` for a `Num<? super IOException>` with `class Num<T extends Number>`, the statement compiles. Its check uses the type of the expression and the paths from it to each type of the clause (JLS 14.18), and the class file has a cast to `Throwable`.
 
 ### Members
 

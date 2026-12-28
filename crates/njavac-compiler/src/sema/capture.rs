@@ -52,7 +52,7 @@ pub(super) struct AnonymousCreation<'a> {
     /// Whether the constructor takes the enclosing instance for the superclass before `params`.
     pub(super) has_qualifier: bool,
     /// The checked exceptions that the initializers can throw.
-    pub(super) thrown: RefCell<Vec<SourceType>>,
+    pub(super) thrown: RefCell<Vec<Thrown>>,
 }
 
 #[derive(Clone, Copy)]

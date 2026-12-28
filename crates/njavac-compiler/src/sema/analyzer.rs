@@ -40,6 +40,7 @@ use super::member::{FoundField, NamedVariable};
 use super::scope;
 use super::static_import::ImportedField;
 use super::subtyping::{boxed_value, uses_library};
+use super::throws::Thrown;
 use super::{
     ASSERTIONS_DISABLED, Arguments, CallReceiver, ClassContext, ClosedResource, ConstructorCall,
     ConstructorId, ConstructorInfo, EnclosingInstance, ExprFacts, FieldAccess, FieldId, Finality,
@@ -377,7 +378,7 @@ enum Permitted<'c> {
     /// What the clause of each of these constructors permits.
     Constructors(&'c [MethodHeader]),
     /// All of them, which are added here: in the initializers of an anonymous class.
-    All(&'c RefCell<Vec<SourceType>>),
+    All(&'c RefCell<Vec<Thrown>>),
 }
 
 /// The analysis of one constructor, before it is joined with its header.
@@ -1821,8 +1822,9 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     }
 
     /// Start the numbers of the captures again for a statement, or for an expression outside of
-    /// one. The types of its values get into no other one, and the types with a number stay few
-    /// this way. Return the number with which the code around goes on.
+    /// one. Only the types that it throws get into another one, where they are compared with
+    /// classes alone. The types with a number stay few this way. Return the number with which the
+    /// code around goes on.
     fn start_captures(&self) -> u32 {
         self.class
             .classes

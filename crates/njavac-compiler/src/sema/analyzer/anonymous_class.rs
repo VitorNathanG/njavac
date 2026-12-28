@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use super::{AnonymousCreation, ConstructorCaller, MethodAnalyzer, object_takes_no_arguments};
 use crate::ast::{ExprArena, ExprId, Name, NewObjectExpr, Visibility};
 use crate::diagnostic::{Diagnostic, SemaResult};
-use crate::sema::throws::{Thrown, is_checked, is_subclass, read_exceptions};
+use crate::sema::throws::{is_checked, is_subclass, read_exceptions};
 use crate::sema::{
     Arguments, CONSTRUCTOR_NAME, CallReceiver, DirectAttribution, EnclosingInstance, ResolvedCall,
     ResolvedInvocation, constructor_header,
@@ -88,12 +88,8 @@ impl MethodAnalyzer<'_, '_, '_> {
         self.class
             .analyze_local_class(&environment, exprs, self.expr_facts)?;
         for exception in creation.thrown.into_inner() {
-            self.check_exception(
-                Thrown::exact(exception),
-                name.span,
-                &"an initializer of the class body",
-            )?;
-            thrown.push(exception);
+            self.check_exception(exception, name.span, &"an initializer of the class body")?;
+            thrown.push(exception.class);
         }
 
         let mut params = creation.params;

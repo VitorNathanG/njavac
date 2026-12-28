@@ -397,6 +397,131 @@ fn an_exception_that_is_not_known_has_a_bound() {
 }
 
 #[test]
+fn a_catch_clause_is_reachable_below_or_above_the_thrown_type() {
+    let (_root, library) = class_path(
+        "class Late : java/lang/Exception
+         class File : java/io/IOException
+         interface P = <X:Ljava/lang/Exception;>{O}
+           abstract m()V throws java/lang/Exception = ()V^TX;
+         interface Q
+           abstract m()V throws java/io/IOException
+         interface QLate
+           abstract m()V throws Late
+         interface Both : - Q QLate = <X:LLate;>{O}LQ;LQLate;
+         class Get = <X:LLate;>{O}
+           get()LLate; = ()TX;
+         class Any = <X:Ljava/lang/Exception;>{O}
+           get()Ljava/lang/Exception; = ()TX;
+         interface Pair = <X:Ljava/lang/Exception;Y:LLate;>{O}
+           abstract m()V throws java/lang/Exception = ()V^TX;
+         class V
+           pair()LPair; = ()LPair<-LLate;-Ljava/io/IOException;>;
+           value()LAny; = ()LAny<-Ljava/io/IOException;>;
+           each()LAny; = ()LAny<*>;
+           lostBoth()LBoth; = ()LBoth<-LGone;>;
+           io()LP; = ()LP<+Ljava/io/IOException;>;
+           any()LP; = ()LP<*>;
+           above()LP; = ()LP<-Ljava/io/IOException;>;
+           lost()LP; = ()LP<-LGone;>;
+           both()LBoth; = ()LBoth<-Ljava/io/IOException;>;
+           file()LBoth; = ()LBoth<-LFile;>;
+           late()LGet; = ()LGet<-Ljava/io/IOException;>;",
+    );
+    let io = "java.io.IOException";
+    for (code, caught, expected) in [
+        // The bound of a type variable is caught, but no subclass of the bound is below it.
+        ("v.io().m();", io, None),
+        (
+            "v.io().m();",
+            "File",
+            Some("the `try` block never throws `File`"),
+        ),
+        ("v.any().m();", io, Some(NEVER_THROWN)),
+        // A subclass of the lower bound is a subtype of the type variable.
+        ("v.above().m();", io, None),
+        ("v.above().m();", "File", None),
+        (
+            "v.above().m();",
+            "Late",
+            Some("the `try` block never throws `Late`"),
+        ),
+        ("throw v.late().get();", io, None),
+        // Another type variable is between the class and the lower bound.
+        ("v.pair().m();", io, None),
+        // The lower bound of a value is within the declared bound.
+        ("throw v.value().get();", io, None),
+        (
+            "throw v.value().get();",
+            "Late",
+            Some("the `try` block never throws `Late`"),
+        ),
+        ("throw v.each().get();", io, Some(NEVER_THROWN)),
+        ("new Object() { { v.any().m(); } };", io, Some(NEVER_THROWN)),
+        // The type variable is between two classes that are not related.
+        ("v.both().m();", io, None),
+    ] {
+        let source = format!(
+            "class X {{ void f(V v) {{ try {{ {code} }} catch ({caught} e) {{ }} catch (Exception e) {{ }} }} }}"
+        );
+        check(&library, &source, expected);
+    }
+    let throwing = |code: &str| format!("class X {{ void f(V v) {{ {code} }} }}");
+    check(&library, &throwing("v.both().m();"), Some(UNREPORTED));
+    // The path from the thrown class to the class of a clause is not used, so that this valid
+    // clause is refused.
+    let above = "try { v.both().m(); } catch (Late e) { } catch (Exception e) { }";
+    let never_late = Some("the `try` block never throws `Late`");
+    check(&library, &throwing(above), never_late);
+    // No class of one clause is a subtype of that of the other one.
+    check(&library, &throwing("v.file().m();"), None);
+    // A handler for the bound handles the type variable.
+    let handled = "try { throw v.late().get(); } catch (Late e) { }";
+    check(&library, &throwing(handled), None);
+    // The parameter throws the class of a clause that is below the thrown type again, and the
+    // thrown type if that is below the class.
+    let io_clause = "catch (java.io.IOException e)";
+    for (inner, clauses, expected) in [
+        (
+            format!(
+                "try {{ v.above().m(); }} {io_clause} {{ throw e; }} catch (Exception e) {{ }}"
+            ),
+            "",
+            None,
+        ),
+        (
+            "try { v.io().m(); } catch (Exception e) { throw e; }".into(),
+            "",
+            None,
+        ),
+        (
+            "try { v.any().m(); } catch (Exception e) { throw e; }".into(),
+            "catch (Exception e) { }",
+            Some(NEVER_THROWN),
+        ),
+    ] {
+        let code = format!("try {{ {inner} }} {io_clause} {{ }} {clauses}");
+        check(&library, &throwing(&code), expected);
+    }
+    // It does not throw a type variable that is neither below nor above the class of the clause.
+    let inner = "try { v.any().m(); throw new File(); } catch (java.io.IOException e) { throw e; } \
+                 catch (Exception e) { }";
+    let code = format!("try {{ {inner} }} catch (File e) {{ }}");
+    check(&library, &throwing(&code), None);
+    let lost = "try { v.lost().m(); } catch (java.io.IOException e) { } catch (Exception e) { }";
+    let message = "a `catch` clause for `IOException` is unsupported here, because a thrown type is \
+                   not known";
+    assert_eq!(
+        refusal(&library, &throwing(lost)),
+        (UnsupportedSemantic, message.to_owned())
+    );
+    let message = "an exception of an unknown type thrown by method `m` is unsupported";
+    assert_eq!(
+        refusal(&library, &throwing("v.lostBoth().m();")),
+        (UnsupportedSemantic, message.to_owned())
+    );
+}
+
+#[test]
 fn inherited_methods_have_the_thrown_types_of_the_class() {
     let (_root, library) = library();
     let inherited = "throws a checked exception that is not permitted by the method of `I`";

@@ -85,8 +85,8 @@ pub(super) struct Thrown {
 /// What is known of an exception with a class.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Knowledge {
-    /// The code can throw it.
-    Exact,
+    /// The code can throw this type: the class or a type variable with this bound.
+    Exact(SourceType),
     /// The code can throw it or a subclass, and it is not known which.
     AtMost,
     /// The code can throw it, a subclass, or nothing.
@@ -94,14 +94,24 @@ pub(super) enum Knowledge {
 }
 
 impl Thrown {
+    /// The exception that a `throw` statement throws for a value of the type `ty`, which is a
+    /// `Throwable`. The null type has none.
+    pub(super) fn of_value(classes: &ClassTable<'_>, ty: SourceType) -> Option<Self> {
+        if ty == SourceType::Null {
+            return None;
+        }
+        let exception = Exception::of_type(classes, ty).expect("the value is a `Throwable`");
+        Some(exception.thrown())
+    }
+
     pub(super) fn exact(class: SourceType) -> Self {
         Self {
             class,
-            knowledge: Knowledge::Exact,
+            knowledge: Knowledge::Exact(class),
         }
     }
 
-    fn perhaps(class: SourceType) -> Self {
+    pub(super) fn perhaps(class: SourceType) -> Self {
         Self {
             class,
             knowledge: Knowledge::Perhaps,
@@ -119,7 +129,23 @@ impl Thrown {
     }
 
     pub(super) fn is_exact(self) -> bool {
-        self.knowledge == Knowledge::Exact
+        matches!(self.knowledge, Knowledge::Exact(_))
+    }
+
+    /// Whether the class `caught` is a subtype of the type that is thrown.
+    pub(super) fn is_above(
+        self,
+        classes: &ClassTable<'_>,
+        caught: SourceType,
+    ) -> Result<Certain, LibraryError> {
+        if let Knowledge::Exact(ty) = self.knowledge
+            && let Some((capture, _)) = classes.types().captured_variable(ty)
+        {
+            let types = CallTypes::new(classes, None, vec![capture], iter::empty());
+            return Ok(types.relation(caught, ty)?.is_subtype());
+        }
+        let is_subclass = is_subclass(classes, caught, self.class)?;
+        Ok(known_if(!is_subclass || self.is_exact(), is_subclass))
     }
 }
 
@@ -140,11 +166,36 @@ impl Exception {
         }
     }
 
+    /// The exception of the type `ty`, whose bounds are recorded if it is a type variable. An
+    /// unknown type and an array give none.
+    fn of_type(classes: &ClassTable<'_>, ty: SourceType) -> Option<Self> {
+        if ty.is_of_type_variable() {
+            // A lower bound whose class file is missing stays without a record, so it is not
+            // known.
+            record_lower_bound(classes, ty).ok();
+            let Type::Class(class) = classes.upper(ty).ty().erasure(classes) else {
+                return None;
+            };
+            return Some(Self {
+                ty: Some(ty),
+                class: SourceType::erased(class),
+            });
+        }
+        match classes
+            .types()
+            .erasure(ty, &[])
+            .map(|it| it.erasure(classes))
+        {
+            Some(Type::Class(class)) => Some(Self::of_class(SourceType::erased(class))),
+            _ => None,
+        }
+    }
+
     fn thrown(self) -> Thrown {
         Thrown {
             class: self.class,
             knowledge: match self.ty {
-                Some(_) => Knowledge::Exact,
+                Some(ty) => Knowledge::Exact(ty),
                 None => Knowledge::AtMost,
             },
         }
@@ -255,9 +306,7 @@ fn is_below(
     class: SourceType,
     other: Exception,
 ) -> Result<Certain, LibraryError> {
-    if let (Some(ty), Some(other)) = (ty, other.ty)
-        && (ty.is_of_type_variable() || other.is_of_type_variable())
-    {
+    if let (Some(ty), Some(other)) = (ty, other.ty) {
         return Ok(call.relation(ty, other)?.is_subtype());
     }
     if !is_subclass(call.classes(), class, other.class)? {
@@ -327,29 +376,16 @@ fn given_exception(
         receiver: Some((receiver, id)),
     };
     let ty = view.substitute(classes, parameter)?;
-    let is_variable = ty.is_of_type_variable();
-    let upper = if is_variable {
-        let Ok(upper) = type_or_reason(record_bounds(classes, classes.upper(erased), ty))? else {
-            return Ok(None);
-        };
-        // A lower bound whose class file is missing stays without a record, so it is not known.
-        record_lower_bound(classes, ty).ok();
-        Some(upper)
-    } else {
-        classes.types().erasure(ty, &[]).and_then(UpperType::of)
-    };
-    let Some(Type::Class(class)) = upper.map(|it| it.ty().erasure(classes)) else {
-        return Ok(None);
-    };
-    let class = SourceType::erased(class);
-    if !is_known_subclass(classes, class, erased)? {
+    if ty.is_of_type_variable()
+        && type_or_reason(record_bounds(classes, classes.upper(erased), ty))?.is_err()
+    {
         return Ok(None);
     }
-    let ty = if is_variable { ty } else { class };
-    Ok(Some(Exception {
-        ty: Some(ty),
-        class,
-    }))
+    let Some(exception) = Exception::of_type(classes, ty) else {
+        return Ok(None);
+    };
+    let is_exception = is_known_subclass(classes, exception.class, erased)?;
+    Ok(is_exception.then_some(exception))
 }
 
 /// Whether the class of `ty` is that of `other` or a subclass.

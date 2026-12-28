@@ -58,6 +58,10 @@ public class Sources {
         return new Failing();
     }
 
+    public static Throwing<? super IOException> lower() {
+        return new Failing();
+    }
+
     public static Same<? extends IOException> same() {
         return new Failing();
     }
