@@ -36,9 +36,11 @@ use super::super::library_member::{
 };
 use super::super::member::{Denied, Found, FoundMethod, undecided_methods};
 use super::super::overriding::invocation;
-use super::super::relation::{CallTypes, Relation, can_be_below_lower_bound, hidden_in, relation};
+use super::super::relation::{
+    CallTypes, Relation, can_be_below_lower_bound, hidden_in, permits_other_classes, relation,
+};
 use super::super::subtyping::{
-    Support, boxed_value, is_castable, is_erased_subtype, is_interface, is_reference_subtype,
+    Support, boxed_value, is_erased_subtype, is_interface, is_of_interface, is_reference_subtype,
     least_upper_bound, reference_comparison, type_of_two_values, unboxed_type,
 };
 use super::super::{
@@ -167,7 +169,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         exprs: &ExprArena,
     ) -> SemaResult<SourceType> {
         if !matches!(result, ResultUse::Discarded) {
-            self.record_member_value(expr, call.invocation().return_type(), ty, span)?;
+            self.record_read_value(expr, call.invocation().return_type(), ty, span)?;
         }
         self.record_call(expr, ty, call, exprs);
         Ok(ty)
@@ -617,8 +619,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     && left_ty.is_reference_or_null()
                     && right_ty.is_reference_or_null();
                 let attribution = if is_reference {
-                    self.accept_wider(*left, Type::object(), exprs)?;
-                    self.accept_wider(*right, Type::object(), exprs)?;
+                    for operand in [*left, *right] {
+                        self.leave_unchecked(operand, exprs)?;
+                        self.accept_wider(operand, Type::object(), exprs)?;
+                    }
                     self.validate_reference_equality(left_ty, right_ty, exprs.span(expr))?
                 } else {
                     let operands = [(*left, left_ty), (*right, right_ty)];
@@ -698,7 +702,88 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let source = self.validate_cast_operand(inner, target, exprs)?;
         self.convert_cast(source, target, inner, exprs)?;
         self.record_expr_facts(expr, exprs, target, DirectAttribution::Leaf);
+        let is_converted = self.expr_facts.use_conversions.contains_key(&inner);
+        if is_converted {
+            return Ok(target);
+        }
+        let can_lack_class = self.leave_unchecked(inner, exprs)?;
+        if can_lack_class || !self.is_below_by_class(source, target)? {
+            // The cast checks nothing. It gives the value of the operand, and a use casts it.
+            self.accept_wider(inner, Type::object(), exprs)?;
+            let operand = exprs.unwrap_parens(inner);
+            let given = match self.expr_facts.member_values.get(&operand) {
+                Some(value) if value.is_unchecked => Type::object(),
+                Some(value) => value.declared,
+                None => self
+                    .expr_facts
+                    .expr_type(operand)
+                    .erasure(self.class.classes),
+            };
+            self.record_member_value(expr, given, target, exprs.span(expr))?;
+        }
         Ok(target)
+    }
+
+    /// Whether the classes alone make `source` a subtype of `target`.
+    fn is_below_by_class(
+        &self,
+        source: SourceType,
+        target: SourceType,
+    ) -> Result<bool, LibraryError> {
+        let classes = self.class.classes;
+        is_reference_subtype(classes, classes.upper(source), UpperType::of_target(target))
+    }
+
+    /// Whether the value of `expr`, which is no conditional expression, need not have the class of
+    /// its type: a cast that checked nothing, or a type variable that permits other classes. Such a
+    /// value is always among the values of members. For one of another type, a test finds an object
+    /// without the class.
+    fn can_lack_class(&self, expr: ExprId, exprs: &ExprArena) -> bool {
+        let inner = exprs.unwrap_parens(expr);
+        self.expr_facts.member_values.contains_key(&inner)
+            && (matches!(exprs[inner], ExprKind::ReferenceCast { .. })
+                || permits_other_classes(self.class.classes, self.expr_facts.expr_type(inner)))
+    }
+
+    /// Remove the casts of the operands of `expr` that can lack the class of their type, for a use
+    /// that takes each object. Returns whether there is one. A conditional expression around it
+    /// then has the type `Object`.
+    pub(super) fn leave_unchecked(
+        &mut self,
+        expr: ExprId,
+        exprs: &ExprArena,
+    ) -> Result<bool, LibraryError> {
+        if self.expr_facts.member_values.is_empty() {
+            return Ok(false);
+        }
+        let inner = exprs.unwrap_parens(expr);
+        if let ExprKind::Conditional {
+            then_expr,
+            else_expr,
+            ..
+        } = exprs[inner]
+            && self.expr_facts.is_ref_conditional(inner)
+        {
+            let is_left = self.leave_unchecked(then_expr, exprs)?;
+            let is_left = self.leave_unchecked(else_expr, exprs)? || is_left;
+            if is_left {
+                let ty = self.expr_facts.expr_type(inner);
+                let mut outer = expr;
+                while let ExprKind::Paren(next) = exprs[outer] {
+                    self.expr_facts
+                        .replace_type(outer, ty, SourceType::object());
+                    outer = next;
+                }
+                self.expr_facts
+                    .replace_type(inner, ty, SourceType::object());
+            }
+            return Ok(is_left);
+        }
+        let is_left = self.can_lack_class(inner, exprs);
+        if is_left {
+            self.accept_wider(inner, Type::object(), exprs)?;
+        }
+        Ok(is_left)
     }
 
     /// Validate `inner instanceof ty` (JLS 25 §15.20.2).
@@ -711,16 +796,27 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     ) -> SemaResult<DirectAttribution> {
         let source = self.validate_expr_value(inner, exprs)?;
         let target = resolve_type(&ty.base, ty.dims, ty.span, self.scope)?;
-        let classes = self.class.classes;
-        let is_castable = source.is_reference_or_null()
-            && is_castable(classes, classes.upper(source), UpperType::of_target(target))?;
-        if !is_castable {
-            return Err(self.incompatible(source, target, exprs.span(inner)).into());
+        let span = exprs.span(inner);
+        if !source.is_reference_or_null() {
+            return Err(self.incompatible(source, target, span).into());
         }
+        let classes = self.class.classes;
+        let found = conversion(classes, source, target, Context::Cast)?;
+        if !self.is_converted(found, source, target, span)? {
+            return Err(self.incompatible(source, target, span).into());
+        }
+        let can_lack_class = self.leave_unchecked(inner, exprs)?;
         self.accept_wider(inner, Type::object(), exprs)?;
-        Ok(DirectAttribution::InstanceOf(
-            target.erasure(self.class.classes),
-        ))
+        // A cast that checks nothing succeeds for each object. Without such a value, the test of
+        // the class finds an object that does not have it.
+        let tests_class =
+            found.step.is_some() || !can_lack_class && self.is_below_by_class(source, target)?;
+        let tested = if tests_class {
+            target.erasure(classes)
+        } else {
+            Type::object()
+        };
+        Ok(DirectAttribution::InstanceOf(tested))
     }
 
     /// Convert the operand `expr`, of the type `source`, of a cast to `target` (JLS 25 §5.5).
@@ -731,10 +827,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         expr: ExprId,
         exprs: &ExprArena,
     ) -> SemaResult<()> {
-        if self.convert(source, target, Context::Cast, expr, exprs)? {
-            return Ok(());
+        if !self.convert(source, target, Context::Cast, expr, exprs)? {
+            return Err(self.incompatible(source, target, exprs.span(expr)).into());
         }
-        Err(self.incompatible(source, target, exprs.span(expr)).into())
+        let step = self.expr_facts.use_conversions.get(&expr);
+        if step.is_some_and(|it| it.begins_with_cast()) {
+            self.leave_unchecked(expr, exprs)?;
+        }
+        Ok(())
     }
 
     fn incompatible(&self, source: SourceType, target: SourceType, span: Span) -> Diagnostic {
@@ -863,7 +963,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
         let step = self.expr_facts.use_conversions.get(&value).copied();
         let ty = self.expr_facts.expr_type(value);
-        let is_left = !fits_after(self.class.classes, step, ty, target)?;
+        let is_left =
+            self.can_lack_class(value, exprs) || !fits_after(self.class.classes, step, ty, target)?;
         if is_left {
             self.accept_wider(value, Type::object(), exprs)?;
         }
@@ -1488,6 +1589,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 && declared.is_reference()
                 && let conversion = self.expr_facts.use_conversions.get(&value)
                 && !conversion.is_some_and(|it| it.begins_with_cast())
+                // The field keeps an object of its type, which a later use relies on.
+                && !self.can_lack_class(value, exprs)
             {
                 self.accept_wider(value, declared, exprs)?;
             }
@@ -1503,8 +1606,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Ok(self.finish_leaf_expr(target_ty, constant))
     }
 
-    /// Validate and convert `value`, which is assigned to `target`, whose type is a type variable or
-    /// an array of one (JLS 25 §5.2). The conversions are those of an argument: constants are
+    /// Validate and convert `value`, which is assigned to `target`, whose type is a type variable
+    /// or an array of one (JLS 25 §5.2). The conversions are those of an argument: constants are
     /// narrowed only for a primitive type or a wrapper class. Returns the type of the stored value.
     #[inline(never)]
     fn validate_assigned_to_variable(
@@ -1541,6 +1644,18 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.convert_to_place(value, &operands, ty, context, place, exprs)
     }
 
+    /// Whether `String` is a subtype of the type of `target`, a reference type that is no type
+    /// variable and no array of one, also by a path through a lower bound (JLS 25 §5.5, §15.26.2).
+    fn is_string_below(&self, target: ActiveTarget) -> Result<Certain, LibraryError> {
+        let string = SourceType::string();
+        let ty = self.target_type(target);
+        if self.is_below_by_class(string, ty)? {
+            return Ok(Ok(true));
+        }
+        let types = holder_of(target).types(self.class.classes, iter::once(string));
+        Ok(types.relation(string, ty)?.is_subtype())
+    }
+
     /// Whether a `String` can be cast to the type of `target`, a type variable or an array of one
     /// (JLS 25 §5.1.5, §5.1.6.1).
     fn is_string_castable(&self, target: ActiveTarget) -> Result<Certain, LibraryError> {
@@ -1564,8 +1679,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Ok(any_holds([is_castable, is_subtype]))
     }
 
-    /// Cast the result of the concatenation `expr` where the type of `target`, a type variable or an
-    /// array of one, needs it (JLS 25 §15.26.2).
+    /// Cast the result of the concatenation `expr` where the type of `target` needs it (JLS 25
+    /// §15.26.2).
     fn convert_concatenation(
         &mut self,
         expr: ExprId,
@@ -1586,8 +1701,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.record_member_value(expr, given.erasure(classes), ty, span)
     }
 
-    /// Where a value goes that is assigned to `target`, whose type is a type variable or an array of
-    /// one.
+    /// Where a value goes that is assigned to `target`.
     fn place_of_variable(&self, target: ActiveTarget, is_conditional: bool) -> Place {
         let upper = self.class.classes.upper(self.target_type(target)).ty();
         match self.declared_field_type(target) {
@@ -1618,8 +1732,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
     }
 
-    /// That a value of the type `ty` does not convert to the type of `target`, a type variable or an
-    /// array of one.
+    /// That a value of the type `ty` does not convert to the type of `target`, a type variable or
+    /// an array of one.
     fn not_within_variable(&self, ty: SourceType, target: ActiveTarget, span: Span) -> Diagnostic {
         let ty = ty.source_name(self.class.classes);
         let kind = kind_of_variable(self.target_type(target));
@@ -1636,8 +1750,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let target = if let ActiveTarget::LibraryField { id, .. } = target {
             format!("field `{}`", self.expr_facts.library_field(id).name)
         } else {
-            let kind = kind_of_variable(self.target_type(target));
-            format!("an array element whose type is {kind}")
+            let ty = self.target_type(target);
+            if ty.is_of_type_variable() {
+                format!("an array element whose type is {}", kind_of_variable(ty))
+            } else {
+                let name = ty.source_name(self.class.classes);
+                format!("an array element of the type `{name}`")
+            }
         };
         let message = format!("an assignment to {target} is unsupported");
         Diagnostic::unsupported_semantic(span, message)
@@ -1668,24 +1787,22 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     }
                     Err(_) => return Err(self.unsupported_assignment(var, span).into()),
                 }
-                self.convert_concatenation(expr, var, span)?;
             }
             is_string
         } else {
-            let classes = self.class.classes;
             op == BinOp::Add && target_ty == SourceType::string()
                 || is_string
                     && target_ty.is_reference()
-                    && is_reference_subtype(
-                        classes,
-                        classes.upper(source_ty),
-                        UpperType::of_target(target_ty),
-                    )?
+                    && match self.is_string_below(var)? {
+                        Ok(is_below) => is_below,
+                        Err(_) => return Err(self.unsupported_assignment(var, span).into()),
+                    }
         };
         let attribution = if is_concat {
             if !source_ty.erasure(self.class.classes).is_string() {
                 self.accept_wider(value, Type::object(), exprs)?;
             }
+            self.convert_concatenation(expr, var, span)?;
             DirectAttribution::StringConcat
         } else {
             if op == BinOp::Add {
@@ -2135,7 +2252,12 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let mut given = place.kept;
         for operand in operands {
             let step = step_of_permitted(classes, operand.ty, ty, context)?;
-            let fitted = self.fit(operand.ty, step, place, exprs.span(operand.expr))?;
+            let mut fitted = self.fit(operand.ty, step, place, exprs.span(operand.expr))?;
+            // The use, or the store to an array, takes each object.
+            if place.required == SourceType::object() && self.can_lack_class(operand.expr, exprs) {
+                fitted.given = place.required;
+                fitted.accepted = place.required;
+            }
             if fitted.given != place.kept {
                 given = fitted.given;
             }
@@ -2421,8 +2543,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// Check the method that the JVM finds in `class`, which a reference names. If `selected_from`
-    /// is present, `class` is the one that an intersection type induces instead, and the JVM selects
-    /// the method in it after it has resolved a reference to that part.
+    /// is present, `class` is the one that an intersection type induces instead, and the JVM
+    /// selects the method in it after it has resolved a reference to that part.
     fn check_found_method(
         &self,
         qualifier: MethodQualifier,
@@ -2964,7 +3086,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// Validate the arguments and select a constructor of the source class of `ty`. Return its
-    /// identifier and the call, still without the enclosing instance that one of an inner class takes.
+    /// identifier and the call, still without the enclosing instance that one of an inner class
+    /// takes.
     pub(super) fn select_constructor(
         &mut self,
         ty: ClassUse,
@@ -3200,7 +3323,24 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         span: Span,
     ) -> SemaResult<DirectAttribution> {
         let classes = self.class.classes;
-        match reference_comparison(classes, classes.upper(left), classes.upper(right))? {
+        let mut found = reference_comparison(classes, classes.upper(left), classes.upper(right))?;
+        if found == Support::Invalid {
+            for ty in [left, right] {
+                if classes.types().captured_variable(ty).is_some() {
+                    record_lower_bound(classes, ty)?;
+                }
+            }
+            // The captures of both operands count.
+            let types = CallTypes::new(classes, None, Vec::new(), [left, right].into_iter());
+            let to_right = types.relation(left, right)?.is_subtype();
+            let to_left = types.relation(right, left)?.is_subtype();
+            found = match any_holds([to_right, to_left]) {
+                Ok(true) => Support::Valid,
+                Ok(false) => found,
+                Err(_) => Support::Unsupported,
+            };
+        }
+        match found {
             Support::Valid => Ok(DirectAttribution::RefCompare),
             Support::Unsupported => Err(Diagnostic::unsupported_semantic(
                 span,
@@ -3347,12 +3487,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     ) -> SemaResult<()> {
         if let ActiveTarget::LibraryField { id, ty, .. } = target {
             let declared = self.expr_facts.library_field(id).ty;
-            self.record_member_value(expr, declared, ty, span)?;
+            self.record_read_value(expr, declared, ty, span)?;
         }
         Ok(())
     }
 
-    /// Record the type of the element `expr` of `array`, if it has the type `ty` with several bounds.
+    /// Record the value of the element `expr` of `array`, if its type `ty` has several bounds or is
+    /// a type variable of a capture.
     fn record_element_value(
         &mut self,
         expr: ExprId,
@@ -3361,7 +3502,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         exprs: &ExprArena,
     ) -> SemaResult<()> {
         let classes = self.class.classes;
-        if classes.upper(ty).intersection().is_none() {
+        if classes.upper(ty).intersection().is_none()
+            && classes.types().captured_variable(ty).is_none()
+        {
             return Ok(());
         }
         let array = self
@@ -3370,7 +3513,31 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             .get(&exprs.unwrap_parens(array));
         let array = array.and_then(|it| it.cast.unwrap_or(it.declared).as_array());
         let declared = array.map_or_else(|| ty.erasure(classes), ArrayType::component_type);
-        self.record_member_value(expr, declared, ty, exprs.span(expr))
+        self.record_read_value(expr, declared, ty, exprs.span(expr))
+    }
+
+    /// Record the value that `expr`, of the type `ty`, reads from a member with the erased type
+    /// `declared` in its descriptor. If that is an interface, the object need not have it, and is
+    /// cast where a use keeps it in a variable.
+    fn record_read_value(
+        &mut self,
+        expr: ExprId,
+        declared: Type,
+        ty: SourceType,
+        span: Span,
+    ) -> SemaResult<()> {
+        self.record_member_value(expr, declared, ty, span)?;
+        let classes = self.class.classes;
+        if is_of_interface(classes, declared) && permits_other_classes(classes, ty) {
+            let value = MemberValue {
+                declared,
+                cast: None,
+                is_unchecked: true,
+            };
+            let recorded = self.expr_facts.member_values.entry(expr).or_insert(value);
+            recorded.is_unchecked = true;
+        }
+        Ok(())
     }
 
     /// Record that `expr` has the type `ty`, but gives a value of the erased type `declared`. It is
@@ -3398,7 +3565,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             return Err(Diagnostic::unsupported_semantic(span, message).into());
         }
         let cast = (!has_class).then_some(own);
-        let value = MemberValue { declared, cast };
+        let value = MemberValue {
+            declared,
+            cast,
+            is_unchecked: false,
+        };
         self.expr_facts.member_values.insert(expr, value);
         Ok(())
     }
@@ -3418,7 +3589,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let Some(value) = self.expr_facts.member_values.get_mut(&expr) else {
             return Ok(());
         };
-        if is_erased_subtype(self.class.classes, value.declared, target)? {
+        let has_class = is_erased_subtype(self.class.classes, value.declared, target)?;
+        if has_class && !(value.is_unchecked && target != Type::object()) {
             value.cast = None;
         } else if self.class.is_accessible_erasure(target)? {
             value.cast = Some(target);
@@ -3825,8 +3997,8 @@ impl MethodCandidate<'_> {
         declared_type(classes, &method.signature.parameters[position].erased)
     }
 
-    /// Whether the argument at `position` is an element of the array that a call with variable arity
-    /// creates, which takes any number of them (JLS 25 §15.12.2.4).
+    /// Whether the argument at `position` is an element of the array that a call with variable
+    /// arity creates, which takes any number of them (JLS 25 §15.12.2.4).
     fn is_element(&self, position: usize, phase: Phase) -> bool {
         phase == Phase::VariableArity && position + 1 >= self.parameter_count()
     }

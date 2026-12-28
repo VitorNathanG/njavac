@@ -346,6 +346,19 @@ impl Disjointness<'_, '_> {
     }
 }
 
+/// Whether `ty` is an interface or an array of one. The virtual machine accepts each object, or
+/// each array of references, for it.
+pub(super) fn is_of_interface(classes: &ClassTable<'_>, ty: Type) -> bool {
+    match ty {
+        Type::Class(class) => is_interface(classes, class),
+        Type::Array(array) => match array.element() {
+            ArrayElement::Class(class) => is_interface(classes, class),
+            ArrayElement::Primitive(_) => false,
+        },
+        _ => false,
+    }
+}
+
 pub(super) fn is_interface(classes: &ClassTable<'_>, class: ClassType) -> bool {
     match class {
         ClassType::Library(class) => classes.library().record(class).is_interface(),

@@ -2,7 +2,9 @@
 
 mod call_types;
 
-pub(super) use self::call_types::{CallTypes, can_be_below_lower_bound, hidden_in};
+pub(super) use self::call_types::{
+    CallTypes, can_be_below_lower_bound, hidden_in, permits_other_classes,
+};
 use self::call_types::{Mark, Pairs, Search, known_erasure};
 use super::library_member::{NoType, TypeError};
 use super::subtyping::{class_of, is_interface, is_reference_subtype, parts, unboxed_type};
@@ -45,7 +47,7 @@ impl Relation {
     pub(super) const NO: Self = Self::of_subtype(Ok(false));
 
     /// The relation if only a subtype converts.
-    const fn of_subtype(is_subtype: Certain) -> Self {
+    pub(super) const fn of_subtype(is_subtype: Certain) -> Self {
         Self {
             is_subtype,
             converts: is_subtype,

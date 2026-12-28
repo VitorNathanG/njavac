@@ -97,6 +97,7 @@ fn a_value_is_cast_to_the_type_to_which_a_lower_bound_leads() {
         ("Number m = u.num(); return m;", vec![number]),
         ("n = u.num().self(); return n;", vec![number]),
         ("u.number = u.num(); return n;", vec![number]),
+        ("u.textNum().number += \"x\"; return n;", vec![number]),
         (
             "Number[] a = new Number[1]; Number m = a[0] = u.num(); return m;",
             vec![number],
@@ -147,6 +148,7 @@ fn a_value_is_cast_to_the_type_to_which_a_lower_bound_leads() {
         ("u.intTask().runs = 5; return n;", vec!["Runs"]),
         // The type of the array names the type variable.
         ("u.nested().lists()[0] = \"x\"; return n;", vec![]),
+        ("u.nested().lists()[0] += \"x\"; return n;", vec![]),
         // The element has the type `Red & Blue`.
         (
             "(b ? u.apples() : u.berries())[0] = u.mixed(); return n;",

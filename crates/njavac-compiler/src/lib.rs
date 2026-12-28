@@ -220,6 +220,7 @@ mod tests {
     mod local_classes;
     mod locals;
     mod lower_bound_assignments;
+    mod lower_bound_casts;
     mod lower_bounds;
     mod member_classes;
     mod member_types;

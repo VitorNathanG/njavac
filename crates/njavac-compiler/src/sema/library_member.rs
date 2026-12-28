@@ -660,8 +660,8 @@ fn lower_bound_of_variable(
     }
 }
 
-/// Record the lower bound of the type `ty` of a variable that is assigned, a captured type variable
-/// or an array of one, if the bound is known.
+/// Record the lower bound of `ty`, a captured type variable or an array of one, if the bound is
+/// known.
 #[inline(never)]
 pub(super) fn record_lower_bound(
     classes: &ClassTable<'_>,

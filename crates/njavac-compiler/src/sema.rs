@@ -417,14 +417,18 @@ impl UseConversion {
 }
 
 /// The reference that a call, a field, an array element or an assignment with a type variable in its
-/// declaration gives (JLS 25 §15.5).
+/// declaration gives (JLS 25 §15.5), or a cast that checks nothing.
 #[derive(Clone, Copy)]
 struct MemberValue {
-    /// The erased type that it certainly has: that in the descriptor, or of the assigned value.
+    /// The erased type that it certainly has: that in the descriptor, or of the assigned
+    /// value or the operand of the cast.
     declared: Type,
     /// The type to which it is cast, unless it has that. The type of the expression, or what a use
     /// needs: less, or another one of several bounds.
     cast: Option<Type>,
+    /// Whether the object need not have the class `declared`, an interface or an array of one,
+    /// which the virtual machine does not check.
+    is_unchecked: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -474,8 +478,10 @@ struct ExprFacts {
     attributions: Vec<ExpressionAttribution>,
     constants: Vec<Option<ConstantFact>>,
     boolean_flows: Vec<Option<BooleanFlow>>,
-    /// The values of members whose type is not that of the descriptor, or has several bounds, by the
-    /// expression without parentheses. Their cast comes before the conversion of the use.
+    /// The values of members whose type is not that of the descriptor, has several bounds, or is an
+    /// interface that the object need not have, and of casts that check nothing, by the expression
+    /// without parentheses. Their cast comes before the conversion of the use. The virtual machine
+    /// guarantees the class of a value that is not here.
     member_values: FxHashMap<ExprId, MemberValue>,
     /// The conversion of each value that does not stay as it is, by the expression.
     use_conversions: FxHashMap<ExprId, UseConversion>,
@@ -678,7 +684,7 @@ impl ExprFacts {
     }
 
     /// Replace `previous`, the type that a reference conditional expression has until it is known
-    /// where its value goes.
+    /// where its value goes, or which of its operands lack their class.
     fn replace_type(&mut self, expr: ExprId, previous: SourceType, ty: SourceType) {
         let found = self.types[expr.index()].replace(ty);
         assert_eq!(
@@ -3116,7 +3122,7 @@ impl<'l> Analysis<'l> {
         self.expr_facts.expr_type(expr).erasure(self.classes())
     }
 
-    /// The type to which the reference that the call or field `expr` gives is cast.
+    /// The type to which the reference that the call, field or cast `expr` gives is cast.
     pub(crate) fn member_cast(&self, expr: ExprId) -> Option<Type> {
         self.expr_facts.member_values.get(&expr)?.cast
     }
@@ -3166,7 +3172,7 @@ impl<'l> Analysis<'l> {
         self.expr_facts.is_array_clone(expr)
     }
 
-    /// The type that the `instanceof` expression `expr` names.
+    /// The type that the instruction of the `instanceof` expression `expr` tests.
     pub(crate) fn tested_type(&self, expr: ExprId) -> Type {
         self.expr_facts.tested_type(expr)
     }

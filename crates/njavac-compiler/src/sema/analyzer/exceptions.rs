@@ -128,6 +128,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
             let message = "`synchronized` requires a value of a reference type";
             return Err(Diagnostic::semantic(exprs.span(statement.object), message).into());
         }
+        self.leave_unchecked(statement.object, exprs)?;
         // The code catches and throws values of this type.
         self.class.classes.class_type(JAVA_LANG_THROWABLE)?;
         self.validate_block(&statement.block, exprs)

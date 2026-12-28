@@ -26,6 +26,7 @@ impl MethodAnalyzer<'_, '_, '_> {
         if let Some(message) = message {
             self.flow = state.when_false;
             let ty = self.validate_expr_value(message, exprs)?;
+            self.leave_unchecked(message, exprs)?;
             parameters.push(message_parameter(ty));
         }
         // The statement does not complete after the message, and a disabled one evaluates

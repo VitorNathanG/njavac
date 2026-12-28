@@ -1,0 +1,324 @@
+//! Casts and comparisons of values that only a lower bound outside the bound of its type parameter
+//! makes a subtype (JLS 25 §4.10.2, §5.5, §15.20.2, §15.21.3): `Num<? super Object>` is below
+//! `Number`.
+
+use super::class_path::references;
+use super::library_members::refusal;
+use crate::diagnostic::DiagnosticCode::{self, SemanticError, UnsupportedSemantic};
+use crate::library::Library;
+use crate::test_library::class_files::{Root, class_path};
+
+/// `{N}` stands for `Number`.
+const CLASSES: &str = "
+    interface Runs
+      abstract run()V
+    interface Mark
+    class Num = <T:{N}>{O}
+      field integer {I}
+      get(){N} = ()TT;
+    class Of = <T:{I}>{O}
+    class Task = <T::LRuns;>{O}
+    class Both = <T:{N}:LRuns;>{O}
+      field values [{N} = [TT;
+    class Keep = <E:{O}>{O}
+      field kept {O} = TE;
+    class Value = <T::LRuns;>{O}
+      field value LRuns; = TT;
+      field values [LRuns; = [TT;
+    class Views = <T::LRuns;>{O}
+      view()LHolds; = ()LHolds<+TT;>;
+    class Base = <X:{O}>{O}
+      last(){O} = ()TX;
+    class Late : Base = <A::LMark;B::LRuns;>LBase<TA;>;
+    class Lost = <T:LGone;>{O}
+      field number {N}
+    class Holds = <T:{O}>{O}
+      field v {O} = TT;
+    class Nums : Holds = <T:{N}>LHolds<TT;>;
+    class Dual : Holds = <A:{N}B:TA;>LHolds<TA;>;
+    class Deep : Holds = <A:{O}B:TA;T:{N}>LHolds<[TT;>;
+    class Next : Holds = <T:{N}>LHolds<TT;>;
+      next()LNext; = ()LNext<-TT;>;
+    class Duo = <A:{O}B:{I}>{O}
+      a(){O} = ()TA;
+    class Two = <A:{I}B:Ljava/lang/Short;>{O}
+      a(){I} = ()TA;
+    class Loop = <T::Ljava/lang/Iterable;>{O}
+    class Open = <T::Ljava/lang/AutoCloseable;>{O}
+    class Use
+      final field open LOpen; = LOpen<-{O}>;
+      field texts LNums; = LNums<-{S}>;
+      field dual LDual; = LDual<*-{S}>;
+      both()LBoth; = ()LBoth<-{I}>;
+      keep()LKeep; = ()LKeep<{N}>;
+      deep()LDeep; = ()LDeep<[{N}-{S}-{N}>;
+      texted()LNext; = ()LNext<-{S}>;
+      within()LNext; = ()LNext<-{I}>;
+      gone()LValue; = ()LValue<-LGone;>;
+      field integers LNums; = LNums<-{I}>;
+      duo()LDuo; = ()LDuo<*-{O}>;
+      two()LTwo; = ()LTwo<-{O}-{O}>;
+      extending()LNums; = ()LNums<+{I}>;
+      static varargs many([{N})V
+      static one({N})V
+      num()LNum; = ()LNum<-{O}>;
+      textNum()LNum; = ()LNum<-{S}>;
+      of()LOf; = ()LOf<-{O}>;
+      task()LTask; = ()LTask<-{O}>;
+      runs()LValue; = ()LValue<-{S}>;
+      loops()[LLoop; = ()[LLoop<-{O}>;
+      views()LViews; = ()LViews<-{S}>;
+      late()LLate; = ()LLate<*-LMark;>;
+      loop()LLoop; = ()LLoop<-{O}>;
+      lost()LLost; = ()LLost<-{O}>;";
+
+fn library() -> (Root, Library) {
+    class_path(&CLASSES.replace("{N}", "Ljava/lang/Number;"))
+}
+
+fn in_method(code: &str) -> String {
+    format!("class X {{ void f(Use u, Number n, Object o, boolean b) {{ {code} }} }}")
+}
+
+/// The classes in the casts and `instanceof` instructions of the code, in their order.
+fn checks(library: &Library, code: &str) -> Vec<String> {
+    let found = references(library, &in_method(code));
+    let is_check = |it: &String| it.starts_with("checkcast ") || it.starts_with("instanceof ");
+    found.into_iter().filter(is_check).collect()
+}
+
+fn assert_refused(rows: &[(&str, DiagnosticCode, &str)]) {
+    let (_root, library) = library();
+    for &(code, expected, message) in rows {
+        let found = refusal(&library, &in_method(code));
+        assert_eq!(found.0, expected, "{code}: {}", found.1);
+        assert!(found.1.contains(message), "{code}: {}", found.1);
+    }
+}
+
+#[test]
+fn a_cast_to_a_type_above_a_lower_bound_checks_only_what_a_use_needs() {
+    let (_root, library) = library();
+    let number = "checkcast java/lang/Number";
+    let runs = "checkcast Runs";
+    for (code, expected) in [
+        ("o = (Number) u.num();", vec![]),
+        ("o = (Runs) u.task();", vec![]),
+        // The value of a call has a type variable that is below `Runs` through another one.
+        ("o = (Runs) u.late().last();", vec![]),
+        // Another cast to a supertype checks nothing either.
+        ("o = (java.io.Serializable) (Number) u.num();", vec![]),
+        // These uses take each object. The store to an array checks it itself.
+        ("Number[] a = { b ? (Number) u.num() : n };", vec![]),
+        ("u.many((Number) u.num());", vec![]),
+        ("b = (b ? (Number) u.num() : n) == n;", vec![]),
+        ("o = (Number) (b ? (Number) u.num() : n);", vec![]),
+        ("synchronized ((Number) u.num()) { }", vec![]),
+        ("assert b : (Number) u.num();", vec![]),
+        // This conditional expression is a numeric one.
+        (
+            "Integer i = 1; b = (b ? (Integer) u.of() : i) == i;",
+            vec![],
+        ),
+        // Each other use casts to the class.
+        ("n = (Number) u.num();", vec![number]),
+        ("n = (Number) (b ? (Number) u.num() : n);", vec![number]),
+        ("Runs r = (Runs) u.runs().value;", vec![runs]),
+        ("Runs[] a = u.runs().values;", vec!["checkcast [LRuns;"]),
+        ("int i = ((Number) u.num()).intValue();", vec![number]),
+        ("u.one((Number) u.num());", vec![number]),
+        ("((Runs) u.late().last()).run();", vec![runs]),
+        (
+            "long l = (long) u.of();",
+            vec!["checkcast java/lang/Integer"],
+        ),
+        ("u.keep().kept = (Number) u.num();", vec![number]),
+        (
+            "long l = (long) (b ? u.texts.v : n);",
+            vec!["checkcast java/lang/Long"],
+        ),
+        // A narrowing conversion checks the class.
+        ("o = (Runs) u.num();", vec![runs]),
+        // `Long` and the bound `Integer` are possible, and the class of the target comes first.
+        (
+            "long l = (long) u.duo().a();",
+            vec!["checkcast java/lang/Long"],
+        ),
+        // The bound `Integer` of the value does not convert, but a path leads to `Short`.
+        (
+            "short s = (short) u.two().a();",
+            vec!["checkcast java/lang/Short"],
+        ),
+        // A field and an array of an interface type can have each object.
+        ("o = (Runs) u.runs().value;", vec![]),
+        ("Runs r = u.runs().value;", vec![runs]),
+        // The call itself needs the interface.
+        ("u.runs().value.run();", vec![]),
+        ("for (Runs r : u.runs().values) { }", vec![runs]),
+        // These uses need no object of the interface.
+        ("int i = u.runs().values.length;", vec![]),
+        ("o = u.runs().values[0];", vec![]),
+        ("Runs r = u.runs().values[0];", vec![runs]),
+        // The array only has the class of the first bound.
+        ("for (Runs r : u.both().values) { }", vec![runs]),
+        // A value of a type variable whose lower bound is outside the bound, and one within it.
+        ("o = (Number) u.texts.v;", vec![]),
+        (
+            "o = (java.io.Serializable) u.integers.v;",
+            vec!["checkcast java/io/Serializable"],
+        ),
+    ] {
+        assert_eq!(checks(&library, code), expected, "{code}");
+    }
+}
+
+#[test]
+fn instanceof_is_true_for_each_object_whose_cast_checks_nothing() {
+    let (_root, library) = library();
+    for (code, expected) in [
+        (
+            "b = u.num() instanceof Number;",
+            "instanceof java/lang/Object",
+        ),
+        (
+            "b = u.task() instanceof Runs;",
+            "instanceof java/lang/Object",
+        ),
+        (
+            "b = (b ? n : ((Number) u.num())) instanceof Number;",
+            "instanceof java/lang/Object",
+        ),
+        (
+            "b = u.texts.v instanceof Number;",
+            "instanceof java/lang/Object",
+        ),
+        // A field of an interface type can have each object.
+        (
+            "b = u.runs().value instanceof Runs;",
+            "instanceof java/lang/Object",
+        ),
+        // The lower bound of another type variable leads to that of the value.
+        (
+            "b = u.dual.v instanceof Number;",
+            "instanceof java/lang/Object",
+        ),
+        (
+            "b = u.texted().next().v instanceof Number;",
+            "instanceof java/lang/Object",
+        ),
+        // The type variable of the value is below the one with the lower bound.
+        (
+            "b = u.views().view().v instanceof Runs;",
+            "instanceof java/lang/Object",
+        ),
+        // The lower bound is below an array of another type variable, without being an array.
+        (
+            "b = u.deep().v instanceof Number[];",
+            "instanceof java/lang/Object",
+        ),
+        // The class of the lower bound is not known.
+        (
+            "b = u.gone().value instanceof Runs;",
+            "instanceof java/lang/Object",
+        ),
+        // The lower bound is within the bound, or the conversion narrows.
+        (
+            "b = u.within().next().v instanceof Number;",
+            "instanceof java/lang/Number",
+        ),
+        (
+            "b = (Number) u.num() instanceof Integer;",
+            "instanceof java/lang/Integer",
+        ),
+        ("b = u.num() instanceof Runs;", "instanceof Runs"),
+    ] {
+        assert_eq!(checks(&library, code), [expected], "{code}");
+    }
+}
+
+#[test]
+fn a_lower_bound_makes_operands_comparable() {
+    let (_root, library) = library();
+    for code in [
+        "b = u.num() == n;",
+        "b = n != u.num();",
+        // The `String` is below the type variable.
+        "b = u.textNum().get() == \"x\";",
+        // The lower bound is that of another type variable.
+        "b = u.dual.v == \"x\";",
+    ] {
+        assert_eq!(checks(&library, code), [""; 0], "{code}");
+    }
+}
+
+#[test]
+fn a_conversion_that_no_lower_bound_permits_is_refused() {
+    assert_refused(&[
+        ("o = (String) u.num();", SemanticError, "incompatible types"),
+        (
+            "o = (Number) u.textNum();",
+            SemanticError,
+            "incompatible types",
+        ),
+        (
+            "int i = (int) u.num();",
+            SemanticError,
+            "incompatible types",
+        ),
+        (
+            "b = u.num() instanceof String;",
+            SemanticError,
+            "incompatible types",
+        ),
+        ("b = u.num() == \"x\";", SemanticError, "incomparable types"),
+        ("u.textNum().integer += \"x\";", SemanticError, "operands"),
+        (
+            "for (Object e : u.num()) { }",
+            SemanticError,
+            "cannot iterate",
+        ),
+        // The type variable has no lower bound.
+        (
+            "b = u.extending().v == \"x\";",
+            SemanticError,
+            "incomparable types",
+        ),
+    ]);
+}
+
+#[test]
+fn a_conversion_whose_path_is_not_known_or_not_used_yet_is_unsupported() {
+    let cause = "a lower bound whose effect is not known in a conversion of";
+    assert_refused(&[
+        // The classes alone permit the cast to `Runs`.
+        ("o = (Runs) u.lost();", UnsupportedSemantic, cause),
+        ("b = u.lost() instanceof Runs;", UnsupportedSemantic, cause),
+        ("b = u.lost() == n;", UnsupportedSemantic, "this comparison"),
+        (
+            "u.lost().number += \"x\";",
+            UnsupportedSemantic,
+            "field `number`",
+        ),
+        (
+            "for (Object e : u.lost()) { }",
+            UnsupportedSemantic,
+            "over an `Iterable`",
+        ),
+        (
+            "try (u.open) { }",
+            UnsupportedSemantic,
+            "only a lower bound can make an `AutoCloseable`",
+        ),
+        (
+            "for (Object e : u.loop()) { }",
+            UnsupportedSemantic,
+            "over an `Iterable`",
+        ),
+        // The array is below `Iterable`, too.
+        (
+            "for (Object e : u.loops()) { }",
+            UnsupportedSemantic,
+            "over an `Iterable`",
+        ),
+    ]);
+}

@@ -5,6 +5,7 @@ use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::{JAVA_LANG_AUTO_CLOSEABLE, JAVA_LANG_THROWABLE};
 use crate::span::Span;
 
+use super::super::conversion::is_below_by_path;
 use super::super::subtyping::is_reference_subtype;
 use super::super::{ClosedResource, Finality, ResolvedVar};
 use super::attribution::{MethodQualifier, ResultUse};
@@ -57,10 +58,15 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         let closeable = UpperType::erased(classes.class_type(JAVA_LANG_AUTO_CLOSEABLE)?);
         let upper = classes.upper(ty);
         if !ty.is_reference() || !is_reference_subtype(classes, upper, closeable)? {
-            let message = format!(
-                "a resource of type `{}` is not an `AutoCloseable`",
-                ty.source_name(classes)
-            );
+            let name = ty.source_name(classes);
+            // The type need not have a method `close()` then.
+            if ty.is_reference() && is_below_by_path(classes, ty, closeable.ty())? != Ok(false) {
+                let message = format!(
+                    "a resource of type `{name}`, which only a lower bound can make an `AutoCloseable`, is unsupported"
+                );
+                return Err(Diagnostic::unsupported_semantic(span, message).into());
+            }
+            let message = format!("a resource of type `{name}` is not an `AutoCloseable`");
             return Err(Diagnostic::semantic(span, message).into());
         }
         let name = Name {

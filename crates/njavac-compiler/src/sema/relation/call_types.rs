@@ -1,10 +1,10 @@
-//! The comparisons of types for a call or an assignment, where the lower bound of a captured type
-//! variable counts.
+//! The comparisons of types for a call, an assignment or another conversion, where the lower bound
+//! of a captured type variable counts.
 //!
 //! The type variable of `? super L` is above `L` and below the declared bounds of its type
 //! parameter (JLS 25 §4.10.2, §5.1.10). So `L` is a subtype of these bounds, also if its class
-//! tells otherwise. The comparison of two classes does not tell this. For a call or an
-//! assignment, a path of such steps gives the answer, also inside a type argument. If it is not
+//! tells otherwise. The comparison of two classes does not tell this. For a call, an
+//! assignment or another conversion, a path of such steps gives the answer, also inside a type argument. If it is not
 //! known whether there is one, a "no" becomes a missing answer, so that no other method is selected
 //! in its place. The results of two methods are compared without the paths, and one that
 //! can be there leaves the answer open.
@@ -12,6 +12,7 @@
 mod chain;
 
 use std::cell::OnceCell;
+use std::iter;
 
 use self::chain::raw_type;
 use super::{
@@ -23,6 +24,7 @@ use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::library::{
     LibraryError, View, arguments_in_scope, bounds_with_types, types_of_parameters,
 };
+use crate::sema::library_member::record_lower_bound;
 use crate::sema::subtyping::{class_of, is_reference_subtype, parts};
 use crate::source_type::{
     ArgumentsId, Capture, CaptureId, Certain, Hidden, SourceElement, SourceType, TypeArgument,
@@ -30,7 +32,8 @@ use crate::source_type::{
 };
 use crate::types::ClassTable;
 
-/// The types that a call or an assignment captures, with the comparisons for it.
+/// The types that a call, an assignment or another conversion captures, with the comparisons for
+/// it.
 pub(in crate::sema) struct CallTypes<'c, 'l> {
     classes: &'c ClassTable<'l>,
     captured: Vec<SourceType>,
@@ -46,10 +49,10 @@ pub(in crate::sema) struct CallTypes<'c, 'l> {
 }
 
 impl<'c, 'l> CallTypes<'c, 'l> {
-    /// For a call or an assignment. It captures the type of the `receiver`, the qualifier or the
-    /// object of a field, and those of `others`, which are the arguments, or the value and the
-    /// array that takes it. The types of the members name type variables of the captures
-    /// `of_receiver`.
+    /// For a call, an assignment or another conversion. It captures the type of the `receiver`, the
+    /// qualifier or the object of a field, and those of `others`, which are the arguments, the
+    /// operands, or the value and the array that takes it. The types of the members name type
+    /// variables of the captures `of_receiver`.
     pub(in crate::sema) fn new(
         classes: &'c ClassTable<'l>,
         receiver: Option<SourceType>,
@@ -217,8 +220,8 @@ impl<'c, 'l> CallTypes<'c, 'l> {
         }
     }
 
-    /// The search for paths from `from` through the lower bounds of type variables. `pairs` has those
-    /// that can be on one, and `own` is the answer without a path.
+    /// The search for paths from `from` through the lower bounds of type variables. `pairs` has
+    /// those that can be on one, and `own` is the answer without a path.
     fn search(&self, pairs: Pairs, from: SourceType, own: Certain) -> Search<'c, 'l> {
         let mut question = self.question(pairs);
         let from = question.value(from);
@@ -583,8 +586,8 @@ impl<'c, 'l> Search<'c, 'l> {
         };
         self.reached.insert(position, captured);
         let has_grown = is_within == Ok(false) && self.pairs().found.len() > before;
-        // What the path has reached is not new for a question that repeats this one. It can name type
-        // variables of this capture, so it need not have an equal one.
+        // What the path has reached is not new for a question that repeats this one. It can name
+        // type variables of this capture, so it need not have an equal one.
         if let Some(paths) = &mut self.question.paths {
             let mark = paths.pairs.mark();
             if let Some(open) = paths.open.last_mut() {
@@ -709,10 +712,11 @@ pub(super) struct Pairs {
     found: Vec<Pair>,
     /// The captured types whose pairs, if they have some, are among `found`.
     visited: Vec<Capture>,
-    /// The captured bounds of the type variables and parts of the intersection types that were added.
+    /// The captured bounds of the type variables and parts of the intersection types that were
+    /// added.
     bounds: Vec<(SourceType, Vec<Result<Start, Unknown>>)>,
-    /// The number of `bounds` before those of the question that is asked. Each question captures the
-    /// bounds again.
+    /// The number of `bounds` before those of the question that is asked. Each question captures
+    /// the bounds again.
     bounds_before: usize,
     /// The number of the last type that the search has captured.
     captures: u32,
@@ -793,10 +797,10 @@ impl Pairs {
         self.extent == Extent::Reached
     }
 
-    /// Whether each type that was added since `mark` has the class and the type arguments of one from
-    /// before. The pairs are then the same up to the names of the new type variables: an added type
-    /// that mentioned one of these would have no equal one from before. A question can name one of
-    /// these on the right, from a bound whose pairs do not count or are unknown.
+    /// Whether each type that was added since `mark` has the class and the type arguments of one
+    /// from before. The pairs are then the same up to the names of the new type variables: an added
+    /// type that mentioned one of these would have no equal one from before. A question can name
+    /// one of these on the right, from a bound whose pairs do not count or are unknown.
     pub(super) fn has_only_copies_since(&self, mark: Mark) -> bool {
         let (before, since) = self.visited.split_at(mark.visited);
         let has_copy = |it: &Capture| before.iter().any(|other| is_same_type(it, other));
@@ -812,8 +816,8 @@ impl Pairs {
         found.map(|it| it.1.as_slice())
     }
 
-    /// Add the pairs of `ty` for a question with it on the left, whose paths are followed. Returns it
-    /// with the type variables of its own capture, if one of them `can_be_named`.
+    /// Add the pairs of `ty` for a question with it on the left, whose paths are followed. Returns
+    /// it with the type variables of its own capture, if one of them `can_be_named`.
     pub(super) fn capture(&mut self, classes: &ClassTable<'_>, ty: SourceType) -> SourceType {
         if !can_have_pairs(classes, ty) {
             return ty;
@@ -902,9 +906,9 @@ impl Pairs {
         })
     }
 
-    /// Add the pairs of the captures that the type `ty` of an expression mentions. An array and a type
-    /// variable are not captured themselves (JLS 25 §5.1.10), and nothing asks for the supertypes of
-    /// the component or of the bounds here. Other types add all their pairs.
+    /// Add the pairs of the captures that the type `ty` of an expression mentions. An array and a
+    /// type variable are not captured themselves (JLS 25 §5.1.10), and nothing asks for the
+    /// supertypes of the component or of the bounds here. Other types add all their pairs.
     fn add_mentioned(&mut self, classes: &ClassTable<'_>, ty: SourceType) {
         let mentioned = match (ty.arguments(), classes.types().captured_variable(ty)) {
             (_, Some((capture, _))) => vec![Open::Capture(capture)],
@@ -1142,6 +1146,68 @@ pub(in crate::sema) fn can_be_below_lower_bound(
     let pairs = Pairs::of_types(classes, types);
     let is_below = |ty| pairs.can_have_path(classes, Some(classes.upper(ty)), false);
     types.into_iter().any(is_below)
+}
+
+/// Whether an object that is no instance of the erasure of `ty` can have this type, because `ty` is
+/// a type variable of a capture or an array of one, and a path leads to it, or to a type variable
+/// above it, from a lower bound whose class is outside. An open answer counts as "yes", because the
+/// type then does not tell the class. Records the lower bounds of these type variables.
+pub(in crate::sema) fn permits_other_classes(classes: &ClassTable<'_>, ty: SourceType) -> bool {
+    if classes.types().captured_variable(ty).is_none() {
+        return false;
+    }
+    let types = CallTypes::new(classes, None, Vec::new(), iter::once(ty));
+    let (pairs, _) = types.known_pairs();
+    // A path begins at the lower bound of a pair. The classes tell the step of one that is within.
+    let mut outside = pairs.found.iter().filter(|it| !it.is_within()).peekable();
+    if outside.peek().is_none() {
+        return false;
+    }
+    let Ok(variables) = variables_from(classes, ty) else {
+        return true;
+    };
+    for &variable in &variables {
+        if record_lower_bound(classes, variable).is_err() {
+            return true;
+        }
+    }
+    let upper = classes.upper(ty);
+    outside.any(|pair| {
+        let (Pair::Known { lower, .. }, Some(erasure)) = (*pair, pair.lower(classes)) else {
+            return true;
+        };
+        // A path can lead from the lower bound or, between the components, from an array of it.
+        (0..=ty.dims()).any(|dims| {
+            let (Ok(lower), Ok(erasure)) = (lower.array(dims), erasure.array(dims)) else {
+                return true;
+            };
+            is_reference_subtype(classes, erasure, upper) != Ok(true)
+                && variables.iter().any(|&variable| {
+                    let found = types.relation(lower, variable);
+                    found.map_or(true, |it| it.is_subtype() != Ok(false))
+                })
+        })
+    })
+}
+
+/// `ty`, a type variable of a capture or an array of one, and those that are above it because one
+/// has the next one as its upper bound.
+fn variables_from(classes: &ClassTable<'_>, ty: SourceType) -> Result<Vec<SourceType>, Unknown> {
+    let mut left = MAX_WORK;
+    let mut found = vec![ty];
+    let mut next = 0;
+    while let Some(&variable) = found.get(next) {
+        next += 1;
+        let captured = classes.types().captured_variable(variable);
+        let (capture, position) = captured.expect("each type is a captured type variable");
+        for bound in upper_bounds(classes, &capture, position, &mut left) {
+            let bound = bound?.array(variable.dims())?;
+            if classes.types().captured_variable(bound).is_some() && !found.contains(&bound) {
+                found.push(bound);
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// Whether there can be a wildcard in the type `ty` of an expression or a parameter, or behind it.

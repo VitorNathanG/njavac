@@ -31,7 +31,7 @@ pub(super) enum Context<'a, 'c, 'l> {
     /// An argument of a call in a phase of the selection of the method (§5.3), or an assignment to
     /// a type variable, as in the loose phase.
     Invocation(&'a CallTypes<'c, 'l>, Phase),
-    /// A cast (§5.5). Type arguments are not compared.
+    /// A cast (§5.5). Type arguments are compared only on a path through a lower bound.
     Cast,
 }
 
@@ -39,7 +39,7 @@ pub(super) enum Context<'a, 'c, 'l> {
 /// bounds, beside those of the assigned value.
 #[derive(Clone, Copy)]
 pub(super) enum Holder {
-    /// No value whose type counts holds the variable.
+    /// No value whose type counts holds the variable, or there is none, as for a cast.
     None,
     /// The type of the value before the dot, if the field is a member of one, and its capture.
     Object(Option<SourceType>, Option<Capture>),
@@ -323,30 +323,43 @@ fn unboxing(
             unboxing_after_path(call, source, target)
         }
         Context::Assignment(_, holder) if source != SourceType::Null => {
-            let paths = paths_from(classes, source, holder);
-            paths.map_or(Ok(Converted::NO), |it| {
-                unboxing_after_path(&it, source, target)
-            })
+            unboxing_by_path(classes, source, target, holder)
         }
-        // A cast can narrow the reference to the wrapper class first.
-        Context::Cast if own.is_none() && source != SourceType::Null => {
+        Context::Cast if source != SourceType::Null => {
+            // A cast can narrow the reference to the wrapper class first. The rules have no order
+            // for this and a path to another wrapper class (JLS 25 §5.5).
             let wrapper = classes.class_type(target.wrapper_name())?;
-            if !is_castable(classes, classes.upper(source), UpperType::erased(wrapper))? {
-                return Ok(Converted::NO);
+            if own.is_none()
+                && is_castable(classes, classes.upper(source), UpperType::erased(wrapper))?
+            {
+                return Ok(Converted::by(UseConversion::Unboxing {
+                    wrapper,
+                    value: Conversion::identity(target),
+                    is_checked: true,
+                }));
             }
-            Ok(Converted::by(UseConversion::Unboxing {
-                wrapper,
-                value: Conversion::identity(target),
-                is_checked: true,
-            }))
+            unboxing_by_path(classes, source, target, Holder::None)
         }
         Context::Assignment(..) | Context::Invocation(..) | Context::Cast => Ok(Converted::NO),
     }
 }
 
+/// The conversion of `unboxing_after_path` for a value that a variable of `holder` or a cast takes.
+fn unboxing_by_path(
+    classes: &ClassTable<'_>,
+    source: SourceType,
+    target: PrimitiveType,
+    holder: Holder,
+) -> Result<Converted, LibraryError> {
+    let paths = paths_from(classes, source, holder);
+    paths.map_or(Ok(Converted::NO), |it| {
+        unboxing_after_path(&it, source, target)
+    })
+}
+
 /// A widening reference conversion to a wrapper class, to which only a path leads, and then an
-/// unboxing conversion (JLS 25 §5.2, §5.3). If the paths lead to several such classes, each of them
-/// is permitted, and that of `target` comes first.
+/// unboxing conversion (JLS 25 §5.2, §5.3, §5.5). If the paths lead to several such classes, each
+/// of them is permitted, and that of `target` comes first.
 #[inline(never)]
 fn unboxing_after_path(
     call: &CallTypes<'_, '_>,
@@ -386,6 +399,13 @@ fn of_reference(
     }
     let to = UpperType::of_target(target);
     let found = erased_relation(classes, source, to)?;
+    // No narrowing conversion exists to a supertype (JLS 25 §5.1.6.1), so a path decides first.
+    if matches!(context, Context::Cast) && found == Relation::NO {
+        let is_subtype = is_below_by_path(classes, source, target)?;
+        if is_subtype != Ok(false) {
+            return Ok(Converted::without_step(Relation::of_subtype(is_subtype)));
+        }
+    }
     // The verifier gives `null` no class, so its cast is kept.
     if matches!(context, Context::Cast)
         && (found == Relation::NO || source == SourceType::Null)
@@ -427,8 +447,27 @@ fn after_path(
     })
 }
 
-/// The comparison for a value of the type `source` that is assigned to a variable of `holder`, if
-/// there can be a path through a lower bound.
+/// Whether there can be a path through a lower bound from the type `source` of a value. This needs
+/// no class at the end of the path.
+pub(super) fn has_paths(classes: &ClassTable<'_>, source: SourceType) -> bool {
+    paths_from(classes, source, Holder::None).is_some()
+}
+
+/// Whether a path through a lower bound makes the reference type `source` a subtype of `target`, if
+/// their classes alone do not.
+pub(super) fn is_below_by_path(
+    classes: &ClassTable<'_>,
+    source: SourceType,
+    target: SourceType,
+) -> Result<Certain, LibraryError> {
+    let Some(paths) = paths_from(classes, source, Holder::None) else {
+        return Ok(Ok(false));
+    };
+    Ok(paths.relation(source, target)?.is_subtype())
+}
+
+/// The comparison for a value of the type `source` that a variable of `holder` or another use
+/// takes, if there can be a path through a lower bound.
 #[inline(never)]
 fn paths_from<'c, 'l>(
     classes: &'c ClassTable<'l>,

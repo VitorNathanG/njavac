@@ -5,9 +5,10 @@ use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::JAVA_LANG_ITERABLE;
 use crate::span::Span;
 
-use super::super::conversion::{Context, Holder, conversion};
-use super::super::subtyping::is_reference_subtype;
-use super::super::{Finality, resolve_declared_type};
+use super::super::conversion::{Context, Holder, conversion, has_paths, is_below_by_path};
+use super::super::relation::permits_other_classes;
+use super::super::subtyping::{is_of_interface, is_reference_subtype};
+use super::super::{Finality, UseConversion, resolve_declared_type};
 use super::{DaDuState, LoopClose, MethodAnalyzer, merge_with_opt};
 use crate::source_type::{SourceType, UpperType};
 
@@ -54,17 +55,22 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
     /// Validate the expression after the `:`. Returns the component type of the array.
     fn validate_iterated(&mut self, expr: ExprId, exprs: &ExprArena) -> SemaResult<SourceType> {
         let ty = self.validate_expr_value(expr, exprs)?;
-        if let Some(array) = ty.as_array() {
-            return Ok(array.component_type());
-        }
         let classes = self.class.classes;
         let span = exprs.span(expr);
-        if ty.is_reference() && ty != SourceType::Null {
-            let iterable = UpperType::erased(classes.class_type(JAVA_LANG_ITERABLE)?);
-            if is_reference_subtype(classes, classes.upper(ty), iterable)? {
+        // An array is a subtype of `Iterable` only by a path, which comes first (JLS 25 §14.14.2).
+        if ty.is_reference() && ty != SourceType::Null && (!ty.is_array() || has_paths(classes, ty))
+        {
+            let iterable = classes.class_type(JAVA_LANG_ITERABLE)?;
+            let is_iterable =
+                is_reference_subtype(classes, classes.upper(ty), UpperType::erased(iterable))?
+                    || is_below_by_path(classes, ty, SourceType::erased(iterable))? != Ok(false);
+            if is_iterable {
                 let message = "an enhanced `for` over an `Iterable` is unsupported";
                 return Err(Diagnostic::unsupported_semantic(span, message).into());
             }
+        }
+        if let Some(array) = ty.as_array() {
+            return Ok(array.component_type());
         }
         let ty = ty.source_name(classes);
         let message = format!("cannot iterate over a value of type `{ty}`");
@@ -85,7 +91,19 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         if !self.is_converted(found, source, target, span)? {
             return Err(self.not_assignable(source, target, span).into());
         }
-        if let Some(step) = found.step.filter(|it| !it.is_identity()) {
+        // Nothing checks that the elements of an array have an interface.
+        let classes = self.class.classes;
+        let erased = target.erasure(classes);
+        let needs_cast = found.step.is_none()
+            && source.is_reference()
+            && is_of_interface(classes, erased)
+            && permits_other_classes(classes, source);
+        let step = if needs_cast {
+            Some(UseConversion::Cast(erased))
+        } else {
+            found.step
+        };
+        if let Some(step) = step.filter(|it| !it.is_identity()) {
             self.element_conversions.insert(variable, step);
         }
         Ok(())
