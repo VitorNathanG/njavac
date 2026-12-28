@@ -202,11 +202,11 @@ impl Search<'_, '_> {
             return self.can_convert;
         }
         let is_unknown = |it: &Pair| matches!(it, Pair::Unknown);
-        let mut lower_bounds: Vec<_> = self.pairs.lower_bounds().collect();
+        let mut lower_bounds: Vec<_> = self.pairs().lower_bounds().collect();
         // The type variables of one type often have equal ones.
         lower_bounds.dedup();
-        self.pairs.has_more_in(self.classes, target)
-            || self.pairs.found.iter().any(is_unknown)
+        self.has_more_in(target)
+            || self.pairs().found.iter().any(is_unknown)
             || self.can_step(target, lower_bounds)
     }
 
@@ -231,7 +231,7 @@ impl Search<'_, '_> {
     }
 
     /// Whether `from` can be a subtype of one of `types` without a path between them. One that a
-    /// type argument needs leaves the answer open.
+    /// type argument needs counts.
     fn can_step(&mut self, from: SourceType, types: impl IntoIterator<Item = SourceType>) -> bool {
         let mark = self.question.add_pairs([from]);
         let mut types = types.into_iter();

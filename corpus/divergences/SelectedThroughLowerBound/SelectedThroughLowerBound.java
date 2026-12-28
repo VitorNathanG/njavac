@@ -38,6 +38,8 @@ public class SelectedThroughLowerBound {
             System.out.println("array");
         }
         Source.comparable().numbers().all(Source.fives());
+        // The type argument needs the wildcard. The virtual machine sees no difference.
+        Source.text().numbers().each(Source.words());
         // The value is unboxed after the wildcards.
         try {
             Source.text().tasks().count("a");

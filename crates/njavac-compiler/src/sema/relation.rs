@@ -3,7 +3,7 @@
 mod call_types;
 
 pub(super) use self::call_types::{CallTypes, can_be_below_lower_bound, hidden_in};
-use self::call_types::{Mark, Pairs};
+use self::call_types::{Mark, Pairs, Search, known_erasure};
 use super::library_member::{NoType, TypeError};
 use super::subtyping::{class_of, is_interface, is_reference_subtype, parts, unboxed_type};
 use crate::library::{
@@ -109,12 +109,12 @@ pub(super) fn relation(
     relation_in(classes, from, to, &|| None)
 }
 
-/// `relation` with the pairs that count for a comparison of type arguments, if it has some.
+/// `relation` with the paths that count for a comparison of type arguments, if it has some.
 fn relation_in(
     classes: &ClassTable<'_>,
     from: UpperType,
     to: UpperType,
-    pairs: &dyn Fn() -> Option<Pairs>,
+    paths: &dyn Fn() -> Option<Box<Paths>>,
 ) -> Result<Relation, LibraryError> {
     if !is_reference_subtype(classes, from, to)? {
         return Ok(Relation::NO);
@@ -129,7 +129,7 @@ fn relation_in(
             None => Ok(Relation::SUBTYPE),
         };
     }
-    relation_to_arguments(classes, from, to, pairs)
+    relation_to_arguments(classes, from, to, paths)
 }
 
 #[inline(never)]
@@ -152,7 +152,7 @@ fn relation_to_arguments(
     classes: &ClassTable<'_>,
     from: UpperType,
     to: UpperType,
-    pairs: &dyn Fn() -> Option<Pairs>,
+    paths: &dyn Fn() -> Option<Box<Paths>>,
 ) -> Result<Relation, LibraryError> {
     let of_class = |ty: UpperType| {
         let class = class_of(ty).expect("a class or an array of one can have type arguments");
@@ -160,7 +160,7 @@ fn relation_to_arguments(
     };
     let of_part = |part: UpperType| {
         let mut question = Question {
-            pairs: pairs(),
+            paths: paths(),
             ..Question::new(classes)
         };
         question.of_classes(of_class(part), of_class(to))
@@ -186,12 +186,17 @@ pub(super) fn converts_unchecked(
     other: SourceType,
 ) -> Result<Certain, LibraryError> {
     let mut question = Question {
-        pairs: Some(Pairs::of_type(classes, own)),
+        paths: Some(Box::new(Paths::new(Pairs::of_type(classes, own)))),
         ..Question::new(classes)
     };
     let found = question.converts_unchecked(own, other)?;
-    let pairs = question.pairs.take();
-    let has_path = || pairs.is_some_and(|it| it.has_path_between(&question, own, other, true));
+    let has_path = || {
+        let paths = question.paths.as_ref();
+        paths.is_some_and(|it| {
+            it.pairs
+                .can_have_path(classes, known_erasure(classes, own), true)
+        })
+    };
     Ok(if found == Ok(false) && has_path() {
         Err(Unknown::LowerBound)
     } else {
@@ -309,6 +314,26 @@ fn class_use(class: ClassType, ty: SourceType) -> ClassUse {
     }
 }
 
+/// The paths through lower bounds that count for a comparison.
+#[derive(Clone)]
+struct Paths {
+    /// Those that a path can use: at the start those of the types in the question, then also those
+    /// of the bounds that a path has reached.
+    pairs: Pairs,
+    /// The comparisons that wait for the result of this one, with the number of pairs that each
+    /// had. This one has the same pairs, and perhaps more.
+    open: Vec<(SourceType, SourceType, usize)>,
+}
+
+impl Paths {
+    fn new(pairs: Pairs) -> Self {
+        Self {
+            pairs,
+            open: Vec::new(),
+        }
+    }
+}
+
 /// The comparison of two types, with the work that is left for it. If a limit is reached, there is
 /// no answer: that on the work ends the whole comparison, and that on the depth only the part that
 /// is too deep.
@@ -318,9 +343,12 @@ struct Question<'c, 'l> {
     captures: u32,
     work: usize,
     depth: usize,
-    /// The pairs that can change a "no", for a call, an assignment to a type variable or the results
-    /// of two methods.
-    pairs: Option<Pairs>,
+    /// What can change a "no", for a call, an assignment to a type variable or the results of two
+    /// methods.
+    paths: Option<Box<Paths>>,
+    /// Whether the search for the last answer of `is_subtype` has reached bounds with wildcards
+    /// that count.
+    has_grown: bool,
 }
 
 impl<'c, 'l> Question<'c, 'l> {
@@ -330,7 +358,8 @@ impl<'c, 'l> Question<'c, 'l> {
             captures: 0,
             work: MAX_WORK,
             depth: 0,
-            pairs: None,
+            paths: None,
+            has_grown: false,
         }
     }
 
@@ -665,14 +694,27 @@ impl<'c, 'l> Question<'c, 'l> {
     /// the pairs of all count for each.
     fn has_subtype(&mut self, bounds: &[Result<SourceType, Unknown>], ty: SourceType) -> Certain {
         let mark = self.add_pairs(bounds.iter().copied().flatten());
-        let found = any_holds(bounds.iter().map(|&bound| self.is_subtype(bound?, ty)));
+        let mut has_grown = false;
+        // Each path from `Object` begins at the other bounds, too.
+        let is_object = |it: &&Result<SourceType, Unknown>| **it == Ok(UpperType::object().ty());
+        let has_others = bounds.iter().filter(|it| !is_object(it)).count() > 1;
+        let found = any_holds(bounds.iter().map(|&bound| {
+            let found = self.is_subtype(bound?, ty);
+            has_grown |= self.has_grown;
+            found
+        }));
         self.reset_pairs(mark);
+        // The wildcards that a path from one bound reaches count for the others, too. That is not
+        // followed.
+        if found == Ok(false) && has_grown && has_others {
+            return Err(Unknown::LowerBound);
+        }
         found
     }
 
     /// Add the pairs of `types` if pairs count here. `reset_pairs` removes them.
     fn add_pairs(&mut self, types: impl IntoIterator<Item = SourceType>) -> Option<Mark> {
-        let pairs = self.pairs.as_mut()?;
+        let pairs = &mut self.paths.as_mut()?.pairs;
         let mark = pairs.mark();
         pairs.comparisons = self.captures;
         for ty in types {
@@ -683,13 +725,13 @@ impl<'c, 'l> Question<'c, 'l> {
     }
 
     fn reset_pairs(&mut self, mark: Option<Mark>) {
-        if let (Some(pairs), Some(mark)) = (&mut self.pairs, mark) {
-            pairs.reset(mark);
+        if let (Some(paths), Some(mark)) = (&mut self.paths, mark) {
+            paths.pairs.reset(mark);
         }
     }
 
     /// Whether `ty` is a subtype of `other`. It is not known if a class file is missing or damaged,
-    /// or if one of the pairs can change a "no".
+    /// or if it stays open whether a path changes a "no".
     fn is_subtype(&mut self, ty: SourceType, other: SourceType) -> Certain {
         // This needs no class file.
         if self.are_equal(ty, other) == Ok(true) {
@@ -707,14 +749,50 @@ impl<'c, 'l> Question<'c, 'l> {
             self.of_types(ty, other)
                 .map_or(Err(Unknown::ClassFile), Relation::is_subtype)
         };
-        if found == Ok(false)
-            && let Some(pairs) = &self.pairs
-            && pairs.has_path_between(self, ty, other, false)
+        self.has_grown = false;
+        if found != Ok(true)
+            && let Some(paths) = &self.paths
+            && paths
+                .pairs
+                .can_have_path(self.classes, known_erasure(self.classes, ty), false)
         {
-            found = Err(Unknown::LowerBound);
+            let of_path = self.path_between(ty, other, found);
+            // The reason that is known without a path stays.
+            if found == Ok(false) || of_path.is_ok() {
+                found = of_path;
+            }
         }
         self.reset_pairs(mark);
         self.depth -= 1;
+        found
+    }
+
+    /// Whether `ty` is a subtype of `other`, where a path is possible. `found` is the answer
+    /// without one, which is no certain "yes".
+    fn path_between(&mut self, ty: SourceType, other: SourceType, found: Certain) -> Certain {
+        let paths = self.paths.as_ref().filter(|it| it.pairs.are_followed());
+        let Some(paths) = paths else {
+            return found.and(Err(Unknown::LowerBound));
+        };
+        // A path that needs itself is none, but new pairs can give another one.
+        let this = (ty, other, paths.pairs.len());
+        if paths.open.contains(&this) {
+            return found;
+        }
+        let mut paths = paths.clone();
+        paths.open.push(this);
+        let question = Question {
+            paths: Some(paths),
+            ..*self
+        };
+        let (found, question) = Search::of_question(question, ty, found).into_answer(other);
+        self.captures = question.captures;
+        self.work = question.work;
+        // The bounds that the path has reached count only for it.
+        if let (Some(paths), Some(used)) = (&mut self.paths, &question.paths) {
+            self.has_grown = used.pairs.len() > paths.pairs.len();
+            paths.pairs.continue_from(&used.pairs);
+        }
         found
     }
 
@@ -899,8 +977,7 @@ impl<'c, 'l> Question<'c, 'l> {
     }
 
     /// How `from` converts to `to`, or a part of `from` if it is an intersection type. A path between
-    /// both does not count, but one that a type argument or a bound of `from` needs leaves the answer
-    /// open.
+    /// both does not count, but one that a type argument or a bound of `from` needs does.
     fn step(&mut self, from: SourceType, to: SourceType) -> Relation {
         if self.work == 0 {
             return Relation::unknown(Unknown::Limit);

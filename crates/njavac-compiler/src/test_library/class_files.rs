@@ -124,6 +124,10 @@ pub(crate) fn class_path(text: &str) -> (Root, Library) {
             } else if words[0] == "abstract" {
                 flags |= ABSTRACT;
             }
+            assert!(
+                classes.iter().all(|it| it.name != name),
+                "two classes {name}"
+            );
             let mut spec = ClassSpec::new(flags, name);
             if let Some((outer, simple)) = name.rsplit_once('$') {
                 let is_static = words[0] == "static";

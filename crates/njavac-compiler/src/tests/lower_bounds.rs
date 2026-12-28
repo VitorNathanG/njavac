@@ -19,6 +19,43 @@ const CLASSES: &str = "
     interface G = <A:{O}B:TA;>{O}
     interface P = <E:{O}>{O}
     class Q : - P = <T:{N}>{O}LP<{S}>;
+    class OfQ = <T:LQ<-{S}>;>{O}
+      over(LP;)V = (LP<+{N}>;)V
+      over({O})V
+    class OfTwo = <T:LNum<-LRuns;>;:LList<LRuns;>;>{O}
+      over(LList;)V = (LList<+{N}>;)V
+      over({O})V
+    class OfTwoSwapped = <T::LList<LRuns;>;:LRunsIn<-LRuns;>;>{O}
+      over(LList;)V = (LList<+{N}>;)V
+      over({O})V
+    interface RunsIn = <T:{N}>{O}
+    class K : - Runs List = {O}LRuns;LList<LW<-LRuns;>;>;
+    class W : - List = <T:{N}>{O}LList<LK;>;
+    class Me : - List = {O}LList<LMe;>;
+    class Again = <A:{N}B:LNum<-LRuns;>;>{O}
+      over({N})V
+      over({O})V
+    class Values = <T::LRuns;:LList<{S}>;>{O}
+      list()LList; = ()LList<TT;>;
+    interface RunsRanked = <E::LRuns;>{O}
+    class SelfRanked : - Runs RunsRanked = {O}LRuns;LRunsRanked<LSelfRanked;>;
+    class Sorter = <T::LRunsRanked<-TT;>;>{O}
+      over({S})V
+      over({O})V
+    class ViaInner = <S::LRuns;>{O}
+      inner()LInner; = ()LInner<-TS;>;
+    class OfText = <T:LNum<-{S}>;>{O}
+      hold(LValues;)V = (LValues<+LList<+{N}>;>;)V
+      hold({O})V
+      over(LList;)V = (LList<+{N}>;)V
+      over({O})V
+    class OfTextList = <T:LNum<-{S}>;>{O}
+      over(LList;)V = (LList<+LList<+{N}>;>;)V
+      over({O})V
+    class OfPar = <T:LPar<*-LRuns;>;>{O}
+    class Reach = <T:LOfPar<-LRuns;>;>{O}
+      over(LList;)V = (LList<+LList<+{N}>;>;)V
+      over({O})V
     interface RunsNames : - Runs List = {O}LRuns;LList<{S}>;
     class Num = <T:{N}>{O}
       over({N})V
@@ -131,6 +168,11 @@ const CLASSES: &str = "
     interface Cmp = <E:{O}>{O}
     interface Tag = <E::LCmp;>{O}
     interface Key : - Cmp Tag = {O}LCmp<LKey;>;LTag<LKey;>;
+    interface PairTag = <F:{O}E::LCmp;>{O}
+    interface NumKey : - Cmp PairTag = {O}LCmp<LNumKey;>;LPairTag<LNum<-{O}>;LNumKey;>;
+    class NumKeyBox = <T::LPairTag<+{N}-LNumKey;>;>{O}
+      over(LCmp;)V = (LCmp<{I}>;)V
+      over({O})V
     class KeyBox = <T::LTag<-LKey;>;>{O}
       over(LCmp;)V = (LCmp<{I}>;)V
       over({O})V
@@ -164,7 +206,13 @@ const CLASSES: &str = "
     class RunsOf : - Runs = <E:{O}>{O}LRuns;
     class RunsOf5 : RunsOf = LRunsOf<{I}>;
     class TwoWays : RunsOf Runs = LRunsOf<{I}>;LRuns;
-    class NumLists : - List = {O}LList<LNum<-{O}>;>;
+    class GoneLists : - List = {O}LList<LGone;>;
+    class Apart = <A::LNumI<-LRuns;>;B:LCell;>{O}
+      over({N})V
+      over({O})V
+    class Cut = <A:{O}B:TA;E:{O}F:TE;D:LRun<-{O}>;>{O}
+      over(LRuns;)V
+      over({O})V
     class Growing = <A:{O}B:TA;C:{I}>{O}
       over({I})V
       over({O})V
@@ -326,14 +374,19 @@ const CLASSES: &str = "
       run()LRun; = ()LRun<-{I}>;
       namesRun()LRun; = ()LRun<-LList<{S}>;>;
       anyRun()LRun; = ()LRun<*>;
+      cut()LCut; = ()LCut<[[{I}-{S}[[LCell;-{I}-LCell;>;
       texts()LBelow; = ()LBelow<[{S}-{S}>;
       listArrays()LBelow; = ()LBelow<[LList<{I}>;-{S}>;
       numGrids()LBelow; = ()LBelow<[[{N}-LRuns;>;
       numsBelow()LBelow; = ()LBelow<[LNum<-{O}>;-{S}>;
       objectArrays()LRawArrays; = ()LRawArrays<-{O}>;
-      wider()LWider; = ()LWider<-LList<LNum<-{O}>;>;>;
+      wider()LWider; = ()LWider<-LList<LGone;>;>;
+      listOfGone()LList; = ()LList<LGone;>;
+      apart()LApart; = ()LApart<-{S}-LList<+LNumI<*>;>;>;
       rawListsBelowInts()LRawLists; = ()LRawLists<+LInts;>;
       key()LKey;
+      numKey()LNumKey;
+      numKeyBox()LNumKeyBox; = ()LNumKeyBox<-LNumKey;>;
       keyBox()LKeyBox; = ()LKeyBox<-LKey;>;
       rawListsOfIntLists()LRawLists; = ()LRawLists<-LList<{I}>;>;
       rawArray()LArray;
@@ -368,8 +421,8 @@ const CLASSES: &str = "
       rawsOfObjects()LRaws; = ()LRaws<-{O}>;
       midLists()LMidLists; = ()LMidLists<-{S}>;
       anyThenRaw()LAnyThenRaw; = ()LAnyThenRaw<-{S}-LList<+{N}>;>;
-      numLists()LNumLists;
-      crossed()LCrossed; = ()LCrossed<-LNumLists;-[{I}>;
+      goneLists()LGoneLists;
+      crossed()LCrossed; = ()LCrossed<-LGoneLists;-[{I}>;
       crossedObjects()LCrossed; = ()LCrossed<-{O}-[{I}>;
       foo()LFoo; = ()LFoo<{I}>;
       foo5()LFoo5;
@@ -420,6 +473,7 @@ const CLASSES: &str = "
       sorted()LSorted; = ()LSorted<-{S}>;
       raws()LRaws; = ()LRaws<-{S}>;
       nestedIn()LNested; = ()LNested<-{S}-LList<+{N}>;>;
+      innerOfNumber()LInner; = ()LInner<-{N}>;
       inner()LInner; = ()LInner<-{S}>;
       multi()LMulti; = ()LMulti<-{S}>;
       grow()LGrow; = ()LGrow<{S}{S}-{S}>;
@@ -436,8 +490,27 @@ const CLASSES: &str = "
       ofSub()LOfSub; = ()LOfSub<*>;
       subOfX()LSubOfX; = ()LSubOfX<-{S}>;
       nums()LList; = ()LList<LNum<-{O}>;>;
+      runsList()LList; = ()LList<LRuns;>;
       grid()[[LRun; = ()[[LRun<-{O}>;
       listOfQ()LList; = ()LList<LQ<-{S}>;>;
+      ofQ()LOfQ; = ()LOfQ<-LRuns;>;
+      ofTwo()LOfTwo; = ()LOfTwo<-{S}>;
+      ofTwoSwapped()LOfTwoSwapped; = ()LOfTwoSwapped<-{S}>;
+      ofLists()LNum; = ()LNum<-LList<+LList<+{N}>;>;>;
+      ofList()LNum; = ()LNum<-LList<+{N}>;>;
+      listOfK()LList; = ()LList<LK;>;
+      me()LMe;
+      again()LAgain; = ()LAgain<-LList<+{N}>;-LList<LRuns;>;>;
+      values()LValues; = ()LValues<*>;
+      runsNames()LRunsNames;
+      selfRanked()LSelfRanked;
+      sorter()LSorter; = ()LSorter<-LSelfRanked;>;
+      viaInner()LViaInner; = ()LViaInner<-{S}>;
+      anyRuns()LList; = ()LList<+LRuns;>;
+      ofText()LOfText; = ()LOfText<-LRuns;>;
+      ofTextList()LOfTextList; = ()LOfTextList<-LRuns;>;
+      reach()LReach; = ()LReach<-LList<LRuns;>;>;
+      listOfRunsLists()LList; = ()LList<LList<LRuns;>;>;
       take(LList;)V = (LList<+{N}>;)V
       take({O})V
       nested(LList;)V = (LList<+LP<+{N}>;>;)V
@@ -486,17 +559,20 @@ fn refuse(library: &Library, source: &str) {
 fn a_call_that_a_lower_bound_can_change_is_refused() {
     let (_root, library) = library();
     for call in [
-        // A type argument needs the lower bound.
-        "u.num().ext(names)",
-        "u.num().sup(numbers)",
-        "u.take(u.nums())",
-        "u.nested(u.listOfQ())",
-        // The same type twice, of which only the second one decides.
-        "u.pair(u.twoNums())",
-        // A type argument in the first step needs the other lower bound.
-        "u.nestedIn().over(names)",
-        // The path could lead to ever more dimensions, and the last step to another type.
+        // The path could lead to ever more dimensions, and the last step to another type, or from
+        // there to another declared bound.
         "u.growing().over(\"x\")",
+        "u.cut().over(\"x\")",
+        // One bound of the wildcard leads to the wildcard that another one needs.
+        "u.ofText().hold(u.values())",
+        // The lower bound can be below the declared one by the wildcard in its own supertype.
+        "u.numKeyBox().over(u.numKey())",
+        // The declared bound names its type variable in a wildcard.
+        "u.sorter().over(u.selfRanked())",
+        // The lower bound is a type variable, and the declared one has a wildcard.
+        "u.viaInner().inner().over(\"x\")",
+        // A bound that the type at the start leads to leaves it open whether that is a subtype.
+        "u.reach().over(u.listOfRunsLists())",
         // The declared bound is a type variable.
         "u.par().over(\"x\")",
         "u.par().over((Object) \"x\")",
@@ -509,19 +585,8 @@ fn a_call_that_a_lower_bound_can_change_is_refused() {
         "u.marked().over(u.subOfMark())",
         // The comparison of `Object` with a class needs its class file, which is missing.
         "u.throughGone().over(\"x\")",
-        // One bound of a type variable leads through the wildcard in another one.
-        "u.take(u.boxI().list())",
-        "u.takeBox(u.boxI())",
-        "u.takeTwo(u.boxTwo())",
-        // The bound is a type variable itself, and one of its bounds has the wildcard.
-        "u.takeRuns(u.source().runBox())",
-        "u.takeV(u.boxV())",
         // An array of the raw type can be on the way.
         "u.listArrays().lists(\"x\")",
-        // One part of the argument has the wildcard, and another one the type arguments.
-        "u.take(u.meet().get())",
-        // The bound is reached, but a type argument in the last step needs the lower bound.
-        "u.numArrays().over(\"x\")",
         // A raw type is on the way, but no permitted chain to it is certain. A type before it has
         // other type arguments than the parameter.
         "u.ofRawInts().over(u.intList())",
@@ -542,16 +607,10 @@ fn a_call_that_a_lower_bound_can_change_is_refused() {
         "u.skip().over(\"x\")",
         // No unchecked conversion leads to an inner class without type parameters of its own.
         "u.rawInner().over(\"x\")",
-        // The bound of the value has a wildcard, and the lower bound of the receiver makes the type
-        // argument of the parameter a subtype of that of the bound. Another bound follows.
-        "u.anyNums().over(u.anyNums().get())",
-        "u.numsAndRuns().over(u.numsAndRuns().get())",
         // The lower bound in the parameter itself makes it a subtype of the type of the value.
         "u.ofKnown().over(u.known())",
         // The parameter is a subtype of the lower bound, but no declared bound leads back to it.
         "u.numObject().sup(ints)",
-        // The search is not certain to reach the raw bound.
-        "u.throughRaws().over(u.runBox().get())",
         // The bounds have ever larger types.
         "u.grow().over(\"x\")",
         // The class file of the bound is missing.
@@ -630,7 +689,7 @@ fn a_lower_bound_makes_a_value_a_subtype() {
         // The path leads through a raw type.
         ("u.raws().raw(\"x\")", "LArray;"),
         // The path is certain, but the comparison without it is not.
-        ("u.wider().over(u.nums())", "LList;"),
+        ("u.wider().over(u.listOfGone())", "LList;"),
         // Another method is applicable without the lower bound.
         ("u.num().narrow(\"x\")", "Ljava/lang/String;"),
         // The argument for a type variable.
@@ -667,6 +726,43 @@ fn a_lower_bound_makes_a_value_a_subtype() {
         ("u.of().loose(\"x\")", "J"),
         ("u.of().loose(raw == null ? \"x\" : 5)", "J"),
         ("u.of().any(\"x\", 5)", "[J"),
+        // A type argument needs the lower bound of the receiver, or of a wildcard in the argument.
+        ("u.num().ext(names)", "LList;"),
+        ("u.num().sup(numbers)", "LList;"),
+        ("u.take(u.nums())", "LList;"),
+        ("u.nested(u.listOfQ())", "LList;"),
+        // The same type twice, of which only the second one needs the lower bound.
+        ("u.pair(u.twoNums())", "LTwice;"),
+        // The first step needs the other lower bound of the receiver.
+        ("u.nestedIn().over(names)", "LRuns;"),
+        // One bound of a type variable leads through the wildcard in another one.
+        ("u.take(u.boxI().list())", "LList;"),
+        ("u.takeBox(u.boxI())", "LBoxI;"),
+        ("u.takeTwo(u.boxTwo())", "LBoxTwo;"),
+        // The bound is a type variable itself, and one of its bounds has the wildcard.
+        ("u.takeRuns(u.source().runBox())", "LRunBox;"),
+        ("u.takeV(u.boxV())", "LBoxV;"),
+        // One part of the argument has the wildcard, and another one the type arguments.
+        ("u.take(u.meet().get())", "LList;"),
+        // The bound is reached, and a type argument in the last step needs the wildcard in it.
+        ("u.numArrays().over(\"x\")", "LList;"),
+        // The bound is reached, and a type argument of its supertype needs the wildcard in it.
+        ("u.ofQ().over(runs)", "LP;"),
+        // A type argument of one bound needs the wildcard in another one, in both orders.
+        ("u.ofTwo().over(\"x\")", "LList;"),
+        ("u.ofTwoSwapped().over(\"x\")", "LList;"),
+        // The type at the start needs the wildcard in the bound that it leads to.
+        ("u.ofText().over(u.runsNames())", "LList;"),
+        // One bound of a type variable leads to the wildcard that another one needs.
+        ("u.ofTextList().over(u.values().list())", "LList;"),
+        // The step to the first lower bound needs the wildcard in the second declared one.
+        ("u.again().over(u.runsList())", NUMBER),
+        // `K` is below `Number` if it is that with the wildcard in its own supertype.
+        ("u.ofLists().ext(u.listOfK())", "LList;"),
+        // The parameter is a subtype of the bound of the value, so an unchecked conversion follows
+        // after the raw type. In the second row, the bound of the value is an intersection type.
+        ("u.anyNums().over(u.anyNums().get())", "LList;"),
+        ("u.numsAndRuns().over(u.numsAndRuns().get())", "LList;"),
         // The path leads from component to component, and from an array to another type.
         ("u.num().arr(new String[0])", "[Ljava/lang/Number;"),
         ("u.numArray().over(new Integer[0][0])", NUMBER),
@@ -708,8 +804,8 @@ fn a_lower_bound_makes_a_value_a_subtype() {
         ("u.ofNum().get().own(\"x\")", "LNum;"),
         // The lower bound is a type variable.
         ("u.hold().raws().over(\"x\")", "LList;"),
-        // It is not known whether another path makes the argument a subtype.
-        ("u.crossed().over(u.numLists())", "LList;"),
+        // A missing class file leaves it open whether the argument is a subtype.
+        ("u.crossed().over(u.goneLists())", "LList;"),
         // Only a subtype counts for the most specific method, and `Object` is none of `List<String>`.
         ("u.objectArrays().over(names)", "LList;"),
         // Another path ends in an unchecked conversion.
@@ -753,7 +849,6 @@ fn a_call_that_no_lower_bound_can_change_selects_a_method() {
         // The declared bound is not below the parameter.
         ("u.num().prim(\"x\")", OBJECTS),
         ("u.order().other(\"x\")", OBJECT),
-        ("u.texts().runs(\"x\")", OBJECT),
         // The argument is no subtype of the lower bound, and `null` has no unboxing conversion.
         ("u.of().loose(names)", OBJECTS),
         ("u.of().loose(null)", OBJECTS),
@@ -786,6 +881,18 @@ fn a_call_that_no_lower_bound_can_change_selects_a_method() {
         ("u.both(u.bounded().get(), \"x\")", OBJECT_AND_OBJECT),
         ("u.inner().over(5)", NUMBER),
         ("u.ofMark().over(u.ofMark())", OBJECT),
+        // No path reaches the bound with the wildcard that a type argument or a step needs.
+        ("u.throughRaws().over(u.runBox().get())", OBJECT),
+        ("u.innerOfNumber().over(u.runBox().get())", OBJECT),
+        // No path makes one type argument a subtype of the other one.
+        ("u.num().ext(u.runsList())", OBJECT),
+        // A path reaches a wildcard, but that makes no bound of the type argument a subtype.
+        ("u.ofText().over(u.values().list())", OBJECT),
+        ("u.ofText().over(u.anyRuns())", OBJECT),
+        // A bound that only the question about a type argument has reached does not count here.
+        ("u.apart().over(u.runsNames())", OBJECT),
+        // `Me` is below `Number` only if it is.
+        ("u.ofList().over(u.me())", OBJECT),
         // A path leads to the bound, but not to an array of it, or only to one.
         ("u.numObject().arr(new int[0])", OBJECT),
         ("u.num().over(new String[0])", OBJECT),

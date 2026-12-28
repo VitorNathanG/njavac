@@ -3,11 +3,11 @@
 //!
 //! The type variable of `? super L` is above `L` and below the declared bounds of its type
 //! parameter (JLS 25 §4.10.2, §5.1.10). So `L` is a subtype of these bounds, also if its class
-//! tells otherwise. The comparison of two types does not follow this. For a call or an assignment
-//! to a type variable, a path of such steps gives the answer. If it is not known whether there is
-//! one, a "no" becomes a missing answer, so that no other method is selected in its place. The
-//! results of two methods are compared without the paths, and one that can be there leaves the
-//! answer open.
+//! tells otherwise. The comparison of two classes does not tell this. For a call or an assignment
+//! to a type variable, a path of such steps gives the answer, also inside a type argument. If it
+//! is not known whether there is one, a "no" becomes a missing answer, so that no other method is
+//! selected in its place. The results of two methods are compared without the paths, and one that
+//! can be there leaves the answer open.
 
 mod chain;
 
@@ -15,8 +15,8 @@ use std::cell::OnceCell;
 
 use self::chain::{has_wildcard, raw_type};
 use super::{
-    MAX_WORK, Question, Relation, class_use, erased, has_variable_bound, known_class, relation_in,
-    upper_bounds, wildcard,
+    MAX_WORK, Paths, Question, Relation, class_use, erased, has_variable_bound, known_class,
+    relation_in, upper_bounds,
 };
 use crate::fxhash::FxHashSet;
 use crate::library::{
@@ -37,11 +37,10 @@ pub(in crate::sema) struct CallTypes<'c, 'l> {
     receiver: Option<SourceType>,
     /// The captures of the receiver whose type variables the types of the methods name.
     of_receiver: Vec<Capture>,
-    /// The pairs of these types, of those that they mention, and of the bounds in the pairs.
+    /// The pairs of the captures of these types, and of those that they mention. For the receiver,
+    /// those of its bounds are among them. Those of the declared bounds in the pairs count only
+    /// once a path has reached the bound.
     pairs: OnceCell<Pairs>,
-    /// The pairs that count without a path that reaches a bound: those of the captures of the
-    /// types, and of those that they mention. For the receiver, those of its bounds are among them.
-    direct: OnceCell<Pairs>,
 }
 
 impl<'c, 'l> CallTypes<'c, 'l> {
@@ -68,7 +67,6 @@ impl<'c, 'l> CallTypes<'c, 'l> {
             receiver,
             of_receiver,
             pairs: OnceCell::new(),
-            direct: OnceCell::new(),
         }
     }
 
@@ -94,8 +92,8 @@ impl<'c, 'l> CallTypes<'c, 'l> {
             }
             return Ok(found);
         }
-        let pairs = || Some(self.pairs_for(from));
-        let mut found = relation_in(self.classes, self.classes.upper(from), to_upper, &pairs)?;
+        let paths = || Some(Box::new(Paths::new(self.pairs_for(from))));
+        let mut found = relation_in(self.classes, self.classes.upper(from), to_upper, &paths)?;
         if found != Relation::SUBTYPE && to_upper.arguments() != TypeArguments::None {
             found = found.or(self.relation_of_raw_bounds(from, to_upper)?);
         }
@@ -131,7 +129,9 @@ impl<'c, 'l> CallTypes<'c, 'l> {
         if !is_written && pairs.found.is_empty() && !pairs.has_more_in(self.classes, to.ty()) {
             return Ok(Relation::NO);
         }
-        Ok(self.search(pairs, from).unchecked_conversion(to.ty()))
+        Ok(self
+            .search(pairs, from, Ok(false))
+            .unchecked_conversion(to.ty()))
     }
 
     /// The relation to `to` of the raw bounds of `from`, if it is a type variable or an array of one.
@@ -182,9 +182,10 @@ impl<'c, 'l> CallTypes<'c, 'l> {
             Ok(Some(lower)) => self.relation(from, lower)?.is_subtype(),
             Ok(None) => {
                 let pairs = self.pairs_for(from);
-                let start = End::Type(self.classes.upper(from));
-                if pairs.has_path(self.classes, start, End::Variable, false) {
-                    self.search(pairs, from).relation(to).is_subtype()
+                if pairs.can_have_path(self.classes, Some(self.classes.upper(from)), false) {
+                    let mut search = self.search(pairs, from, Ok(false));
+                    search.own = search.step(from, to);
+                    search.relation(to).is_subtype()
                 } else {
                     Ok(false)
                 }
@@ -210,16 +211,12 @@ impl<'c, 'l> CallTypes<'c, 'l> {
             return found;
         }
         let pairs = self.pairs_for(from);
-        let (start, end) = (End::Type(self.classes.upper(from)), End::Type(to));
-        if !pairs.has_path(
-            self.classes,
-            start,
-            end,
-            to.arguments() != TypeArguments::None,
-        ) {
+        let can_be_unchecked = to.arguments() != TypeArguments::None;
+        let start = Some(self.classes.upper(from));
+        if !pairs.can_have_path(self.classes, start, can_be_unchecked) {
             return found;
         }
-        let of_path = self.search(pairs, from).relation(to.ty());
+        let of_path = self.search(pairs, from, found.is_subtype).relation(to.ty());
         // The reason that is known without a path stays.
         let or = |found: Certain, of_path: Certain| match (found, of_path) {
             (Err(_), Err(_)) => found,
@@ -232,25 +229,13 @@ impl<'c, 'l> CallTypes<'c, 'l> {
     }
 
     /// The search for paths from `from` through the lower bounds of type variables. `pairs` has those
-    /// that can be on one.
-    fn search(&self, pairs: Pairs, from: SourceType) -> Search<'c, 'l> {
-        let of_all = || {
-            let mut direct = self.pairs_of_receiver(false);
-            for &ty in &self.captured {
-                if Some(ty) == self.receiver {
-                    direct.add(self.classes, ty);
-                } else {
-                    direct.add_capture_of(self.classes, ty);
-                }
-            }
-            direct
+    /// that can be on one, and `own` is the answer without a path.
+    fn search(&self, pairs: Pairs, from: SourceType, own: Certain) -> Search<'c, 'l> {
+        let question = Question {
+            paths: Some(Box::new(Paths::new(pairs))),
+            ..Question::new(self.classes)
         };
-        let mut direct = self.direct.get_or_init(of_all).clone();
-        direct.work = MAX_WORK;
-        // The supertypes of this type are asked for, and for an array those of its component (JLS 25
-        // §4.10.3).
-        direct.add(self.classes, from);
-        Search::new(self.classes, pairs, direct, from)
+        Search::of_question(question, from, own)
     }
 
     /// Whether there can be a pair for a question with `from` on the left. Most calls have none.
@@ -261,40 +246,43 @@ impl<'c, 'l> CallTypes<'c, 'l> {
     /// The pairs for a question with `from` on the left.
     fn pairs_for(&self, from: SourceType) -> Pairs {
         let of_all = || {
-            let mut pairs = self.pairs_of_receiver(true);
+            let mut pairs = Pairs::new(Extent::Reached);
+            let captures = self.of_receiver.iter().map(|&it| Open::Capture(it));
+            pairs.add_open(self.classes, captures.collect());
             for &ty in &self.captured {
-                pairs.add(self.classes, ty);
+                if Some(ty) == self.receiver {
+                    pairs.add(self.classes, ty);
+                } else {
+                    pairs.add_capture_of(self.classes, ty);
+                }
             }
             pairs
         };
         let mut pairs = self.pairs.get_or_init(of_all).clone();
         pairs.work = MAX_WORK;
-        if !self.captured.contains(&from) {
+        // The supertypes of this type are asked for. For a class this needs only its capture, but
+        // for an array also that of its component (JLS 25 §4.10.3), and for a type variable those
+        // of its bounds.
+        if !matches!(from, SourceType::Class(..)) || !self.captured.contains(&from) {
             pairs.add(self.classes, from);
         }
-        pairs
-    }
-
-    /// The pairs of the captures of the receiver.
-    fn pairs_of_receiver(&self, has_bounds: bool) -> Pairs {
-        let mut pairs = Pairs {
-            has_bounds,
-            ..Pairs::new()
-        };
-        let captures = self.of_receiver.iter().map(|&it| Open::Capture(it));
-        pairs.add_open(self.classes, captures.collect());
         pairs
     }
 }
 
 /// The search for a path from one type to another one.
-struct Search<'c, 'l> {
+pub(super) struct Search<'c, 'l> {
     classes: &'c ClassTable<'l>,
-    /// Compares the steps. It has all pairs, so that no "no" inside a type argument misses one.
+    /// Compares the steps. Its pairs are those that a path can use, here and inside a type
+    /// argument: those of the call, and of the bounds that a path has reached.
     question: Question<'c, 'l>,
-    /// The pairs that a path can use: those of the call, and of the bounds that a path has reached.
-    pairs: Pairs,
     from: SourceType,
+    /// Whether a step leads from the start to the end, with the pairs so far.
+    own: Certain,
+    /// Whether the answer for a step to a subtype was open.
+    has_open_step: bool,
+    /// Whether the question asks for an unchecked conversion, too.
+    needs_chains: bool,
     /// Whether an unchecked conversion can follow after a bound that a path has reached.
     can_convert: bool,
     /// Whether the class of one of these, or of the start, can be a subclass of that at the end.
@@ -330,30 +318,69 @@ enum Use {
 }
 
 impl<'c, 'l> Search<'c, 'l> {
-    fn new(classes: &'c ClassTable<'l>, all: Pairs, pairs: Pairs, from: SourceType) -> Self {
+    /// The search with the pairs of `question`, which compares the steps. `own` is the answer for
+    /// the step from the start to the end.
+    pub(super) fn of_question(question: Question<'c, 'l>, from: SourceType, own: Certain) -> Self {
         Self {
-            classes,
-            question: Question {
-                pairs: Some(all),
-                ..Question::new(classes)
-            },
-            pairs,
+            classes: question.classes,
+            question,
             from,
+            own,
+            has_open_step: own.is_err(),
+            needs_chains: false,
             can_convert: false,
             is_below_target: false,
         }
     }
 
+    fn pairs(&self) -> &Pairs {
+        let paths = self.question.paths.as_ref();
+        &paths.expect("a search has pairs").pairs
+    }
+
+    fn pairs_mut(&mut self) -> &mut Pairs {
+        let paths = self.question.paths.as_mut();
+        &mut paths.expect("a search has pairs").pairs
+    }
+
+    /// Whether the capture of `ty` has pairs that are not among those of the search.
+    fn has_more_in(&mut self, ty: SourceType) -> bool {
+        let classes = self.classes;
+        self.pairs_mut().comparisons = self.question.captures;
+        let has_more = self.pairs_mut().has_more_in(classes, ty);
+        self.question.captures = self.pairs().comparisons;
+        has_more
+    }
+
+    /// Whether a path leads to `to`, with the question for the work that is left.
+    pub(super) fn into_answer(mut self, to: SourceType) -> (Certain, Question<'c, 'l>) {
+        let is_subtype = if self.follow(to, Use::Subtype, is_certain) {
+            Ok(true)
+        } else if self.can_be_subtype(to) {
+            Err(Unknown::LowerBound)
+        } else {
+            Ok(false)
+        };
+        (is_subtype, self.question)
+    }
+
+    /// Whether a path can lead to `to`, after no certain one was found.
+    fn can_be_subtype(&mut self, to: SourceType) -> bool {
+        let is_unknown = |pair: &Pair| matches!(pair, Pair::Unknown);
+        self.pairs().found.iter().any(is_unknown)
+            // Else this finds what the search for a certain path has found.
+            || self.has_open_step && self.follow(to, Use::Subtype, is_possible)
+            || self.pairs().found.iter().any(is_unknown)
+    }
+
     fn relation(mut self, to: SourceType) -> Relation {
+        self.needs_chains = true;
         if self.follow(to, Use::Subtype, is_certain) {
             return Relation::SUBTYPE;
         }
         // The pairs are here those of the bounds that a path certainly reaches.
         let converts = self.is_unchecked(to) || self.follow(to, Use::Conversion, is_certain);
-        let is_unknown = |pair: &Pair| matches!(pair, Pair::Unknown);
-        let can_be_subtype = self.pairs.found.iter().any(is_unknown)
-            || self.follow(to, Use::Subtype, is_possible)
-            || self.pairs.found.iter().any(is_unknown);
+        let can_be_subtype = self.can_be_subtype(to);
         let open_if = |is_open| {
             if is_open {
                 Err(Unknown::LowerBound)
@@ -373,7 +400,7 @@ impl<'c, 'l> Search<'c, 'l> {
     }
 
     /// Follow the pairs to whose lower bound a step leads for which `connects` holds. Returns
-    /// whether it holds for the step from one of the declared bounds that this reaches to `to`.
+    /// whether it holds for the step to `to` from the start or a declared bound that this reaches.
     /// Before an unchecked conversion, only a certain chain is a step.
     fn follow(&mut self, to: SourceType, used_as: Use, connects: fn(Certain) -> bool) -> bool {
         let raw_type = match used_as {
@@ -386,6 +413,11 @@ impl<'c, 'l> Search<'c, 'l> {
         let mut steps: Vec<Step> = Vec::new();
         // The type at the start, and the declared bounds that a path has reached.
         let mut reached = vec![self.from];
+        if raw_type.is_none() && connects(self.own) {
+            return true;
+        }
+        // How many of them do not lead to `to`.
+        let mut compared = 1;
         let mut has_changed = true;
         while has_changed {
             has_changed = false;
@@ -396,16 +428,23 @@ impl<'c, 'l> Search<'c, 'l> {
             };
             for depth in 0..=deepest {
                 let known = steps.iter().filter(|it| it.depth == depth).count();
-                let new = known..self.pairs.found.len();
+                let new = known..self.pairs().found.len();
                 steps.extend(new.map(|pair| Step {
                     pair,
                     depth,
                     compared: Some(0),
                 }));
             }
-            for step in &mut steps {
-                let pair = self.pairs.found[step.pair];
-                let Pair::Known { lower, upper, .. } = pair else {
+            for nth in 0..steps.len() {
+                let step = &mut steps[nth];
+                let depth = step.depth;
+                let pair = self.pairs().found[step.pair];
+                let Pair::Known {
+                    lower,
+                    upper,
+                    is_within,
+                } = pair
+                else {
                     continue;
                 };
                 let Some(count) = step.compared else {
@@ -415,17 +454,17 @@ impl<'c, 'l> Search<'c, 'l> {
                 let is_step = types.any(|(nth, &ty)| match raw_type {
                     Some(_) => self.has_chain(ty, lower, to, nth == 0),
                     None => ty
-                        .component(step.depth)
+                        .component(depth)
                         .filter(|it| !matches!(it, SourceType::Primitive(_)))
-                        .is_some_and(|it| connects(self.question.step(it, lower).is_subtype())),
+                        .is_some_and(|it| connects(self.step(it, lower))),
                 });
                 if !is_step {
                     step.compared = Some(reached.len());
                     continue;
                 }
                 step.compared = None;
-                let Some(above) = self.within_limit(upper, step.depth, to) else {
-                    self.pairs.add_unknown();
+                let Some(above) = self.within_limit(upper, depth, to) else {
+                    self.pairs_mut().add_unknown();
                     continue;
                 };
                 reached.push(above);
@@ -436,23 +475,77 @@ impl<'c, 'l> Search<'c, 'l> {
                     }
                     continue;
                 }
-                if connects(self.question.step(above, to).is_subtype()) {
+                let has_grown = self.add_reached(upper, is_within);
+                // New pairs can change each "no" so far, as type arguments can need them.
+                if has_grown {
+                    compared = 0;
+                    for step in &mut steps {
+                        step.compared = step.compared.map(|_| 0);
+                    }
+                }
+                if self.leads_to(to, &reached, compared, connects) {
                     return true;
                 }
-                self.add_to_chains(above, to, false);
-                // A bound that the class of the lower bound has, too, adds none.
-                if !pair.is_within() {
-                    self.add_reached(upper);
-                }
+                compared = reached.len();
             }
         }
         false
     }
 
+    /// Whether `connects` holds for the step to `to` from one of the types that a path has reached,
+    /// after the first `compared` ones.
+    fn leads_to(
+        &mut self,
+        to: SourceType,
+        reached: &[SourceType],
+        compared: usize,
+        connects: fn(Certain) -> bool,
+    ) -> bool {
+        for (position, &ty) in reached.iter().enumerate().skip(compared) {
+            let found = self.step(ty, to);
+            if position == 0 {
+                self.own = found;
+            }
+            if connects(found) {
+                return true;
+            }
+            if position > 0 && self.needs_chains {
+                self.add_to_chains(ty, to, false);
+            }
+        }
+        false
+    }
+
+    /// Add the pairs of the declared bound `upper` that a path has reached, if its wildcards count.
+    /// Returns whether there are more now.
+    fn add_reached(&mut self, upper: SourceType, is_within: Certain) -> bool {
+        match is_within {
+            Ok(true) => false,
+            Ok(false) => {
+                let before = self.pairs().len();
+                self.question.add_pairs([upper]);
+                self.pairs().len() > before
+            }
+            Err(_) => {
+                if self.has_more_in(upper) {
+                    self.pairs_mut().add_unknown();
+                }
+                false
+            }
+        }
+    }
+
+    /// Whether a step leads from `from` to its supertype `to`.
+    fn step(&mut self, from: SourceType, to: SourceType) -> Certain {
+        let found = self.question.step(from, to).is_subtype();
+        self.has_open_step |= found.is_err();
+        found
+    }
+
     /// The array of `upper` with `depth` dimensions more. Nothing if it has many more dimensions
     /// than the types of the question and of the pairs: a path could lead to ever larger arrays.
     fn within_limit(&self, upper: SourceType, depth: u8, to: SourceType) -> Option<SourceType> {
-        let dims = self.pairs.found.iter().map(|pair| match pair {
+        let dims = self.pairs().found.iter().map(|pair| match pair {
             Pair::Known { lower, upper, .. } => lower.dims().max(upper.dims()),
             Pair::Unknown => 0,
         });
@@ -469,20 +562,7 @@ impl<'c, 'l> Search<'c, 'l> {
             Pair::Unknown => false,
         };
         to.has_arguments()
-            && (self.from.is_array() || to.is_array() || self.pairs.found.iter().any(is_array))
-    }
-
-    /// Add the pairs of the declared bound `ty`, which a path has reached. Its captures get numbers
-    /// that no capture of the question has, and the later ones there get others than these.
-    fn add_reached(&mut self, ty: SourceType) {
-        let all = self
-            .question
-            .pairs
-            .as_mut()
-            .expect("the question has pairs");
-        self.pairs.captures = self.pairs.captures.max(all.captures);
-        self.pairs.add(self.classes, ty);
-        all.captures = self.pairs.captures;
+            && (self.from.is_array() || to.is_array() || self.pairs().found.iter().any(is_array))
     }
 }
 
@@ -511,9 +591,10 @@ enum Pair {
     Known {
         lower: SourceType,
         upper: SourceType,
-        /// Whether the lower bound is certainly a subtype of the declared one. An unchecked
-        /// conversion can then follow after the declared one, which is raw or has a wildcard.
-        is_within: bool,
+        /// Whether the lower bound is a subtype of the declared one without this pair, too. The
+        /// wildcards of the declared one do not count then, but an unchecked conversion can follow
+        /// after it.
+        is_within: Certain,
     },
     /// Stands for all pairs that the search does not find.
     Unknown,
@@ -526,7 +607,7 @@ impl Pair {
         matches!(
             self,
             Self::Known {
-                is_within: true,
+                is_within: Ok(true),
                 ..
             }
         )
@@ -540,24 +621,6 @@ impl Pair {
             Pair::Unknown => None,
         }
     }
-
-    /// `lower` for the declared bound.
-    fn upper(self, classes: &ClassTable<'_>) -> Option<UpperType> {
-        match self {
-            Pair::Known { upper, .. } => known_erasure(classes, upper),
-            Pair::Unknown => None,
-        }
-    }
-}
-
-/// A type at one end of a path.
-#[derive(Clone, Copy)]
-enum End {
-    Type(UpperType),
-    /// A type variable for whose bounds the question is asked, too. Apart from these, only a bound
-    /// that names it leads from it or to it.
-    Variable,
-    Unknown,
 }
 
 /// What the search for pairs has not looked at yet.
@@ -565,6 +628,18 @@ enum Open {
     /// A type whose supertypes count, too. For a type variable these are its bounds.
     Type(SourceType),
     Capture(Capture),
+}
+
+/// Which pairs a list holds beside those of the types that are added to it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Extent {
+    /// Those of the declared bounds that a path has reached.
+    Reached,
+    /// Those of all declared bounds in the pairs.
+    All,
+    /// Those of all declared bounds, for a comparison of a lower bound with a declared one. That
+    /// makes no further such comparison, as a bound can name its own type variable.
+    OfBound,
 }
 
 /// The pairs that count for a comparison.
@@ -578,8 +653,7 @@ pub(super) struct Pairs {
     /// That of the last type that a comparison has captured, here or in the question that has these
     /// pairs. The types can name its type variables.
     pub(super) comparisons: u32,
-    /// Whether those of the declared bounds in the pairs count, too.
-    has_bounds: bool,
+    extent: Extent,
     /// The work that is left for the search.
     work: usize,
 }
@@ -594,27 +668,27 @@ pub(super) struct Mark {
 impl Pairs {
     /// The pairs for a comparison outside a call with `ty` on the left.
     pub(super) fn of_type(classes: &ClassTable<'_>, ty: SourceType) -> Self {
-        let mut pairs = Self::new();
+        let mut pairs = Self::new(Extent::All);
         pairs.add(classes, ty);
         pairs
     }
 
     /// The pairs of the captures of `types`.
     fn of_types(classes: &ClassTable<'_>, types: impl IntoIterator<Item = SourceType>) -> Self {
-        let mut pairs = Self::new();
+        let mut pairs = Self::new(Extent::All);
         for ty in types {
             pairs.add(classes, ty);
         }
         pairs
     }
 
-    fn new() -> Self {
+    fn new(extent: Extent) -> Self {
         Self {
+            extent,
             found: Vec::new(),
             visited: Vec::new(),
             captures: 0,
             comparisons: 0,
-            has_bounds: true,
             work: MAX_WORK,
         }
     }
@@ -630,6 +704,22 @@ impl Pairs {
     pub(super) fn reset(&mut self, mark: Mark) {
         self.found.truncate(mark.found);
         self.visited.truncate(mark.visited);
+    }
+
+    /// Whether a comparison with these pairs follows paths. Else a "no" that one can change stays
+    /// open.
+    pub(super) fn are_followed(&self) -> bool {
+        self.extent == Extent::Reached
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.found.len()
+    }
+
+    /// Take over the work and the numbers that `used`, a copy for an inner question, has left.
+    pub(super) fn continue_from(&mut self, used: &Self) {
+        self.work = used.work;
+        self.captures = used.captures;
     }
 
     /// Whether the capture of `ty` has pairs that are not among these.
@@ -652,78 +742,25 @@ impl Pairs {
         })
     }
 
-    /// Whether type variables with lower bounds can lead from `from` to `to`: the first step goes
-    /// to a lower bound, and the last one comes from a declared bound, perhaps of another type
-    /// variable. Whether the steps between them connect is left open.
-    fn has_path(
+    /// Whether a path can lead away from a type with the erasure `from`. If none does, the pairs
+    /// change nothing: a path begins with a step to a lower bound, and only that can reach a bound
+    /// whose wildcards count then. An erasure that is not known can have each step. A bound that
+    /// the class of the lower bound has, too, matters only if an unchecked conversion can follow.
+    pub(super) fn can_have_path(
         &self,
         classes: &ClassTable<'_>,
-        from: End,
-        to: End,
+        from: Option<UpperType>,
         can_be_unchecked: bool,
     ) -> bool {
-        let counts = |pair: &&Pair| can_be_unchecked || !pair.is_within();
-        let found = || self.found.iter().filter(counts);
-        let from_dims = match from {
-            End::Type(from) => from.dims(),
-            End::Variable | End::Unknown => 0,
-        };
-        let is_start = |pair: &Pair| match (pair.lower(classes), from) {
-            (None, _) | (_, End::Unknown) => true,
-            (_, End::Variable) => false,
-            (Some(lower), End::Type(from)) => {
-                (0..=from_dims).any(|it| fits(classes, Some(from), lower.array(it).ok()))
-            }
-        };
-        if !found().any(is_start) {
-            return false;
-        }
-        // Else no step leads to more dimensions than those of `from`.
-        let can_grow = !matches!(from, End::Type(_))
-            || found().any(|it| it.upper(classes).is_none_or(UpperType::is_array));
-        let is_end = |pair: &Pair| match (pair.upper(classes), to) {
-            (None, _) | (_, End::Unknown) => true,
-            (_, End::Variable) => false,
-            (Some(upper), End::Type(to)) => {
-                // An array with more dimensions fits only if one more is enough.
-                let most = if can_grow {
-                    to.dims().saturating_add(1)
-                } else {
-                    from_dims
-                };
-                (0..=most).any(|it| fits(classes, upper.array(it).ok(), Some(to)))
-            }
-        };
-        found().any(is_end)
-    }
-
-    /// `has_path` for two types inside a comparison.
-    pub(super) fn has_path_between(
-        &self,
-        question: &Question<'_, '_>,
-        from: SourceType,
-        to: SourceType,
-        can_be_unchecked: bool,
-    ) -> bool {
-        let classes = question.classes;
-        let end = |ty| known_erasure(classes, ty).map_or(End::Unknown, End::Type);
-        let from = if question.variable(from).is_some() {
-            End::Variable
-        } else {
-            end(from)
-        };
-        let to = match question.variable(to) {
-            Some((capture, position)) => match wildcard(classes, &capture, position) {
-                Ok(TypeArgument::Super(lower)) => {
-                    let lower = lower.array(to.dims());
-                    lower.map_or(End::Unknown, end)
-                }
-                Ok(_) => End::Variable,
-                Err(_) => End::Unknown,
-            },
-            None => end(to),
-        };
-        self.has_path(classes, from, to, can_be_unchecked)
+        let dims = from.map_or(0, |it| it.dims());
+        let mut found = self.found.iter();
+        found.any(|pair| {
+            let lower = pair.lower(classes);
+            // An array has the steps of its components, too (JLS 25 §4.10.3).
+            let array = |dims| lower.and_then(|it| it.array(dims).ok());
+            (can_be_unchecked || !pair.is_within())
+                && (0..=dims).any(|it| fits(classes, from, array(it)))
+        })
     }
 
     /// Add the pairs of the capture of the type `ty` of an expression and of those that it
@@ -743,8 +780,8 @@ impl Pairs {
     }
 
     /// Add the pairs of a type whose supertypes count: of its capture, of those that this mentions,
-    /// of the bounds of a type variable, and of the bounds in the pairs. The bounds can have ever
-    /// larger types. If that is too much work, a pair of unknown types stands for the others.
+    /// of the bounds of a type variable, and of the bounds in the pairs if `extent` includes them.
+    /// The bounds can have ever larger types. If that is too much work, a pair of unknown types stands for the others.
     pub(super) fn add(&mut self, classes: &ClassTable<'_>, ty: SourceType) {
         self.add_open(classes, vec![Open::Type(ty)]);
     }
@@ -840,7 +877,8 @@ impl Pairs {
         self.found.push(Pair::Unknown);
     }
 
-    /// Add the pairs of `capture`, which has a lower bound, and the bounds in them to `open`.
+    /// Add the pairs of `capture`, which has a lower bound, and to `open` the bounds in them if
+    /// `extent` includes them.
     fn add_capture(&mut self, classes: &ClassTable<'_>, capture: &Capture, open: &mut Vec<Open>) {
         let levels = classes.types().arguments(capture.arguments);
         let class = known_class(classes, capture.class);
@@ -873,11 +911,11 @@ impl Pairs {
                 // The step to a bound that is certain exists without the type variable, too, so the
                 // wildcards in it do not count. An unchecked conversion can follow after a raw
                 // bound and after one with a wildcard, without the types between the bounds.
-                let is_within = self.is_certain_subtype(classes, lower, bound);
+                let is_within = self.is_own_subtype(classes, lower, bound);
                 let is_same = lower == bound && bound.arguments() == TypeArguments::None;
                 let is_before_raw =
                     own_view(classes, bound) != View::NotRaw || has_wildcard(classes, bound);
-                if is_within && (is_same || !is_before_raw) {
+                if is_within == Ok(true) && (is_same || !is_before_raw) {
                     continue;
                 }
                 self.found.push(Pair::Known {
@@ -889,29 +927,41 @@ impl Pairs {
                 if matches!(bound.element().0, SourceElement::Unknown(_)) {
                     self.add_unknown();
                 }
-                if self.has_bounds && !is_within {
+                if self.extent != Extent::Reached && is_within != Ok(true) {
                     open.push(Open::Type(bound));
                 }
             }
         }
     }
 
-    /// Whether `ty` is a subtype of `other` without the pairs.
-    fn is_certain_subtype(
+    /// Whether `ty` is a subtype of `other` without these pairs. Those of the captures that this
+    /// comparison makes itself count (JLS 25 §4.10.2), but if they can change a "no", the answer is
+    /// open.
+    fn is_own_subtype(
         &mut self,
         classes: &ClassTable<'_>,
         ty: SourceType,
         other: SourceType,
-    ) -> bool {
+    ) -> Certain {
+        if self.extent == Extent::OfBound {
+            return Ok(false);
+        }
+        let own = Self {
+            work: self.work,
+            ..Self::new(Extent::OfBound)
+        };
         let mut question = Question {
             captures: self.comparisons,
             work: self.work,
+            paths: Some(Box::new(Paths::new(own))),
             ..Question::new(classes)
         };
         let found = question.is_subtype(ty, other);
         self.comparisons = question.captures;
-        self.work = question.work;
-        found == Ok(true)
+        // The comparison and the search for its pairs each count their work.
+        let of_pairs = question.paths.map_or(0, |it| self.work - it.pairs.work);
+        self.work = question.work.saturating_sub(of_pairs);
+        found
     }
 }
 
@@ -934,7 +984,7 @@ pub(in crate::sema) fn can_be_below_lower_bound(
     types: [SourceType; 2],
 ) -> bool {
     let pairs = Pairs::of_types(classes, types);
-    let is_below = |ty| pairs.has_path(classes, End::Type(classes.upper(ty)), End::Unknown, false);
+    let is_below = |ty| pairs.can_have_path(classes, Some(classes.upper(ty)), false);
     types.into_iter().any(is_below)
 }
 
@@ -947,7 +997,7 @@ fn can_have_wildcards(ty: SourceType) -> bool {
 
 /// The erasure of `ty`. Nothing for a type variable of a capture, and if a class file is missing
 /// or damaged.
-fn known_erasure(classes: &ClassTable<'_>, ty: SourceType) -> Option<UpperType> {
+pub(super) fn known_erasure(classes: &ClassTable<'_>, ty: SourceType) -> Option<UpperType> {
     erased(classes, ty).ok()?.ok()
 }
 

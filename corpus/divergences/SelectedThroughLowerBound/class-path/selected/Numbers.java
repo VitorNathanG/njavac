@@ -1,11 +1,21 @@
 package selected;
 
+import java.util.List;
+
 public class Numbers<T extends Number> {
     public void over(Number item) {
         System.out.println("Number");
     }
 
     public void over(Object item) {
+        System.out.println("Object");
+    }
+
+    public void each(List<? extends Number> items) {
+        System.out.println("List<? extends Number>");
+    }
+
+    public void each(Object item) {
         System.out.println("Object");
     }
 
