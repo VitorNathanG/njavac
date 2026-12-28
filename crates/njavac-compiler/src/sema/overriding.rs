@@ -292,7 +292,7 @@ fn check_final_methods(class: &Class, types: &[Supertype]) -> SemaResult<()> {
             .filter(|it| it.flags & ACC_FINAL != 0 && is_overridable(types, owner, it.flags, 0));
         for method in fixed {
             let own = types[0].record.jvm_method(&method.name, &method.descriptor);
-            if own.as_ref().is_some_and(is_instance) {
+            if own.is_some_and(|(_, it)| is_instance(&it)) {
                 let message = format!(
                     "overriding the final method `{}` of `{}` only in the JVM is unsupported",
                     method.name,

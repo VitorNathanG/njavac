@@ -888,6 +888,12 @@ pub(crate) fn direct_supertypes(record: &ClassFileRecord) -> impl Iterator<Item 
 }
 
 impl Supertype {
+    /// The position of the class with `record`, which is one of `types`.
+    pub(crate) fn position_of(types: &[Supertype], record: &ClassFileRecord) -> usize {
+        let position = types.iter().position(|it| it.record.is_same(record));
+        position.expect("the hierarchy has the class of a member that was found in it")
+    }
+
     /// The positions of the first types that satisfy `declares` on each path from the
     /// class at the start of `types` upwards.
     pub(crate) fn declaring(

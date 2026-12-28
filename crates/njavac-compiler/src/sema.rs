@@ -2689,7 +2689,7 @@ fn resolve_constant_values(
         ) -> Option<(SourceType, ConstantFact)> {
             let (ty, constant) = match field {
                 FoundField::Source(id) => (self.fields[id.0].source_type, self.resolve_field(id)),
-                FoundField::Library { field, view } => {
+                FoundField::Library { field, view, .. } => {
                     let field = library_field(self.classes, owner, field, view, span);
                     let (field, ty) = self.found(field)?;
                     (ty, field.constant)

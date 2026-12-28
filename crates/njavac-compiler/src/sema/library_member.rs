@@ -784,16 +784,6 @@ pub(super) fn result_type(
     }
 }
 
-/// The position of the class in `types` that declares `method`, a method of the first one.
-pub(super) fn declaring_position(types: &[Supertype], method: &MethodRecord) -> usize {
-    let is_declaring = |ty: &Supertype| {
-        let mut methods = ty.record.methods.iter();
-        methods.any(|it| std::ptr::eq(it, method))
-    };
-    let position = types.iter().position(is_declaring);
-    position.expect("the owner has the method")
-}
-
 pub(super) fn is_abstract(record: &ClassFileRecord) -> bool {
     record.flags & ACC_ABSTRACT != 0
 }

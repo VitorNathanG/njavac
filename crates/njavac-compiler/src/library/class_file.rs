@@ -344,13 +344,25 @@ impl ClassFileRecord {
         positions.map(|&it| (it, &self.methods[it]))
     }
 
-    /// The method that the JVM finds in the class for `name` and `descriptor`.
-    pub(crate) fn jvm_method(&self, name: &str, descriptor: &str) -> Option<&MethodRecord> {
-        let mut declared = self.methods_named(name).map(|(_, method)| method);
-        let declared = declared.find(|it| it.descriptor == descriptor);
+    /// Whether this is the record of the same class: each class has one.
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+
+    /// The method that the JVM finds in the class for `name` and `descriptor`, and its position if
+    /// the class declares it.
+    pub(crate) fn jvm_method(
+        &self,
+        name: &str,
+        descriptor: &str,
+    ) -> Option<(Option<usize>, &MethodRecord)> {
+        let mut declared = self.methods_named(name);
+        let declared = declared.find(|(_, it)| it.descriptor == descriptor);
+        let declared = declared.map(|(position, method)| (Some(position), method));
         declared.or_else(|| {
             let mut others = self.undeclared_methods();
-            others.find(|it| it.name == name && it.descriptor == descriptor)
+            let found = others.find(|it| it.name == name && it.descriptor == descriptor);
+            found.map(|method| (None, method))
         })
     }
 

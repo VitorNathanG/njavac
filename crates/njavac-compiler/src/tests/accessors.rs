@@ -27,6 +27,7 @@ fn class_files() -> (Root, Library) {
             .constant(Value::Int(3))
             .field(PROTECTED | FINAL, "r", "Ll/Res;")
             .field(PROTECTED, "q", "Ll/Res;")
+            .method(PUBLIC, "m", "()V")
             .method(PROTECTED, "m", "(I)J")
             .throws(&["java/io/IOException"])
             .method(PROTECTED, "m", "(JD)V")

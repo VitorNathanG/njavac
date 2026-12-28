@@ -22,7 +22,55 @@ pub(crate) struct Member<'t> {
     pub(crate) method: &'t MethodRecord,
 }
 
-/// The place of a method that a class has.
+/// The place of a method that a search has found: its identity in all hierarchies.
+#[derive(Clone, Copy)]
+pub(crate) struct MethodPlace<'c> {
+    declaring: &'c ClassFileRecord,
+    /// The position among the methods of the record. A constructor of a source class, which its
+    /// record does not have, has the position among the constructors of the class.
+    position: usize,
+}
+
+impl<'c> MethodPlace<'c> {
+    pub(crate) fn new(declaring: &'c ClassFileRecord, position: usize) -> Self {
+        Self {
+            declaring,
+            position,
+        }
+    }
+
+    /// The class that declares the method.
+    pub(crate) fn declaring(self) -> &'c ClassFileRecord {
+        self.declaring
+    }
+
+    pub(crate) fn position(self) -> usize {
+        self.position
+    }
+
+    /// The record of the method, which is no constructor of a source class.
+    pub(crate) fn method(self) -> &'c MethodRecord {
+        &self.declaring.methods[self.position]
+    }
+
+    /// The method in a hierarchy that has its class.
+    pub(crate) fn member_of(self, types: &[Supertype]) -> Member<'_> {
+        let owner = Supertype::position_of(types, self.declaring);
+        Member {
+            owner,
+            position: self.position,
+            method: &types[owner].record.methods[self.position],
+        }
+    }
+}
+
+impl PartialEq for MethodPlace<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.declaring.is_same(other.declaring) && self.position == other.position
+    }
+}
+
+/// The position in one hierarchy of a method that a class has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct MemberPosition {
     /// The position of the declaring type among the types of the hierarchy.
@@ -71,7 +119,7 @@ impl Hierarchy {
             return known.clone();
         }
         let found: KnownMethods = methods(table, &self.types, name)
-            .map(|members| members.iter().map(Member::place).collect());
+            .map(|members| members.iter().map(Member::member_position).collect());
         // The search in a class and `Object` is short, unless both declare the name.
         if self.types.len() > 2 {
             let mut methods = self.methods.borrow_mut();
@@ -83,10 +131,15 @@ impl Hierarchy {
 
 impl Member<'_> {
     pub(crate) fn is_same(&self, other: &Self) -> bool {
-        self.place() == other.place()
+        self.member_position() == other.member_position()
     }
 
-    fn place(&self) -> MemberPosition {
+    /// The place of this method, which is that of a hierarchy with `types`.
+    pub(crate) fn place<'t>(&self, types: &'t [Supertype]) -> MethodPlace<'t> {
+        MethodPlace::new(&types[self.owner].record, self.position)
+    }
+
+    fn member_position(&self) -> MemberPosition {
         MemberPosition {
             owner: self.owner,
             position: self.position,
@@ -209,7 +262,8 @@ struct Overriding {
 /// Whether `method` overrides `other` according to the pairs of a class.
 fn is_pair(pairs: &[Overriding], method: &Member<'_>, other: &Member<'_>) -> Certain {
     let mut pairs = pairs.iter();
-    let pair = pairs.find(|it| (it.method, it.other) == (method.place(), other.place()));
+    let pair = pairs
+        .find(|it| (it.method, it.other) == (method.member_position(), other.member_position()));
     pair.map_or(Ok(false), |it| it.certain.map(|()| true))
 }
 
@@ -638,7 +692,7 @@ impl<'t> NamedMethods<'t> {
                     let (method, other) = (&method.member, &other.member);
                     // The reason for a missing answer does not count.
                     if answer.ok() != is_pair(&found[position], method, other).ok() {
-                        let (method, other) = (method.place(), other.place());
+                        let (method, other) = (method.member_position(), other.member_position());
                         let pairs = &mut found[position];
                         pairs.retain(|it| (it.method, it.other) != (method, other));
                         pairs.push(Overriding {
@@ -736,7 +790,7 @@ impl<'t> NamedMethods<'t> {
     pub(crate) fn seen(&self) -> Vec<(Member<'t>, Certain)> {
         let seen = self.seen[0].iter();
         let mut seen: Vec<_> = seen.map(|it| (it.member, it.is_member)).collect();
-        seen.sort_unstable_by_key(|(it, _)| it.place());
+        seen.sort_unstable_by_key(|(it, _)| it.member_position());
         seen
     }
 

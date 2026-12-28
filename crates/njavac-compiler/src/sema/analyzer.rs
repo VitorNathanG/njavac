@@ -1138,6 +1138,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 (target, var, info.source_type, is_inherited)
             }
             FoundField::Library {
+                declaring,
                 field: record,
                 view,
             } => {
@@ -1151,7 +1152,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     capture: view.capture(),
                 };
                 let own = self.class.classes.record(owner)?;
-                let is_inherited = !own.fields.iter().any(|it| std::ptr::eq(it, record));
+                let is_inherited = !declaring.is_same(own);
                 (
                     target,
                     ResolvedVar::LibraryField { id, access },

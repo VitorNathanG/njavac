@@ -393,9 +393,11 @@ impl<'a> Inheritance<'a> {
 
     /// The method that an object of the class runs for a call of `method`.
     fn selected(&self, method: &Member<'_>) -> Option<JvmMethod<'_>> {
-        let owner = method.owner;
-        let method = &self.types[owner].record.methods[method.position];
-        JvmMethod { owner, method }.selected(self.types)
+        let member = Member {
+            method: &self.types[method.owner].record.methods[method.position],
+            ..*method
+        };
+        JvmMethod::from(member).selected(self.types)
     }
 
     /// Whether an object of the class runs `member` for a call of `other`.
@@ -408,7 +410,7 @@ impl<'a> Inheritance<'a> {
             return false;
         }
         let mut path = found.path(self.types);
-        path.any(|it| std::ptr::eq(it.method, member.method))
+        path.any(|it| it.as_member().is_some_and(|it| it.is_same(member)))
     }
 
     /// The erased parameters of `member` and of the methods that it overrides, and whether it is
@@ -534,7 +536,7 @@ impl<'a> Inheritance<'a> {
             }
         }
         let class = self.classes.type_in_body(self.id);
-        let thrown = exceptions_of_member(self.classes, class, member.method)?;
+        let thrown = exceptions_of_member(self.classes, class, member.place(self.types))?;
         let permitted = erased_exceptions(self.classes, other.method);
         let known = thrown.iter().filter(|it| it.is_exact());
         if has_unpermitted_exception(self.classes, known.map(|it| it.class), &permitted)? {

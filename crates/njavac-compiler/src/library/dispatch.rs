@@ -1,6 +1,7 @@
 //! The method that the JVM finds for a name and a descriptor (JVMS 25 §5.4.3.3, §5.4.6).
 
 use super::hierarchy::{is_overridable, is_supertype};
+use super::members::{Member, MethodPlace};
 use super::{
     ACC_PRIVATE, ACC_PUBLIC, ACC_STATIC, MethodRecord, SearchStart, Supertype, direct_supertypes,
 };
@@ -12,10 +13,36 @@ const MAX_BRIDGES: usize = 255;
 #[derive(Clone, Copy)]
 pub(crate) struct JvmMethod<'t> {
     pub(crate) owner: usize,
+    /// The position among the methods of that type. A synthetic method and a bridge have none.
+    position: Option<usize>,
     pub(crate) method: &'t MethodRecord,
 }
 
+impl<'t> From<Member<'t>> for JvmMethod<'t> {
+    fn from(member: Member<'t>) -> Self {
+        Self {
+            owner: member.owner,
+            position: Some(member.position),
+            method: member.method,
+        }
+    }
+}
+
 impl<'t> JvmMethod<'t> {
+    /// The place of this method, if its type declares it.
+    pub(crate) fn place(self, types: &'t [Supertype]) -> Option<MethodPlace<'t>> {
+        Some(self.as_member()?.place(types))
+    }
+
+    /// This method as a member of its type, if that declares it.
+    pub(crate) fn as_member(self) -> Option<Member<'t>> {
+        Some(Member {
+            owner: self.owner,
+            position: self.position?,
+            method: self.method,
+        })
+    }
+
     /// The method for the type at the start of `types`: the first one of the class and its
     /// superclasses, whether or not the class inherits it, or else one of the interfaces.
     pub(crate) fn find(types: &'t [Supertype], name: &str, descriptor: &str) -> Option<Self> {
@@ -50,8 +77,12 @@ impl<'t> JvmMethod<'t> {
         name: &str,
         descriptor: &str,
     ) -> Option<Self> {
-        let method = types[owner].record.jvm_method(name, descriptor)?;
-        Some(Self { owner, method })
+        let (position, method) = types[owner].record.jvm_method(name, descriptor)?;
+        Some(Self {
+            owner,
+            position,
+            method,
+        })
     }
 
     /// The most specific method of the superinterfaces of the type at `start`.

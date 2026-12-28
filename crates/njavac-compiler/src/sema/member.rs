@@ -8,9 +8,9 @@ use crate::ast::Name;
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::library::{
     ACC_PRIVATE, ACC_PROTECTED, ACC_STATIC, Access, ClassFileRecord, FieldRecord, LibraryError,
-    MethodRecord, Origin, Supertype, View, is_inherited,
+    MethodPlace, MethodRecord, Origin, Supertype, View, is_inherited,
 };
-use crate::source_type::{CaptureId, ClassId, ClassType, ClassUse, JAVA_LANG_OBJECT, Unknown};
+use crate::source_type::{CaptureId, ClassId, ClassType, ClassUse, Unknown};
 use crate::span::Span;
 use crate::types::ClassTable;
 
@@ -28,6 +28,8 @@ pub(super) struct Members<'a> {
 pub(super) enum FoundField<'a> {
     Source(FieldId),
     Library {
+        /// The class that declares the field.
+        declaring: &'a ClassFileRecord,
         field: &'a FieldRecord,
         view: MemberView<'a>,
     },
@@ -58,37 +60,45 @@ pub(super) enum NamedVariable<'a> {
 /// The declaration of a method or constructor.
 #[derive(Clone, Copy)]
 pub(super) enum FoundMethod<'a> {
-    Source(&'a MethodHeader),
+    Source {
+        header: &'a MethodHeader,
+        place: MethodPlace<'a>,
+    },
     Library {
         method: &'a MethodRecord,
+        place: MethodPlace<'a>,
         view: MemberView<'a>,
-        /// Whether the class `Object` declares it, and not an interface implicitly.
-        is_of_object: bool,
     },
 }
 
-impl FoundMethod<'_> {
+impl<'a> FoundMethod<'a> {
+    pub(super) fn place(self) -> MethodPlace<'a> {
+        match self {
+            FoundMethod::Source { place, .. } | FoundMethod::Library { place, .. } => place,
+        }
+    }
+
     pub(super) fn is_static(self) -> bool {
         self.flags() & ACC_STATIC != 0
     }
 
     fn flags(self) -> u16 {
         match self {
-            FoundMethod::Source(header) => header.flags(),
+            FoundMethod::Source { header, .. } => header.flags(),
             FoundMethod::Library { method, .. } => method.flags,
         }
     }
 
     pub(super) fn parameter_count(self) -> usize {
         match self {
-            FoundMethod::Source(header) => header.params.len(),
+            FoundMethod::Source { header, .. } => header.params.len(),
             FoundMethod::Library { method, .. } => method.signature.parameters.len(),
         }
     }
 
     pub(super) fn accepts(self, argument_count: usize) -> bool {
         match self {
-            FoundMethod::Source(header) => header.is_potentially_applicable(argument_count),
+            FoundMethod::Source { header, .. } => header.is_potentially_applicable(argument_count),
             FoundMethod::Library { method, .. } => method.is_potentially_applicable(argument_count),
         }
     }
@@ -259,12 +269,13 @@ impl<'a> Members<'a> {
         })
     }
 
-    /// `field`, which the class at `position` of the hierarchy of `class` declares.
+    /// `field` of `declaring`, the class at `position` of the hierarchy of `class`.
     fn library_field(
         self,
         class: ClassUse,
         capture: CaptureId,
         position: usize,
+        declaring: &'a ClassFileRecord,
         field: &'a FieldRecord,
     ) -> Result<FoundField<'a>, LibraryError> {
         let view = if field.ty.generic.is_some() && !field.is_static() {
@@ -272,18 +283,22 @@ impl<'a> Members<'a> {
         } else {
             MemberView::DECLARED
         };
-        Ok(FoundField::Library { field, view })
+        Ok(FoundField::Library {
+            declaring,
+            field,
+            view,
+        })
     }
 
-    /// `method` of `declaring`, the class at `position` of the hierarchy of `class`.
+    /// The method at `place`, which the class at `position` of the hierarchy of `class` declares.
     pub(super) fn library_method(
         self,
         class: ClassUse,
         capture: CaptureId,
         position: usize,
-        declaring: &ClassFileRecord,
-        method: &'a MethodRecord,
+        place: MethodPlace<'a>,
     ) -> Result<FoundMethod<'a>, LibraryError> {
+        let method = place.method();
         // Unmatched parameters stay unknown in a raw type too.
         let has_view = !method.signature.is_erased()
             && !method.is_static()
@@ -293,11 +308,10 @@ impl<'a> Members<'a> {
         } else {
             MemberView::DECLARED
         };
-        let is_of_object = declaring.name == JAVA_LANG_OBJECT && !declaring.is_interface();
         Ok(FoundMethod::Library {
             method,
+            place,
             view,
-            is_of_object,
         })
     }
 
@@ -329,7 +343,7 @@ impl<'a> Members<'a> {
             return Ok(found);
         } else if record.fields.iter().any(|it| it.name == name) {
             for field in record.fields.iter().filter(|it| it.name == name) {
-                let member = self.library_field(searched, capture, 0, field)?;
+                let member = self.library_field(searched, capture, 0, record, field)?;
                 found.add(record, field.flags, member, access);
             }
             return Ok(found);
@@ -340,7 +354,7 @@ impl<'a> Members<'a> {
             let record = &class.fields[position];
             let field = match self.source_class(class) {
                 Some(class) => FoundField::Source(self.of(class).field_at(position)),
-                None => self.library_field(searched, capture, owner, record)?,
+                None => self.library_field(searched, capture, owner, class, record)?,
             };
             if is_inherited(types, owner, record.flags) {
                 found.add(class, record.flags, field, access);
@@ -411,9 +425,13 @@ impl<'a> Members<'a> {
             let class = &hierarchy.types[member.owner].record;
             let record = &class.methods[member.position];
             let flags = record.flags;
+            let place = MethodPlace::new(class, member.position);
             let method = match self.source_class(class) {
-                Some(class) => FoundMethod::Source(&self.of(class).method_headers[member.position]),
-                None => self.library_method(searched, capture, member.owner, class, record)?,
+                Some(class) => FoundMethod::Source {
+                    header: &self.of(class).method_headers[member.position],
+                    place,
+                },
+                None => self.library_method(searched, capture, member.owner, place)?,
             };
             if accepts(method) {
                 found.add(class, flags, method, access);
@@ -435,6 +453,14 @@ impl<'a> Members<'a> {
         Ok(methods.undecided.is_some()
             || fields.usable.into_iter().any(|it| self.is_static(it))
             || methods.usable.into_iter().any(FoundMethod::is_static))
+    }
+
+    /// The class that declares `field`.
+    pub(super) fn declaring_class(self, field: FoundField<'a>) -> &'a ClassFileRecord {
+        match field {
+            FoundField::Source(id) => self.classes.source_record(self.fields[id.index()].owner),
+            FoundField::Library { declaring, .. } => declaring,
+        }
     }
 
     pub(super) fn field_flags(self, field: FoundField<'_>) -> u16 {

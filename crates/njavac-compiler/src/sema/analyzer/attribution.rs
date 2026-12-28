@@ -14,8 +14,8 @@ use std::iter;
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::{
     ACC_PRIVATE, ACC_PROTECTED, ACC_STATIC, Access, CLONEABLE, ClassFileRecord, JAVA_LANG_CLASS,
-    JvmMethod, LibraryError, Member, MethodRecord, NamedMethods, Origin, SERIALIZABLE, Selection,
-    Supertype, is_inherited, is_supertype,
+    JvmMethod, LibraryError, MethodPlace, MethodRecord, NamedMethods, Origin, SERIALIZABLE,
+    Selection, Supertype, is_inherited, is_supertype,
 };
 use crate::span::Span;
 
@@ -29,8 +29,8 @@ use super::super::conversion::{
     step_of_permitted, with_cast,
 };
 use super::super::library_member::{
-    MemberView, NoType, Parameter, declared_type, declaring_position, erased_parameters,
-    is_abstract, is_signature_polymorphic, parameter_types, record_lower_bound, result_type,
+    MemberView, NoType, Parameter, declared_type, erased_parameters, is_abstract,
+    is_signature_polymorphic, parameter_types, record_lower_bound, result_type,
 };
 use super::super::member::{Denied, Found, FoundMethod, undecided_methods};
 use super::super::overriding::invocation;
@@ -460,7 +460,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let types = classes.supertypes(ClassType::Source(self.class.this_class()))?;
         let position = position_of(classes, types, interface)?;
         let position = position.expect("the interface is a direct supertype");
-        let member = self.member_of(types, &chosen.method);
+        let member = chosen.method.place().member_of(types);
         let named = NamedMethods::new(classes.types(), types, &name.text);
         for &direct in types[0].parents.iter().filter(|it| **it != position) {
             match named.is_overridden(direct, &member) {
@@ -1951,20 +1951,26 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     ) -> SemaResult<Vec<MethodCandidate<'c>>> {
         let mut candidates = Vec::with_capacity(methods.len());
         for method in methods {
+            let declaring = method.place().declaring();
             candidates.push(match method {
-                FoundMethod::Source(header) => MethodCandidate::Declared { owner, header },
+                FoundMethod::Source { header, place } => MethodCandidate::Declared {
+                    owner,
+                    header,
+                    place,
+                },
                 FoundMethod::Library {
                     method,
+                    place,
                     view,
-                    is_of_object,
                 } => MethodCandidate::Library {
                     // JLS 25 §13.1
-                    owner: if is_of_object {
+                    owner: if declaring.name == JAVA_LANG_OBJECT && !declaring.is_interface() {
                         ClassType::Object
                     } else {
                         owner
                     },
                     method,
+                    place,
                     view,
                     params: parameter_types(self.class.classes, method, view)?,
                 },
@@ -2386,7 +2392,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 // Type arguments can make different signatures equivalent. Without exactly one
                 // concrete method, one is the most specific only if the declared parameters have
                 // equal erasures (JLS 25 §15.12.2.5).
-                if let Some(concrete) = self.only_concrete(&candidates)? {
+                if let Some(concrete) = only_concrete(&candidates) {
                     let method = candidates.swap_remove(concrete);
                     self.require_accessible_component(&method, phase, callee)?;
                     return Ok(Chosen::only(method, phase, best[concrete].1));
@@ -2420,39 +2426,6 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             Err(OverloadError::Undecided(reason)) => Err(undecided_call(callee, reason).into()),
             Err(OverloadError::Ambiguous) => Err(ambiguous().into()),
         }
-    }
-
-    /// The position of the only one of `candidates` that is neither `abstract` nor `default`, if
-    /// there is exactly one.
-    #[inline(never)]
-    fn only_concrete(
-        &self,
-        candidates: &[MethodCandidate<'_>],
-    ) -> Result<Option<usize>, LibraryError> {
-        let mut found = None;
-        for (position, candidate) in candidates.iter().enumerate() {
-            let (types, declaring) = self.declaring_type(candidate)?;
-            let is_default = types[declaring].record.is_interface()
-                && !candidate.is_static()
-                && !candidate.is_private();
-            if candidate.is_abstract() || is_default {
-                continue;
-            }
-            if found.is_some() {
-                return Ok(None);
-            }
-            found = Some(position);
-        }
-        Ok(found)
-    }
-
-    /// The hierarchy of the owner of `candidate`, and the position of the class that declares it.
-    fn declaring_type(
-        &self,
-        candidate: &MethodCandidate<'_>,
-    ) -> Result<(&'c [Supertype], usize), LibraryError> {
-        let types = self.class.classes.supertypes(candidate.owner())?;
-        Ok((types, self.member_of(types, candidate).owner))
     }
 
     /// Outside `resolve_method_call`, whose stack frame repeats for nested calls.
@@ -2495,28 +2468,6 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         })
     }
 
-    /// Whether `header`, which is in the list of one class, is in that of `class`.
-    fn declares(&self, class: ClassId, header: &MethodHeader) -> bool {
-        let headers = &self.class.all.of(class).method_headers;
-        headers.as_ptr_range().contains(&std::ptr::from_ref(header))
-    }
-
-    /// Whether `candidate` is the method `found` of `record`, which has its name and descriptor.
-    fn is_method(
-        &self,
-        candidate: &MethodCandidate<'_>,
-        record: &ClassFileRecord,
-        found: &MethodRecord,
-    ) -> bool {
-        match candidate {
-            MethodCandidate::Library { method, .. } => std::ptr::eq(*method, found),
-            MethodCandidate::Declared { header, .. } => {
-                let class = self.class.all.source_class(record);
-                class.is_some_and(|it| self.declares(it, header))
-            }
-        }
-    }
-
     /// Check that the JVM runs the method that the call selects. In class files that were
     /// compiled against other versions of each other, it can find another one with the
     /// descriptor, also one that the class does not inherit or the code cannot use. `part` is the
@@ -2553,28 +2504,24 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         selected_from: Option<ClassType>,
     ) -> SemaResult<()> {
         let classes = self.class.classes;
-        // The JVM finds a method of the class itself first.
-        if let (MethodCandidate::Declared { header, .. }, ClassType::Source(class)) =
-            (&chosen.method, class)
-            && self.declares(class, header)
-        {
-            return Ok(());
-        }
+        let place = chosen.method.place();
         let descriptor = chosen.method.descriptor();
         let record = classes.record(class)?;
+        // The JVM finds a method of the class itself first.
+        if place.declaring().is_same(record) {
+            return Ok(());
+        }
         // The classes of the JDK are of one version.
         if record.origin == Origin::Jdk {
             return Ok(());
         }
         let types = classes.supertypes(class)?;
         let is_of_interface = |owner: usize| types[owner].record.is_interface();
-        let is_chosen =
-            |it: JvmMethod<'_>| self.is_method(&chosen.method, &types[it.owner].record, it.method);
+        let is_chosen = |it: JvmMethod<'_>| it.place(types) == Some(place);
         let found = match selected_from {
             // The selection leaves out the private and static methods of classes.
             Some(part) if is_interface(classes, part) => {
-                let Member { owner, method, .. } = self.member_of(types, &chosen.method);
-                JvmMethod { owner, method }.selected(types)
+                JvmMethod::from(place.member_of(types)).selected(types)
             }
             _ => JvmMethod::find(types, &name.text, descriptor),
         };
@@ -2598,7 +2545,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         // call selects one (JLS 25 §15.12.2.5).
         let is_alternative = |it: JvmMethod<'_>| {
             let mut others = chosen.others.iter();
-            others.any(|other| self.is_method(other, &types[it.owner].record, it.method))
+            others.any(|other| match other {
+                // A bridge passes the call to the method of its class.
+                MethodCandidate::Declared { place, .. } => {
+                    place.declaring().is_same(&types[it.owner].record)
+                }
+                MethodCandidate::Library { place, .. } => it.place(types) == Some(*place),
+            })
         };
         let runs_chosen = |it: JvmMethod<'_>| {
             is_chosen(it)
@@ -2631,8 +2584,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         {
             return Ok(());
         }
-        let message = if !is_usable && is_of_interface(self.member_of(types, &chosen.method).owner)
-        {
+        let message = if !is_usable && place.declaring().is_interface() {
             format!(
                 "a call of method `{}` of an interface beside one of a superclass that is not inherited or accessible is unsupported",
                 name.text
@@ -2658,36 +2610,12 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let Some(found) = found.filter(|it| it.method.is_abstract() && !chosen.is_static()) else {
             return false;
         };
-        let mut methods = types[found.owner].record.methods.iter();
         // A synthetic method is none that the class declares.
-        let Some(position) = methods.position(|it| std::ptr::eq(it, found.method)) else {
+        let Some(found) = found.as_member() else {
             return false;
         };
-        let found = Member {
-            owner: found.owner,
-            position,
-            method: found.method,
-        };
         let named = NamedMethods::new(self.class.classes.types(), types, chosen.name());
-        named.is_equivalent(&self.member_of(types, chosen), &found) == Ok(true)
-    }
-
-    /// The method `candidate`, which one of `types` declares, among theirs.
-    fn member_of<'t>(&self, types: &'t [Supertype], candidate: &MethodCandidate<'_>) -> Member<'t> {
-        let member = types.iter().enumerate().find_map(|(owner, ty)| {
-            let mut methods = ty.record.methods.iter().enumerate();
-            let (position, method) = methods.find(|(_, it)| {
-                it.name == candidate.name()
-                    && it.descriptor == candidate.descriptor()
-                    && self.is_method(candidate, &ty.record, it)
-            })?;
-            Some(Member {
-                owner,
-                position,
-                method,
-            })
-        });
-        member.expect("one of the types has the method")
+        named.is_equivalent(&chosen.place().member_of(types), &found) == Ok(true)
     }
 
     /// The call of a method and the type of its expression.
@@ -2998,17 +2926,18 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let record = classes.record(class)?;
         require_instantiable(record, name, caller)?;
         let constructors = record
-            .methods
-            .iter()
-            .filter(|it| it.name == CONSTRUCTOR_NAME && it.is_potentially_applicable(args.len()));
+            .methods_named(CONSTRUCTOR_NAME)
+            .filter(|(_, it)| it.is_potentially_applicable(args.len()));
         let mut found = Found::nothing();
         let access = self.constructor_access(caller);
         let capture = classes.new_capture(ty);
-        for constructor in constructors {
-            let method = self
-                .class
-                .all
-                .library_method(ty, capture, 0, record, constructor)?;
+        for (position, constructor) in constructors {
+            let method = self.class.all.library_method(
+                ty,
+                capture,
+                0,
+                MethodPlace::new(record, position),
+            )?;
             found.add(record, constructor.flags, method, access);
         }
         let outer = classes.enclosing_instance(class)?;
@@ -3105,11 +3034,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         require_instantiable(record, name, caller)?;
         let mut found = Found::nothing();
         let access = self.constructor_access(caller);
-        for header in headers
+        for (position, header) in headers
             .iter()
-            .filter(|it| it.is_potentially_applicable(args.len()))
+            .enumerate()
+            .filter(|(_, it)| it.is_potentially_applicable(args.len()))
         {
-            found.add(record, header.flags(), FoundMethod::Source(header), access);
+            let place = MethodPlace::new(record, position);
+            let method = FoundMethod::Source { header, place };
+            found.add(record, header.flags(), method, access);
         }
         let candidates = Candidates {
             usable: self.candidates_of(owner, found.usable)?,
@@ -3128,10 +3060,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         };
         let captures = &mut self.expr_facts.captures;
         captures.add_creation(self.class.classes, user, class, name.span);
-        let index = headers
-            .iter()
-            .position(|header| chosen.method.is_same_method(FoundMethod::Source(header)))
-            .expect("selected constructor is declared");
+        let index = chosen.method.place().position();
         let call = ResolvedCall::declared(
             self.class.classes,
             owner,
@@ -3715,6 +3644,19 @@ fn position_of(
     Ok(types.iter().position(|it| it.record.name == record.name))
 }
 
+/// The position of the only one of `candidates` that is neither `abstract` nor `default`, if there
+/// is exactly one.
+fn only_concrete(candidates: &[MethodCandidate<'_>]) -> Option<usize> {
+    let mut concrete = candidates.iter().enumerate().filter(|(_, candidate)| {
+        let is_default = candidate.place().declaring().is_interface()
+            && !candidate.is_static()
+            && !candidate.is_private();
+        !candidate.is_abstract() && !is_default
+    });
+    let (position, _) = concrete.next()?;
+    concrete.next().is_none().then_some(position)
+}
+
 fn unsupported_call(callee: Callee<'_>, reason: &str) -> Diagnostic {
     let message = format!("{reason} in a call of {callee} is unsupported");
     Diagnostic::unsupported_semantic(callee.name.span, message)
@@ -3840,12 +3782,14 @@ pub(super) enum MethodCandidate<'c> {
     Declared {
         owner: ClassType,
         header: &'c MethodHeader,
+        place: MethodPlace<'c>,
     },
     /// A method of a class file, selected from the type `owner`, or a method of the class `Object`
     /// with that class as the `owner`.
     Library {
         owner: ClassType,
         method: &'c MethodRecord,
+        place: MethodPlace<'c>,
         view: MemberView<'c>,
         /// If the type of a parameter is missing, it can be known that the method is not
         /// applicable, but never that it is.
@@ -3853,7 +3797,15 @@ pub(super) enum MethodCandidate<'c> {
     },
 }
 
-impl MethodCandidate<'_> {
+impl<'c> MethodCandidate<'c> {
+    pub(super) fn place(&self) -> MethodPlace<'c> {
+        match self {
+            MethodCandidate::Declared { place, .. } | MethodCandidate::Library { place, .. } => {
+                *place
+            }
+        }
+    }
+
     /// The number of the parameters, which are known.
     fn parameter_count(&self) -> usize {
         match self {
@@ -3926,19 +3878,9 @@ impl MethodCandidate<'_> {
         &descriptor[..end]
     }
 
-    /// Whether this is the method `found`, perhaps selected from another class. Each class
-    /// file has one record.
+    /// Whether this is the method `found`, perhaps selected from another class.
     pub(super) fn is_same_method(&self, found: FoundMethod<'_>) -> bool {
-        match (self, found) {
-            (MethodCandidate::Declared { header, .. }, FoundMethod::Source(other)) => {
-                std::ptr::eq(*header, other)
-            }
-            (
-                MethodCandidate::Library { method, .. },
-                FoundMethod::Library { method: other, .. },
-            ) => std::ptr::eq(*method, other),
-            _ => false,
-        }
+        self.place() == found.place()
     }
 
     pub(super) fn is_protected(&self) -> bool {
@@ -4060,7 +4002,6 @@ impl MethodCandidate<'_> {
     /// arguments (JLS 25 §15.12.2.5). Both are applicable in `phase`.
     fn is_more_specific(
         &self,
-        classes: &ClassTable<'_>,
         call: &CallTypes<'_, '_>,
         other: &Self,
         mut count: usize,
@@ -4073,7 +4014,7 @@ impl MethodCandidate<'_> {
         for position in 0..count {
             let from = self.parameter_for(position, phase).ty;
             let to = other.parameter_for(position, phase).ty;
-            let is_as_specific = self.is_type_as_specific(classes, call, other, from, to)?;
+            let is_as_specific = self.is_type_as_specific(call, other, from, to)?;
             found = all_hold([found, is_as_specific]);
             if found == Ok(false) {
                 break;
@@ -4085,7 +4026,6 @@ impl MethodCandidate<'_> {
     /// Whether the type `from` of a parameter of this method is a subtype of `to`, that of `other`.
     fn is_type_as_specific(
         &self,
-        classes: &ClassTable<'_>,
         call: &CallTypes<'_, '_>,
         other: &Self,
         from: SourceType,
@@ -4094,7 +4034,7 @@ impl MethodCandidate<'_> {
         // Both parameters of one class are raw, or none is.
         let from = match (from.arguments(), to.arguments()) {
             (TypeArguments::Perhaps(hidden), TypeArguments::Perhaps(_))
-                if self.is_declared_beside(classes, other)? =>
+                if self.is_declared_beside(other) =>
             {
                 from.with_arguments(TypeArguments::Given(hidden))
             }
@@ -4103,33 +4043,11 @@ impl MethodCandidate<'_> {
         Ok(argument_relation(call, from, to, Phase::Strict)?.is_subtype())
     }
 
-    /// Whether one class declares this method and `other`, and both or none are `static`.
-    #[inline(never)]
-    fn is_declared_beside(
-        &self,
-        classes: &ClassTable<'_>,
-        other: &Self,
-    ) -> Result<bool, LibraryError> {
-        let (
-            MethodCandidate::Library { owner, method, .. },
-            MethodCandidate::Library { method: other, .. },
-        ) = (self, other)
-        else {
-            return Ok(false);
-        };
-        if method.is_static() != other.is_static() {
-            return Ok(false);
-        }
-        // No class inherits a constructor.
-        if method.name == CONSTRUCTOR_NAME {
-            return Ok(true);
-        }
-        let types = classes.supertypes(*owner)?;
-        let mut methods = types[declaring_position(types, method)]
-            .record
-            .methods
-            .iter();
-        Ok(methods.any(|it| std::ptr::eq(it, *other)))
+    /// Whether one class file declares this method and `other`, and both or none are `static`.
+    fn is_declared_beside(&self, other: &Self) -> bool {
+        matches!(self, MethodCandidate::Library { .. })
+            && self.is_static() == other.is_static()
+            && self.place().declaring().is_same(other.place().declaring())
     }
 
     fn is_abstract(&self) -> bool {
@@ -4144,7 +4062,7 @@ impl MethodCandidate<'_> {
     fn clause(&self) -> Clause<'_> {
         match self {
             MethodCandidate::Declared { header, .. } => Clause::Declared(&header.exceptions),
-            MethodCandidate::Library { method, .. } => Clause::Library(method),
+            MethodCandidate::Library { place, .. } => Clause::Library(*place),
         }
     }
 
@@ -4155,7 +4073,7 @@ impl MethodCandidate<'_> {
         }
     }
 
-    fn is_static(&self) -> bool {
+    pub(super) fn is_static(&self) -> bool {
         match self {
             MethodCandidate::Declared { header, .. } => header.is_static,
             MethodCandidate::Library { method, .. } => method.is_static(),
@@ -4616,12 +4534,11 @@ fn most_specific(
         let mut is_maximal = true;
         for &(other, _) in applicable.iter().filter(|it| it.0 != position) {
             let other = &candidates[other];
-            let is_as_specific = candidate.is_more_specific(classes, call, other, count, phase)?;
+            let is_as_specific = candidate.is_more_specific(call, other, count, phase)?;
             if is_as_specific == Ok(true) {
                 continue;
             }
-            let is_less_specific =
-                other.is_more_specific(classes, call, candidate, count, phase)?;
+            let is_less_specific = other.is_more_specific(call, candidate, count, phase)?;
             let reason = match (is_as_specific, is_less_specific) {
                 (_, Ok(false)) => continue,
                 (Ok(_), Ok(true)) => {

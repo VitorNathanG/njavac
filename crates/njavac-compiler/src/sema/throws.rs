@@ -1,15 +1,15 @@
 //! The types of `throws` clauses (JLS 25 §8.4.6): what a method declares and throws, which
 //! exceptions are checked, and which a clause permits (§11.1.1, §11.2).
 
-use super::library_member::{
-    MemberView, declaring_position, record_bounds, record_lower_bound, type_or_reason,
-};
+use super::library_member::{MemberView, record_bounds, record_lower_bound, type_or_reason};
 use super::relation::CallTypes;
 use super::scope::Scope;
 use super::subtyping::{is_class_subtype, is_reference_subtype};
 use crate::ast::QualifiedName;
 use crate::diagnostic::{Diagnostic, SemaResult};
-use crate::library::{GenericType, JAVA_LANG_THROWABLE, LibraryError, MethodRecord, View};
+use crate::library::{
+    GenericType, JAVA_LANG_THROWABLE, LibraryError, MethodPlace, MethodRecord, Supertype, View,
+};
 use crate::source_type::{
     CaptureId, Certain, ClassType, ClassUse, SourceType, UpperType, known_if,
 };
@@ -207,14 +207,14 @@ impl Exception {
 pub(super) enum Clause<'c> {
     Declared(&'c [SourceType]),
     /// That of a method of a class file.
-    Library(&'c MethodRecord),
+    Library(MethodPlace<'c>),
 }
 
 impl Clause<'_> {
     pub(super) fn is_empty(self) -> bool {
         match self {
             Clause::Declared(clause) => clause.is_empty(),
-            Clause::Library(method) => method.exceptions.is_empty(),
+            Clause::Library(place) => place.method().exceptions.is_empty(),
         }
     }
 }
@@ -233,7 +233,7 @@ pub(super) fn exceptions_of_call(
     for clause in clauses {
         let clause = match clause {
             Clause::Declared(clause) => clause.iter().map(|&it| Exception::of_class(it)).collect(),
-            Clause::Library(method) => exceptions_of(classes, receiver, id, method)?,
+            Clause::Library(place) => exceptions_of(classes, receiver, id, *place)?,
         };
         if clause.is_empty() {
             return Ok(Vec::new());
@@ -317,31 +317,32 @@ fn is_below(
     Ok(known_if(is_class, true))
 }
 
-/// The exceptions that `method`, which a class of the type `receiver` inherits, can throw there
-/// (JLS 25 §8.2).
+/// The exceptions that the method at `place`, which a class of the type `receiver` inherits, can
+/// throw there (JLS 25 §8.2).
 pub(super) fn exceptions_of_member(
     classes: &ClassTable<'_>,
     receiver: ClassUse,
-    method: &MethodRecord,
+    place: MethodPlace<'_>,
 ) -> Result<Vec<Thrown>, LibraryError> {
-    exceptions_of_call(classes, receiver, &[Clause::Library(method)])
+    exceptions_of_call(classes, receiver, &[Clause::Library(place)])
 }
 
-/// The exceptions in the `throws` clause of `method` as a member of the type `receiver` with the
-/// capture `id` (JLS 25 §8.2).
+/// The exceptions in the `throws` clause of the method at `place` as a member of the type
+/// `receiver` with the capture `id` (JLS 25 §8.2).
 fn exceptions_of(
     classes: &ClassTable<'_>,
     receiver: ClassUse,
     id: CaptureId,
-    method: &MethodRecord,
+    place: MethodPlace<'_>,
 ) -> Result<Vec<Exception>, LibraryError> {
+    let method = place.method();
     let mut exceptions = Vec::with_capacity(method.exceptions.len());
     let erased = read_exceptions(classes, method)?;
     for (exception, erased) in method.exceptions.iter().zip(erased) {
         exceptions.push(match exception.type_parameter() {
             None => Exception::of_class(erased),
             Some(parameter) => {
-                let found = given_exception(classes, receiver, id, method, &parameter, erased)?;
+                let found = given_exception(classes, receiver, id, place, &parameter, erased)?;
                 found.unwrap_or(Exception {
                     ty: None,
                     class: erased,
@@ -352,18 +353,18 @@ fn exceptions_of(
     Ok(exceptions)
 }
 
-/// The exception that the type `receiver` gives for `parameter`, which the declaration of `method`
+/// The exception that the type `receiver` gives for `parameter`, which the method at `place`
 /// throws and whose erasure is `erased`, if it is known. The type need not be an exception if the
 /// class files come from different versions of the source.
 fn given_exception(
     classes: &ClassTable<'_>,
     receiver: ClassUse,
     id: CaptureId,
-    method: &MethodRecord,
+    place: MethodPlace<'_>,
     parameter: &GenericType,
     erased: SourceType,
 ) -> Result<Option<Exception>, LibraryError> {
-    let position = declaring_position(classes.supertypes(receiver.class)?, method);
+    let position = Supertype::position_of(classes.supertypes(receiver.class)?, place.declaring());
     let (view, seen) = classes.seen(receiver, position)?;
     match view {
         View::Raw => return Ok(Some(Exception::of_class(erased))),

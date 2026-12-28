@@ -6,21 +6,13 @@ use super::attribution::{Callee, CalleeKind, MethodCandidate};
 use crate::ast::{ClassMember, ExprId, Name};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::{
-    ACC_ABSTRACT, ACC_PROTECTED, ACC_STATIC, Access, ClassFileRecord, LibraryError, MethodRecord,
-    Origin, SERIALIZABLE, Selection, Supertype, is_supertype,
+    ACC_ABSTRACT, ACC_PROTECTED, ACC_STATIC, Access, ClassFileRecord, LibraryError, Origin,
+    SERIALIZABLE, Selection, Supertype, is_supertype,
 };
 use crate::sema::accessor::{AccessedMember, FieldUse};
 use crate::sema::member::FoundField;
-use crate::sema::{FieldAccess, MethodHeader, ResolvedCall, ResolvedVar};
+use crate::sema::{FieldAccess, ResolvedCall, ResolvedVar};
 use crate::source_type::{ClassId, ClassType, ClassUse, UpperType};
-
-/// The declaration of a static member.
-#[derive(Clone, Copy)]
-enum StaticMember<'c> {
-    Field(FoundField<'c>),
-    Declared(&'c MethodHeader),
-    Library(&'c MethodRecord),
-}
 
 impl<'c> MethodAnalyzer<'_, 'c, '_> {
     /// The class whose accessor uses `field` as a member of `class`, or nothing if the JVM
@@ -56,7 +48,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 kind: CalleeKind::Field,
                 name,
             };
-            self.check_initialization(host, StaticMember::Field(field), callee)?;
+            self.check_initialization(host, members.declaring_class(field), callee)?;
         }
         Ok(host)
     }
@@ -86,17 +78,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 members.find_methods(ClassUse::erased(class), &callee.name.text, None, access)?;
             Ok(found.usable.into_iter().any(|it| method.is_same_method(it)))
         })?;
-        let member = match method {
-            MethodCandidate::Declared { header, .. } if header.is_static => {
-                StaticMember::Declared(header)
-            }
-            MethodCandidate::Library { method, .. } if method.is_static() => {
-                StaticMember::Library(method)
-            }
-            _ => return Ok(host),
-        };
-        if let Some(host) = host {
-            self.check_initialization(host, member, callee)?;
+        if let Some(host) = host
+            && method.is_static()
+        {
+            self.check_initialization(host, method.place().declaring(), callee)?;
         }
         Ok(host)
     }
@@ -175,16 +160,16 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Ok(call)
     }
 
-    /// Refuse the use of `member` through an accessor of `host`, which initializes `host`, if
-    /// that is visible: the use of an inherited static member initializes only the class that
-    /// declares it (JLS 25 §12.4.1).
+    /// Refuse the use of a static member of `declaring` through an accessor of `host`, which
+    /// initializes `host`, if that is visible: the use of an inherited static member initializes
+    /// only the class that declares it (JLS 25 §12.4.1).
     fn check_initialization(
         &self,
         host: ClassId,
-        member: StaticMember<'c>,
+        declaring: &ClassFileRecord,
         callee: Callee<'_>,
     ) -> SemaResult<()> {
-        if self.runs_with_instance(host)? || !self.runs_other_initializer(host, member)? {
+        if self.runs_with_instance(host)? || !self.runs_other_initializer(host, declaring)? {
             return Ok(());
         }
         let message = format!(
@@ -220,30 +205,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// Whether the initialization of `host` can run an initializer that the initialization of the
-    /// class with `member` does not run (JVMS 25 §5.5).
-    fn runs_other_initializer(&self, host: ClassId, member: StaticMember<'c>) -> SemaResult<bool> {
+    /// class with the record `declaring` does not run (JVMS 25 §5.5).
+    fn runs_other_initializer(
+        &self,
+        host: ClassId,
+        declaring: &ClassFileRecord,
+    ) -> SemaResult<bool> {
         let types = self.class.classes.supertypes(ClassType::Source(host))?;
-        let declares = |ty: &Supertype| {
-            let class = self.class.all.source_class(&ty.record);
-            match (member, class) {
-                (StaticMember::Field(FoundField::Source(id)), Some(class)) => {
-                    self.class.fields[id.index()].owner == class
-                }
-                (StaticMember::Declared(header), Some(class)) => {
-                    let mut headers = self.class.all.of(class).method_headers.iter();
-                    headers.any(|it| std::ptr::eq(it, header))
-                }
-                (StaticMember::Field(FoundField::Library { field, .. }), None) => {
-                    ty.record.fields.iter().any(|it| std::ptr::eq(it, field))
-                }
-                (StaticMember::Library(method), None) => {
-                    ty.record.methods.iter().any(|it| std::ptr::eq(it, method))
-                }
-                _ => false,
-            }
-        };
-        let declaring = types.iter().position(declares);
-        let declaring = declaring.expect("the class inherits the member");
+        let declaring = Supertype::position_of(types, declaring);
         for (position, ty) in types.iter().enumerate() {
             let is_shared = position == declaring || is_supertype(types, position, declaring);
             if is_shared {
