@@ -12,7 +12,7 @@
 
 use super::{Pair, Relation, Search, erased};
 use crate::library::{LibraryError, View};
-use crate::sema::relation::wildcard;
+use crate::sema::relation::{Left, wildcard};
 use crate::sema::subtyping::{is_reference_subtype, parts};
 use crate::source_type::{
     ClassUse, SourceElement, SourceType, TypeArgument, TypeArguments, Unknown, UpperType,
@@ -36,7 +36,7 @@ impl Search<'_, '_> {
         if from.is_array()
             || to.is_array()
             || take_work(&mut self.question.work).is_err()
-            || self.question.step(from, to).is_subtype() != Ok(true)
+            || self.question.step(from, to, Left::Other).is_subtype() != Ok(true)
         {
             return false;
         }
@@ -146,7 +146,9 @@ impl Search<'_, '_> {
     fn is_permitted(&mut self, ty: SourceType, target: SourceType) -> bool {
         match ty.arguments() {
             TypeArguments::None => true,
-            TypeArguments::Known(_) => self.question.step(target, ty).is_subtype() == Ok(true),
+            TypeArguments::Known(_) => {
+                self.question.step(target, ty, Left::Other).is_subtype() == Ok(true)
+            }
             TypeArguments::Given(_) | TypeArguments::Perhaps(_) => false,
         }
     }
@@ -190,7 +192,7 @@ impl Search<'_, '_> {
             self.is_below_target || is_reference_subtype(classes, own, end) != Ok(false);
         // If `target` is a subtype of a type of a subclass, that is the class itself.
         self.can_convert = self.can_convert
-            || self.question.step(ty, target).converts() != Ok(false)
+            || self.question.step(ty, target, Left::Other).converts() != Ok(false)
             || is_written && own == end && self.can_step(target, [ty]);
     }
 
@@ -235,7 +237,8 @@ impl Search<'_, '_> {
     fn can_step(&mut self, from: SourceType, types: impl IntoIterator<Item = SourceType>) -> bool {
         let mark = self.question.add_pairs([from]);
         let mut types = types.into_iter();
-        let found = types.any(|it| self.question.step(from, it).is_subtype() != Ok(false));
+        let found =
+            types.any(|it| self.question.step(from, it, Left::Other).is_subtype() != Ok(false));
         self.question.reset_pairs(mark);
         found
     }

@@ -295,6 +295,13 @@ const CLASSES: &str = "
       over(LRuns;)V
       over({O})V
     class SubSelf : Self = <V::LHolds<-LSelf<TV;>;>;>LSelf<TV;>;
+    class Twin = <T::LHolds<-LTwin<-TT;>;>;>{O}
+    class Nest : - List = <T::LHolds<-LList<+LNest<TT;>;>;>;>{O}LList<LNest<-LMark;>;>;
+    class Rec = <T:LRec<+TT;>;>{O}
+    interface Pairing = <A:{O}B:{O}>{O}
+    class Cross : - Pairing = <T::LHolds<-LPairing<TT;TT;>;>;R:{O}>{O}LPairing<TT;TR;>;
+    class Listed : - List = <T::LHolds<-LList<LListed<TT;>;>;>;>{O}LList<LListed<TT;>;>;
+    class CmpList : - List = <T::LCmp<TT;>;>{O}LList<LCmp<TT;>;>;
     class Held = <T::Ljava/lang/CharSequence;>{O}
       put({O}Ljava/lang/CharSequence;)V = ({O}TT;)V
     class Under = <T:{S}>{O}
@@ -303,6 +310,12 @@ const CLASSES: &str = "
       put({O}{O})V = ({O}TT;)V
     class Marked = <A::LMark;>{O}
       over(LRuns;)V
+      over({O})V
+    class MarkedSelf = <A::LMark;B:LSelf<-LMark;>;>{O}
+      over(LRuns;)V
+      over({O})V
+    class NumKeys = <T:{N}>{O}
+      over(LList;)V = (LList<-LKey;>;)V
       over({O})V
     class OfNum = <T:LNum<-{O}>;>{O}
       get()LNum; = ()TT;
@@ -461,6 +474,21 @@ const CLASSES: &str = "
       takeV(LBoxV;)V = (LBoxV<LRuns;*+{N}>;)V
       takeV({O})V
       rawAndNames()LRawAndNames; = ()LRawAndNames<-{S}-{S}>;
+      nest()LNest; = ()LNest<-LMark;>;
+      markedNest()LMarked; = ()LMarked<-LNest<*>;>;
+      rec()LRec; = ()LRec<-{S}>;
+      chains(LRec;LRec;)V = (LRec<-{S}>;LRec<-{S}>;)V
+      chains({O}{O})V
+      markedSelf()LMarkedSelf; = ()LMarkedSelf<-LSelf<*>;-{S}>;
+      selfBelow()LUnbounded; = ()LUnbounded<+LSelf<-LMark;>;>;
+      cross()LCross; = ()LCross<-LMark;-LMark;>;
+      markedCross()LMarked; = ()LMarked<-LCross<**>;>;
+      listed()LListed; = ()LListed<-LMark;>;
+      markedListed()LMarked; = ()LMarked<-LListed<*>;>;
+      cmpList()LCmpList; = ()LCmpList<-LKey;>;
+      keys()LNumKeys; = ()LNumKeys<-{S}>;
+      twin()LTwin; = ()LTwin<-LMark;>;
+      markedTwin()LMarked; = ()LMarked<-LTwin<*>;>;
       marked()LMarked; = ()LMarked<-LSelf<*>;>;
       ofNum()LOfNum; = ()LOfNum<-{S}>;
       intLists()LLists; = ()LLists<-LList<{I}>;*>;
@@ -580,9 +608,16 @@ fn a_call_that_a_lower_bound_can_change_is_refused() {
         "u.both(u.par().listArray(), \"x\")",
         // A type variable without a lower bound beside a type with a wildcard.
         "u.loose().m(null)",
-        // The declared bound in the type of the argument names the type variable of that type.
-        "u.marked().over(u.ofMark())",
-        "u.marked().over(u.subOfMark())",
+        // The type of the argument has an equal type inside a type argument, whose type variable is
+        // another one.
+        "u.markedNest().over(u.nest())",
+        // The type of the argument is a type variable, whose bound has such a type variable.
+        "u.marked().over(u.selfBelow().get())",
+        // The lower bound of the type variable is below the type that the class builds from it.
+        "u.keys().over(u.cmpList())",
+        // The parameter is written like the type of the other argument, whose type variable the bound
+        // names, but has a capture of its own.
+        "u.chains(\"x\", u.rec())",
         // The comparison of `Object` with a class needs its class file, which is missing.
         "u.throughGone().over(\"x\")",
         // An array of the raw type can be on the way.
@@ -618,6 +653,15 @@ fn a_call_that_a_lower_bound_can_change_is_refused() {
     ] {
         refuse(&library, &in_method(&format!("{call};")));
     }
+}
+
+#[test]
+fn a_missing_class_file_stays_the_cause_beside_a_lower_bound() {
+    let (_root, library) = library();
+    let (code, message) = refusal(&library, &in_method("u.num().ext(u.listOfGone());"));
+    assert_eq!(code, UnsupportedSemantic, "{message}");
+    let expected = "a missing or damaged class file in a call of";
+    assert!(message.contains(expected), "{message}");
 }
 
 #[test]
@@ -686,6 +730,13 @@ fn a_lower_bound_makes_a_value_a_subtype() {
         ("u.lists().over(ints)", "LList;"),
         // The path leads through a type without a class file.
         ("u.throughGone().only(\"x\")", NUMBER),
+        // The path leads through a type that names a type variable of the argument itself.
+        ("u.marked().over(u.ofMark())", "LRuns;"),
+        ("u.marked().over(u.subOfMark())", "LRuns;"),
+        ("u.markedTwin().over(u.twin())", "LRuns;"),
+        ("u.markedListed().over(u.listed())", "LRuns;"),
+        // The same after a step to a declared bound.
+        ("u.markedSelf().over(\"x\")", "LRuns;"),
         // The path leads through a raw type.
         ("u.raws().raw(\"x\")", "LArray;"),
         // The path is certain, but the comparison without it is not.
@@ -881,6 +932,10 @@ fn a_call_that_no_lower_bound_can_change_selects_a_method() {
         ("u.both(u.bounded().get(), \"x\")", OBJECT_AND_OBJECT),
         ("u.inner().over(5)", NUMBER),
         ("u.ofMark().over(u.ofMark())", OBJECT),
+        // The path needs one type variable of the argument in the place of another one.
+        ("u.markedCross().over(u.cross())", OBJECT),
+        // The receiver and the argument have equal types, but each has its own capture.
+        ("u.num().own(u.num())", OBJECT),
         // No path reaches the bound with the wildcard that a type argument or a step needs.
         ("u.throughRaws().over(u.runBox().get())", OBJECT),
         ("u.innerOfNumber().over(u.runBox().get())", OBJECT),

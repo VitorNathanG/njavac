@@ -15,7 +15,7 @@ use std::cell::OnceCell;
 
 use self::chain::{has_wildcard, raw_type};
 use super::{
-    MAX_WORK, Paths, Question, Relation, class_use, erased, has_variable_bound, known_class,
+    Left, MAX_WORK, Paths, Question, Relation, class_use, erased, has_variable_bound, known_class,
     relation_in, upper_bounds,
 };
 use crate::fxhash::FxHashSet;
@@ -235,7 +235,7 @@ impl<'c, 'l> CallTypes<'c, 'l> {
             paths: Some(Box::new(Paths::new(pairs))),
             ..Question::new(self.classes)
         };
-        Search::of_question(question, from, own)
+        Search::of_question(question, from, own, Left::OnPath)
     }
 
     /// Whether there can be a pair for a question with `from` on the left. Most calls have none.
@@ -277,6 +277,8 @@ pub(super) struct Search<'c, 'l> {
     /// argument: those of the call, and of the bounds that a path has reached.
     question: Question<'c, 'l>,
     from: SourceType,
+    /// Whether the paths are those of the call, or of a question about a type argument.
+    left: Left,
     /// Whether a step leads from the start to the end, with the pairs so far.
     own: Certain,
     /// Whether the answer for a step to a subtype was open.
@@ -320,11 +322,17 @@ enum Use {
 impl<'c, 'l> Search<'c, 'l> {
     /// The search with the pairs of `question`, which compares the steps. `own` is the answer for
     /// the step from the start to the end.
-    pub(super) fn of_question(question: Question<'c, 'l>, from: SourceType, own: Certain) -> Self {
+    pub(super) fn of_question(
+        question: Question<'c, 'l>,
+        from: SourceType,
+        own: Certain,
+        left: Left,
+    ) -> Self {
         Self {
             classes: question.classes,
             question,
             from,
+            left,
             own,
             has_open_step: own.is_err(),
             needs_chains: false,
@@ -537,7 +545,7 @@ impl<'c, 'l> Search<'c, 'l> {
 
     /// Whether a step leads from `from` to its supertype `to`.
     fn step(&mut self, from: SourceType, to: SourceType) -> Certain {
-        let found = self.question.step(from, to).is_subtype();
+        let found = self.question.step(from, to, self.left).is_subtype();
         self.has_open_step |= found.is_err();
         found
     }
