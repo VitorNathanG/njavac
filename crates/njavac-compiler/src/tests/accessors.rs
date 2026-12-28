@@ -433,7 +433,7 @@ fn a_static_accessor_is_refused_where_it_can_run_an_initializer() {
         "class X extends l.Base { static { } void g() { class L { int h() { return ¦s; } } } }"
             .to_owned(),
         // The use of an instance member initializes nothing.
-        "class X extends l.Base { static { } static class N { int f(X x) { return x.¦f; } } }"
+        "class X extends l.Base { static { } static class N { int f(X x) { x.m(2L, 3D); return x.¦f; } } }"
             .to_owned(),
     ];
     for program in accepted {

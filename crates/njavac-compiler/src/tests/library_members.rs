@@ -1357,6 +1357,21 @@ fn the_method_that_runs_is_found_across_packages_and_raw_types() {
 }
 
 #[test]
+fn a_call_can_reach_the_bridge_of_an_equivalent_method() {
+    let (_root, library) = class_path(
+        "interface A = <T:{O}>{O}
+           abstract m(){O} = ()TT;
+         interface AS : - A = {O}LA<{S}>;",
+    );
+    // The call selects the method of `A`, and the JVM finds the bridge of `B`, which calls the
+    // other method that the class has.
+    let source = "abstract class C implements B, AS { String f(C c) { return \"\" + c.m(); } } \
+                  interface Q { Object m(); } interface B extends Q { String m(); }";
+    let expected = "virtual C.m:()Ljava/lang/Object;";
+    assert!(references(&library, source).iter().any(|it| it == expected));
+}
+
+#[test]
 fn classes_whose_objects_run_another_method_are_refused() {
     let superclass = |bridge: &str| {
         format!(

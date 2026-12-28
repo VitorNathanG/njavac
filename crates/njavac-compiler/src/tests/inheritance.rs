@@ -868,11 +868,12 @@ fn class_files_without_a_needed_bridge_are_refused() {
             .method(PUBLIC, "<init>", "()V")
             .method(PUBLIC | SYNTHETIC, "make", OBJECT)
             .passes_on(STRING),
-        // What this method does is not known.
+        // What the synthetic method does is not known.
         ClassSpec::new(PUBLIC, "p/Unread")
-            .extends("p/New")
-            .method(PUBLIC, "<init>", "()V")
-            .method(PUBLIC | SYNTHETIC, "make", OBJECT),
+            .extends("p/Old")
+            .method(PUBLIC, "make", STRING)
+            .method(PUBLIC | SYNTHETIC, "make", OBJECT)
+            .method(PUBLIC, "<init>", "()V"),
         ClassSpec::new(PUBLIC, "p/Above")
             .extends("p/New")
             .method(PUBLIC, "<init>", "()V"),
