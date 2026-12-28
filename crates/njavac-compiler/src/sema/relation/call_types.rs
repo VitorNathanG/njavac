@@ -572,13 +572,8 @@ impl<'c, 'l> Search<'c, 'l> {
             return (start(ty), false);
         }
         let before = self.pairs().found.len();
-        let visited = self.pairs().visited.len();
         let captured = if is_within == Ok(false) {
-            let captured = self.question.capture_with_pairs(upper);
-            for it in &mut self.pairs_mut().visited[visited..] {
-                it.is_reached = true;
-            }
-            captured
+            self.question.capture_with_pairs(upper)
         } else {
             if is_within.is_err() && self.has_more_in(upper) {
                 self.pairs_mut().add_unknown();
@@ -587,7 +582,8 @@ impl<'c, 'l> Search<'c, 'l> {
         };
         self.reached.insert(position, captured);
         let has_grown = is_within == Ok(false) && self.pairs().found.len() > before;
-        // What counts for this question counts for one that repeats it, too.
+        // What the path has reached is not new for a question that repeats this one. It can name type
+        // variables of this capture, so it need not have an equal one.
         if let Some(paths) = &mut self.question.paths {
             let mark = paths.pairs.mark();
             if let Some(open) = paths.open.last_mut() {
@@ -706,20 +702,12 @@ enum Extent {
     OfBound,
 }
 
-/// A type whose pairs count.
-#[derive(Clone, Copy)]
-struct Visited {
-    capture: Capture,
-    /// Whether it is, or is in, a declared bound that a path has reached.
-    is_reached: bool,
-}
-
 /// The pairs that count for a comparison.
 #[derive(Clone)]
 pub(super) struct Pairs {
     found: Vec<Pair>,
     /// The captured types whose pairs, if they have some, are among `found`.
-    visited: Vec<Visited>,
+    visited: Vec<Capture>,
     /// The captured bounds of the type variables and parts of the intersection types that were added.
     bounds: Vec<(SourceType, Vec<Result<Start, Unknown>>)>,
     /// The number of `bounds` before those of the question that is asked. Each question captures the
@@ -804,16 +792,14 @@ impl Pairs {
         self.extent == Extent::Reached
     }
 
-    /// Whether each type that was added since `mark` is one at the start of a question and is written
-    /// like one from before. The pairs are then the same up to the names of the new type variables.
+    /// Whether each type that was added since `mark` has the class and the type arguments of one from
+    /// before. The pairs are then the same up to the names of the new type variables: an added type
+    /// that mentioned one of these would have no equal one from before. A question can name one of
+    /// these on the right, from a bound whose pairs do not count or are unknown.
     pub(super) fn has_only_copies_since(&self, mark: Mark) -> bool {
         let (before, since) = self.visited.split_at(mark.visited);
-        since.iter().all(|it| {
-            !it.is_reached
-                && before
-                    .iter()
-                    .any(|other| is_same_type(&it.capture, &other.capture))
-        })
+        let has_copy = |it: &Capture| before.iter().any(|other| is_same_type(it, other));
+        since.iter().all(has_copy)
     }
 
     /// The captured bounds of the type variable that `ty` is or has as element, or the parts of an
@@ -963,7 +949,7 @@ impl Pairs {
                         };
                         // The names of the type variables matter only to a path.
                         let mut visited = self.visited.iter();
-                        if visited.any(|it| is_same_type(&it.capture, &capture)) {
+                        if visited.any(|it| is_same_type(it, &capture)) {
                             continue;
                         }
                         capture
@@ -984,7 +970,7 @@ impl Pairs {
                     }
                 },
             };
-            if self.visited.iter().any(|it| it.capture == capture) {
+            if self.visited.contains(&capture) {
                 continue;
             }
             let Some(work) = self.work.checked_sub(1) else {
@@ -997,10 +983,7 @@ impl Pairs {
             if has_lower_bound(&levels) {
                 self.add_capture(classes, &capture, &mut open);
             }
-            self.visited.push(Visited {
-                capture,
-                is_reached: false,
-            });
+            self.visited.push(capture);
         }
     }
 

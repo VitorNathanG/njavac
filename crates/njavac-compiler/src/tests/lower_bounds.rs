@@ -31,6 +31,15 @@ const CLASSES: &str = "
     interface RunsIn = <T:{N}>{O}
     class K : - Runs List = {O}LRuns;LList<LW<-LRuns;>;>;
     class W : - List = <T:{N}>{O}LList<LK;>;
+      ext(LList;)V = (LList<+{N}>;)V
+      ext({O})V
+      besides(LList;{O})V = (LList<+{N}>;{O})V
+      besides({O}{O})V
+    class Roster : - Mark List = <T:LNum<-LRuns;>;>{O}LMark;LList<LEntrant;>;
+    class Entrant : - Runs List = {O}LRuns;LList<LRoster<-LMark;>;>;
+    interface Coll = <E:{O}>{O}
+    class Third : - Runs List Coll = {O}LRuns;LList<LOfThird<-LColl<+LList<+{N}>;>;>;>;LColl<LOfThird<-LRuns;>;>;
+    class OfThird : - List = <T:{N}>{O}LList<LThird;>;
     class Me : - List = {O}LList<LMe;>;
     class Again = <A:{N}B:LNum<-LRuns;>;>{O}
       over({N})V
@@ -331,6 +340,7 @@ const CLASSES: &str = "
     class Knot : - Mark List = <E:{O}S::LHolds<-LList<+LKnot<*TS;>;>;>;>{O}LMark;LList<TE;>;
     class KnotBox = <T:LKnot<TT;-LMark;>;>{O}
       get()LKnot; = ()TT;
+    class Echo : - Mark Pairing = <T::LHolds<-LPairing<TT;+LRuns;>;>;>{O}LMark;LPairing<TT;LEcho<-LMark;>;>;
     class Turn : - Mark List = <T::LHolds<-LList<+LRuns;>;>;>{O}LMark;LList<LBack<-LMark;>;>;
     class Back : - Mark List = <T::LHolds<-LList<+LRuns;>;>;>{O}LMark;LList<LTurn<-LMark;>;>;
     class MarkedTexts : - Mark List = <A::LRuns;>{O}LMark;LList<{S}>;
@@ -582,6 +592,7 @@ const CLASSES: &str = "
       through()LThrough; = ()LThrough<*-LMarkedTexts<-LMark;>;>;
       markFirst()LMarkFirst; = ()LMarkFirst<*-LSeed;-LList<LSeed;>;>;
       seeds()LSeeds;
+      echo()LEcho; = ()LEcho<-LMark;>;
       turn()LTurn; = ()LTurn<-LMark;>;
       withSelf(LSelf;LList;)V = (LSelf<*>;LList<+LRuns;>;)V
       withSelf(LSelf;{O})V = (LSelf<*>;{O})V
@@ -634,7 +645,10 @@ const CLASSES: &str = "
       ofQ()LOfQ; = ()LOfQ<-LRuns;>;
       ofTwo()LOfTwo; = ()LOfTwo<-{S}>;
       ofTwoSwapped()LOfTwoSwapped; = ()LOfTwoSwapped<-{S}>;
-      ofLists()LNum; = ()LNum<-LList<+LList<+{N}>;>;>;
+      ofLists()LW; = ()LW<-LList<+LList<+{N}>;>;>;
+      listOfThird()LList; = ()LList<LThird;>;
+      roster()LRoster; = ()LRoster<-LMark;>;
+      listOfEntrant()LList; = ()LList<LEntrant;>;
       ofList()LNum; = ()LNum<-LList<+{N}>;>;
       listOfK()LList; = ()LList<LK;>;
       me()LMe;
@@ -715,8 +729,8 @@ fn a_call_that_a_lower_bound_can_change_is_refused() {
         "u.through().over(u.markedTexts())",
         // The lower bound is a type variable whose bound is below that of the wildcard.
         "u.viaInnerOfObject().inner().over(\"x\")",
-        // Two questions need each other, and each round reaches the bounds again.
-        "u.isRuns(u.turn())",
+        // The question comes a third time, and each round has added another type.
+        "u.ofLists().ext(u.listOfThird())",
         // The parameter has a lower bound itself, which can permit an unchecked conversion.
         "u.chains(\"x\", u.rec())",
         // The comparison of `Object` with a class needs its class file, which is missing.
@@ -968,6 +982,11 @@ fn a_lower_bound_makes_a_value_a_subtype() {
         ("u.again().over(u.runsList())", NUMBER),
         // `K` is below `Number` if it is that with the wildcard in its own supertype.
         ("u.ofLists().ext(u.listOfK())", "LList;"),
+        // The second time, only a bound that the path has reached is new.
+        (
+            "u.ofLists().besides(u.listOfEntrant(), u.roster())",
+            "LList;Ljava/lang/Object;",
+        ),
         // The parameter is a subtype of the bound of the value, so an unchecked conversion follows
         // after the raw type. In the second row, the bound of the value is an intersection type.
         ("u.anyNums().over(u.anyNums().get())", "LList;"),
@@ -1104,6 +1123,10 @@ fn a_call_that_no_lower_bound_can_change_selects_a_method() {
         ),
         // The path needs itself, through a wildcard whose bound names the same type.
         ("u.overSelfBox().over(u.selfBox())", OBJECT),
+        // Two paths need each other, and each round reaches the bounds again.
+        ("u.isRuns(u.turn())", OBJECT),
+        // The bound that the path reaches names the type variable of its start.
+        ("u.isRuns(u.echo())", OBJECT),
         // The bound mentions its type variable in a supertype, and a question about that one has
         // another capture of the bound.
         ("u.ofLoopy().over(\"x\")", OBJECT),
