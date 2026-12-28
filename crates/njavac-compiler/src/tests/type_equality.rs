@@ -133,9 +133,11 @@ fn a_different_type_can_still_be_below_through_a_lower_bound() {
         found.last().unwrap().ends_with("over:(LList;)V"),
         "{found:?}"
     );
-    // The bound of the type variable is another one.
-    let call = "Take.both(u.hidden().self(), u.cmps())";
-    let (_, message) = refusal(&library, &in_method(call));
-    let expected = "a lower bound whose effect is not known in a call of";
-    assert!(message.starts_with(expected), "{call}: {message}");
+    // That bound is reached through another type variable.
+    let found = references(
+        &library,
+        &in_method("Take.both(u.hidden().self(), u.cmps())"),
+    );
+    let expected = "both:(Ljava/lang/Object;LList;)V";
+    assert!(found.last().unwrap().ends_with(expected), "{found:?}");
 }

@@ -57,7 +57,10 @@ const CLASSES: &str = "
     class E : java/io/IOException Cmp = Ljava/io/IOException;LCmp<LE;>;
     class Odder = <X:Ljava/lang/Exception;:LCmp<TX;>;>{O}
       m()V throws java/lang/Exception = ()V^TX;
+    class Low = <X:Ljava/lang/Exception;Y:TX;>{O}
+      m()V throws java/lang/Exception = ()V^TX;
     class V
+      lower()LLow; = ()LLow<+Ljava/io/IOException;-Ljava/io/FileNotFoundException;>;
       odd()LOdd; = ()LOdd<+Ljava/io/IOException;>;
       odder()LOdder; = ()LOdder<+LE;>;
       runs()[LA; = ()[LA<Ljava/lang/RuntimeException;>;
@@ -188,6 +191,8 @@ fn a_value_throws_what_its_type_arguments_give() {
         ("v.wild().m()", io, None),
         ("v.wild().m()", "", Some(UNREPORTED)),
         ("v.odd().m()", io, None),
+        // Another type parameter with a lower bound has this one as its bound.
+        ("v.lower().m()", io, None),
         // The bounds have different type arguments, so that they give no type.
         ("v.odder().m()", io, Some(UNREPORTED)),
         ("v.any().m()", io, Some(UNREPORTED)),

@@ -131,6 +131,10 @@ const CLASSES: &str = "
       second(){O} = ()TB;
       firsts()LList; = ()LList<TA;>;
       seconds()LList; = ()LList<TB;>;
+    class NumPar = <A:Ljava/lang/Number;B:TA;>{O}
+      field v Ljava/lang/Number; = TA;
+    class IntPar = <A:{I}B:TA;>{O}
+      field v {I} = TA;
     class Foo = <T:{O}>{O}
       par()LPar; = ()LPar<TT;-{I}>;
       array()LBox; = ()LBox<+[TT;>;
@@ -175,6 +179,7 @@ const CLASSES: &str = "
       fixedText()LFixedText; = ()LFixedText<*>;
       moved()LMoved; = ()LMoved<*>;
       pair()LPair; = ()LPair<*-LList<{I}>;>;
+      anyPair()LPair; = ()LPair<*-LList<*>;>;
       parInt()LPar; = ()LPar<+{I}*>;
       twice()LTwice; = ()LTwice<+{I}>;
       below()LBelow; = ()LBelow<*+LCmp<{S}>;>;
@@ -244,6 +249,8 @@ const CLASSES: &str = "
       rec()LRec; = ()LRec<*>;
       recInt()LRec; = ()LRec<+LCmp<{I}>;>;
       par()LPar; = ()LPar<**>;
+      numPar()LNumPar; = ()LNumPar<*-{S}>;
+      intPar()LIntPar; = ()LIntPar<*-{I}>;
       parSup()LPar; = ()LPar<*-{I}>;
       parObject()LPar; = ()LPar<{O}-{I}>;
       foo()LFoo; = ()LFoo<*>;
@@ -456,36 +463,16 @@ fn type_arguments_with_a_type_variable_are_compared_by_its_bounds() {
 }
 
 #[test]
-fn a_capture_that_says_more_than_its_type_variables_has_no_answer() {
+fn a_type_variable_brings_those_of_its_capture() {
     check(&[
-        // `Integer` is below the first variable.
-        (
-            "u.parSup().firsts()",
-            "LList<-{I}>;",
-            Refused(TYPE_ARGUMENT),
-        ),
-        (
-            "u.foo().par().firsts()",
-            "LList<-{I}>;",
-            Refused(TYPE_ARGUMENT),
-        ),
-        // The bound of the second type parameter names the first one.
-        (
-            "u.foo().par().seconds()",
-            "LList<-{I}>;",
-            Refused(TYPE_ARGUMENT),
-        ),
-        (
-            "u.parObject().seconds()",
-            "LList<-{I}>;",
-            Refused(TYPE_ARGUMENT),
-        ),
-        // The first type argument is below `Number`.
-        (
-            "u.foo().four().firsts()",
-            "LList<+Ljava/lang/Number;>;",
-            Refused(TYPE_ARGUMENT),
-        ),
+        // `Integer` is below the second variable, and this one below the first one.
+        ("u.parSup().firsts()", "LList<-{I}>;", Yes),
+        ("u.foo().par().seconds()", "LList<-{I}>;", Yes),
+        ("u.parObject().seconds()", "LList<-{I}>;", Yes),
+        // The type names only the variable of another capture, which was there before. The one that
+        // gives it another subtype or supertype is not in the type.
+        ("u.foo().par().firsts()", "LList<-{I}>;", No),
+        ("u.foo().four().firsts()", "LList<+Ljava/lang/Number;>;", No),
         ("u.foo().four().others()", "LList<{S}>;", Yes),
         // The lower bound for the enclosing class is a type variable.
         (
@@ -511,6 +498,9 @@ fn each_selection_of_a_member_has_its_own_type_variables() {
     for (code, descriptor) in [
         // The methods that one selection finds have the same variable.
         ("u.any().two(raw);", list),
+        // One type variable has the lower bound, and the parameter names the other one.
+        ("u.pair().take(u.integers());", list),
+        ("u.anyPair().take(u.integers());", list),
         ("u.ints().two(raw);", list),
         ("u.sup().two(raw);", list),
         ("u.box().eat(u.box().list());", list),
@@ -559,12 +549,6 @@ fn each_selection_of_a_member_has_its_own_type_variables() {
             "u.ints().into(u.integers());",
             "u.ints().into(u.numbers());",
         ],
-    );
-    // The lower bound of the second type variable is below the bound with the first one.
-    unsupported(
-        &library,
-        "a type argument whose effect is not known in a call of method",
-        &["u.pair().take(u.integers());"],
     );
     // The captured types double with each call.
     let calls = ".grow()".repeat(40);
@@ -665,6 +649,8 @@ fn a_value_is_cast_to_its_type() {
         ("int i = u.wholeBox().v++;", &[integer]),
         ("u.wholeBox().v += 1;", &[integer]),
         ("u.numBox().v = u.box().v;", &[]),
+        // The lower bound is that of another type variable, whose bound is the one of the field.
+        ("u.numPar().v = \"a\";", &[number]),
         ("u.numBox().v = c ? u.box().v : null;", &[number]),
         ("String s = \"a\" + u.strs().get();", &["java/lang/String"]),
         (
@@ -980,6 +966,7 @@ fn an_update_stores_only_values_within_the_lower_bound() {
         &library,
         &[
             "u.whole().v++;",
+            "u.intPar().v++;",
             "int i = --u.whole().v;",
             "u.whole().v <<= 1L;",
             "u.wholeAboveNumber().v++;",

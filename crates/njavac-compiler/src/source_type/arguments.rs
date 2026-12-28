@@ -252,11 +252,6 @@ impl TypeTable {
         self.facts(ty).has_type_parameter
     }
 
-    /// Whether a captured type variable is anywhere in the type.
-    pub(crate) fn has_captured_variable(&self, ty: SourceType) -> bool {
-        self.facts(ty).has_captured_variable
-    }
-
     /// Whether a part of the type arguments that is not known can hide a type variable with a lower
     /// bound.
     pub(crate) fn has_hidden_bound(&self, arguments: ArgumentsId) -> bool {
@@ -283,15 +278,27 @@ impl TypeTable {
         }
     }
 
-    /// Whether the type variable of a capture for which `holds` is in the type arguments, or in
+    /// The first capture for which `holds` and whose type variable is in the type arguments, or in
     /// those of a type whose capture gives one in them.
-    pub(crate) fn has_variable_of(
+    pub(crate) fn find_capture(
         &self,
         arguments: ArgumentsId,
         holds: &dyn Fn(&Capture) -> bool,
-    ) -> bool {
-        let mut captures = self.captures_in(arguments).into_iter();
-        captures.any(|it| holds(&it) || self.has_variable_of(it.arguments, holds))
+    ) -> Option<Capture> {
+        let mut found = self.captures_in(arguments);
+        let mut next = 0;
+        while let Some(&capture) = found.get(next) {
+            if holds(&capture) {
+                return Some(capture);
+            }
+            for inner in self.captures_in(capture.arguments) {
+                if !found.contains(&inner) {
+                    found.push(inner);
+                }
+            }
+            next += 1;
+        }
+        None
     }
 
     /// The erasure of `ty` (JLS 25 §4.6) in a method whose type parameters have `bounds`, if it is

@@ -102,17 +102,8 @@ impl GenericType {
     }
 
     /// Whether a type parameter is anywhere in the type.
-    fn has_type_parameter(&self) -> bool {
+    pub(super) fn has_type_parameter(&self) -> bool {
         self.has_element(&GenericElement::is_parameter)
-    }
-
-    /// Whether no type parameter is in the type, except that of a class with the name `name`.
-    pub(super) fn is_closed_except_for(&self, name: Option<&str>) -> bool {
-        !self.has_element(&|it| match it {
-            GenericElement::Primitive(_) | GenericElement::Class { .. } => false,
-            GenericElement::Named(it) => Some(&**it) != name,
-            GenericElement::OfMethod(_) => true,
-        })
     }
 
     /// Whether `test` holds for the element of the type or of one in its type arguments.

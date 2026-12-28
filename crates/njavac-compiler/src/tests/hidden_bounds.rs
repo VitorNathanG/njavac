@@ -4,7 +4,7 @@
 
 use super::class_path::references;
 use super::library_members::refusal;
-use crate::diagnostic::DiagnosticCode::UnsupportedSemantic;
+use crate::diagnostic::DiagnosticCode::{SemanticError, UnsupportedSemantic};
 use crate::library::Library;
 use crate::test_library::class_files::{Root, class_path};
 
@@ -125,15 +125,11 @@ fn select(library: &Library, calls: &[(&str, &str)]) {
     }
 }
 
-/// The type of each value is not known completely, or has a type variable whose declared bound is not
-/// known, so that `String` can be a `Number`.
+/// The type of each value is not known completely, so that `String` can be a `Number`.
 #[test]
 fn a_lower_bound_counts_if_the_type_that_has_it_is_not_known() {
     let (_root, library) = library();
     let calls = [
-        // The type arguments of a capture that says more than its type variables.
-        "Take.num(u.pair().self(), \"\")",
-        "Take.num(u.pair().two().first(), \"\")",
         // A member class of a class with type arguments.
         "u.nums().in().over(\"\")",
         "u.nums().new In().over(\"\")",
@@ -144,17 +140,32 @@ fn a_lower_bound_counts_if_the_type_that_has_it_is_not_known() {
         "(c ? raw : u.nums()).self().over(\"\")",
         // A call that is perhaps unchecked, whose result has the bound.
         "Take.num(Take.perhaps((c ? raw : u.num()).self()), \"\")",
-        // One of several inherited results.
-        "Take.num(u.either().r(), \"\")",
         // More types than the compiler records.
         "Take.num((c ? u.large() : u.largeInt()).x(), \"\")",
         // One part of an intersection type has a type variable of another capture.
         "Take.num(u.hub().get().ys(), \"\")",
-        // The declared bound is not known.
-        "Take.num(u.chain(), \"\")",
     ];
     let expected = "a lower bound whose effect is not known in a call of";
     refuse(&library, &calls, expected);
+}
+
+#[test]
+fn a_type_brings_the_lower_bounds_of_all_that_it_is_made_of() {
+    let (_root, library) = library();
+    let number = "Take.num:(Ljava/lang/Object;Ljava/lang/Number;)V";
+    let object = "Take.num:(Ljava/lang/Object;Ljava/lang/Object;)V";
+    let calls = [
+        ("Take.num(u.pair().self(), \"\")", number),
+        // The type variable is that of a type whose other type argument has the lower bound.
+        ("Take.num(u.pair().two().first(), \"\")", number),
+        // No path from `String` leads to the bound with the wildcard.
+        ("Take.num(u.chain(), \"\")", object),
+    ];
+    select(&library, &calls);
+    // Two inherited results with different type arguments.
+    let (code, message) = refusal(&library, &in_method("u.either().r();"));
+    assert_eq!(code, SemanticError, "{message}");
+    assert!(message.contains("is ambiguous"), "{message}");
 }
 
 #[test]

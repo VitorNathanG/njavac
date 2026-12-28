@@ -456,18 +456,18 @@ impl<'c, 'l> Question<'c, 'l> {
                     _ => false,
                 })
         };
-        table.has_variable_of(arguments, &is_above)
+        table.find_capture(arguments, &is_above).is_some()
     }
 
     /// A capture that the search for lower bounds has made of a type written like `from`, and of
-    /// which `to` names a type variable. The supertypes of a type are those of its capture (JLS 25
-    /// §4.10.2), so `from` can be a subtype of `to` if that is its own capture.
+    /// which `to` names a type variable, directly or through the captures of those that it names.
+    /// The supertypes of a type are those of its capture (JLS 25 §4.10.2), so `from` can be a
+    /// subtype of `to` if that is its own capture.
     fn capture_named(&self, from: ClassUse, to: ClassUse) -> Option<Capture> {
         let TypeArguments::Known(arguments) = to.arguments else {
             return None;
         };
-        let captures = self.classes.types().captures_in(arguments);
-        captures.into_iter().find(|it| {
+        self.classes.types().find_capture(arguments, &|it| {
             matches!(it.id, CaptureId::Search(_))
                 && it.class == from.class
                 && TypeArguments::Known(it.arguments) == from.arguments

@@ -180,23 +180,23 @@ impl<'c, 'l> CallTypes<'c, 'l> {
         }
         let is_below_lower_bound = match self.classes.types().lower_type(to) {
             Ok(Some(lower)) => self.relation(from, lower)?.is_subtype(),
-            Ok(None) => {
-                let pairs = self.pairs_for(from);
-                if pairs.can_have_path(self.classes, Some(self.classes.upper(from)), false) {
-                    let mut search = self.search(pairs, from, Ok(false));
-                    search.own = search.step(from, to);
-                    search.relation(to).is_subtype()
-                } else {
-                    Ok(false)
-                }
-            }
+            Ok(None) => Ok(false),
             Err(reason) => Err(reason),
         };
-        let has_bound = has_variable_bound(self.classes, from, to);
-        Ok(Relation::of_subtype(any_holds([
-            has_bound,
+        let mut found = any_holds([
+            has_variable_bound(self.classes, from, to),
             is_below_lower_bound,
-        ])))
+        ]);
+        // A path can lead to `to` through another type variable that has it as its bound.
+        if found != Ok(true) {
+            let pairs = self.pairs_for(from);
+            if pairs.can_have_path(self.classes, Some(self.classes.upper(from)), false) {
+                let mut search = self.search(pairs, from, Ok(false));
+                search.own = search.step(from, to);
+                found = any_holds([found, search.relation(to).is_subtype()]);
+            }
+        }
+        Ok(Relation::of_subtype(found))
     }
 
     /// The answer `found` for `from` and `to`, or that of a path between them if it tells more. If

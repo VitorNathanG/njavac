@@ -107,8 +107,6 @@ const CLASSES: &str = "
     class Beside = <A:{O}B::LCmp<TB;>;>{O}
       put(LCmp;)V = (TB;)V
       put({O})V
-    class Par = <A:{O}B:TA;>{O}
-      only({O})V = (TA;)V
     class Overloads = <T:Ljava/lang/Number;>{O}
       text(Ljava/lang/Number;)V = (TT;)V
       text({S})V
@@ -123,7 +121,6 @@ const CLASSES: &str = "
       wideLate()LWide; = ()LWide<-LLate;>;
       chain()LChain; = ()LChain<*-LDay;>;
       beside()LBeside; = ()LBeside<*-LDay;>;
-      parSup()LPar; = ()LPar<*-{I}>;
       sup()LBox; = ()LBox<-{I}>;
       ext()LBox; = ()LBox<+Ljava/lang/Number;>;
       ints()LBox; = ()LBox<+{I}>;
@@ -367,7 +364,7 @@ fn parameters_with_unknown_bounds_are_refused() {
 }
 
 #[test]
-fn a_lower_bound_counts_beside_a_bound_that_mentions_only_its_variable() {
+fn a_lower_bound_counts_beside_a_bound_that_mentions_a_type_variable() {
     let (_root, library) = library();
     let own = "LCmp;";
     select(
@@ -398,25 +395,13 @@ fn a_lower_bound_counts_beside_a_bound_that_mentions_only_its_variable() {
         "Cmp value = u.order().v;",
         "u.order().v = u.late();",
         "u.order().v = null;",
+        // The lower bound mentions a type variable.
+        "Cmp value = u.order().upper().get();",
     ] {
         references(&library, &in_method(code));
     }
     let (code, message) = refusal(&library, &in_method("u.order().v = integer;"));
     assert_eq!(code, SemanticError, "{message}");
-    // The lower bound mentions a type variable.
-    let (code, message) = refusal(&library, &in_method("Cmp value = u.order().upper().get();"));
-    assert_eq!(code, UnsupportedSemantic, "{message}");
-    assert!(
-        message.contains("a type argument whose effect is not known in the result of method"),
-        "{message}"
-    );
-    refuse(
-        &library,
-        UnsupportedSemantic,
-        "a type argument whose effect is not known in a call of method",
-        // The bound mentions another type parameter.
-        &["u.parSup().only(integer)"],
-    );
 }
 
 /// Interfaces whose methods have signatures of which one can be the erasure of the other.

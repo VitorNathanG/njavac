@@ -138,6 +138,20 @@ const CLASSES: &str = "
       loose(I)V
       varargs loose([{O})V
       listArray()[LList; = ()[LList<TB;>;
+    class Supers = <A::Ljava/io/Serializable;B:TA;>{O}
+      m(Ljava/io/Serializable;)V = (TA;)V
+      m({O})V
+    class Pairs = <A:{N}B:TA;>{O}
+      m({N})V = (TA;)V
+      m({O})V
+      other(LRuns;)V
+      other({O})V
+    class ToRaw = <A:LArray;B:TA;>{O}
+      over(LList;)V = (LList<{S}>;)V
+      over({O})V
+    class LooseBoth = <S:{O}T::Ljava/io/Serializable;:LG<TT;-TS;>;>{O}
+      m(Ljava/io/Serializable;)V = (TT;)V
+      m(LG;)V = (LG<TT;-TS;>;)V
     class Hold = <S:{O}>{O}
       num()LNum; = ()LNum<-TS;>;
       raws()LRaws; = ()LRaws<-TS;>;
@@ -410,6 +424,12 @@ const CLASSES: &str = "
       boxed()LBelow; = ()LBelow<[J-{I}>;
       arrays()LBelow; = ()LBelow<[J-Ljava/lang/Cloneable;>;
       longs()LBelow; = ()LBelow<[J-[I>;
+      supers()LSupers; = ()LSupers<-{I}-{S}>;
+      goneSupers()LSupers; = ()LSupers<-LList<+LRuns;>;-LList<LGone;>;>;
+      pairs()LPairs; = ()LPairs<*-{S}>;
+      intPairs()LPairs; = ()LPairs<*-{I}>;
+      toRaw()LToRaw; = ()LToRaw<*-{S}>;
+      looseBoth()LLooseBoth; = ()LLooseBoth<{O}*>;
       par()LPar; = ()LPar<*-{S}>;
       hold()LHold; = ()LHold<-{S}>;
       pick({N}){N}
@@ -599,15 +619,6 @@ fn a_call_that_a_lower_bound_can_change_is_refused() {
         "u.sorter().over(u.selfRanked())",
         // The lower bound is a type variable, and the declared one has a wildcard.
         "u.viaInner().inner().over(\"x\")",
-        // A bound that the type at the start leads to leaves it open whether that is a subtype.
-        "u.reach().over(u.listOfRunsLists())",
-        // The declared bound is a type variable.
-        "u.par().over(\"x\")",
-        "u.par().over((Object) \"x\")",
-        "u.par().loose(\"x\")",
-        "u.both(u.par().listArray(), \"x\")",
-        // A type variable without a lower bound beside a type with a wildcard.
-        "u.loose().m(null)",
         // The type of the argument has an equal type inside a type argument, whose type variable is
         // another one.
         "u.markedNest().over(u.nest())",
@@ -709,6 +720,8 @@ fn a_lower_bound_can_make_a_call_ambiguous() {
         "u.bothObject().m(5)",
         "u.two().m(null)",
         "u.three().m(null)",
+        // Each of a type variable and a type with a wildcard is below the other one.
+        "u.looseBoth().m(null)",
         // The argument has the type with the wildcard.
         "u.plain(u.numObject())",
         // A value is an `Ints` and a raw `List`.
@@ -737,6 +750,24 @@ fn a_lower_bound_makes_a_value_a_subtype() {
         ("u.markedListed().over(u.listed())", "LRuns;"),
         // The same after a step to a declared bound.
         ("u.markedSelf().over(\"x\")", "LRuns;"),
+        // The path leads through a type variable without a lower bound, which is the declared bound
+        // of another one, to the bound of the first one.
+        ("u.par().over(\"x\")", NUMBER),
+        ("u.par().over((Object) \"x\")", OBJECT),
+        ("u.par().loose(\"x\")", "I"),
+        ("u.both(u.par().listArray(), \"x\")", OBJECT_AND_NUMBER),
+        ("u.reach().over(u.listOfRunsLists())", "LList;"),
+        // It ends at that type variable, which can have another lower bound.
+        ("u.pairs().m(\"x\")", NUMBER),
+        ("u.intPairs().m(5)", NUMBER),
+        ("u.intPairs().other(5)", OBJECT),
+        ("u.supers().m(\"x\")", "Ljava/io/Serializable;"),
+        // The comparison with that lower bound needs a class file that is missing.
+        ("u.goneSupers().m(u.listOfGone())", "Ljava/io/Serializable;"),
+        // A type with a wildcard is below a type variable, but the variable is not below it.
+        ("u.loose().m(null)", "LG;"),
+        // An unchecked conversion follows after the raw bound of such a type variable.
+        ("u.toRaw().over(\"x\")", "LList;"),
         // The path leads through a raw type.
         ("u.raws().raw(\"x\")", "LArray;"),
         // The path is certain, but the comparison without it is not.

@@ -554,9 +554,9 @@ pub(crate) fn types_in_supertype(
 }
 
 /// The types that a type of `class` with the type arguments `arguments` gives the type parameters
-/// in its scope. For a wildcard this is the type variable of the capture `id` (JLS 25 §5.1.10), or
-/// an unknown type if the capture tells more of several type variables. There are none if the
-/// arguments are not known, or if the numbers differ, as for class files of different versions.
+/// in its scope. For a wildcard this is the type variable of the capture `id` (JLS 25 §5.1.10).
+/// There are none if the arguments are not known, or if the numbers differ, as for class files of
+/// different versions.
 pub(crate) fn types_of_parameters(
     table: &TypeTable,
     class: &Supertype,
@@ -565,14 +565,13 @@ pub(crate) fn types_of_parameters(
 ) -> Result<Substitution, Unknown> {
     let levels = table.levels_of(arguments)?;
     let in_scope = arguments_in_scope(class, &levels)?;
-    let is_known = has_known_variables(table, class, &levels) == Ok(true);
     let types = in_scope.into_iter().enumerate();
-    let types = types.map(|(position, argument)| match (argument, arguments) {
-        (TypeArgument::Exact(ty), _) if is_known || !table.has_captured_variable(ty) => ty,
-        (
-            TypeArgument::Unbounded | TypeArgument::Extends(_) | TypeArgument::Super(_),
-            TypeArguments::Known(arguments),
-        ) if is_known => {
+    let types = types.map(|(position, argument)| match argument {
+        TypeArgument::Exact(ty) => ty,
+        TypeArgument::Unbounded | TypeArgument::Extends(_) | TypeArgument::Super(_) => {
+            let TypeArguments::Known(arguments) = arguments else {
+                unreachable!("only known type arguments have a wildcard");
+            };
             let class = class.scope.class.expect("the class is in its scope");
             let capture = Capture {
                 id,
@@ -581,7 +580,6 @@ pub(crate) fn types_of_parameters(
             };
             table.type_variable(Variable::Captured(capture, position))
         }
-        _ => SourceType::Unknown(Hidden::LowerBound),
     });
     let parameters = class.scope.types.parameters().cloned();
     Ok(parameters.zip(types).collect())
@@ -606,31 +604,6 @@ pub(crate) fn is_simple_capture<'c>(
     class: impl FnOnce() -> Result<&'c Supertype, Unknown>,
     levels: &[LevelArguments],
 ) -> Certain {
-    lower_bounds_allow(table, class, levels, |_, bound| {
-        bound.is_closed_except_for(None)
-    })
-}
-
-/// Whether the type variables in the capture of a type of `class` with the type arguments `levels`
-/// are known. No lower bound that counts has a type variable, and the bounds of its type parameter
-/// mention no other one, as with `T extends Comparable<T>`.
-fn has_known_variables(table: &TypeTable, class: &Supertype, levels: &[LevelArguments]) -> Certain {
-    lower_bounds_allow(
-        table,
-        || Ok(class),
-        levels,
-        |own, bound| bound.is_closed_except_for(Some(own)),
-    )
-}
-
-/// Whether the bounds of each type parameter with an argument `? super L` are `Object`, or `L` has
-/// no type variable and `holds` for the name of the type parameter and each bound.
-fn lower_bounds_allow<'c>(
-    table: &TypeTable,
-    class: impl FnOnce() -> Result<&'c Supertype, Unknown>,
-    levels: &[LevelArguments],
-    holds: fn(&str, &GenericType) -> bool,
-) -> Certain {
     if !arguments_of(levels).any(|it| matches!(it, TypeArgument::Super(_))) {
         return Ok(true);
     }
@@ -638,13 +611,10 @@ fn lower_bounds_allow<'c>(
     let arguments = arguments_in_scope(class, levels)?;
     let mut pairs = arguments.into_iter().zip(class.scope.parameters());
     Ok(pairs.all(|(argument, parameter)| {
+        let mut bounds = parameter.bounds.iter();
         !matches!(argument, TypeArgument::Super(_))
-            || parameter.bounds.iter().all(GenericType::is_object)
-            || table.is_closed(argument)
-                && parameter
-                    .bounds
-                    .iter()
-                    .all(|bound| holds(&parameter.name, bound))
+            || bounds.clone().all(GenericType::is_object)
+            || table.is_closed(argument) && !bounds.any(GenericType::has_type_parameter)
     }))
 }
 
