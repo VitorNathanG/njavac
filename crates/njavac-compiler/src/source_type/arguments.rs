@@ -258,6 +258,12 @@ impl TypeTable {
         self.facts_of_arguments(arguments).has_hidden_bound
     }
 
+    /// Whether a type variable of a capture is in `arguments`, or can be hidden there.
+    pub(crate) fn can_mention_captures(&self, arguments: ArgumentsId) -> bool {
+        let facts = self.facts_of_arguments(arguments);
+        facts.has_captured_variable || facts.has_hidden_bound
+    }
+
     /// The captures whose type variables are in the type arguments, but not those that they mention
     /// in turn.
     pub(crate) fn captures_in(&self, arguments: ArgumentsId) -> Vec<Capture> {
@@ -276,29 +282,6 @@ impl TypeTable {
                 self.add_captures(id, found);
             }
         }
-    }
-
-    /// The first capture for which `holds` and whose type variable is in the type arguments, or in
-    /// those of a type whose capture gives one in them.
-    pub(crate) fn find_capture(
-        &self,
-        arguments: ArgumentsId,
-        holds: &dyn Fn(&Capture) -> bool,
-    ) -> Option<Capture> {
-        let mut found = self.captures_in(arguments);
-        let mut next = 0;
-        while let Some(&capture) = found.get(next) {
-            if holds(&capture) {
-                return Some(capture);
-            }
-            for inner in self.captures_in(capture.arguments) {
-                if !found.contains(&inner) {
-                    found.push(inner);
-                }
-            }
-            next += 1;
-        }
-        None
     }
 
     /// The erasure of `ty` (JLS 25 §4.6) in a method whose type parameters have `bounds`, if it is
@@ -376,18 +359,9 @@ impl TypeTable {
     }
 
     pub(super) fn facts_of_levels(&self, levels: &[LevelArguments]) -> Facts {
-        let facts = arguments_of(levels).map(|it| self.facts_of_argument(it));
+        let facts =
+            arguments_of(levels).map(|it| it.bound().map_or(Facts::ONE, |ty| self.facts(ty)));
         facts.fold(Facts::NONE, Facts::and)
-    }
-
-    fn facts_of_argument(&self, argument: TypeArgument) -> Facts {
-        argument.bound().map_or(Facts::ONE, |it| self.facts(it))
-    }
-
-    /// Whether each part of the argument is known and none is a type parameter or a type variable.
-    pub(crate) fn is_closed(&self, argument: TypeArgument) -> bool {
-        let facts = self.facts_of_argument(argument);
-        !(facts.has_unknown || facts.has_type_parameter || facts.has_captured_variable)
     }
 
     /// The type for a use of a type parameter with `dims` dimensions, which has the type `ty`. It
@@ -468,7 +442,7 @@ impl TypeTable {
     }
 
     /// `replace_within` for a type argument.
-    pub(crate) fn replace_argument_within(
+    fn replace_argument_within(
         &self,
         types: &Substitution,
         argument: TypeArgument,

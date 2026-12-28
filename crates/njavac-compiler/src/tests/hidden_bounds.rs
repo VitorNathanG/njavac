@@ -68,7 +68,13 @@ const CLASSES: &str = "
       u()LTk; = ()TU;
     class HideS = <A:LShape;B:TA;>{O}
       self()LHideS; = ()LHideS<TA;TB;>;
+    class Holder = <T:{O}>{O}
+      over(LList;)V = (LList<TT;>;)V
+      over({O})V
     class Use
+      ofText()LHolder; = ()LHolder<{S}>;
+      ofInteger()LHolder; = ()LHolder<{I}>;
+      anyList()LList; = ()LList<*>;
       nums()LNum; = ()LNum<-{S}>;
       num()LNum; = ()LNum<*>;
       pair()LPair; = ()LPair<*-{S}>;
@@ -182,6 +188,12 @@ fn an_unknown_type_without_a_lower_bound_changes_no_call() {
             object,
         ),
         ("Take.num(u.chains(), \"\")", object),
+        // The type argument of the parameter is not known, but it is not the type variable of the
+        // capture of the argument.
+        (
+            "(c ? u.ofText() : u.ofInteger()).over(u.anyList())",
+            "Holder.over:(Ljava/lang/Object;)V",
+        ),
         // Both parts of the intersection type have one supertype, whose type arguments are known.
         (
             "Take.text((c ? u.ends().get() : u.ends().get()).last())",

@@ -177,7 +177,6 @@ fn other_type_arguments_are_refused() {
     let is_ambiguous = "is ambiguous";
     let type_argument = "a type argument whose effect is not known in a call of";
     let mismatch = "a mismatch in the class files in a call of";
-    let limit = "a limit of the compiler on types in a call of";
     let generic = "a candidate with type parameters in a call of";
     for (body, code, reason) in [
         ("Take.text(u.ints());", SemanticError, no_method),
@@ -251,10 +250,10 @@ fn other_type_arguments_are_refused() {
             UnsupportedSemantic,
             mismatch,
         ),
-        // The bound of the type parameter repeats the question.
-        ("Take.loop(u.loop());", UnsupportedSemantic, limit),
-        // Neither parameter type is known to be more specific.
-        ("Take.loops(null);", UnsupportedSemantic, limit),
+        // The bound of the type parameter repeats the question, so no chain of supertypes ends.
+        ("Take.loop(u.loop());", SemanticError, no_method),
+        // For the same reason, neither parameter type is more specific.
+        ("Take.loops(null);", SemanticError, "is ambiguous"),
         // Neither method has parameter types, and the first one counts.
         (
             "class Own { } Take.localFirst(u.any());",

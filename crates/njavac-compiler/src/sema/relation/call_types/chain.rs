@@ -12,58 +12,47 @@
 
 use super::{Pair, Relation, Search, erased};
 use crate::library::{LibraryError, View};
-use crate::sema::relation::{Left, wildcard};
-use crate::sema::subtyping::{is_reference_subtype, parts};
+use crate::sema::relation::{Start, wildcard};
+use crate::sema::subtyping::is_reference_subtype;
 use crate::source_type::{
-    ClassUse, SourceElement, SourceType, TypeArgument, TypeArguments, Unknown, UpperType,
-    arguments_of, take_work,
+    ClassUse, SourceElement, SourceType, TypeArgument, TypeArguments, Unknown, take_work,
 };
 use crate::types::ClassTable;
 
 impl Search<'_, '_> {
     /// Whether a chain of permitted types certainly leads from `from` to its supertype `to`, which
-    /// are both in it. `target` is the type at the end, after the unchecked conversion. If
-    /// `is_value`, `from` is the type of a value, whose wildcards are captured (JLS 25 §5.1.10).
-    pub(super) fn has_chain(
-        &mut self,
-        from: SourceType,
-        to: SourceType,
-        target: SourceType,
-        is_value: bool,
-    ) -> bool {
+    /// are both in it. `target` is the type at the end, after the unchecked conversion.
+    pub(super) fn has_chain(&mut self, from: Start, to: SourceType, target: SourceType) -> bool {
         // An array of a type with type arguments has none itself, so a chain can lead through the
         // array of the raw type. That is not followed.
-        if from.is_array()
+        if from.ty.is_array()
             || to.is_array()
             || take_work(&mut self.question.work).is_err()
-            || self.question.step(from, to, Left::Other).is_subtype() != Ok(true)
+            || self.question.step(from.ty, to).is_subtype() != Ok(true)
         {
             return false;
         }
         let classes = self.classes;
-        let is_captured = is_value && from.arguments() != TypeArguments::None;
-        if !is_captured && self.question.are_equal(from, to) == Ok(true) {
-            return self.is_permitted(from, target);
+        let Some(written) = from.written else {
+            return false;
+        };
+        if self.question.are_equal(written, to) == Ok(true) {
+            return self.is_permitted(written, target);
         }
         // Nothing is between a lower bound and its type variable, or between that and its bounds.
         if let Some((capture, position)) = self.question.variable(to)
             && let Ok(TypeArgument::Super(lower)) = wildcard(classes, &capture, position)
-            && self.has_chain(from, lower, target, is_value)
+            && self.has_chain(from, lower, target)
         {
             return true;
         }
-        if let Some((capture, position)) = self.question.variable(from) {
-            let bounds = self.question.upper_bounds(&capture, position);
-            let mut bounds = bounds.into_iter().flatten();
-            return bounds.any(|it| self.has_chain(it, to, target, false));
+        let mut bounds = self.question.bounds_of(from.ty).into_iter().peekable();
+        if bounds.peek().is_some() {
+            return bounds.flatten().any(|it| self.has_chain(it, to, target));
         }
-        if let Some(parts) = UpperType::of(from).and_then(|it| parts(classes, it)) {
-            let mut parts = parts.iter();
-            return parts.any(|it| self.has_chain(it.ty(), to, target, false));
-        }
-        match (from.element().0, to.element().0) {
-            (SourceElement::Class(from), SourceElement::Class(to)) => {
-                let found = self.has_chain_of_classes(from, to, target, is_value);
+        match (from.ty.element().0, to.element().0) {
+            (SourceElement::Class(class), SourceElement::Class(to)) => {
+                let found = self.has_chain_of_classes(class, written, to, target);
                 found.unwrap_or(false)
             }
             _ => false,
@@ -74,9 +63,9 @@ impl Search<'_, '_> {
     fn has_chain_of_classes(
         &mut self,
         from: ClassUse,
+        written: SourceType,
         to: ClassUse,
         target: SourceType,
-        is_value: bool,
     ) -> Result<bool, LibraryError> {
         let classes = self.classes;
         classes.read(from.class)?;
@@ -88,7 +77,7 @@ impl Search<'_, '_> {
         has_chain[0] = true;
         for (position, ty) in types.iter().enumerate() {
             if !has_chain[position]
-                || !self.is_supertype_permitted(from, position, target, is_value)?
+                || !self.is_supertype_permitted(from, written, position, target)?
             {
                 continue;
             }
@@ -106,28 +95,24 @@ impl Search<'_, '_> {
     }
 
     /// Whether the supertype of `from` at `position` can certainly be in the chain. The first one
-    /// is `from` itself.
+    /// is `from` itself, as it is `written`.
     fn is_supertype_permitted(
         &mut self,
         from: ClassUse,
+        written: SourceType,
         position: usize,
         target: SourceType,
-        is_value: bool,
     ) -> Result<bool, LibraryError> {
         let classes = self.classes;
-        if position == 0 && !is_value {
-            return Ok(self.is_permitted(from.into(), target));
+        if position == 0 {
+            return Ok(self.is_permitted(written, target));
         }
         let ty = &classes.supertypes(from.class)?[position];
         let class = classes.class_type(&ty.record.name)?;
         if !classes.has_raw_type(class)? {
             return Ok(true);
         }
-        let view = if position == 0 {
-            classes.own_view(from)?
-        } else {
-            classes.seen(from, position)?.0
-        };
+        let view = classes.seen(from, position)?.0;
         if view != View::NotRaw {
             return Ok(view == View::Raw);
         }
@@ -147,44 +132,33 @@ impl Search<'_, '_> {
         match ty.arguments() {
             TypeArguments::None => true,
             TypeArguments::Known(_) => {
-                self.question.step(target, ty, Left::Other).is_subtype() == Ok(true)
+                self.question.step_apart(target, ty).is_subtype() == Ok(true)
             }
             TypeArguments::Given(_) | TypeArguments::Perhaps(_) => false,
         }
     }
 
-    /// Note whether the raw type of the class of `target` can come after `ty` in a chain. It comes
+    /// Note whether the raw type of the class of `target` can come after `start` in a chain. It comes
     /// after a type that sees the class as raw, or after one of which `target` is a subtype. For
     /// a value, that needs a path from `target`, as its type variables are new.
-    pub(super) fn add_to_chains(&mut self, ty: SourceType, target: SourceType, is_value: bool) {
+    pub(super) fn add_to_chains(&mut self, start: Start, target: SourceType, is_value: bool) {
         if !target.has_arguments() || self.can_convert {
             return;
         }
-        let variable = self.question.variable(ty).filter(|_| !ty.is_array());
-        let is_written = !is_value || variable.is_some();
-        let types = match variable {
-            Some((capture, position)) => self.question.written_bounds(&capture, position),
-            None => Ok(vec![ty]),
-        };
-        let Ok(types) = types else {
+        let is_written = !is_value || self.question.has_bounds(start.ty) && !start.ty.is_array();
+        let Ok(types) = self.question.least_starts(start) else {
             self.can_convert = true;
             return;
         };
-        for ty in types {
-            match UpperType::of(ty).and_then(|it| parts(self.classes, it)) {
-                Some(parts) => {
-                    for part in parts.iter() {
-                        self.add_type_to_chains(part.ty(), target, true);
-                    }
-                }
-                None => self.add_type_to_chains(ty, target, is_written),
-            }
+        for start in types {
+            self.add_type_to_chains(start, target, is_written);
         }
     }
 
-    fn add_type_to_chains(&mut self, ty: SourceType, target: SourceType, is_written: bool) {
+    fn add_type_to_chains(&mut self, start: Start, target: SourceType, is_written: bool) {
         let classes = self.classes;
-        let (Ok(Ok(own)), Ok(Ok(end))) = (erased(classes, ty), erased(classes, target)) else {
+        let (Ok(Ok(own)), Ok(Ok(end))) = (erased(classes, start.ty), erased(classes, target))
+        else {
             self.can_convert = true;
             return;
         };
@@ -192,8 +166,8 @@ impl Search<'_, '_> {
             self.is_below_target || is_reference_subtype(classes, own, end) != Ok(false);
         // If `target` is a subtype of a type of a subclass, that is the class itself.
         self.can_convert = self.can_convert
-            || self.question.step(ty, target, Left::Other).converts() != Ok(false)
-            || is_written && own == end && self.can_step(target, [ty]);
+            || self.question.step(start.ty, target).converts() != Ok(false)
+            || is_written && own == end && self.can_step(target, start.written);
     }
 
     /// Whether the raw type of the class of `target` can be in a chain of the types that were
@@ -216,7 +190,7 @@ impl Search<'_, '_> {
     /// type at the start, without a path.
     pub(super) fn is_unchecked(&mut self, target: SourceType) -> bool {
         raw_type(self.classes, target)
-            .is_some_and(|raw_type| self.has_chain(self.from, raw_type, target, true))
+            .is_some_and(|raw_type| self.has_chain(self.from, raw_type, target))
     }
 
     /// The unchecked conversion to `target` if no path leads from the type at the start.
@@ -235,12 +209,8 @@ impl Search<'_, '_> {
     /// Whether `from` can be a subtype of one of `types` without a path between them. One that a
     /// type argument needs counts.
     fn can_step(&mut self, from: SourceType, types: impl IntoIterator<Item = SourceType>) -> bool {
-        let mark = self.question.add_pairs([from]);
         let mut types = types.into_iter();
-        let found =
-            types.any(|it| self.question.step(from, it, Left::Other).is_subtype() != Ok(false));
-        self.question.reset_pairs(mark);
-        found
+        types.any(|it| self.question.step_apart(from, it).is_subtype() != Ok(false))
     }
 }
 
@@ -255,12 +225,4 @@ pub(super) fn raw_type(classes: &ClassTable<'_>, target: SourceType) -> Option<S
     let length = class.class.internal_name(classes).len();
     let is_generic = levels.iter().any(|it| it.name_length == length);
     is_generic.then(|| target.with_arguments(TypeArguments::None))
-}
-
-/// Whether a type argument of `ty` is a wildcard, or this is not known.
-pub(super) fn has_wildcard(classes: &ClassTable<'_>, ty: SourceType) -> bool {
-    let levels = classes.types().levels_of(ty.arguments());
-    levels.map_or(true, |levels| {
-        arguments_of(&levels).any(|it| !matches!(it, TypeArgument::Exact(_)))
-    })
 }

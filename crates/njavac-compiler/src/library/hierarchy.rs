@@ -12,7 +12,7 @@ use super::{
 use crate::source_type::{
     Capture, CaptureId, Certain, ClassType, Hidden, JAVA_LANG_OBJECT, LevelArguments,
     LibraryClassId, SourceType, Substitution, TypeArgument, TypeArguments, TypeParameterId,
-    TypeTable, Unknown, Variable, arguments_of,
+    TypeTable, Unknown, Variable,
 };
 
 /// A class or one of its supertypes.
@@ -593,69 +593,6 @@ pub(crate) fn unknown_types(class: &Supertype, arguments: TypeArguments) -> Subs
     types.collect()
 }
 
-/// Whether the bounds of the type variables tell all that is known of them after the capture of a
-/// type of `class` with the type arguments `levels`. The variable of `? super L` is above `L` and
-/// below the declared bounds, so that `L` is a subtype of these (JLS 25 §4.10.2). This says
-/// something new if `L` or a bound has a type variable: with `Par<A, B extends A>`, `Integer` is a
-/// subtype of the first variable of `Par<?, ? super Integer>`. If a part of the types is not known,
-/// it can do so. Few types need the class to tell this.
-pub(crate) fn is_simple_capture<'c>(
-    table: &TypeTable,
-    class: impl FnOnce() -> Result<&'c Supertype, Unknown>,
-    levels: &[LevelArguments],
-) -> Certain {
-    if !arguments_of(levels).any(|it| matches!(it, TypeArgument::Super(_))) {
-        return Ok(true);
-    }
-    let class = class()?;
-    let arguments = arguments_in_scope(class, levels)?;
-    let mut pairs = arguments.into_iter().zip(class.scope.parameters());
-    Ok(pairs.all(|(argument, parameter)| {
-        let mut bounds = parameter.bounds.iter();
-        !matches!(argument, TypeArgument::Super(_))
-            || bounds.clone().all(GenericType::is_object)
-            || table.is_closed(argument) && !bounds.any(GenericType::has_type_parameter)
-    }))
-}
-
-/// The type arguments that a type of `class` has for the supertype that it sees as `seen`, for
-/// each type parameter in scope there. `arguments` are those of the type. A wildcard that the class
-/// passes on stays one, and comes with the position of its type parameter among all in the scope of
-/// `class`. Other types have the type variables of the capture `id`. They are not known if those of
-/// `seen` are not, or if this takes more than `left`.
-pub(crate) fn arguments_of_supertype(
-    table: &TypeTable,
-    class: &Supertype,
-    arguments: TypeArguments,
-    seen: &SeenSupertype,
-    id: CaptureId,
-    left: &mut usize,
-) -> Result<Vec<(TypeArgument, Option<usize>)>, Unknown> {
-    let own = || {
-        let types = types_of_parameters(table, class, arguments, id).ok()?;
-        let levels = table.levels_of(arguments).ok()?;
-        Some((arguments_in_scope(class, &levels).ok()?, types))
-    };
-    let (own, own_types) = own().unwrap_or_default();
-    let passed_on = |ty| {
-        let parameter = table.type_parameter(ty)?;
-        own_types.parameters().position(|it| *it == parameter)
-    };
-    let types = seen.substitution.as_ref().map_err(|it| *it)?.types();
-    types
-        .map(|ty| {
-            let position = passed_on(ty);
-            let argument = match position {
-                Some(position) => {
-                    table.replace_argument_within(&Substitution::new(), own[position], left)?
-                }
-                None => TypeArgument::Exact(table.replace_within(&own_types, ty, left)?),
-            };
-            Ok((argument, position))
-        })
-        .collect()
-}
-
 /// The declared bounds of the type parameter at `position` of all in the scope of `class`, with
 /// the types that a type with the type arguments `arguments` and the capture `id` gives the type
 /// parameters in them. There are none if the numbers differ, as for class files of different
@@ -697,33 +634,6 @@ pub(crate) fn bounds_with_types(
                 .collect();
         }
         inner += parameters.len();
-    }
-    Err(Unknown::Mismatch)
-}
-
-/// The position among all type parameters in the scope of `class` of the one to which the type
-/// argument at `position` of all in `levels` belongs.
-pub(crate) fn position_in_scope(
-    class: &Supertype,
-    levels: &[LevelArguments],
-    position: usize,
-) -> Result<usize, Unknown> {
-    let mut rest = position;
-    let level = levels.iter().find(|it| {
-        let is_in = rest < it.arguments.len();
-        if !is_in {
-            rest -= it.arguments.len();
-        }
-        is_in
-    });
-    let name_length = level.ok_or(Unknown::Mismatch)?.name_length;
-    arguments_in_scope(class, levels)?;
-    let mut inner = 0;
-    for level in &class.scope.levels {
-        if level.name.len() == name_length {
-            return Ok(inner + rest);
-        }
-        inner += level.parameters.len();
     }
     Err(Unknown::Mismatch)
 }

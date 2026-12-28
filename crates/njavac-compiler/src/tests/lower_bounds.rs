@@ -58,6 +58,10 @@ const CLASSES: &str = "
       over({O})V
     interface RunsNames : - Runs List = {O}LRuns;LList<{S}>;
     class Num = <T:{N}>{O}
+      arrays(LList;)V = (LList<+[{N}>;)V
+      arrays({O})V
+      nestedArrays(LList;)V = (LList<+[[{N}>;)V
+      nestedArrays({O})V
       over({N})V
       over({O})V
       ext(LList;)V = (LList<+{N}>;)V
@@ -120,6 +124,7 @@ const CLASSES: &str = "
       own(LRuns;)V = (TT;)V
       own({O})V
     class Below = <A:{O}B:TA;>{O}
+      list()LList; = ()LList<+[TB;>;
       grow([[{S})V
       grow({O})V
       longs([J)V
@@ -167,6 +172,7 @@ const CLASSES: &str = "
       over({N})V
       over({O})V
     class Bounded = <R:{O}T:LNum<-TR;>;>{O}
+      array()[LNum; = ()[TT;
       get()LNum; = ()TT;
     class InnerText = <T:LNum<-{S}>;>{O}
       over({N})V
@@ -315,6 +321,54 @@ const CLASSES: &str = "
     interface Pairing = <A:{O}B:{O}>{O}
     class Cross : - Pairing = <T::LHolds<-LPairing<TT;TT;>;>;R:{O}>{O}LPairing<TT;TR;>;
     class Listed : - List = <T::LHolds<-LList<LListed<TT;>;>;>;>{O}LList<LListed<TT;>;>;
+    class Part = <E:{O}>{O}
+    class Whole : Part = <T::LHolds<-LPart<TT;>;>;>LPart<TT;>;
+    class Wholes : - Mark List = {O}LMark;LList<LWhole<-LMark;>;>;
+    interface HoldsPair = <U:{O}W::LHolds<-TU;>;>{O}
+    class Own : - Mark = <T::LHoldsPair<-LOwn<TT;>;-LMark;>;>{O}LMark;
+    class Twist = <T::LHoldsPair<-LTwist<TT;>;-LTwist<*>;>;>{O}
+    class MarkList : - Mark List = {O}LMark;LList<LSelf<-LMark;>;>;
+    class Knot : - Mark List = <E:{O}S::LHolds<-LList<+LKnot<*TS;>;>;>;>{O}LMark;LList<TE;>;
+    class KnotBox = <T:LKnot<TT;-LMark;>;>{O}
+      get()LKnot; = ()TT;
+    class Turn : - Mark List = <T::LHolds<-LList<+LRuns;>;>;>{O}LMark;LList<LBack<-LMark;>;>;
+    class Back : - Mark List = <T::LHolds<-LList<+LRuns;>;>;>{O}LMark;LList<LTurn<-LMark;>;>;
+    class MarkedTexts : - Mark List = <A::LRuns;>{O}LMark;LList<{S}>;
+    class Through = <U::LHolds<-{S}>;T:TU;>{O}
+      over(LList;)V = (LList<+LRuns;>;)V
+      over({O})V
+    class MarkSelf : - Mark = <T::LHolds<-LMarkSelf<TT;>;>;>{O}LMark;
+    interface Seed
+    class Seeds : - Seed List = {O}LSeed;LList<LSeed;>;
+    class MarkFirst = <A:LMarkSelf<-LMark;>;B:TA;D:LNum<-LRuns;>;>{O}
+      over(LList;)V = (LList<+{N}>;)V
+      over({O})V
+    class Loopy : - List = <X:{O}>{O}LList<LLoopy<TX;>;>;
+    class OfLoopy = <T:LLoopy<-{I}>;>{O}
+      over(LList;)V = (LList<-{S}>;)V
+      over({O})V
+    class NumList : - List = {O}LList<LNum<-{O}>;>;
+    class Broken : Gone = <T:{O}>LGone;
+    class OfBroken = <T:LBroken;>{O}
+      over(LBroken;)V = (LBroken<{S}>;)V
+      over({O})V
+    interface Holder = <E:{O}>{O}
+    class SelfBox = <T::LHolder<LSelfBox<*>;>;>{O}
+    class OverSelfBox = <T::LRuns;>{O}
+      over(LSelfBox;)V = (LSelfBox<+LRuns;>;)V
+      over({O})V
+    class Wrap = <T:{O}>{O}
+    class Ring = <A:TB;B:TA;>{O}
+      list()LList; = ()LList<+[TA;>;
+    class Wrapped : - List = <T::LHolds<-LWrap<TT;>;>;>{O}LList<LWrap<TT;>;>;
+    class MarkedWrapped = <A::LMark;>{O}
+      over(LList;)V = (LList<+LRuns;>;)V
+      over({O})V
+    class Day : - Cmp Supply = {O}LCmp<LDay;>;LSupply<LDay;>;
+    interface Supply = <T:{O}>{O}
+    class SortedDays = <T::LCmp<TT;>;>{O}
+      take(LSupply;)V = (LSupply<TT;>;)V
+      take({O})V
     class CmpList : - List = <T::LCmp<TT;>;>{O}LList<LCmp<TT;>;>;
     class Held = <T::Ljava/lang/CharSequence;>{O}
       put({O}Ljava/lang/CharSequence;)V = ({O}TT;)V
@@ -505,6 +559,42 @@ const CLASSES: &str = "
       markedCross()LMarked; = ()LMarked<-LCross<**>;>;
       listed()LListed; = ()LListed<-LMark;>;
       markedListed()LMarked; = ()LMarked<-LListed<*>;>;
+      markedWrapped()LMarkedWrapped; = ()LMarkedWrapped<-LWrapped<*>;>;
+      textArrays()LList; = ()LList<+[{S}>;
+      overSelfBox()LOverSelfBox; = ()LOverSelfBox<-LHolder<+LSelfBox<+LRuns;>;>;>;
+      selfBox()LSelfBox; = ()LSelfBox<*>;
+      whole()LWhole; = ()LWhole<-LMark;>;
+      wholes()LWholes;
+      withWhole(LList;{O})V = (LList<+LRuns;>;{O})V
+      withWhole({O}{O})V
+      own()LOwn; = ()LOwn<-LMark;>;
+      twist()LTwist; = ()LTwist<-LTwist<*>;>;
+      markList()LMarkList;
+      numList()LNumList;
+      ofLoopy()LOfLoopy; = ()LOfLoopy<-{S}>;
+      nestedGrowing()LGrowing; = ()LGrowing<+[[{S}-LRuns;-{S}>;
+      ring()LRing; = ()LRing<**>;
+      arraysBelow()LBelow; = ()LBelow<+[{S}*>;
+      knotBox()LKnotBox; = ()LKnotBox<*>;
+      broken()LBroken; = ()LBroken<*>;
+      ofBroken()LOfBroken; = ()LOfBroken<-LBroken<*>;>;
+      markedTexts()LMarkedTexts; = ()LMarkedTexts<-LMark;>;
+      through()LThrough; = ()LThrough<*-LMarkedTexts<-LMark;>;>;
+      markFirst()LMarkFirst; = ()LMarkFirst<*-LSeed;-LList<LSeed;>;>;
+      seeds()LSeeds;
+      turn()LTurn; = ()LTurn<-LMark;>;
+      withSelf(LSelf;LList;)V = (LSelf<*>;LList<+LRuns;>;)V
+      withSelf(LSelf;{O})V = (LSelf<*>;{O})V
+      isRuns(LRuns;)V
+      isRuns({O})V
+      wrapped()LWrapped; = ()LWrapped<-LMark;>;
+      sortedDays()LSortedDays; = ()LSortedDays<-LDay;>;
+      day()LDay;
+      lowPar()LPar; = ()LPar<*-{I}>;
+      runsLists(LList;)V = (LList<+LRuns;>;)V
+      runsLists({O})V
+      pars(LPar;)V = (LPar<-{I}*>;)V
+      pars({O})V
       cmpList()LCmpList; = ()LCmpList<-LKey;>;
       keys()LNumKeys; = ()LNumKeys<-{S}>;
       twin()LTwin; = ()LTwin<-LMark;>;
@@ -554,6 +644,7 @@ const CLASSES: &str = "
       selfRanked()LSelfRanked;
       sorter()LSorter; = ()LSorter<-LSelfRanked;>;
       viaInner()LViaInner; = ()LViaInner<-{S}>;
+      viaInnerOfObject()LViaInner; = ()LViaInner<-{O}>;
       anyRuns()LList; = ()LList<+LRuns;>;
       ofText()LOfText; = ()LOfText<-LRuns;>;
       ofTextList()LOfTextList; = ()LOfTextList<-LRuns;>;
@@ -611,26 +702,27 @@ fn a_call_that_a_lower_bound_can_change_is_refused() {
         // there to another declared bound.
         "u.growing().over(\"x\")",
         "u.cut().over(\"x\")",
-        // One bound of the wildcard leads to the wildcard that another one needs.
-        "u.ofText().hold(u.values())",
         // The lower bound can be below the declared one by the wildcard in its own supertype.
         "u.numKeyBox().over(u.numKey())",
         // The declared bound names its type variable in a wildcard.
         "u.sorter().over(u.selfRanked())",
-        // The lower bound is a type variable, and the declared one has a wildcard.
-        "u.viaInner().inner().over(\"x\")",
-        // The type of the argument has an equal type inside a type argument, whose type variable is
-        // another one.
+        // The path needs itself, but each time with type variables of other captures: those of the type
+        // inside its type argument, or of the bound of a type variable that is its own type argument.
         "u.markedNest().over(u.nest())",
-        // The type of the argument is a type variable, whose bound has such a type variable.
-        "u.marked().over(u.selfBelow().get())",
-        // The lower bound of the type variable is below the type that the class builds from it.
-        "u.keys().over(u.cmpList())",
-        // The parameter is written like the type of the other argument, whose type variable the bound
-        // names, but has a capture of its own.
+        "u.isRuns(u.knotBox().get())",
+        // The path reaches a bound that is a type variable. It is open whether the wildcard in the
+        // bound of that one counts.
+        "u.through().over(u.markedTexts())",
+        // The lower bound is a type variable whose bound is below that of the wildcard.
+        "u.viaInnerOfObject().inner().over(\"x\")",
+        // Two questions need each other, and each round reaches the bounds again.
+        "u.isRuns(u.turn())",
+        // The parameter has a lower bound itself, which can permit an unchecked conversion.
         "u.chains(\"x\", u.rec())",
         // The comparison of `Object` with a class needs its class file, which is missing.
         "u.throughGone().over(\"x\")",
+        // The capture of the value is not known, as the file of a superclass is missing.
+        "u.ofBroken().over(u.broken())",
         // An array of the raw type can be on the way.
         "u.listArrays().lists(\"x\")",
         // A raw type is on the way, but no permitted chain to it is certain. A type before it has
@@ -673,6 +765,18 @@ fn a_missing_class_file_stays_the_cause_beside_a_lower_bound() {
     assert_eq!(code, UnsupportedSemantic, "{message}");
     let expected = "a missing or damaged class file in a call of";
     assert!(message.contains(expected), "{message}");
+}
+
+#[test]
+fn a_search_over_type_variables_that_bound_each_other_ends() {
+    let (_root, library) = library();
+    let source = in_method("u.num().nestedArrays(u.ring().list());");
+    let (code, message) = refusal(&library, &source);
+    assert_eq!(code, UnsupportedSemantic, "{message}");
+    assert!(
+        message.contains("a type argument whose effect"),
+        "{message}"
+    );
 }
 
 #[test]
@@ -748,6 +852,29 @@ fn a_lower_bound_makes_a_value_a_subtype() {
         ("u.marked().over(u.subOfMark())", "LRuns;"),
         ("u.markedTwin().over(u.twin())", "LRuns;"),
         ("u.markedListed().over(u.listed())", "LRuns;"),
+        // The path starts from a type variable whose bound has the type variable.
+        ("u.marked().over(u.selfBelow().get())", "LRuns;"),
+        // The path is that of a type argument. The parameter names no type variable.
+        ("u.markedWrapped().over(u.wrapped())", "LList;"),
+        // The path leads between the components of the array that bounds the type variable.
+        ("u.num().arrays(u.textArrays())", "LList;"),
+        ("u.num().nestedArrays(u.arraysBelow().list())", "LList;"),
+        // The path of the call has reached the bound of a type variable before the type argument needs
+        // it, too.
+        ("u.markFirst().over(u.seeds())", "LList;"),
+        // The path is that of a type argument of the class. No type in the call has a wildcard.
+        ("u.take(u.numList())", "LList;"),
+        // The lower bound of the type variable names the type at the start.
+        ("u.isRuns(u.own())", "LRuns;"),
+        ("u.isRuns(u.twist())", "LRuns;"),
+        // One bound of the type variable leads to the wildcard that another one needs.
+        ("u.ofText().hold(u.values())", "LValues;"),
+        // The lower bound is a type variable, and the declared one has a wildcard.
+        ("u.viaInner().inner().over(\"x\")", NUMBER),
+        // The lower bound of a type variable is below a type that names it.
+        ("u.keys().over(u.cmpList())", "LList;"),
+        // A lower bound outside the declared one makes a wildcard contained in another one.
+        ("u.pars(u.lowPar())", "LPar;"),
         // The same after a step to a declared bound.
         ("u.markedSelf().over(\"x\")", "LRuns;"),
         // The path leads through a type variable without a lower bound, which is the declared bound
@@ -961,8 +1088,31 @@ fn a_call_that_no_lower_bound_can_change_selects_a_method() {
         // No path leads to the bound of the type variable whose wildcard is in it.
         ("u.grow().over(5)", OBJECT),
         ("u.both(u.bounded().get(), \"x\")", OBJECT_AND_OBJECT),
+        ("u.both(u.bounded().array(), \"x\")", OBJECT_AND_OBJECT),
         ("u.inner().over(5)", NUMBER),
         ("u.ofMark().over(u.ofMark())", OBJECT),
+        // A lower bound on the way names the type variable of an argument that is written like the
+        // type argument.
+        (
+            "u.withWhole(u.wholes(), u.whole())",
+            "Ljava/lang/Object;Ljava/lang/Object;",
+        ),
+        // The bound that the other argument reaches is not that of an equal type in a type argument.
+        (
+            "u.withSelf(u.ofMark(), u.markList())",
+            "LSelf;Ljava/lang/Object;",
+        ),
+        // The path needs itself, through a wildcard whose bound names the same type.
+        ("u.overSelfBox().over(u.selfBox())", OBJECT),
+        // The bound mentions its type variable in a supertype, and a question about that one has
+        // another capture of the bound.
+        ("u.ofLoopy().over(\"x\")", OBJECT),
+        // The path ends at an array of two dimensions that bounds a type variable.
+        ("u.nestedGrowing().over(runs)", OBJECT),
+        // No path reaches the bound with the wildcard above the type argument.
+        ("u.runsLists(u.wrapped())", OBJECT),
+        // The value is below the type variable, but is not the type variable.
+        ("u.sortedDays().take(u.day())", OBJECT),
         // The path needs one type variable of the argument in the place of another one.
         ("u.markedCross().over(u.cross())", OBJECT),
         // The receiver and the argument have equal types, but each has its own capture.

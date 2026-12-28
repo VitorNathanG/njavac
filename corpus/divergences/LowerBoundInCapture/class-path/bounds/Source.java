@@ -15,6 +15,10 @@ public class Source<S> {
         return List.of(5);
     }
 
+    public static Sorted<? super Day> days() {
+        return new Sorted<Day>();
+    }
+
     @SuppressWarnings({"unchecked", "rawtypes"})
     public Lists<?, ? super S> lists() {
         return new Lists();

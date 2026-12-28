@@ -1,3 +1,4 @@
+import bounds.Day;
 import bounds.Lists;
 import bounds.Source;
 
@@ -20,5 +21,7 @@ public class LowerBoundInCapture {
             System.out.println("argument of a static method");
         }
         Source.text().lists().take((String) null);
+        // A `Day` is below the type variable, but is not the type variable.
+        Source.days().take(new Day());
     }
 }
