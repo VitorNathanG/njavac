@@ -7,7 +7,7 @@ use crate::ast::{ClassMember, ExprId, Name};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::{
     ACC_ABSTRACT, ACC_PROTECTED, ACC_STATIC, Access, ClassFileRecord, LibraryError, Origin,
-    SERIALIZABLE, Selection, Supertype, is_supertype,
+    SERIALIZABLE, Supertype, is_supertype,
 };
 use crate::sema::accessor::{AccessedMember, FieldUse};
 use crate::sema::member::FoundField;
@@ -34,7 +34,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             return Ok(None);
         }
         let permission = match access.enclosing_object() {
-            Some(object) if !members.is_static(field) => self.access_through_instance(object)?,
+            Some(object) if !members.is_static(field) => {
+                let object = UpperType::erased(ClassType::Source(object));
+                self.class.access_through(object)?
+            }
             _ => permission,
         };
         let host = self.permitting_class(permission, |access| {
@@ -69,7 +72,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             return Ok(None);
         }
         let access = match object {
-            Some(object) => self.access_through_instance(object)?,
+            Some(object) => {
+                let object = UpperType::erased(ClassType::Source(object));
+                self.class.access_through(object)?
+            }
             None => access,
         };
         let host = self.permitting_class(access, |access| {
@@ -84,11 +90,6 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             self.check_initialization(host, method.place().declaring(), callee)?;
         }
         Ok(host)
-    }
-
-    fn access_through_instance(&self, class: ClassId) -> Result<Access<'c>, LibraryError> {
-        let types = self.class.classes.supertypes(ClassType::Source(class))?;
-        Ok(self.scope.access.with(Selection::Through(types)))
     }
 
     /// The innermost class around the code for which `is_permitted` holds with the access that

@@ -6,7 +6,7 @@ use crate::ast::{ExprArena, ExprId, Name, Visibility};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::ACC_PRIVATE;
 use crate::sema::subtyping::boxed_value;
-use crate::source_type::SourceType;
+use crate::source_type::{ClassType, SourceType};
 use crate::span::Span;
 
 /// The kind of member that an expression selects.
@@ -97,8 +97,12 @@ impl MethodAnalyzer<'_, '_, '_> {
                 .iter()
                 .any(|it| it.name == name.text && it.visibility == Visibility::Private),
             MemberKind::Class => {
-                let member = self.class.classes.declared_member(class, &name.text);
-                member.is_some_and(|it| it.flags & ACC_PRIVATE != 0)
+                let class = ClassType::Source(class);
+                let member = self
+                    .class
+                    .classes
+                    .declared_member_class(class, &name.text)?;
+                member.is_some_and(|it| it.entry.flags & ACC_PRIVATE != 0)
             }
         };
         if !is_private {

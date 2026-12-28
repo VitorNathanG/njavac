@@ -557,6 +557,14 @@ Evidence: executed reproducer with both compilers. The frequency is an estimate 
 
 Mitigation: the program behaves as with the reference compiler. Remove when such a use returns `NJS0001`, or when the text of §6.6.1 is clarified.
 
+## Members with a protected class of the JDK
+
+Affected scope and observable limit: a field, result or parameter whose type is a `protected` member class of the JDK returns `NJS1001` also in a subclass that can access the class. So `createFilterComboBoxModel().getSize()` is refused in a subclass of `javax.swing.plaf.metal.MetalFileChooserUI`. The support of a type is decided for code outside every class (Impact 4, Frequency 1).
+
+Evidence: executed reproducer with both compilers. The frequency is an estimate over supported compilations.
+
+Mitigation: no wrong class file is written. Remove when members with classes of the JDK that the code cannot access are accepted.
+
 ## Order of member classes in reflection
 
 Affected scope and observable limit: `InnerClasses` and `NestMembers` name the member classes in the order of the source. The reference compiler uses another order, so `Class.getDeclaredClasses()` and `Class.getNestMembers()` return the same classes in another order (Impact 2, Frequency 1). The documentation of both methods leaves the order open.

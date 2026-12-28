@@ -8,8 +8,8 @@ use super::subtyping::{class_of, intersection_of, is_erased_subtype, is_referenc
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::java_string::JavaString;
 use crate::library::{
-    ACC_ABSTRACT, ACC_FINAL, ACC_NATIVE, ACC_SYNTHETIC, Access, ClassFileRecord, ConstantRecord,
-    Element, ErasedType, FieldRecord, GenericType, InnerClassRecord, LibraryError, MethodRecord,
+    ACC_ABSTRACT, ACC_FINAL, ACC_NATIVE, Access, ClassFileRecord, ConstantRecord, Element,
+    ErasedType, FieldRecord, GenericType, InnerClassRecord, LibraryError, MethodRecord,
     MethodSignature, Origin, Supertype, TypeUse, View, is_inherited, types_of_parameters,
     unknown_types,
 };
@@ -202,7 +202,7 @@ fn require_supported(classes: &ClassTable<'_>, ty: UpperType) -> Result<(), Type
             let library = classes.library().library();
             let name = class.internal_name(classes);
             library.require(name)?.origin == Origin::ClassPath
-                || library.is_accessible(name, Access::outside(""))?
+                || classes.is_accessible(class, Access::outside(""))?
         }
     };
     if !is_supported {
@@ -484,8 +484,9 @@ pub(super) fn member_classes<'t>(
     name: &str,
     access: Access<'_>,
 ) -> Result<Vec<&'t InnerClassRecord>, LibraryError> {
-    if let Some((own, is_usable)) = declared_member(classes, class, name, access)? {
-        return Ok(is_usable.then_some(own).into_iter().collect());
+    if let Some(own) = classes.declared_member_class(class, name)? {
+        let is_usable = access.permits_member_class(own);
+        return Ok(is_usable.then_some(own.entry).into_iter().collect());
     }
     if let ClassType::Source(class) = class
         && !classes.has_supertypes(class)
@@ -499,42 +500,6 @@ pub(super) fn member_classes<'t>(
     ))
 }
 
-/// The member class `name` that `class` declares, and whether code with `access` can use it.
-/// The supertypes of a source class need not be known.
-pub(super) fn declared_member<'t>(
-    classes: &'t ClassTable<'_>,
-    class: ClassType,
-    name: &str,
-    access: Access<'_>,
-) -> Result<Option<(&'t InnerClassRecord, bool)>, LibraryError> {
-    if let ClassType::Source(id) = class {
-        let own = classes.declared_member(id, name);
-        return Ok(own.map(|own| {
-            let outer = classes.internal_name(id);
-            let top_level = Some(classes.internal_name(classes.outermost(id)));
-            let is_usable = access.permits_class(Origin::Source, top_level, outer, own.flags);
-            (own, is_usable)
-        }));
-    }
-    let record = classes.record(class)?;
-    let own = declared_class(record, name);
-    Ok(own.map(|own| (own, permits_member_class(record, own, access))))
-}
-
-/// Whether code with `access` can use `member`, which the class of `record` declares.
-fn permits_member_class(
-    record: &ClassFileRecord,
-    member: &InnerClassRecord,
-    access: Access<'_>,
-) -> bool {
-    access.permits_class(
-        record.origin,
-        record.top_level.as_deref(),
-        &record.name,
-        member.flags,
-    )
-}
-
 /// The member classes `name` of the class at the start of `types` that code with `access`
 /// can use.
 pub(super) fn member_classes_among<'t>(
@@ -543,24 +508,14 @@ pub(super) fn member_classes_among<'t>(
     access: Access<'_>,
 ) -> Vec<&'t InnerClassRecord> {
     let mut found: Vec<&InnerClassRecord> = Vec::new();
-    for position in Supertype::declaring(types, |it| declared_class(it, name).is_some()) {
-        let record = &types[position].record;
-        let member = declared_class(record, name);
-        found.extend(member.filter(|it| {
-            is_inherited(types, position, it.flags) && permits_member_class(record, it, access)
-        }));
+    for position in Supertype::declaring(types, |it| it.declared_member_class(name).is_some()) {
+        let member = types[position].record.declared_member_class(name);
+        let member = member.filter(|it| {
+            is_inherited(types, position, it.entry.flags) && access.permits_member_class(*it)
+        });
+        found.extend(member.map(|it| it.entry));
     }
     found
-}
-
-/// The member class `name` that a class declares. One that a compiler added does not count.
-fn declared_class<'t>(record: &'t ClassFileRecord, name: &str) -> Option<&'t InnerClassRecord> {
-    let mut entries = record.inner_classes.iter();
-    entries.find(|it| {
-        it.outer.as_ref() == Some(&record.name)
-            && it.name.as_deref() == Some(name)
-            && it.flags & ACC_SYNTHETIC == 0
-    })
 }
 
 /// The value of a `ConstantValue` as a constant of type `ty`.

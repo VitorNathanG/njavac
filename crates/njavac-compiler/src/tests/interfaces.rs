@@ -769,6 +769,11 @@ fn bridges_have_the_descriptors_of_the_interface_methods() {
             "class X implements l.Obj { public String m() { return null; } }".to_owned(),
             &["1 m()Ljava/lang/Object; -> virtual X.m()Ljava/lang/String;"][..],
         ),
+        // The package gives access to the class of the parameter.
+        (
+            "package l; class X extends Store implements Hiddens {}".to_owned(),
+            &["1 put(Ljava/lang/Object;)Ljava/lang/String; -> special l/Store.put(Ll/Hidden;)Ljava/lang/String;"],
+        ),
         // One bridge for two interfaces, and one for a default method.
         (
             "class X implements l.Obj, l.Narrow, l.DefaultObj { public String m() { return null; } }"

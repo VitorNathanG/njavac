@@ -1,7 +1,7 @@
 //! What the class names of a source unit refer to.
 
 use super::header::Header;
-use super::library_member::{declared_member, member_classes, member_classes_among};
+use super::library_member::{member_classes, member_classes_among};
 use super::member::{Members, has_recorded_field};
 use super::relation::hidden_in;
 use super::static_import::StaticImport;
@@ -434,10 +434,10 @@ impl<'a> Scope<'a> {
     /// it, as in a canonical name (JLS 25 §6.7).
     fn declared_member(self, mut class: ClassType, names: &[&Name]) -> SemaResult<ClassType> {
         for name in names {
-            let member = declared_member(self.classes, class, &name.text, self.access)?;
-            let member = member.filter(|&(_, is_usable)| is_usable);
-            let (member, _) = member.ok_or_else(|| missing(name.span, &name.text))?;
-            class = self.member_type(member, &name.text, name.span)?;
+            let member = self.classes.declared_member_class(class, &name.text)?;
+            let member = member.filter(|&it| self.access.permits_member_class(it));
+            let member = member.ok_or_else(|| missing(name.span, &name.text))?;
+            class = self.member_type(member.entry, &name.text, name.span)?;
         }
         Ok(class)
     }
@@ -591,16 +591,14 @@ impl<'a> Scope<'a> {
             return Err(library.library().error_of(&member.class, reason).into());
         }
         // A class of the class path can inherit from a package that no module exports.
-        let is_accessible = library
-            .library()
-            .is_accessible(&member.class, self.access)?;
-        if !is_accessible {
+        let member_type = ClassType::Library(class);
+        if !self.classes.is_accessible(member_type, self.access)? {
             return Err(missing(span, name).into());
         }
         if record.preview {
             return Err(preview(span, name).into());
         }
-        Ok(ClassType::Library(class))
+        Ok(member_type)
     }
 
     /// Whether an import can name `package`.
@@ -618,8 +616,9 @@ impl<'a> Scope<'a> {
         let binary_name = join_package(package, name);
         let source_class = self.classes.find(&binary_name);
         if let Some(class) = source_class.filter(|&it| self.classes.outer(it).is_none()) {
-            return Ok(if self.classes.is_accessible(class, self.access) {
-                PackageMember::Class(ClassType::Source(class))
+            let class = ClassType::Source(class);
+            return Ok(if self.classes.is_accessible(class, self.access)? {
+                PackageMember::Class(class)
             } else {
                 PackageMember::Inaccessible
             });
@@ -645,16 +644,17 @@ impl<'a> Scope<'a> {
             return Ok(PackageMember::Missing);
         };
         let record = library.record(class);
+        let class = ClassType::Library(class);
         Ok(if record.own_inner_class().is_some() {
             PackageMember::Missing
         } else if is_replaced {
             PackageMember::Replaced
-        } else if !self.access.permits(record, record.flags) {
+        } else if !self.classes.is_accessible(class, self.access)? {
             PackageMember::Inaccessible
         } else if record.preview {
             PackageMember::Preview
         } else {
-            PackageMember::Class(ClassType::Library(class))
+            PackageMember::Class(class)
         })
     }
 

@@ -9,7 +9,7 @@ use std::cell::Cell;
 use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
-use super::{CLONEABLE, SERIALIZABLE};
+use super::{CLONEABLE, MemberClass, SERIALIZABLE};
 use crate::primitive::PrimitiveType;
 use crate::source_type::{JAVA_LANG_OBJECT, JAVA_LANG_STRING};
 
@@ -439,6 +439,25 @@ impl ClassFileRecord {
     /// The entry for this class, if it is not a top-level class.
     pub(crate) fn own_inner_class(&self) -> Option<&InnerClassRecord> {
         self.inner_classes.iter().find(|it| it.class == self.name)
+    }
+
+    /// The class of `entry`, one of this record, unless that is a local or anonymous one.
+    pub(super) fn member_class<'t>(
+        &'t self,
+        entry: &'t InnerClassRecord,
+    ) -> Option<MemberClass<'t>> {
+        MemberClass::new(entry, self.origin, self.top_level.as_deref())
+    }
+
+    /// The member class `name` that the class declares. One that a compiler added does not count.
+    pub(crate) fn declared_member_class(&self, name: &str) -> Option<MemberClass<'_>> {
+        let mut entries = self.inner_classes.iter();
+        let entry = entries.find(|it| {
+            it.outer.as_ref() == Some(&self.name)
+                && it.name.as_deref() == Some(name)
+                && it.flags & ACC_SYNTHETIC == 0
+        })?;
+        self.member_class(entry)
     }
 
     /// The class of the immediately enclosing instance, if this is an inner member class (JLS 25

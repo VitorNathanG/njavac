@@ -447,8 +447,7 @@ pub(crate) fn least_upper_bound(
     let intersection = intersection_of(classes, minimal);
     let class = intersection.class;
     let record = classes.record(class.class)?;
-    let library = classes.library().library();
-    if record.origin == Origin::Jdk && !library.is_accessible(&record.name, Access::outside(""))? {
+    if record.origin == Origin::Jdk && !classes.is_accessible(class.class, Access::outside(""))? {
         return Ok(None);
     }
     if intersection.interfaces.is_empty() {

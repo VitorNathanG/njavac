@@ -14,10 +14,8 @@ use crate::library::{
     LibraryError, Member, NamedMethods, Origin, Selection, Supertype, conflicting_supertype,
     is_supertype,
 };
-use crate::source_type::{
-    Certain, ClassId, ClassType, JAVA_LANG_OBJECT, Unknown, any_holds, known_if,
-};
-use crate::types::{ArrayElement, ClassTable, Type};
+use crate::source_type::{Certain, ClassId, JAVA_LANG_OBJECT, Unknown, any_holds, known_if};
+use crate::types::{ClassTable, Type};
 use std::cell::LazyCell;
 use std::ops::Deref;
 
@@ -654,42 +652,30 @@ impl<'a> Inheritance<'a> {
             .map(|(_, &b)| b)
             .collect();
         casts.extend(bridge.casts_result.then_some(method.return_type()));
-        for ty in casts {
-            if !self.is_accessible(ty)? {
-                return Err(self.unsupported(format!(
-                    "a bridge for the inherited method `{name}` that needs an inaccessible class is unsupported"
-                )));
-            }
+        if !self.can_cast_to(&casts)? {
+            return Err(self.unsupported(format!(
+                "a bridge for the inherited method `{name}` that needs an inaccessible class is unsupported"
+            )));
         }
         bridges.push(bridge);
         Ok(())
     }
 
-    /// Whether code of the class can name the element type of `ty`.
-    fn is_accessible(&self, ty: Type) -> Result<bool, LibraryError> {
-        let class = match ty {
-            Type::Class(class) => class,
-            Type::Array(array) => match array.element() {
-                ArrayElement::Class(class) => class,
-                ArrayElement::Primitive(_) => return Ok(true),
-            },
-            _ => return Ok(true),
-        };
-        let own = &self.types[0].record;
-        let own_class = self.classes.find(&own.name);
-        let own_class = own_class.expect("the class is of the source");
+    /// Whether code of the class can use the classes of all `types`.
+    fn can_cast_to(&self, types: &[Type]) -> Result<bool, LibraryError> {
+        if types.is_empty() {
+            return Ok(true);
+        }
         let access = Access {
-            package: own.package(),
-            bodies: &self.classes.bodies(own_class)?,
+            package: self.classes.package(self.id),
+            bodies: &self.classes.bodies(self.id)?,
             selection: Selection::Own,
         };
-        match class {
-            ClassType::Source(class) => Ok(self.classes.is_accessible(class, access)),
-            ClassType::Library(_) => {
-                let name = class.internal_name(self.classes);
-                self.classes.library().library().is_accessible(name, access)
+        for &ty in types {
+            if !self.classes.is_accessible_erasure(ty, access)? {
+                return Ok(false);
             }
-            _ => Ok(true),
         }
+        Ok(true)
     }
 }

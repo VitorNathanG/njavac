@@ -1,7 +1,8 @@
 //! Which members of a class some code can use (JLS 25 §6.6).
 
 use super::{
-    ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, ClassFileRecord, Origin, Supertype,
+    ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, ClassFileRecord, InnerClassRecord, Origin,
+    Supertype,
 };
 use crate::source_type::JAVA_LANG_OBJECT;
 
@@ -34,6 +35,35 @@ pub(crate) struct Access<'a> {
     /// The classes whose bodies contain the code, each inside the one before it.
     pub(crate) bodies: &'a [Body<'a>],
     pub(crate) selection: Selection<'a>,
+}
+
+/// A member class and what decides who can use it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MemberClass<'a> {
+    pub(crate) entry: &'a InnerClassRecord,
+    /// The binary name of the class that declares it.
+    outer: &'a str,
+    /// The origin of the class that has the entry.
+    origin: Origin,
+    /// The top-level class whose body contains it, if the source declares it. Its nest is the
+    /// only one that contains code.
+    top_level: Option<&'a str>,
+}
+
+impl<'a> MemberClass<'a> {
+    /// The class of `entry`, unless that is a local or anonymous one.
+    pub(crate) fn new(
+        entry: &'a InnerClassRecord,
+        origin: Origin,
+        top_level: Option<&'a str>,
+    ) -> Option<Self> {
+        Some(Self {
+            entry,
+            outer: entry.outer.as_deref()?,
+            origin,
+            top_level,
+        })
+    }
 }
 
 impl<'a> Access<'a> {
@@ -78,22 +108,21 @@ impl<'a> Access<'a> {
                 })
     }
 
-    /// Whether the code can use a member class with `flags` that `outer` declares, which
-    /// needs no object. `top_level` is the class around `outer` if the source declares it.
-    pub(crate) fn permits_class(
-        self,
-        origin: Origin,
-        top_level: Option<&str>,
-        outer: &str,
-        flags: u16,
-    ) -> bool {
-        if flags & ACC_PRIVATE != 0 {
+    /// Whether the code can use `member`, which needs no object.
+    pub(crate) fn permits_member_class(self, member: MemberClass<'_>) -> bool {
+        let MemberClass {
+            entry,
+            outer,
+            origin,
+            top_level,
+        } = member;
+        if entry.flags & ACC_PRIVATE != 0 {
             return self.shares_nest(top_level);
         }
         let package = outer.rsplit_once('/').map_or("", |(package, _)| package);
-        flags & ACC_PUBLIC != 0
+        entry.flags & ACC_PUBLIC != 0
             || origin != Origin::Jdk && package == self.package
-            || flags & ACC_PROTECTED != 0 && self.is_subclass_of(outer)
+            || entry.flags & ACC_PROTECTED != 0 && self.is_subclass_of(outer)
     }
 
     /// Whether the code is in the body of a class with the supertype `name`.

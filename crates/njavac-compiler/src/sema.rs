@@ -79,8 +79,8 @@ use crate::source_type::{
 };
 use crate::span::Span;
 use crate::types::{
-    ArrayElement, ArrayType, ClassTable, ClassTableError, InducedClass, LocalContext, LocalScope,
-    SourceMembers, Type, erased_type, join_package,
+    ArrayType, ClassTable, ClassTableError, InducedClass, LocalContext, LocalScope, SourceMembers,
+    Type, erased_type, join_package,
 };
 use accessor::{Accessors, NAME_PREFIX};
 use analyzer::AnalyzedConstructor;
@@ -2164,25 +2164,7 @@ impl<'a> ClassContext<'a> {
 
     /// Whether the analyzed class can use the class `ty`, or that of the elements of an array.
     fn is_accessible_erasure(&self, ty: Type) -> Result<bool, LibraryError> {
-        let class = match ty {
-            Type::Class(class) => Some(class),
-            Type::Array(array) => match array.element() {
-                ArrayElement::Class(class) => Some(class),
-                ArrayElement::Primitive(_) => None,
-            },
-            Type::Void | Type::Null | Type::Primitive(_) => None,
-        };
-        match class {
-            Some(ClassType::Source(class)) => {
-                Ok(self.classes.is_accessible(class, self.scope.access))
-            }
-            Some(ClassType::Library(class)) => {
-                let name = self.classes.types().library_class_name(class);
-                let library = self.classes.library().library();
-                library.is_accessible(name, self.scope.access)
-            }
-            _ => Ok(true),
-        }
+        self.classes.is_accessible_erasure(ty, self.scope.access)
     }
 }
 

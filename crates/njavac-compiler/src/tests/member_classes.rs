@@ -170,10 +170,7 @@ fn a_type_name_selects_declared_and_inherited_member_classes() {
             (
                 SemanticError,
                 "cannot find symbol `Own`",
-                &[
-                    "class C { p.A.¦Own x; }",
-                    "package p; class C { A.¦Own x; }",
-                ],
+                &["package p; class C { A.¦Own x; }"],
             ),
             (
                 UnsupportedSemantic,
@@ -201,6 +198,12 @@ fn a_type_name_selects_declared_and_inherited_member_classes() {
                 SemanticError,
                 "cannot find symbol `None`",
                 &["class C { p.A.S.¦None x; }"],
+            ),
+            // The class file of `S` has an entry for the class itself, too.
+            (
+                SemanticError,
+                "cannot find symbol `S`",
+                &["class C { p.A.S.¦S x; }"],
             ),
             (
                 SemanticError,

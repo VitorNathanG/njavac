@@ -3,13 +3,13 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::sync::Arc;
 
-use super::{InducedClass, erased_type};
+use super::{ArrayElement, InducedClass, Type, erased_type};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::library::{
     ACC_FINAL, ACC_INTERFACE, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, Access, Body,
     ClassFileRecord, FieldRecord, GenericType, Hierarchy, InducedPart, InducedTypes,
-    InnerClassRecord, Library, LibraryError, MethodNames, MethodRecord, Nesting, Origin,
-    SeenSupertype, SourceClasses, Supertype, TypeParameter, UsedClasses, View,
+    InnerClassRecord, Library, LibraryError, MemberClass, MethodNames, MethodRecord, Nesting,
+    Origin, SeenSupertype, SourceClasses, Supertype, TypeParameter, UsedClasses, View,
 };
 use crate::source_type::{
     CaptureId, ClassId, ClassType, ClassUse, Intersection, IntersectionId, JAVA_LANG_STRING,
@@ -832,15 +832,35 @@ impl<'l> ClassTable<'l> {
         last.is_some_and(|it| it.class != self.internal_name(class))
     }
 
-    /// The member class `name` that `class` declares.
-    pub(crate) fn declared_member(&self, class: ClassId, name: &str) -> Option<&InnerClassRecord> {
+    /// The member class `name` that `class` declares. That needs no supertypes of a source class.
+    pub(crate) fn declared_member_class(
+        &self,
+        class: ClassType,
+        name: &str,
+    ) -> Result<Option<MemberClass<'_>>, LibraryError> {
+        match class {
+            ClassType::Source(class) => Ok(self.member_class_of_source(class, name)),
+            _ => Ok(self.record(class)?.declared_member_class(name)),
+        }
+    }
+
+    fn member_class_of_source(&self, class: ClassId, name: &str) -> Option<MemberClass<'_>> {
         if !self.has_member_classes(class) {
             return None;
         }
         let member = self.find(&format!("{}${name}", self.internal_name(class)))?;
-        let own = self.own_inner_class(member);
-        let (_, own) = own.filter(|_| self.outer(member) == Some(class))?;
-        Some(own)
+        // A name can contain `$`, so another class can declare the one with the binary name.
+        if self.outer(member) != Some(class) {
+            return None;
+        }
+        self.as_member_class(member)
+    }
+
+    /// `class` as a member class, unless it is a top-level, local or anonymous class.
+    fn as_member_class(&self, class: ClassId) -> Option<MemberClass<'_>> {
+        let (_, own) = self.own_inner_class(class)?;
+        let top_level = self.internal_name(self.outermost(class));
+        MemberClass::new(own, Origin::Source, Some(top_level))
     }
 
     /// The entry for `class` itself and its position, if it is a nested class.
@@ -850,18 +870,46 @@ impl<'l> ClassTable<'l> {
         entries.find(|(_, it)| it.class == self.internal_name(class))
     }
 
-    /// Whether code with `access` can use the members of a value of a source class (JLS 25
-    /// §6.6.1).
-    pub(crate) fn is_accessible(&self, class: ClassId, access: Access<'_>) -> bool {
-        let entry = &self.entries[class.index()];
-        match self.own_inner_class(class).zip(entry.outer) {
-            Some(((_, own), outer)) => {
-                let top_level = self.internal_name(self.outermost(class));
-                let outer = self.internal_name(outer);
-                access.permits_class(Origin::Source, Some(top_level), outer, own.flags)
+    /// Whether code with `access` can use the members of a value of `class` (JLS 25 §6.6.1). The
+    /// classes that enclose it need not be accessible, because a subclass of one of them can give
+    /// the name (§8.5). The supertypes of a source class are not needed. No code asks for a class
+    /// that an intersection type induces.
+    pub(crate) fn is_accessible(
+        &self,
+        class: ClassType,
+        access: Access<'_>,
+    ) -> Result<bool, LibraryError> {
+        let class = match class {
+            ClassType::Object | ClassType::String => return Ok(true),
+            ClassType::Source(class) => class,
+            ClassType::Library(class) => {
+                let name = self.types.library_class_name(class);
+                return self.library.library().is_accessible(name, access);
             }
-            None => entry.flags & ACC_PUBLIC != 0 || self.package(class) == access.package,
-        }
+        };
+        Ok(match self.as_member_class(class) {
+            Some(member) => access.permits_member_class(member),
+            None => {
+                self.access_flags(class) & ACC_PUBLIC != 0 || self.package(class) == access.package
+            }
+        })
+    }
+
+    /// Whether code with `access` can use the class `ty`, or that of the elements of an array.
+    pub(crate) fn is_accessible_erasure(
+        &self,
+        ty: Type,
+        access: Access<'_>,
+    ) -> Result<bool, LibraryError> {
+        let class = match ty {
+            Type::Class(class) => class,
+            Type::Array(array) => match array.element() {
+                ArrayElement::Class(class) => class,
+                ArrayElement::Primitive(_) => return Ok(true),
+            },
+            Type::Void | Type::Null | Type::Primitive(_) => return Ok(true),
+        };
+        self.is_accessible(class, access)
     }
 
     /// The binary name with slashes.

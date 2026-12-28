@@ -628,6 +628,7 @@ fn a_nest_shares_its_private_members() {
     for program in [
         "class A { private static class P {} static class B extends P {} }",
         "class A { static class B { private static class P { int x; } } int f(B.P p) { return p.x; } }",
+        "class A { void f() { class X { private static class P { int x; } } class Y { int g(X.P p) { return p.x; } } } }",
     ] {
         accept(&library, program);
     }

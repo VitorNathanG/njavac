@@ -25,7 +25,7 @@ use image::Image;
 
 use crate::source_type::{JAVA_LANG_OBJECT, TypeTable};
 
-pub(crate) use access::{Access, Body, Selection};
+pub(crate) use access::{Access, Body, MemberClass, Selection};
 pub(crate) use class_file::{
     ACC_ABSTRACT, ACC_BRIDGE, ACC_FINAL, ACC_INTERFACE, ACC_MANDATED, ACC_NATIVE, ACC_PRIVATE,
     ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, ACC_SYNCHRONIZED, ACC_SYNTHETIC, ACC_TRANSIENT,
@@ -418,9 +418,7 @@ impl Library {
     }
 
     /// Whether code outside any module can use the members of a value of `class`, for which
-    /// the code has `access`. The JDK must export its package. The classes that enclose it
-    /// need not be accessible, because a subclass of one of them can give the name (JLS 25
-    /// §6.6.1, §8.5).
+    /// the code has `access` (JLS 25 §6.6.1). The JDK must export its package.
     pub(crate) fn is_accessible(
         &self,
         class: &str,
@@ -428,12 +426,10 @@ impl Library {
     ) -> Result<bool, LibraryError> {
         let record = self.require(class)?;
         let is_permitted = match record.own_inner_class() {
-            Some(InnerClassRecord { outer: None, .. }) => false,
-            Some(InnerClassRecord {
-                outer: Some(outer),
-                flags,
-                ..
-            }) => access.permits_class(record.origin, record.top_level.as_deref(), outer, *flags),
+            Some(own) => {
+                let own = record.member_class(own);
+                own.is_some_and(|it| access.permits_member_class(it))
+            }
             None => access.permits(&record, record.flags),
         };
         Ok(is_permitted
