@@ -54,7 +54,7 @@ fn classes() -> Vec<ClassSpec> {
         ClassSpec::new(PUBLIC, "p/Internal").extends("logging/internal/Other"),
         ClassSpec::new(PUBLIC, "p/Torn").extends("p/Gone"),
         ClassSpec::new(PUBLIC, "q/S").field(OPEN, "k", "I"),
-        ClassSpec::new(PUBLIC, "q/Z"),
+        ClassSpec::new(PUBLIC, "q/Z").method(OPEN, "own", "()Lp/A$Own;"),
     ];
     for (flags, outer, name) in [
         (OPEN, "p/A", "S"),
@@ -190,7 +190,7 @@ fn a_type_name_selects_declared_and_inherited_member_classes() {
             (
                 SemanticError,
                 "cannot find symbol `Hid`",
-                &["class C { p.B.¦Hid x; }"],
+                &["class C { p.B.¦Hid x; }", "class C extends p.B { ¦Hid x; }"],
             ),
             (
                 SemanticError,
@@ -426,8 +426,17 @@ fn unused_imports_of_different_classes_with_one_name_conflict() {
 #[test]
 fn a_member_class_needs_a_class_file_that_agrees() {
     let mut classes = classes();
-    classes.retain(|it| it.name != "p/A$S");
+    classes.retain(|it| !matches!(&*it.name, "p/A$S" | "p/A$Own"));
     let (root, library) = library_with(&classes);
+    // The entry in the class outside decides about the access.
+    refuse(
+        &library,
+        &[(
+            SemanticError,
+            "cannot find symbol `Own`",
+            &["class C { p.A.¦Own x; }"],
+        )],
+    );
     let source = "class C { p.A.S x; }";
     let missing = (None, "p/A$S: the class is missing".to_owned());
     assert_eq!(library_failure(&library, source), missing);
@@ -445,6 +454,19 @@ fn a_member_class_needs_a_class_file_that_agrees() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+fn a_source_class_is_not_around_a_private_class_of_a_class_file() {
+    let (_root, library) = library_with(&classes());
+    refuse(
+        &library,
+        &[(
+            SemanticError,
+            "cannot select `f` from a value of type `p.A.Own`, which is not public in its package",
+            &["package p; public class A { int f() { return q.Z.own().¦f; } }"],
+        )],
+    );
 }
 
 #[test]

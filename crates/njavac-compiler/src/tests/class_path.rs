@@ -109,6 +109,11 @@ fn members_need_access_from_the_package_and_to_be_inherited() {
             ],
         ),
         (
+            "p",
+            "p.H h = new p.A().hidden;",
+            &["special p/A.<init>:()V", "getfield p/A.hidden:Lp/H;"],
+        ),
+        (
             "q",
             "Object o = new p.A().hidden;",
             &["special p/A.<init>:()V", "getfield p/A.hidden:Lp/H;"],

@@ -358,6 +358,12 @@ fn a_type_name_selects_the_innermost_class_in_scope() {
                     "class A { static class B {} } class U { Object o = new ¦A$B(); }",
                 ],
             ),
+            // `A` does not declare the class with the binary name `A$B$C`.
+            (
+                SemanticError,
+                "cannot find symbol `B$C`",
+                &["class A { static class B { static class C {} } } class U { A.¦B$C c; }"],
+            ),
             (
                 SemanticError,
                 "cannot find symbol `r.A$B`",
@@ -619,10 +625,12 @@ fn a_nest_shares_its_private_members() {
         references_of(class(&classes, "I$C")),
         ["special interface I.p:()I"]
     );
-    accept(
-        &library,
+    for program in [
         "class A { private static class P {} static class B extends P {} }",
-    );
+        "class A { static class B { private static class P { int x; } } int f(B.P p) { return p.x; } }",
+    ] {
+        accept(&library, program);
+    }
     refuse(
         &library,
         &[
