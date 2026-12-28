@@ -293,9 +293,18 @@ impl<'l> ClassTable<'l> {
             TypeArguments::Perhaps(_) => View::Undecided(Unknown::TypeArguments),
             TypeArguments::None => {
                 let library = self.library.library();
-                library.view_without_arguments(self.record(ty.class)?, &self.types)?
+                let record = self.record(ty.class)?;
+                self.with_sources(|it| library.view_without_arguments(record, it))?
             }
         })
+    }
+
+    /// Whether an inner class is a member of a class with type parameters, directly or through
+    /// other inner classes.
+    pub(crate) fn is_in_generic_class(&self, class: ClassType) -> Result<bool, LibraryError> {
+        let library = self.library.library();
+        let record = self.record(class)?;
+        self.with_sources(|it| library.is_in_generic_class(record, it))
     }
 
     /// How the type `ty` sees the one at `position` of the hierarchy of its class (JLS 25 §4.8,

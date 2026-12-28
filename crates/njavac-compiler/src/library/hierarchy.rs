@@ -203,7 +203,7 @@ pub(super) fn supertypes(
         let induced = induced.filter(|_| position == 0);
         ty.scope = match induced {
             Some(induced) => Scope::of_induced(&ty.record, induced.class, source.table),
-            None => Scope::of(library, &ty.record, source.table)?,
+            None => Scope::of(library, &ty.record, source)?,
         };
     }
     for position in 0..types.len() {
@@ -690,11 +690,12 @@ impl Scope {
     fn of(
         library: &Library,
         class: &ClassFileRecord,
-        table: &TypeTable,
+        source: SourceClasses<'_>,
     ) -> Result<Self, LibraryError> {
+        let table = source.table;
         let mut scope = Self::default();
         scope.add(class, |name| table.class_named(name));
-        let mut next = enclosing_file(class, table);
+        let mut next = enclosing_file(class, source);
         // A malformed class file can make a class its own outer class.
         for _ in 0..MAX_NESTING {
             let Some(name) = next else {
@@ -705,7 +706,7 @@ impl Scope {
                 break;
             };
             scope.add(&outer, |name| table.class_named(name));
-            next = enclosing_file(&outer, table);
+            next = enclosing_file(&outer, source);
         }
         if !scope.levels.is_empty() {
             scope.class = Some(table.class_named(&class.name));
@@ -829,18 +830,22 @@ impl Scope {
 
 /// The name of the class of the enclosing instance. There is none if this is a source class,
 /// which has no type parameters, and neither have the classes around it.
-fn enclosing_file(class: &ClassFileRecord, table: &TypeTable) -> Option<String> {
+fn enclosing_file(class: &ClassFileRecord, source: SourceClasses<'_>) -> Option<String> {
     let name = class.enclosing_instance()?;
-    let is_replaced = class.origin != Origin::Jdk && table.source_class(name).is_some();
+    let is_replaced = match class.origin {
+        Origin::Jdk => false,
+        // A class file does not mean a local class.
+        Origin::ClassPath if (source.is_in_local)(name) => false,
+        _ => source.table.source_class(name).is_some(),
+    };
     (!is_replaced).then(|| name.to_owned())
 }
 
-/// How a type of `class` without type arguments sees its class (JLS 25 §4.8). `table` knows
-/// the source classes.
+/// How a type of `class` without type arguments sees its class (JLS 25 §4.8).
 pub(super) fn view_without_arguments(
     library: &Library,
     class: &ClassFileRecord,
-    table: &TypeTable,
+    source: SourceClasses<'_>,
 ) -> Result<View, LibraryError> {
     if class.is_generic() {
         return Ok(View::Raw);
@@ -848,7 +853,7 @@ pub(super) fn view_without_arguments(
     if class.enclosing_instance().is_none() {
         return Ok(View::NotRaw);
     }
-    let scope = Scope::of(library, class, table)?;
+    let scope = Scope::of(library, class, source)?;
     Ok(if !scope.levels.is_empty() {
         View::Raw
     } else if scope.missing.is_some() {
@@ -859,13 +864,13 @@ pub(super) fn view_without_arguments(
 }
 
 /// Whether an inner class is a member of a class with type parameters, directly or through
-/// other inner classes. `table` knows the source classes.
+/// other inner classes.
 pub(super) fn is_in_generic_class(
     library: &Library,
     class: &ClassFileRecord,
-    table: &TypeTable,
+    source: SourceClasses<'_>,
 ) -> Result<bool, LibraryError> {
-    Scope::of(library, class, table)?.has_outer_parameters(library, class)
+    Scope::of(library, class, source)?.has_outer_parameters(library, class)
 }
 
 /// A supertype that others give different type arguments, or of which one names the raw type
@@ -959,7 +964,7 @@ pub(crate) fn is_supertype(types: &[Supertype], supertype: usize, of: usize) -> 
 #[cfg(test)]
 mod tests {
     use super::Unknown::{ClassFile, Limit, Mismatch};
-    use super::{Link, MAX_WAYS, Scope, TypeParameterId, View, add_way};
+    use super::{Link, MAX_WAYS, Scope, SourceClasses, TypeParameterId, View, add_way};
     use crate::source_type::{ClassType, Hidden, SourceElement, SourceType, TypeTable};
     use crate::test_library::class_files::class_path;
 
@@ -983,7 +988,12 @@ mod tests {
         );
         let class = library.require("Outer$In").unwrap();
         let table = TypeTable::default();
-        let types = Scope::of(&library, &class, &table).unwrap().types;
+        let source = SourceClasses {
+            table: &table,
+            record_of: &|_| None,
+            is_in_local: &|_| false,
+        };
+        let types = Scope::of(&library, &class, source).unwrap().types;
         let given =
             [1, 2].map(|dims| SourceType::with_dims(SourceElement::Unknown(Hidden::Nothing), dims));
         let arguments = types.parameters().cloned().zip(given).collect();

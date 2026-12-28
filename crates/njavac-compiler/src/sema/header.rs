@@ -622,12 +622,9 @@ impl Headers<'_> {
         if !record.permitted.is_empty() && !is_permitted {
             return refuse("is sealed and does not permit this type");
         }
-        let library = self.classes.library().library();
         let property = if is_permitted {
             "sealed"
-        } else if record.is_generic()
-            || library.is_in_generic_class(record, self.classes.types())?
-        {
+        } else if record.is_generic() || self.classes.is_in_generic_class(parent)? {
             "generic"
         } else {
             return Ok(kind);

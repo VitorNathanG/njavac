@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use class_path::{ClassPath, FoundClass};
 use image::Image;
 
-use crate::source_type::{JAVA_LANG_OBJECT, TypeTable};
+use crate::source_type::JAVA_LANG_OBJECT;
 
 pub(crate) use access::{Access, Body, MemberClass, Selection};
 pub(crate) use class_file::{
@@ -363,23 +363,23 @@ impl Library {
 
     /// How a type of `class` without type arguments sees its class (JLS 25 §4.8): as raw if the
     /// class or one of its enclosing instances has type parameters. It is not decided if none is
-    /// known to have some and the class file of one is missing. `table` knows the source classes.
+    /// known to have some and the class file of one is missing.
     pub(crate) fn view_without_arguments(
         &self,
         class: &ClassFileRecord,
-        table: &TypeTable,
+        source: SourceClasses<'_>,
     ) -> Result<View, LibraryError> {
-        hierarchy::view_without_arguments(self, class, table)
+        hierarchy::view_without_arguments(self, class, source)
     }
 
     /// Whether an inner class is a member of a class with type parameters, directly or through
-    /// other inner classes. `table` knows the source classes.
+    /// other inner classes.
     pub(crate) fn is_in_generic_class(
         &self,
         class: &ClassFileRecord,
-        table: &TypeTable,
+        source: SourceClasses<'_>,
     ) -> Result<bool, LibraryError> {
-        hierarchy::is_in_generic_class(self, class, table)
+        hierarchy::is_in_generic_class(self, class, source)
     }
 
     pub(crate) fn too_many_classes(&self) -> LibraryError {

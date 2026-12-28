@@ -421,6 +421,30 @@ fn a_source_class_replaces_the_generic_one_that_encloses_a_supertype() {
 }
 
 #[test]
+fn a_local_class_does_not_replace_the_class_file_that_encloses_another() {
+    let others = "class Texts = <T:{O}>{O}
+           get(){O} = ()TT;
+         class A$1B$In
+           texts()LTexts; = ()LTexts<{S}>;
+         class Lib
+           static raw()LA$1B$In;";
+    let source = "class A { void m(Object o) {} void m(String s) {} void local() { class B {} } \
+                  void f() { m(Lib.raw().texts().get()); } }";
+    // The result is raw, because the class around its class has type parameters.
+    let (_root, library) = class_path(&format!("class A$1B = <T:{{O}}>{{O}}\n{others}"));
+    let called = references(&library, source);
+    assert_eq!(called.last().unwrap(), "virtual A.m:(Ljava/lang/Object;)V");
+    // Without its class file, that is not known.
+    let (_root, library) = class_path(others);
+    match compile(&library, &[source]) {
+        Err(CompileError::Source(error)) => {
+            assert_eq!(error.diagnostic.code, UnsupportedSemantic);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
 fn the_class_file_that_is_used_first_describes_an_enclosing_class() {
     let member = |name: &str, flags| {
         let class =
