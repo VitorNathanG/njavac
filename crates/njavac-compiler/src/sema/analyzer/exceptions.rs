@@ -6,9 +6,11 @@ use crate::library::JAVA_LANG_THROWABLE;
 use crate::source_type::{ClassType, SourceType, UpperType};
 use crate::span::Span;
 
-use super::super::library_member::{is_checked, is_permitted, is_throwable};
 use super::super::subtyping::{is_class_subtype, least_upper_bound};
-use super::super::{Finality, LocalId, ResolvedVar, resolve_exception};
+use super::super::throws::{
+    is_checked, is_permitted, is_subclass, is_throwable, resolve_exception,
+};
+use super::super::{Finality, LocalId, ResolvedVar};
 use super::{DaDuState, Jump, LocalBitSet, MethodAnalyzer, Permitted, intersect};
 
 /// A `try` block that is being analyzed.
@@ -23,8 +25,8 @@ enum Clauses {
     Catch {
         /// The classes that the clauses catch.
         caught: Vec<ClassType>,
-        /// The checked exception classes that the block can throw.
-        thrown: Vec<ClassType>,
+        /// The types of the checked exceptions that the block can throw.
+        thrown: Vec<SourceType>,
     },
     Finally(Finally),
 }
@@ -38,7 +40,7 @@ pub(super) struct Finally {
     /// The `return` statements before which not every blank `final` field is assigned.
     pub(super) returns: Vec<(Span, DaDuState)>,
     /// The checked exceptions, each with the first expression that throws it and its name.
-    exceptions: Vec<(ClassType, Span, String)>,
+    exceptions: Vec<(SourceType, Span, String)>,
 }
 
 impl Finally {
@@ -65,9 +67,9 @@ pub(super) struct Handler<'m> {
     parameter: LocalId,
     /// Whether the clause assigns the parameter, once that is known.
     is_assigned: Option<bool>,
-    /// The checked exception classes that `throw` throws, if its operand is the parameter and
+    /// The types of the checked exceptions that `throw` throws, if its operand is the parameter and
     /// that is `final` or effectively final.
-    rethrown: Vec<ClassType>,
+    rethrown: Vec<SourceType>,
 }
 
 impl Handler<'_> {
@@ -76,7 +78,7 @@ impl Handler<'_> {
         self.parameter == local
     }
 
-    pub(super) fn rethrown(&self) -> &[ClassType] {
+    pub(super) fn rethrown(&self) -> &[SourceType] {
         &self.rethrown
     }
 }
@@ -102,10 +104,11 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         let thrown = if let Some(rethrown) = self.rethrown(expr, exprs) {
             rethrown
         } else if let Some(class) = ty.as_class() {
-            vec![class.class]
+            vec![SourceType::erased(class.class)]
         } else if let Some(id) = ty.as_intersection() {
             // No interface is a `Throwable`.
-            vec![self.class.classes.intersection(id).class.class]
+            let class = self.class.classes.intersection(id).class.class;
+            vec![SourceType::erased(class)]
         } else {
             assert!(ty == UpperType::NULL, "the value is a `Throwable`");
             Vec::new()
@@ -136,7 +139,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
 
     /// The checked exceptions of `throw expr`, if `expr` is an exception parameter that is
     /// `final` or effectively final (JLS 25 §11.2.2).
-    fn rethrown(&mut self, expr: ExprId, exprs: &ExprArena) -> Option<Vec<ClassType>> {
+    fn rethrown(&mut self, expr: ExprId, exprs: &ExprArena) -> Option<Vec<SourceType>> {
         let inner = exprs.unwrap_parens(expr);
         let ExprKind::Name(name) = &exprs[inner] else {
             return None;
@@ -163,7 +166,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
     /// catches it or a `throws` clause permits it (JLS 25 §11.2.3).
     pub(super) fn check_exception(
         &mut self,
-        exception: ClassType,
+        exception: SourceType,
         span: Span,
         thrower: &dyn std::fmt::Display,
     ) -> SemaResult<()> {
@@ -178,7 +181,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
                         thrown.push(exception);
                     }
                     for &caught in &*caught {
-                        if is_class_subtype(classes, exception, caught)? {
+                        if is_subclass(classes, exception, SourceType::erased(caught))? {
                             return Ok(());
                         }
                     }
@@ -313,7 +316,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         &mut self,
         clause: &'m CatchClause,
         caught: Vec<ClassType>,
-        rethrown: Vec<ClassType>,
+        rethrown: Vec<SourceType>,
         exprs: &ExprArena,
     ) -> SemaResult<bool> {
         let ty = self.exception_parameter_type(clause, &caught)?;
@@ -378,7 +381,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         &self,
         clause: &CatchClause,
         caught: &[ClassType],
-        thrown: &[ClassType],
+        thrown: &[SourceType],
     ) -> SemaResult<()> {
         let classes = self.class.classes;
         for (name, &class) in clause.classes.iter().zip(caught) {
@@ -386,13 +389,14 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
                 class.internal_name(classes),
                 "java/lang/Exception" | "java/lang/Throwable"
             );
+            let class = SourceType::erased(class);
             if is_common || !is_checked(classes, class)? {
                 continue;
             }
             let mut is_thrown = false;
             for &exception in thrown {
-                is_thrown |= is_class_subtype(classes, exception, class)?
-                    || is_class_subtype(classes, class, exception)?;
+                is_thrown |= is_subclass(classes, exception, class)?
+                    || is_subclass(classes, class, exception)?;
             }
             if !is_thrown {
                 let message = format!("the `try` block never throws `{}`", name.name.text);
@@ -406,19 +410,19 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
     /// Remove those that no later clause can catch.
     fn take_caught(
         &self,
-        uncaught: &mut Vec<ClassType>,
+        uncaught: &mut Vec<SourceType>,
         caught: &[ClassType],
-    ) -> SemaResult<Vec<ClassType>> {
+    ) -> SemaResult<Vec<SourceType>> {
         let classes = self.class.classes;
         let mut arriving = Vec::new();
         let mut remaining = Vec::with_capacity(uncaught.len());
         for &exception in &*uncaught {
             let mut is_caught = false;
-            for &class in caught {
-                if is_class_subtype(classes, exception, class)? {
+            for class in caught.iter().map(|&it| SourceType::erased(it)) {
+                if is_subclass(classes, exception, class)? {
                     arriving.push(exception);
                     is_caught = true;
-                } else if is_class_subtype(classes, class, exception)? {
+                } else if is_subclass(classes, class, exception)? {
                     arriving.push(class);
                 }
             }

@@ -8,7 +8,6 @@ use crate::source_type::{
     SourceType, TypeArguments, Unknown, UpperType, all_hold, any_holds,
 };
 use crate::types::{ClassTable, Type};
-use std::borrow::Cow;
 use std::fmt;
 use std::iter;
 
@@ -31,8 +30,7 @@ use super::super::conversion::{
 };
 use super::super::library_member::{
     MemberView, NoType, Parameter, declared_type, declaring_position, erased_parameters,
-    is_abstract, is_permitted, is_signature_polymorphic, parameter_types, record_lower_bound,
-    result_type, thrown_exceptions,
+    is_abstract, is_signature_polymorphic, parameter_types, record_lower_bound, result_type,
 };
 use super::super::member::{Denied, Found, FoundMethod, undecided_methods};
 use super::super::overriding::invocation;
@@ -43,6 +41,7 @@ use super::super::subtyping::{
     Support, boxed_value, is_erased_subtype, is_interface, is_of_interface, is_reference_subtype,
     least_upper_bound, reference_comparison, type_of_two_values, unboxed_type,
 };
+use super::super::throws::{permitted_by_all, thrown_exceptions};
 use super::super::{
     Arguments, ArrayType, CONSTRUCTOR_NAME, CallReceiver, ConditionalKind, ConstructorId,
     Conversion, DirectAttribution, EnclosingInstance, ExprFacts, FieldAccess, Implementation,
@@ -4142,17 +4141,14 @@ impl MethodCandidate<'_> {
         }
     }
 
-    /// The binary names of the exceptions that the method throws as a member of `receiver`.
+    /// The types of the exceptions that the method throws as a member of `receiver`.
     fn exceptions(
         &self,
         classes: &ClassTable<'_>,
         receiver: ClassUse,
-    ) -> Result<Vec<Cow<'_, str>>, LibraryError> {
+    ) -> Result<Vec<SourceType>, LibraryError> {
         match self {
-            MethodCandidate::Declared { header, .. } => {
-                let names = header.exceptions.iter();
-                Ok(names.map(|it| Cow::Borrowed(it.as_str())).collect())
-            }
+            MethodCandidate::Declared { header, .. } => Ok(header.exceptions.clone()),
             MethodCandidate::Library { method, .. } => thrown_exceptions(classes, receiver, method),
         }
     }
@@ -4381,28 +4377,16 @@ impl<'c> Chosen<'c> {
         &self,
         classes: &ClassTable<'_>,
         receiver: ClassUse,
-    ) -> Result<Vec<ClassType>, LibraryError> {
-        let mut thrown = Vec::new();
+    ) -> Result<Vec<SourceType>, LibraryError> {
         let first = self.method.exceptions(classes, receiver)?;
         if first.is_empty() {
-            return Ok(thrown);
+            return Ok(first);
         }
         let mut clauses = vec![first];
         for other in &self.others {
             clauses.push(other.exceptions(classes, receiver)?);
         }
-        for (position, clause) in clauses.iter().enumerate() {
-            'exceptions: for name in clause {
-                let exception = classes.class_type(name)?;
-                for (other, clause) in clauses.iter().enumerate() {
-                    if other != position && !is_permitted(classes, exception, clause)? {
-                        continue 'exceptions;
-                    }
-                }
-                thrown.push(exception);
-            }
-        }
-        Ok(thrown)
+        permitted_by_all(classes, &clauses)
     }
 }
 

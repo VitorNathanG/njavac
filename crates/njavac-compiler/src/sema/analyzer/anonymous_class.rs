@@ -5,9 +5,7 @@ use std::cell::RefCell;
 use super::{AnonymousCreation, ConstructorCaller, MethodAnalyzer, object_takes_no_arguments};
 use crate::ast::{ExprArena, ExprId, Name, NewObjectExpr, Visibility};
 use crate::diagnostic::{Diagnostic, SemaResult};
-use crate::sema::library_member::is_checked;
-use crate::sema::overriding::erased_exceptions;
-use crate::sema::subtyping::is_class_subtype;
+use crate::sema::throws::{is_checked, is_subclass, read_exceptions};
 use crate::sema::{
     Arguments, CONSTRUCTOR_NAME, CallReceiver, DirectAttribution, EnclosingInstance, ResolvedCall,
     ResolvedInvocation, constructor_header,
@@ -23,7 +21,7 @@ struct SuperclassConstructor {
     is_variable_arity: bool,
     /// The arguments of the creation for these parameters.
     arguments: Arguments,
-    exceptions: Vec<ClassType>,
+    exceptions: Vec<SourceType>,
 }
 
 impl MethodAnalyzer<'_, '_, '_> {
@@ -165,11 +163,7 @@ impl MethodAnalyzer<'_, '_, '_> {
                     call,
                     params,
                     selected.is_variable_arity,
-                    selected
-                        .exceptions
-                        .iter()
-                        .map(String::as_str)
-                        .collect::<Vec<_>>(),
+                    selected.exceptions.clone(),
                 )
             }
             _ => {
@@ -185,12 +179,10 @@ impl MethodAnalyzer<'_, '_, '_> {
                     call,
                     params,
                     selected.is_variable_arity(),
-                    erased_exceptions(selected),
+                    read_exceptions(classes, selected)?,
                 )
             }
         };
-        let exceptions = exceptions.into_iter().map(|it| classes.class_type(it));
-        let exceptions = exceptions.collect::<Result<_, _>>()?;
         Ok(SuperclassConstructor {
             params,
             erased_params: call.invocation().parameter_types().to_vec(),
@@ -201,27 +193,26 @@ impl MethodAnalyzer<'_, '_, '_> {
     }
 
     /// The checked exceptions among `thrown` without those that others include.
-    fn throws_clause(&self, thrown: Vec<ClassType>) -> SemaResult<Vec<String>> {
+    fn throws_clause(&self, thrown: Vec<SourceType>) -> SemaResult<Vec<SourceType>> {
         let classes = self.class.classes;
-        let mut clause: Vec<ClassType> = Vec::new();
+        let mut clause: Vec<SourceType> = Vec::new();
         'thrown: for exception in thrown {
             if !is_checked(classes, exception)? {
                 continue;
             }
             let mut others = Vec::with_capacity(clause.len() + 1);
             for other in clause.iter().copied() {
-                if is_class_subtype(classes, exception, other)? {
+                if is_subclass(classes, exception, other)? {
                     continue 'thrown;
                 }
-                if !is_class_subtype(classes, other, exception)? {
+                if !is_subclass(classes, other, exception)? {
                     others.push(other);
                 }
             }
             others.push(exception);
             clause = others;
         }
-        let names = clause.iter().map(|it| it.internal_name(classes).to_owned());
-        Ok(names.collect())
+        Ok(clause)
     }
 
     /// The call of the superclass constructor in that of an anonymous class.

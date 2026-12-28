@@ -2,9 +2,9 @@
 //! §9.4.1), its bridges for those of the superclass, and the check that the JVM runs the
 //! methods that a class has.
 
-use super::library_member::{has_unpermitted_exception, thrown_exceptions};
 use super::member::undecided_methods;
-use super::overriding::{Bridge, erased_exceptions, has_result_for, parameters_of};
+use super::overriding::{Bridge, has_result_for, parameters_of};
+use super::throws::{erased_exceptions, has_unpermitted_exception, thrown_exceptions};
 use super::{CONSTRUCTOR_NAME, CallReceiver};
 use crate::ast::{Class, ClassKind};
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
@@ -535,7 +535,8 @@ impl<'a> Inheritance<'a> {
         }
         let class = self.classes.type_in_body(self.id);
         let thrown = thrown_exceptions(self.classes, class, member.method)?;
-        if has_unpermitted_exception(self.classes, &thrown, &erased_exceptions(other.method))? {
+        let permitted = erased_exceptions(self.classes, other.method);
+        if has_unpermitted_exception(self.classes, &thrown, &permitted)? {
             return refuse("throws a checked exception that is not permitted by the method");
         }
         Ok(())

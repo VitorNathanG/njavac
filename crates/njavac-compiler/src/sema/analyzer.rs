@@ -372,12 +372,12 @@ impl ConstructorCaller {
 /// The checked exceptions that a body may throw (JLS 25 §11.2.3).
 #[derive(Clone, Copy)]
 enum Permitted<'c> {
-    /// Subclasses of the classes of this clause.
-    Clause(&'c [String]),
+    /// Subclasses of the types of this clause.
+    Clause(&'c [SourceType]),
     /// What the clause of each of these constructors permits.
     Constructors(&'c [MethodHeader]),
     /// All of them, which are added here: in the initializers of an anonymous class.
-    All(&'c RefCell<Vec<ClassType>>),
+    All(&'c RefCell<Vec<SourceType>>),
 }
 
 /// The analysis of one constructor, before it is joined with its header.
@@ -774,7 +774,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     /// An analyzer for a constructor with this `throws` clause, before the constructor call.
     fn new_constructor(
         class: &'c ClassContext<'c>,
-        clause: &'c [String],
+        clause: &'c [SourceType],
         expr_facts: &'a mut ExprFacts,
     ) -> Self {
         let permitted = Permitted::Clause(clause);

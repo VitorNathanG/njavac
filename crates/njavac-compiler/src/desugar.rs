@@ -27,7 +27,7 @@ use crate::sema::{
     Accessor, Analysis, Bridge, ClassAnalysis, ConstructorCall, ConstructorInfo, EnclosingInstance,
     FieldInfo, MethodHeader, MethodInfo, ResolvedCall, ResolvedInvocation,
 };
-use crate::source_type::ClassId;
+use crate::source_type::{ClassId, SourceType};
 use crate::span::Span;
 use crate::types::Type;
 
@@ -57,8 +57,8 @@ pub(crate) struct LoweredMethod<'a> {
     pub(crate) access: u16,
     pub(crate) name: &'a str,
     pub(crate) descriptor: &'a str,
-    /// The binary names of the exceptions that the method declares.
-    pub(crate) exceptions: &'a [String],
+    /// The types of the exceptions that the method declares.
+    pub(crate) exceptions: &'a [SourceType],
     /// The flags of the parameters, if one has flags that the class file must tell: for a
     /// constructor of an inner class, whose first parameter the source does not declare.
     pub(crate) parameter_flags: Vec<u16>,

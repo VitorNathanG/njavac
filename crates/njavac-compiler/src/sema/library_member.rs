@@ -1,21 +1,17 @@
 //! What the declarations in class files mean for a program.
 
-use std::borrow::Cow;
 use std::num::NonZeroU8;
 
 use super::constants::{CompileConstant, PrimitiveConstant};
 use super::relation::{bounds_of_value, erasure_of_variable, hidden_in, lower_bound};
-use super::subtyping::{
-    class_of, intersection_of, is_class_subtype, is_erased_subtype, is_interface,
-    is_reference_subtype,
-};
+use super::subtyping::{class_of, intersection_of, is_erased_subtype, is_reference_subtype};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::java_string::JavaString;
 use crate::library::{
     ACC_ABSTRACT, ACC_FINAL, ACC_NATIVE, ACC_SYNTHETIC, Access, ClassFileRecord, ConstantRecord,
-    Element, ErasedType, FieldRecord, GenericType, InnerClassRecord, JAVA_LANG_THROWABLE,
-    LibraryError, MethodRecord, MethodSignature, Origin, Supertype, TypeUse, View, is_inherited,
-    types_of_parameters, unknown_types,
+    Element, ErasedType, FieldRecord, GenericType, InnerClassRecord, LibraryError, MethodRecord,
+    MethodSignature, Origin, Supertype, TypeUse, View, is_inherited, types_of_parameters,
+    unknown_types,
 };
 use crate::source_type::{
     Capture, CaptureId, ClassType, ClassUse, Hidden, SourceType, Substitution, TypeArguments,
@@ -75,7 +71,9 @@ impl From<Unknown> for TypeError {
 }
 
 /// The type `found`, or why there is none, unless the library has an error.
-fn type_or_reason<T>(found: Result<T, TypeError>) -> Result<Result<T, NoType>, LibraryError> {
+pub(super) fn type_or_reason<T>(
+    found: Result<T, TypeError>,
+) -> Result<Result<T, NoType>, LibraryError> {
     match found {
         Ok(ty) => Ok(Ok(ty)),
         Err(TypeError::NoType(reason)) => Ok(Err(reason)),
@@ -158,7 +156,7 @@ impl MemberView<'_> {
 
     /// The declared type `ty` in the type of the receiver, which is not raw (JLS 25 §4.5.2). A
     /// type parameter without a known type becomes an unknown type.
-    fn substitute(
+    pub(super) fn substitute(
         self,
         classes: &ClassTable<'_>,
         ty: &GenericType,
@@ -393,7 +391,10 @@ fn type_of_bounds(
 }
 
 /// The class type of a bound.
-fn bound_type(classes: &ClassTable<'_>, bound: SourceType) -> Result<ClassUse, TypeError> {
+pub(super) fn bound_type(
+    classes: &ClassTable<'_>,
+    bound: SourceType,
+) -> Result<ClassUse, TypeError> {
     let erased = classes
         .types()
         .erasure(bound, &[])
@@ -775,69 +776,6 @@ pub(super) fn result_type(
     }
 }
 
-/// The binary names of the exceptions that `method` throws as a member of the type `receiver`
-/// (JLS 25 §8.2). One that the type or the class files leave open counts as the erasure of its
-/// declaration, as in a raw type.
-pub(super) fn thrown_exceptions<'m>(
-    classes: &ClassTable<'_>,
-    receiver: ClassUse,
-    method: &'m MethodRecord,
-) -> Result<Vec<Cow<'m, str>>, LibraryError> {
-    let mut thrown = Vec::with_capacity(method.exceptions.len());
-    for exception in &method.exceptions {
-        let class = match exception.type_parameter() {
-            Some(parameter) => thrown_class(classes, receiver, method, &parameter)?,
-            None => None,
-        };
-        let erased = Cow::Borrowed(exception.class.as_str());
-        thrown.push(match class {
-            Some(class) if is_known_subclass(classes, &class, &erased)? => Cow::Owned(class),
-            _ => erased,
-        });
-    }
-    Ok(thrown)
-}
-
-/// The class that `parameter`, which the declaration of `method` throws, has in a method of the
-/// type `receiver`, if it is known. It need not be an exception if the class files come from
-/// different versions of the source.
-fn thrown_class(
-    classes: &ClassTable<'_>,
-    receiver: ClassUse,
-    method: &MethodRecord,
-    parameter: &GenericType,
-) -> Result<Option<String>, LibraryError> {
-    let position = declaring_position(classes.supertypes(receiver.class)?, method);
-    let (view, seen) = classes.seen(receiver, position)?;
-    if view != View::NotRaw {
-        return Ok(None);
-    }
-    let view = MemberView {
-        view,
-        substitution: seen.substitution.as_ref().map_err(|it| *it),
-        receiver: Some((receiver, classes.new_capture(receiver))),
-    };
-    let ty = view.substitute(classes, parameter)?;
-    if !ty.is_array()
-        && let Some((capture, position)) = classes.types().captured_variable(ty)
-    {
-        let bounds = type_or_reason(bounds_of_value(classes, &capture, position))?;
-        for bound in bounds.into_iter().flatten() {
-            if let Ok(ClassUse { class, .. }) = type_or_reason(bound_type(classes, bound))?
-                && !is_interface(classes, class)
-            {
-                return Ok(Some(class.internal_name(classes).to_owned()));
-            }
-        }
-        return Ok(None);
-    }
-    let class = classes
-        .types()
-        .erasure(ty, &[])
-        .and_then(|it| UpperType::of(it)?.as_class());
-    Ok(class.map(|it| it.class.internal_name(classes).to_owned()))
-}
-
 /// The position of the class in `types` that declares `method`, a method of the first one.
 pub(super) fn declaring_position(types: &[Supertype], method: &MethodRecord) -> usize {
     let is_declaring = |ty: &Supertype| {
@@ -846,67 +784,6 @@ pub(super) fn declaring_position(types: &[Supertype], method: &MethodRecord) -> 
     };
     let position = types.iter().position(is_declaring);
     position.expect("the owner has the method")
-}
-
-/// Whether the class `name` is `superclass` or a subclass. Class files of different versions can
-/// name another class or one that is missing.
-fn is_known_subclass(
-    classes: &ClassTable<'_>,
-    name: &str,
-    superclass: &str,
-) -> Result<bool, LibraryError> {
-    let superclass = classes.class_type(superclass)?;
-    let class = classes.class_type(name);
-    let is_subclass = class.and_then(|it| is_class_subtype(classes, it, superclass));
-    Ok(is_subclass.unwrap_or(false))
-}
-
-/// Whether a method with `exceptions` has a checked one that another method, which declares the
-/// exceptions `permitted`, does not permit (JLS 25 §8.4.8.3).
-pub(super) fn has_unpermitted_exception(
-    classes: &ClassTable<'_>,
-    exceptions: &[impl AsRef<str>],
-    permitted: &[impl AsRef<str>],
-) -> Result<bool, LibraryError> {
-    for name in exceptions.iter().map(AsRef::as_ref) {
-        let exception = classes.class_type(name)?;
-        if is_checked(classes, exception)? && !is_permitted(classes, exception, permitted)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Whether one of the classes `permitted` is `exception` or a superclass.
-pub(super) fn is_permitted(
-    classes: &ClassTable<'_>,
-    exception: ClassType,
-    permitted: &[impl AsRef<str>],
-) -> Result<bool, LibraryError> {
-    let supertypes = classes.supertypes(exception)?;
-    let mut permitted = permitted.iter();
-    Ok(permitted.any(|name| supertypes.iter().any(|it| it.record.name == name.as_ref())))
-}
-
-/// Whether a value of type `ty` can be thrown (JLS 25 §14.18).
-pub(super) fn is_throwable(classes: &ClassTable<'_>, ty: UpperType) -> Result<bool, LibraryError> {
-    let throwable = classes.class_type(JAVA_LANG_THROWABLE)?;
-    Ok(ty.ty().is_reference_or_null()
-        && is_reference_subtype(classes, ty, UpperType::erased(throwable))?)
-}
-
-/// Whether `exception` is a checked exception class (JLS 25 §11.1.1).
-pub(super) fn is_checked(
-    classes: &ClassTable<'_>,
-    exception: ClassType,
-) -> Result<bool, LibraryError> {
-    let mut supertypes = classes.supertypes(exception)?.iter();
-    Ok(!supertypes.any(|it| {
-        matches!(
-            it.record.name.as_str(),
-            "java/lang/RuntimeException" | "java/lang/Error"
-        )
-    }))
 }
 
 pub(super) fn is_abstract(record: &ClassFileRecord) -> bool {

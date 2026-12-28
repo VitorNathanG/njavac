@@ -39,6 +39,7 @@ mod schubfach;
 mod scope;
 mod static_import;
 pub(crate) mod subtyping;
+mod throws;
 
 pub(crate) use accessor::{
     AccessedField, AccessedFieldId, Accessor, AccessorId, AccessorOperation,
@@ -47,6 +48,7 @@ pub(crate) use constants::{
     BooleanFlow, CompileConstant, PrimitiveConstant, compile_constant_to_utf16,
 };
 pub(crate) use overriding::Bridge;
+pub(crate) use throws::exception_name;
 
 use constants::{
     ConcatFact, ConstantFact, fold_binary, fold_cast, fold_compare, fold_conditional, fold_logical,
@@ -60,8 +62,8 @@ use std::sync::Arc;
 
 use crate::ast::{
     Annotation, ArrayInitArena, ArrayInitId, BinOp, Class, ClassMember, CmpOp, ExprArena, ExprId,
-    ExprKind, LocalDeclId, LocalKind, MethodBody, Name, Param, Program, QualifiedName,
-    ReturnTypeSyntax, TypeBase, TypeSyntax, UnaryOp, Unit, VarInit, Visibility,
+    ExprKind, LocalDeclId, LocalKind, MethodBody, Name, Param, Program, ReturnTypeSyntax, TypeBase,
+    TypeSyntax, UnaryOp, Unit, VarInit, Visibility,
 };
 use crate::diagnostic::{CompileError, Diagnostic, SemaError, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
@@ -84,13 +86,14 @@ use accessor::{Accessors, NAME_PREFIX};
 use analyzer::AnalyzedConstructor;
 use capture::{AnonymousCreation, Captures, Environment, OuterVariable};
 pub(crate) use capture::{CapturedVariable, VariableId};
-use library_member::{LibraryField, erased_signature, is_throwable, library_field};
+use library_member::{LibraryField, erased_signature, library_field};
 use member::{FoundField, Members, NamedVariable};
 use qualified::{FoundSuperclasses, QualifiedSuperclasses};
 use relation::is_known_subtype;
 use scope::{Scope, UnitScope};
 use static_import::ImportedField;
 use subtyping::{Support, is_interface, least_upper_bound, reference_comparison};
+use throws::resolve_clause;
 
 /// Internal name of every constructor.
 const CONSTRUCTOR_NAME: &str = "<init>";
@@ -249,8 +252,8 @@ pub struct MethodHeader {
     pub(crate) return_type: Type,
     source_return_type: SourceType,
     pub(crate) descriptor: String,
-    /// The binary names of the classes of the `throws` clause.
-    pub(crate) exceptions: Vec<String>,
+    /// The types of the `throws` clause.
+    pub(crate) exceptions: Vec<SourceType>,
     /// The place of `@Override`.
     override_annotation: Option<Span>,
 }
@@ -1716,8 +1719,12 @@ fn recorded_members(
             let methods = members.method_headers.iter().map(|header| {
                 let (name, descriptor) = (header.name.clone(), header.descriptor.clone());
                 let signature = erased_signature(classes, &header.params, header.return_type);
-                let exceptions = header.exceptions.iter().cloned();
-                let exceptions = exceptions.map(DeclaredException::of_class).collect();
+                let names = header
+                    .exceptions
+                    .iter()
+                    .map(|&it| exception_name(classes, it));
+                let exceptions = names.map(|it| DeclaredException::of_class(it.to_owned()));
+                let exceptions = exceptions.collect();
                 MethodRecord::declared(header.flags(), name, descriptor, signature, exceptions)
             });
             SourceMembers {
@@ -2247,26 +2254,6 @@ fn resolve_params(params: &[Param], scope: Scope<'_>) -> SemaResult<Vec<SourceTy
         .collect()
 }
 
-/// The binary names of the classes of a `throws` clause (JLS 25 §8.4.6).
-fn resolve_exceptions(throws: &[QualifiedName], scope: Scope<'_>) -> SemaResult<Vec<String>> {
-    let mut exceptions = Vec::with_capacity(throws.len());
-    for name in throws {
-        let class = resolve_exception(name, scope)?;
-        exceptions.push(class.internal_name(scope.classes).to_owned());
-    }
-    Ok(exceptions)
-}
-
-/// The class of exceptions that `name` denotes.
-fn resolve_exception(name: &QualifiedName, scope: Scope<'_>) -> SemaResult<ClassType> {
-    let class = scope.resolve_class(name, name.span())?;
-    if !is_throwable(scope.classes, UpperType::erased(class))? {
-        let message = format!("`{}` is not a subclass of `Throwable`", name.name.text);
-        return Err(Diagnostic::semantic(name.span(), message).into());
-    }
-    Ok(class)
-}
-
 /// The place of `@Override` among the annotations of a method. Others are unsupported.
 fn find_override(annotations: &[Annotation], scope: Scope<'_>) -> SemaResult<Option<Span>> {
     let mut place = None;
@@ -2317,7 +2304,7 @@ fn constructor_header(
     outer: Option<ClassId>,
     params: Vec<SourceType>,
     is_variable_arity: bool,
-    exceptions: Vec<String>,
+    exceptions: Vec<SourceType>,
 ) -> MethodHeader {
     let erased = erasures(classes, &params);
     MethodHeader {
@@ -2459,7 +2446,7 @@ fn collect_class_headers<'a>(
                     outer,
                     params,
                     has_variable_arity(&constructor.params),
-                    resolve_exceptions(&constructor.throws, scope)?,
+                    resolve_clause(&constructor.throws, scope)?,
                 ));
             }
             ClassMember::Method(method) => {
@@ -2506,7 +2493,7 @@ fn collect_class_headers<'a>(
                     return_type: result,
                     source_return_type: return_type,
                     descriptor,
-                    exceptions: resolve_exceptions(&method.throws, scope)?,
+                    exceptions: resolve_clause(&method.throws, scope)?,
                     override_annotation,
                 });
             }

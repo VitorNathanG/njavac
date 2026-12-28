@@ -475,6 +475,8 @@ fn members_need_access_and_inheritance() {
         &library,
         "class X extends p.Base { X(int a) { super(a); } int near; void f(Z z) { near = z.kept; z.kept++; p.Base.shared = 1; } } class Z extends X { Z() { super(1); } }",
     );
+    // A clause that is only compared can name a class that is missing.
+    accept(&library, "class X extends p.Base { public void risk() {} }");
     // A source class can be the exception that a class file declares.
     let call = "class X extends p.Base { void f() { ¦risk(); } }";
     accept(

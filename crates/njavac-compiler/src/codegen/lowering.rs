@@ -27,6 +27,7 @@ use crate::diagnostic::CompileResult;
 use crate::fxhash::FxHashMap;
 use crate::sema::{
     Analysis, EnclosingInstance, FieldInfo, MethodInfo, ResolvedInvocation, all_parameter_types,
+    exception_name,
 };
 use crate::source_type::ClassType;
 use crate::span::Span;
@@ -122,7 +123,12 @@ pub(super) fn gen_method(
         emitted.attributes.push(parameters);
     }
     if !method.exceptions.is_empty() {
-        let exceptions = Attribute::Exceptions(method.exceptions.to_vec());
+        let classes = source.analysis.classes();
+        let names = method
+            .exceptions
+            .iter()
+            .map(|&it| exception_name(classes, it).to_owned());
+        let exceptions = Attribute::Exceptions(names.collect());
         emitted.attributes.push(exceptions);
     }
     Ok(Some(emitted))

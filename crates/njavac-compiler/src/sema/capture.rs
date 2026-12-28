@@ -8,7 +8,7 @@ use super::constants::CompileConstant;
 use crate::ast::{Class, Name};
 use crate::diagnostic::{CompileError, Diagnostic, SemaError};
 use crate::fxhash::FxHashMap;
-use crate::source_type::{ClassId, ClassType, SourceType};
+use crate::source_type::{ClassId, SourceType};
 use crate::span::Span;
 use crate::types::{ClassTable, Type};
 
@@ -26,7 +26,7 @@ pub(super) struct OuterVariable {
     /// The class in whose member it is declared.
     pub(super) class: ClassId,
     /// What `throw` with an exception parameter can throw (JLS 25 §11.2.2).
-    pub(super) rethrown: Option<Vec<ClassType>>,
+    pub(super) rethrown: Option<Vec<SourceType>>,
 }
 
 /// The variables of the enclosing code that are in scope at a local or anonymous class.
@@ -51,7 +51,7 @@ pub(super) struct AnonymousCreation<'a> {
     /// Whether the constructor takes the enclosing instance for the superclass before `params`.
     pub(super) has_qualifier: bool,
     /// The checked exceptions that the initializers can throw.
-    pub(super) thrown: RefCell<Vec<ClassType>>,
+    pub(super) thrown: RefCell<Vec<SourceType>>,
 }
 
 #[derive(Clone, Copy)]

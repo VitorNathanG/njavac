@@ -8,12 +8,12 @@ use super::inheritance::{
     repeated_names,
 };
 use super::library_member::{
-    erased_parameters, erased_signature, has_unpermitted_exception, is_abstract, read_erasure,
-    to_type,
+    erased_parameters, erased_signature, is_abstract, read_erasure, to_type,
 };
 use super::member::{Members, undecided_methods};
 use super::relation::{CallTypes, converts_unchecked, hidden_in};
 use super::subtyping::is_erased_subtype;
+use super::throws::{erased_exceptions, has_unpermitted_exception, read_exceptions};
 use super::{CONSTRUCTOR_NAME, CallReceiver, MethodHeader, ResolvedInvocation};
 use crate::ast::{Class, ClassKind, ClassMember, Visibility};
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
@@ -24,7 +24,8 @@ use crate::library::{
     SeenType, Supertype, is_overridable, is_supertype, methods,
 };
 use crate::source_type::{
-    Certain, ClassId, ClassType, Hidden, SourceElement, TypeArguments, Unknown, any_holds, known_if,
+    Certain, ClassId, ClassType, Hidden, SourceElement, SourceType, TypeArguments, Unknown,
+    any_holds, known_if,
 };
 use crate::span::Span;
 use crate::types::{ClassTable, Type};
@@ -41,8 +42,8 @@ pub(crate) struct Bridge {
     pub(crate) casts_result: bool,
     /// `This`, or `Super` for a method of the superclass.
     pub(crate) receiver: CallReceiver,
-    /// The binary names of the exceptions that the overridden method declares.
-    pub(crate) exceptions: Vec<String>,
+    /// The erasures of the exceptions that the overridden method declares.
+    pub(crate) exceptions: Vec<SourceType>,
 }
 
 impl Bridge {
@@ -73,7 +74,7 @@ impl Bridge {
             target,
             casts_result,
             receiver,
-            exceptions: used_exceptions(classes, overridden)?,
+            exceptions: read_exceptions(classes, overridden)?,
         })
     }
 
@@ -394,7 +395,7 @@ fn check_override(
     if access_rank(own.flags) < access_rank(other.flags) {
         return refuse("has weaker access than the method");
     }
-    let permitted = erased_exceptions(other);
+    let permitted = erased_exceptions(classes, other);
     if has_unpermitted_exception(classes, &header.exceptions, &permitted)? {
         return refuse("throws a checked exception that is not permitted by the method");
     }
@@ -589,25 +590,6 @@ fn add_access_bridges(
         }
     }
     Ok(())
-}
-
-/// The exceptions that `method` declares, as classes that a class file names.
-fn used_exceptions(
-    classes: &ClassTable<'_>,
-    method: &MethodRecord,
-) -> Result<Vec<String>, LibraryError> {
-    let names = erased_exceptions(method);
-    for name in &names {
-        classes.class_type(name)?;
-    }
-    Ok(names.into_iter().map(str::to_owned).collect())
-}
-
-/// The erasure of the `throws` clause of `method`, which decides what a method that overrides it
-/// can declare (JLS 25 §8.4.8.3).
-pub(super) fn erased_exceptions(method: &MethodRecord) -> Vec<&str> {
-    let exceptions = method.exceptions.iter();
-    exceptions.map(|it| it.class.as_str()).collect()
 }
 
 /// The call of `method` as a member of `owner`.
