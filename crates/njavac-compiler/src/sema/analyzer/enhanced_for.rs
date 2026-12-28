@@ -5,7 +5,7 @@ use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::JAVA_LANG_ITERABLE;
 use crate::span::Span;
 
-use super::super::conversion::{Context, conversion};
+use super::super::conversion::{Context, Holder, conversion};
 use super::super::subtyping::is_reference_subtype;
 use super::super::{Finality, resolve_declared_type};
 use super::{DaDuState, LoopClose, MethodAnalyzer, merge_with_opt};
@@ -80,9 +80,9 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         target: SourceType,
         span: Span,
     ) -> SemaResult<()> {
-        let context = Context::Assignment(None);
+        let context = Context::Assignment(None, Holder::None);
         let found = conversion(self.class.classes, source, target, context)?;
-        if !found.is_permitted() {
+        if !self.is_converted(found, source, target, span)? {
             return Err(self.not_assignable(source, target, span).into());
         }
         if let Some(step) = found.step.filter(|it| !it.is_identity()) {

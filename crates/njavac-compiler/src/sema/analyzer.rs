@@ -34,7 +34,7 @@ use crate::types::Type;
 use super::accessor::FieldUse;
 use super::capture::{AnonymousCreation, Environment, OuterVariable, VariableId, VisibleVariable};
 use super::constants::{CompileConstant, PrimitiveConstant};
-use super::conversion::{Context, conversion};
+use super::conversion::{Context, Holder, conversion};
 use super::library_member::library_field;
 use super::member::{FoundField, NamedVariable};
 use super::scope;
@@ -845,7 +845,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                             current_order: field.member_order,
                         };
                         let around = self.start_captures();
-                        self.validate_var_init(init, field.source_type, exprs)?;
+                        self.validate_var_init(init, field.source_type, Holder::None, exprs)?;
                         self.class.classes.types().replace_next_capture(around);
                     }
                 }
@@ -1569,7 +1569,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             let local = self.declare(&item.name, target, finality)?;
             self.expr_facts.record_local(item.id, local.id);
             if let Some(init) = item.init {
-                self.validate_var_init(init, target, exprs)?;
+                self.validate_var_init(init, target, Holder::None, exprs)?;
                 let constant = match init {
                     VarInit::Expr(expr) if decl.is_final => {
                         match (target, self.expr_facts.expr_constant(expr)) {
@@ -1597,10 +1597,14 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         &mut self,
         init: VarInit,
         target: SourceType,
+        holder: Holder,
         exprs: &ExprArena,
     ) -> SemaResult<()> {
         match init {
-            VarInit::Expr(expr) => self.validate_assigned(expr, target, exprs),
+            VarInit::Expr(expr) => {
+                self.validate_assigned(expr, target, holder, exprs)?;
+                Ok(())
+            }
             VarInit::ArrayInit(id) => self.validate_array_init(id, target, exprs),
         }
     }
@@ -1623,7 +1627,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         };
         let component = array.component_type();
         for &element in &init.elements {
-            self.validate_var_init(element, component, exprs)?;
+            self.validate_var_init(element, component, Holder::ArrayOf(component), exprs)?;
         }
         self.expr_facts.record_array_init(id, array_type);
         Ok(())
@@ -1898,7 +1902,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                                 .into());
                             }
                             (false, Some(expr_id)) => {
-                                self.validate_assigned(*expr_id, return_type, exprs)?;
+                                self.validate_assigned(*expr_id, return_type, Holder::None, exprs)?;
                             }
                         }
                     }
@@ -2316,11 +2320,11 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                                         // The constant converts as in an assignment (JLS 25
                                         // §14.11.1).
                                         let constant = Some(PrimitiveConstant::Int(val));
-                                        let context = Context::Assignment(constant);
+                                        let context = Context::Assignment(constant, Holder::None);
                                         let classes = self.class.classes;
-                                        if !conversion(classes, case_ty, declared_ty, context)?
-                                            .is_permitted()
-                                        {
+                                        let found =
+                                            conversion(classes, case_ty, declared_ty, context)?;
+                                        if found.is_permitted() != Ok(true) {
                                             // Each constant fits an `int`, but boxing gives no
                                             // `Integer` for one of another type.
                                             let message = if selector_prim == PrimitiveType::Int {

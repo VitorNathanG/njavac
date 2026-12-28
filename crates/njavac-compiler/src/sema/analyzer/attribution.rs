@@ -10,6 +10,7 @@ use crate::source_type::{
 use crate::types::{ClassTable, Type};
 use std::borrow::Cow;
 use std::fmt;
+use std::iter;
 
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::{
@@ -25,7 +26,8 @@ use super::super::constants::{
     eval_constant,
 };
 use super::super::conversion::{
-    Context, Phase, argument_relation, conversion, fits_after, step_of_permitted, with_cast,
+    Context, Converted, Holder, Phase, argument_relation, conversion, fits_after,
+    step_of_permitted, with_cast,
 };
 use super::super::library_member::{
     MemberView, NoType, Parameter, declared_type, declaring_position, erased_parameters,
@@ -816,17 +818,56 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }))
     }
 
-    /// Validate a value in an assignment context with the type `target` (JLS 25 §5.2).
+    /// Validate a value in an assignment context with the type `target` (JLS 25 §5.2), that of a
+    /// variable of `holder`. Returns the type of the converted value.
     pub(super) fn validate_assigned(
         &mut self,
         expr: ExprId,
         target: SourceType,
+        holder: Holder,
         exprs: &ExprArena,
-    ) -> SemaResult<()> {
-        let context = PolyContext::Assignment(target);
+    ) -> SemaResult<SourceType> {
+        let context = PolyContext::Assignment(target, holder);
         self.poly_expr = Some((exprs.unwrap_parens(expr), context));
         let source = self.validate_expr_value(expr, exprs)?;
-        self.convert_assigned(source, target, expr, exprs)
+        self.convert_assigned(source, target, holder, expr, exprs)?;
+        if matches!(holder, Holder::ArrayOf(_))
+            && target.is_reference()
+            && self.leave_check_to_store(expr, target, exprs)?
+        {
+            self.set_conditional_type(expr, target, SourceType::object(), exprs);
+            return Ok(SourceType::object());
+        }
+        Ok(target)
+    }
+
+    /// Remove the cast of each operand of `value` that only a lower bound makes a subtype of
+    /// `target`, the type of an array element: storing it checks its class. Returns whether there
+    /// is such an operand.
+    fn leave_check_to_store(
+        &mut self,
+        value: ExprId,
+        target: SourceType,
+        exprs: &ExprArena,
+    ) -> SemaResult<bool> {
+        let inner = exprs.unwrap_parens(value);
+        if let ExprKind::Conditional {
+            then_expr,
+            else_expr,
+            ..
+        } = exprs[inner]
+            && self.expr_facts.is_reference_kind(inner)
+        {
+            let is_left = self.leave_check_to_store(then_expr, target, exprs)?;
+            return Ok(self.leave_check_to_store(else_expr, target, exprs)? || is_left);
+        }
+        let step = self.expr_facts.use_conversions.get(&value).copied();
+        let ty = self.expr_facts.expr_type(value);
+        let is_left = !fits_after(self.class.classes, step, ty, target)?;
+        if is_left {
+            self.accept_wider(value, Type::object(), exprs)?;
+        }
+        Ok(is_left)
     }
 
     /// Validate an argument of a call.
@@ -1371,9 +1412,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         exprs: &ExprArena,
     ) -> SemaResult<SourceType> {
         match context {
-            Some(PolyContext::Assignment(target)) => {
+            Some(PolyContext::Assignment(target, holder)) => {
                 for (arm, ty) in arms {
-                    self.convert_assigned(ty, target, arm, exprs)?;
+                    self.convert_assigned(ty, target, holder, arm, exprs)?;
                 }
                 return Ok(target);
             }
@@ -1440,14 +1481,20 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             let given = self.validate_assigned_to_variable(value, var, exprs)?;
             self.record_member_value(expr, given.erasure(self.class.classes), target_ty, span)?;
         } else {
-            self.validate_assigned(value, target_ty, exprs)?;
-            // A value that is unboxed keeps its cast to the wrapper class.
+            let given = self.validate_assigned(value, target_ty, holder_of(var), exprs)?;
+            // A value that is unboxed keeps its cast to the wrapper class, and one that the
+            // conversion casts needs no other cast.
             if let Some(declared) = self.declared_field_type(var)
                 && declared.is_reference()
+                && let conversion = self.expr_facts.use_conversions.get(&value)
+                && !conversion.is_some_and(|it| it.begins_with_cast())
             {
                 self.accept_wider(value, declared, exprs)?;
             }
             self.record_field_value(expr, var, span)?;
+            if given != target_ty {
+                self.record_member_value(expr, given.erasure(self.class.classes), target_ty, span)?;
+            }
         }
         self.require_target_blank_final_unassigned(var, span)?;
         self.record_assignment(var, span);
@@ -1470,8 +1517,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.validate_argument(value, exprs)?;
         let mut operands = Vec::new();
         self.add_operands(0, value, exprs, &mut operands);
-        let captured = operands.iter().map(|it| it.ty).chain([ty]);
-        let types = types_of_assignment(self.class.classes, target, captured);
+        let values = operands.iter().map(|it| it.ty);
+        let types = holder_of(target).types(self.class.classes, values);
         let mut is_decided = true;
         for operand in &operands {
             let found = argument_relation(&types, operand.ty, ty, Phase::Loose)?;
@@ -1512,7 +1559,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         };
         record_lower_bound(classes, ty)?;
         let string = string.ty();
-        let types = types_of_assignment(classes, target, [string, ty].into_iter());
+        let types = holder_of(target).types(classes, iter::once(string));
         let is_subtype = types.relation(string, ty)?.is_subtype();
         Ok(any_holds([is_castable, is_subtype]))
     }
@@ -1563,7 +1610,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             return Ok(());
         }
         let upper = self.class.classes.upper(ty).ty();
-        let types = types_of_assignment(self.class.classes, target, [upper, ty].into_iter());
+        let types = holder_of(target).types(self.class.classes, iter::once(upper));
         match types.relation(upper, ty)?.is_subtype() {
             Ok(true) => Ok(()),
             Ok(false) => Err(self.not_within_variable(upper, target, span).into()),
@@ -2100,7 +2147,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             }
         }
         if operands.len() > 1 {
-            self.set_conditional_type(value, given, exprs);
+            self.set_conditional_type(value, SourceType::object(), given, exprs);
         }
         Ok(given)
     }
@@ -2143,16 +2190,22 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// Give a reference conditional expression, the parentheses around it, and those among its
-    /// operands the type `ty`.
-    fn set_conditional_type(&mut self, mut expr: ExprId, ty: SourceType, exprs: &ExprArena) {
+    /// operands the type `ty` instead of `previous`.
+    fn set_conditional_type(
+        &mut self,
+        mut expr: ExprId,
+        previous: SourceType,
+        ty: SourceType,
+        exprs: &ExprArena,
+    ) {
         if !self.expr_facts.is_reference_kind(exprs.unwrap_parens(expr)) {
             return;
         }
         while let ExprKind::Paren(inner) = exprs[expr] {
-            self.expr_facts.set_argument_type(expr, ty);
+            self.expr_facts.replace_type(expr, previous, ty);
             expr = inner;
         }
-        self.expr_facts.set_argument_type(expr, ty);
+        self.expr_facts.replace_type(expr, previous, ty);
         let ExprKind::Conditional {
             then_expr,
             else_expr,
@@ -2161,8 +2214,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         else {
             unreachable!("the expression is a conditional one")
         };
-        self.set_conditional_type(then_expr, ty, exprs);
-        self.set_conditional_type(else_expr, ty, exprs);
+        self.set_conditional_type(then_expr, previous, ty, exprs);
+        self.set_conditional_type(else_expr, previous, ty, exprs);
     }
 
     fn select_overload(
@@ -3199,10 +3252,12 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         &mut self,
         source: SourceType,
         target: SourceType,
+        holder: Holder,
         expr: ExprId,
         exprs: &ExprArena,
     ) -> SemaResult<()> {
-        let context = Context::Assignment(self.expr_facts.expr_primitive_constant(expr));
+        let constant = self.expr_facts.expr_primitive_constant(expr);
+        let context = Context::Assignment(constant, holder);
         if self.convert(source, target, context, expr, exprs)? {
             return Ok(());
         }
@@ -3229,9 +3284,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         context: Context<'_, '_, '_>,
         expr: ExprId,
         exprs: &ExprArena,
-    ) -> Result<bool, LibraryError> {
+    ) -> SemaResult<bool> {
         let found = conversion(self.class.classes, source, target, context)?;
-        if !found.is_permitted() {
+        if !self.is_converted(found, source, target, exprs.span(expr))? {
             return Ok(false);
         }
         if found.step.is_some_and(UseConversion::begins_with_cast) {
@@ -3243,6 +3298,36 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             self.expr_facts.record_use_conversion(expr, step);
         }
         Ok(true)
+    }
+
+    /// Whether a value of the type `source` converts to `target` as `found`. It is an error of this
+    /// compiler if that is not known, or if a cast needs a class that the code cannot access.
+    pub(super) fn is_converted(
+        &self,
+        found: Converted,
+        source: SourceType,
+        target: SourceType,
+        span: Span,
+    ) -> SemaResult<bool> {
+        let classes = self.class.classes;
+        let refused = match found.is_permitted() {
+            Ok(false) => return Ok(false),
+            Ok(true) => match found.step.and_then(UseConversion::cast) {
+                Some(ty) if !self.class.is_accessible_erasure(ty)? => {
+                    let name = target.source_name(classes);
+                    format!("a cast to the inaccessible type `{name}`")
+                }
+                _ => return Ok(true),
+            },
+            Err(reason) => format!(
+                "{} in a conversion of `{}` to `{}`",
+                NoType::Unknown(reason).cause(),
+                source.source_name(classes),
+                target.source_name(classes)
+            ),
+        };
+        let message = format!("{refused} is unsupported");
+        Err(Diagnostic::unsupported_semantic(span, message).into())
     }
 
     /// The type of the field `target` in its descriptor.
@@ -3505,8 +3590,8 @@ enum QualifiedSuper {
 /// expression (JLS 25 §15.25.3).
 #[derive(Clone, Copy)]
 pub(super) enum PolyContext {
-    /// An assignment context with this type.
-    Assignment(SourceType),
+    /// An assignment context with this type, that of a variable of the holder.
+    Assignment(SourceType, Holder),
     Argument,
 }
 
@@ -3534,22 +3619,15 @@ pub(super) struct Candidates<'c> {
     pub(super) denied: Option<Denied>,
 }
 
-/// The types that an assignment to `target` captures: those of `types`, and that of the object of a
-/// field.
-fn types_of_assignment<'c, 'l>(
-    classes: &'c ClassTable<'l>,
-    target: ActiveTarget,
-    types: impl Iterator<Item = SourceType>,
-) -> CallTypes<'c, 'l> {
-    let (object, capture) = match target {
+/// What holds the variable `target`.
+fn holder_of(target: ActiveTarget) -> Holder {
+    match target {
         ActiveTarget::LibraryField {
             object, capture, ..
-        } => (object, capture),
-        ActiveTarget::Local(_) | ActiveTarget::Field { .. } | ActiveTarget::ArrayElement(_) => {
-            (None, None)
-        }
-    };
-    CallTypes::new(classes, object, capture.into_iter().collect(), types)
+        } => Holder::Object(object, capture),
+        ActiveTarget::ArrayElement(ty) => Holder::ArrayOf(ty),
+        ActiveTarget::Local(_) | ActiveTarget::Field { .. } => Holder::None,
+    }
 }
 
 /// The captures of the type in which the `candidates` were found, whose type variables their types

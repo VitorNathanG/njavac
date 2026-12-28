@@ -1,12 +1,12 @@
-//! The comparisons of types for a call or an assignment to a type variable, where the lower bound
-//! of a captured type variable counts.
+//! The comparisons of types for a call or an assignment, where the lower bound of a captured type
+//! variable counts.
 //!
 //! The type variable of `? super L` is above `L` and below the declared bounds of its type
 //! parameter (JLS 25 §4.10.2, §5.1.10). So `L` is a subtype of these bounds, also if its class
-//! tells otherwise. The comparison of two classes does not tell this. For a call or an assignment
-//! to a type variable, a path of such steps gives the answer, also inside a type argument. If it
-//! is not known whether there is one, a "no" becomes a missing answer, so that no other method is
-//! selected in its place. The results of two methods are compared without the paths, and one that
+//! tells otherwise. The comparison of two classes does not tell this. For a call or an
+//! assignment, a path of such steps gives the answer, also inside a type argument. If it is not
+//! known whether there is one, a "no" becomes a missing answer, so that no other method is selected
+//! in its place. The results of two methods are compared without the paths, and one that
 //! can be there leaves the answer open.
 
 mod chain;
@@ -48,7 +48,8 @@ pub(in crate::sema) struct CallTypes<'c, 'l> {
 impl<'c, 'l> CallTypes<'c, 'l> {
     /// For a call or an assignment. It captures the type of the `receiver`, the qualifier or the
     /// object of a field, and those of `others`, which are the arguments, or the value and the
-    /// target. The types of the members name type variables of the captures `of_receiver`.
+    /// array that takes it. The types of the members name type variables of the captures
+    /// `of_receiver`.
     pub(in crate::sema) fn new(
         classes: &'c ClassTable<'l>,
         receiver: Option<SourceType>,

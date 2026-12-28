@@ -396,6 +396,15 @@ impl UseConversion {
         }
     }
 
+    /// The type to which the reference is cast, unless that is a wrapper class to unbox.
+    fn cast(self) -> Option<Type> {
+        match self {
+            UseConversion::Cast(ty) => Some(ty),
+            UseConversion::Boxing { cast, .. } => cast,
+            UseConversion::Primitive(_) | UseConversion::Unboxing { .. } => None,
+        }
+    }
+
     /// The type of the converted value if it is primitive.
     pub(crate) fn primitive(self) -> Option<PrimitiveType> {
         match self {
@@ -668,13 +677,13 @@ impl ExprFacts {
         bodies.expect("the class is analyzed").anonymous_header = Some(header);
     }
 
-    /// Replace the type that a reference conditional expression in an argument has until the
-    /// method of the call is known.
-    fn set_argument_type(&mut self, expr: ExprId, ty: SourceType) {
-        let previous = self.types[expr.index()].replace(ty);
+    /// Replace `previous`, the type that a reference conditional expression has until it is known
+    /// where its value goes.
+    fn replace_type(&mut self, expr: ExprId, previous: SourceType, ty: SourceType) {
+        let found = self.types[expr.index()].replace(ty);
         assert_eq!(
-            previous,
-            Some(SourceType::object()),
+            found,
+            Some(previous),
             "the type of the conditional is set already"
         );
     }

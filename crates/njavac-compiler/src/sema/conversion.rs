@@ -7,7 +7,7 @@ use super::subtyping::{
 use super::{Conversion, PrimitiveConstant, UseConversion, primitive_widens_to};
 use crate::library::LibraryError;
 use crate::primitive::PrimitiveType;
-use crate::source_type::{SourceType, UpperType};
+use crate::source_type::{Capture, Certain, SourceType, UpperType};
 use crate::types::{ClassTable, Type};
 use std::iter;
 
@@ -26,13 +26,45 @@ pub(super) enum Phase {
 #[derive(Clone, Copy)]
 pub(super) enum Context<'a, 'c, 'l> {
     /// An assignment (JLS 25 §5.2) of an expression with this value if it is a constant. Type
-    /// arguments are not compared.
-    Assignment(Option<PrimitiveConstant>),
+    /// arguments are compared only on a path through a lower bound.
+    Assignment(Option<PrimitiveConstant>, Holder),
     /// An argument of a call in a phase of the selection of the method (§5.3), or an assignment to
     /// a type variable, as in the loose phase.
     Invocation(&'a CallTypes<'c, 'l>, Phase),
     /// A cast (§5.5). Type arguments are not compared.
     Cast,
+}
+
+/// What holds the variable of an assignment. The captures of its type count for paths through lower
+/// bounds, beside those of the assigned value.
+#[derive(Clone, Copy)]
+pub(super) enum Holder {
+    /// No value whose type counts holds the variable.
+    None,
+    /// The type of the value before the dot, if the field is a member of one, and its capture.
+    Object(Option<SourceType>, Option<Capture>),
+    /// An array with elements of this type.
+    ArrayOf(SourceType),
+}
+
+impl Holder {
+    /// The comparison for `values` that are assigned to the variable.
+    pub(super) fn types<'c, 'l>(
+        self,
+        classes: &'c ClassTable<'l>,
+        values: impl Iterator<Item = SourceType>,
+    ) -> CallTypes<'c, 'l> {
+        let (object, capture, array) = match self {
+            Self::None => (None, None, None),
+            Self::Object(object, capture) => (object, capture, None),
+            Self::ArrayOf(element) => {
+                let array = element.array(1).expect("the element is in an array");
+                (None, None, Some(array))
+            }
+        };
+        let types = values.chain(array);
+        CallTypes::new(classes, object, capture.into_iter().collect(), types)
+    }
 }
 
 /// How a value converts to a type.
@@ -62,10 +94,10 @@ impl Converted {
         }
     }
 
-    /// Whether the value converts, in a context that does not compare type arguments.
-    pub(super) fn is_permitted(self) -> bool {
-        let converts = self.relation.converts();
-        converts.expect("without type arguments, the answer is known")
+    /// Whether the value converts. This can be open only if it could need a path through a lower
+    /// bound, in a context that does not compare type arguments.
+    pub(super) fn is_permitted(self) -> Certain {
+        self.relation.converts()
     }
 }
 
@@ -82,7 +114,7 @@ pub(super) fn conversion(
         (Some(source), Some(target)) => {
             let value = match context {
                 Context::Cast => primitive_cast(source, target),
-                Context::Assignment(constant) => primitive_conversion(source, target, constant),
+                Context::Assignment(constant, _) => primitive_conversion(source, target, constant),
                 Context::Invocation(..) => primitive_conversion(source, target, None),
             };
             Ok(value.map_or(Converted::NO, |it| {
@@ -122,7 +154,7 @@ pub(super) fn fits_after(
 ) -> Result<bool, LibraryError> {
     let value = match step {
         Some(UseConversion::Primitive(_) | UseConversion::Unboxing { .. }) => return Ok(true),
-        Some(UseConversion::Cast(_)) => unreachable!("only a cast context has this step"),
+        Some(UseConversion::Cast(_)) => unreachable!("an argument has no such step"),
         Some(UseConversion::Boxing { wrapper, .. }) => SourceType::erased(wrapper),
         None => source,
     };
@@ -209,7 +241,10 @@ fn boxing(
     let is_excluded = match context {
         Context::Invocation(_, Phase::Strict) => true,
         Context::Invocation(call, _) => is_no_class && !call.can_have_path(source.into()),
-        Context::Assignment(_) | Context::Cast => is_no_class,
+        Context::Assignment(_, holder) => {
+            is_no_class && paths_from(classes, source.into(), holder).is_none()
+        }
+        Context::Cast => is_no_class,
     };
     if is_excluded {
         return Ok(Converted::NO);
@@ -227,17 +262,23 @@ fn boxing(
     let relation = match context {
         Context::Invocation(call, _) => call.relation(own, target)?,
         // A cast permits no narrowing after boxing.
-        Context::Assignment(_) | Context::Cast => {
+        Context::Assignment(..) | Context::Cast => {
             erased_relation(classes, own, UpperType::of_target(target))?
         }
     };
     if relation == Relation::NO
-        && let Context::Assignment(constant) = context
+        && let Context::Assignment(constant, _) = context
         && let Some(value) = upper.and_then(|it| unboxed_type(classes, it))
         && narrows_constant(source, value, constant)
     {
         let wrapper = classes.class_type(value.wrapper_name())?;
         return Ok(boxed(value, wrapper, Relation::SUBTYPE));
+    }
+    if relation == Relation::NO
+        && let Context::Assignment(_, holder) = context
+    {
+        let step = boxed(source, wrapper, relation).step;
+        return after_path(classes, own, target, holder, step);
     }
     Ok(boxed(source, wrapper, relation))
 }
@@ -281,6 +322,12 @@ fn unboxing(
         {
             unboxing_after_path(call, source, target)
         }
+        Context::Assignment(_, holder) if source != SourceType::Null => {
+            let paths = paths_from(classes, source, holder);
+            paths.map_or(Ok(Converted::NO), |it| {
+                unboxing_after_path(&it, source, target)
+            })
+        }
         // A cast can narrow the reference to the wrapper class first.
         Context::Cast if own.is_none() && source != SourceType::Null => {
             let wrapper = classes.class_type(target.wrapper_name())?;
@@ -293,13 +340,13 @@ fn unboxing(
                 is_checked: true,
             }))
         }
-        Context::Assignment(_) | Context::Invocation(..) | Context::Cast => Ok(Converted::NO),
+        Context::Assignment(..) | Context::Invocation(..) | Context::Cast => Ok(Converted::NO),
     }
 }
 
 /// A widening reference conversion to a wrapper class, to which only a path leads, and then an
-/// unboxing conversion (JLS 25 §5.3). If the paths lead to several such classes, each of them is
-/// permitted, and that of `target` comes first.
+/// unboxing conversion (JLS 25 §5.2, §5.3). If the paths lead to several such classes, each of them
+/// is permitted, and that of `target` comes first.
 #[inline(never)]
 fn unboxing_after_path(
     call: &CallTypes<'_, '_>,
@@ -346,5 +393,48 @@ fn of_reference(
     {
         return Ok(Converted::by(UseConversion::Cast(target.erasure(classes))));
     }
+    if found == Relation::NO
+        && let Context::Assignment(_, holder) = context
+    {
+        return after_path(classes, source, target, holder, None);
+    }
     Ok(Converted::without_step(found))
+}
+
+/// How a reference of the type `source`, which results from `step`, converts in an assignment to a
+/// variable of `holder` if its class is no subclass of `target`. Only a path through a lower bound
+/// permits this. The reference is then cast, except for an element of an array, which the virtual
+/// machine checks when it stores it (JLS 25 §15.26.1).
+#[inline(never)]
+fn after_path(
+    classes: &ClassTable<'_>,
+    source: SourceType,
+    target: SourceType,
+    holder: Holder,
+    step: Option<UseConversion>,
+) -> Result<Converted, LibraryError> {
+    let Some(paths) = paths_from(classes, source, holder) else {
+        return Ok(Converted::NO);
+    };
+    let is_element = matches!(holder, Holder::ArrayOf(_));
+    Ok(Converted {
+        relation: paths.relation(source, target)?,
+        step: if is_element {
+            step
+        } else {
+            Some(with_cast(step, target.erasure(classes)))
+        },
+    })
+}
+
+/// The comparison for a value of the type `source` that is assigned to a variable of `holder`, if
+/// there can be a path through a lower bound.
+#[inline(never)]
+fn paths_from<'c, 'l>(
+    classes: &'c ClassTable<'l>,
+    source: SourceType,
+    holder: Holder,
+) -> Option<CallTypes<'c, 'l>> {
+    let paths = holder.types(classes, iter::once(source));
+    paths.can_have_path(source).then_some(paths)
 }

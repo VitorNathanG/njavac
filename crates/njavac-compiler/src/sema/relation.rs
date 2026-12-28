@@ -407,8 +407,7 @@ struct Question<'c, 'l> {
     captures: u32,
     work: usize,
     depth: usize,
-    /// What can change a "no", for a call, an assignment to a type variable or the results of two
-    /// methods.
+    /// What can change a "no", for a call, an assignment or the results of two methods.
     paths: Option<Box<Paths>>,
 }
 
