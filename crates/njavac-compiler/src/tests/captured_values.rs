@@ -258,6 +258,7 @@ const CLASSES: &str = "
       outer()LOuter; = ()LOuter<*>;
       two()LTwo; = ()LTwo<-{S}+{I}>;
       mixed()LMixed; = ()LMixed<+{S}>;
+      mixedArraysAny()LMixedArrays; = ()LMixedArrays<*>;
       objects()LList; = ()LList<{O}>;
       lower()LList; = ()LList<-{I}>;
       numbers()LList; = ()LList<Ljava/lang/Number;>;
@@ -388,6 +389,9 @@ fn a_value_has_the_bounds_of_its_type_variable() {
         ("u.numCmp().get()", "Ljava/lang/Number;", Yes),
         ("u.numCmp().v", "LCmp<{I}>;", Yes),
         ("u.numCmp().get()", "LCmp<{S}>;", No),
+        // The type variable is below the class that is the other result.
+        ("u.mixed().m()", "{S}", Yes),
+        ("u.mixedArrays().a()", "[{I}", Yes),
         // The method whose result is a subtype of the other result, in both orders.
         ("u.below().m()", "LCmp<{S}>;", Yes),
         ("u.above().m()", "LCmp<{S}>;", Yes),
@@ -588,24 +592,19 @@ fn a_value_without_one_type_is_refused() {
         "a value of the inaccessible type `p.Hidden` is unsupported",
         &["Object o = u.hidden().get();"],
     );
-    unsupported(
-        &library,
-        "several methods with equivalent signatures in a call of method `m` is unsupported",
-        &[
-            // Only one of the inherited methods has a type variable as its result.
-            "Object o = u.mixed().m();",
-            // It is not known which of two type variables is below the other one.
-            "Object o = u.halves().m();",
-        ],
-    );
-    unsupported(
-        &library,
-        "several methods with equivalent signatures in a call of method `a` is unsupported",
-        &[
-            "Object o = u.mixedArrays().a();",
-            "Object o = u.halvesArrays().a();",
-        ],
-    );
+    // Neither result is a subtype of the other one: two type variables, or one and a class.
+    for (call, name) in [
+        ("u.mixedArraysAny().a()", "a"),
+        ("u.halves().m()", "m"),
+        ("u.halvesArrays().a()", "a"),
+    ] {
+        let (code, message) = refusal(&library, &in_method(&format!("Object o = {call};")));
+        assert_eq!(code, SemanticError, "{call}: {message}");
+        assert_eq!(
+            message,
+            format!("reference to method `{name}` is ambiguous")
+        );
+    }
     unsupported(
         &library,
         "the result of an unchecked call of method `get` is unsupported",

@@ -54,12 +54,12 @@ impl Relation {
         }
     }
 
-    const fn unknown(reason: Unknown) -> Self {
+    pub(super) const fn unknown(reason: Unknown) -> Self {
         Self::of_subtype(Err(reason))
     }
 
     /// That of a type that converts, but it is not known whether it is a subtype.
-    const fn converting(reason: Unknown) -> Self {
+    pub(super) const fn converting(reason: Unknown) -> Self {
         Self {
             is_subtype: Err(reason),
             converts: Ok(true),

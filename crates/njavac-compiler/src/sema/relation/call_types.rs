@@ -3,11 +3,11 @@
 //!
 //! The type variable of `? super L` is above `L` and below the declared bounds of its type
 //! parameter (JLS 25 §4.10.2, §5.1.10). So `L` is a subtype of these bounds, also if its class
-//! tells otherwise. The comparison of two classes does not tell this. For a call, an
-//! assignment or another conversion, a path of such steps gives the answer, also inside a type argument. If it is not
-//! known whether there is one, a "no" becomes a missing answer, so that no other method is selected
-//! in its place. The results of two methods are compared without the paths, and one that
-//! can be there leaves the answer open.
+//! tells otherwise. The comparison of two classes does not tell this. For a call, an assignment or
+//! another conversion, a path of such steps gives the answer, also inside a type argument. If it is
+//! not known whether there is one, a "no" becomes a missing answer, so that no other method is
+//! selected in its place. Where a class overrides or inherits two methods, their results are
+//! compared without the paths. One that can be there leaves the answer open if the erasures fit.
 
 mod chain;
 

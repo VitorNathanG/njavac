@@ -4407,18 +4407,17 @@ impl<'c> Chosen<'c> {
 }
 
 /// The position of the candidate whose signature is a subsignature of those of all others and
-/// whose result can take the place of theirs, and the type of the call (JLS 25 §15.12.2.5). If it
-/// is not known which candidate that is, the type covers the results of all that it can be. The
-/// call is ambiguous if there is none. It is undecided if a candidate is `static` or a preview
-/// method, a result is not known, only some are type variables or arrays of one, which can differ
-/// from their bounds, it can be more than one of several type variables, or a lower bound of the
-/// call can give a result the place of another one.
+/// whose result can take the place of theirs, and the type of the call (JLS 25 §15.12.2.5). If
+/// several can be that one and their results have one erasure, the type covers them all. The call
+/// is ambiguous if there is none. It is undecided if a candidate is `static` or a preview method,
+/// or a result is not known. If no result is certainly a subtype of all others, it is undecided,
+/// too, if a lower bound or the erasure of a type variable leaves this open, or if no type covers
+/// those that can be it.
 fn preferred_candidate(
     classes: &ClassTable<'_>,
     call: &CallTypes<'_, '_>,
     candidates: &[MethodCandidate<'_>],
 ) -> Result<Result<(usize, SourceType), NotPreferred>, LibraryError> {
-    let mut variables = 0;
     let mut results = Vec::with_capacity(candidates.len());
     for candidate in candidates {
         let result = match candidate {
@@ -4431,16 +4430,18 @@ fn preferred_candidate(
         let Some(result) = result.filter(|_| !candidate.is_static()) else {
             return Ok(Err(NotPreferred::Undecided));
         };
-        variables += usize::from(result.is_of_type_variable());
+        if result.is_of_type_variable() {
+            // A lower bound whose class file is missing stays without a record, so it is not known.
+            record_lower_bound(classes, result).ok();
+        }
         results.push(result);
     }
-    if variables > 0 && variables < results.len() {
-        return Ok(Err(NotPreferred::Undecided));
-    }
+    let mut subtypes = Vec::new();
     let mut possible = Vec::new();
-    let mut can_change = false;
+    let mut is_open = false;
     'results: for (position, &result) in results.iter().enumerate() {
-        let mut is_certain = true;
+        let mut to_all = Relation::SUBTYPE;
+        let mut has_open = false;
         for (other_position, &other) in results.iter().enumerate() {
             if other_position == position {
                 continue;
@@ -4448,40 +4449,45 @@ fn preferred_candidate(
             if !candidates[position].is_subsignature_of(&candidates[other_position]) {
                 continue 'results;
             }
-            let (from, to) = (classes.upper(result), classes.upper(other));
-            // A raw result converts to one with type arguments (§8.4.5).
-            let found = if other.is_reference() {
-                relation(classes, from, to)?
-            } else if result == other {
-                Relation::SUBTYPE
-            } else {
-                Relation::NO
-            };
-            if found == Relation::NO {
-                can_change |= result.is_reference()
-                    && other.is_reference()
-                    && call.relation(from.ty(), to.ty())? != Relation::NO;
-                continue 'results;
+            let mut to_other = relation_of_results(call, result, other)?;
+            if to_other == Relation::NO
+                && result.is_reference()
+                && !result.is_of_type_variable()
+                && other.is_of_type_variable()
+                && !candidates[other_position].is_subsignature_of(&candidates[position])
+            {
+                // The erasure of the declared result can take its place, too (§8.4.5).
+                to_other = Relation::unknown(Unknown::LowerBound);
             }
-            // A result that can be raw can have any type arguments.
-            let is_known = !matches!(to.arguments(), TypeArguments::Perhaps(_));
-            is_certain &= found == Relation::SUBTYPE && is_known;
+            has_open |= to_other.converts() == Err(Unknown::LowerBound);
+            to_all = to_all.and(to_other);
         }
-        if is_certain {
-            return Ok(Ok((position, result)));
+        if to_all == Relation::SUBTYPE {
+            subtypes.push(position);
+        } else if to_all != Relation::NO {
+            possible.push(position);
+            is_open |= has_open;
         }
-        possible.push(position);
     }
-    if can_change {
+    if let Some(chosen) = first_by_class(classes, &results, &subtypes)? {
+        return Ok(Ok((chosen, results[chosen])));
+    }
+    if is_open {
         return Ok(Err(NotPreferred::Undecided));
     }
     let Some((&first, others)) = possible.split_first() else {
         return Ok(Err(NotPreferred::Ambiguous));
     };
-    // Each possible result is a subtype of the others, so all have one erasure.
     let result = results[first];
     if others.iter().all(|&it| results[it] == result) {
         return Ok(Ok((first, result)));
+    }
+    let erased = result.erasure(classes);
+    if others
+        .iter()
+        .any(|&it| results[it].erasure(classes) != erased)
+    {
+        return Ok(Err(NotPreferred::Undecided));
     }
     // No type covers different type variables, or intersection types with different type arguments.
     let has_no_cover = |&it: &usize| {
@@ -4501,6 +4507,84 @@ fn preferred_candidate(
         TypeArguments::Perhaps(hidden)
     };
     Ok(Ok((first, result.with_arguments(arguments))))
+}
+
+/// The first one of `positions` whose result, or the bound of a type variable, is a subtype of all
+/// others without a lower bound, or else the first one. The result of each is a subtype of all
+/// others, so each of them is permitted (JLS 25 §15.12.2.5). The reference compiler takes the one
+/// that the classes tell, and the choice gives the call its descriptor.
+fn first_by_class(
+    classes: &ClassTable<'_>,
+    results: &[SourceType],
+    positions: &[usize],
+) -> Result<Option<usize>, LibraryError> {
+    if positions.len() > 1 {
+        'positions: for &position in positions {
+            let from = classes.upper(results[position]);
+            for &other in results {
+                if other != results[position]
+                    && relation(classes, from, classes.upper(other))? != Relation::SUBTYPE
+                {
+                    continue 'positions;
+                }
+            }
+            return Ok(Some(position));
+        }
+    }
+    Ok(positions.first().copied())
+}
+
+/// How `result` can take the place of `other`, the result of a method with an equivalent signature,
+/// in `call`, where the lower bounds of type variables are recorded: as a subtype, or by an
+/// unchecked conversion of a raw type (JLS 25 §8.4.5). The answer has the reason
+/// `Unknown::LowerBound` if a type variable leaves it open, or if only a lower bound leads from
+/// `result`, which can be raw, to a type that converts.
+fn relation_of_results(
+    call: &CallTypes<'_, '_>,
+    result: SourceType,
+    other: SourceType,
+) -> Result<Relation, LibraryError> {
+    if !result.is_reference() || !other.is_reference() {
+        return Ok(if result == other {
+            Relation::SUBTYPE
+        } else {
+            Relation::NO
+        });
+    }
+    // Two types that are not known completely can be equal here without being one type.
+    let found = call.relation(result, other)?;
+    // A result that can be raw can have any type arguments.
+    let is_known = !matches!(other.arguments(), TypeArguments::Perhaps(_));
+    if found == Relation::SUBTYPE {
+        return Ok(if is_known {
+            found
+        } else {
+            Relation::converting(Unknown::TypeArguments)
+        });
+    }
+    if found == Relation::NO {
+        return Ok(found);
+    }
+    if result.is_of_type_variable() || other.is_of_type_variable() {
+        // No unchecked conversion starts or ends there, and one before a path is not looked for.
+        return Ok(match found.is_subtype() {
+            Ok(_) => Relation::NO,
+            Err(_) => Relation::unknown(Unknown::LowerBound),
+        });
+    }
+    let classes = call.classes();
+    let by_class = relation(classes, classes.upper(result), classes.upper(other))?;
+    let has_arguments = matches!(
+        result.arguments(),
+        TypeArguments::Known(_) | TypeArguments::Given(_)
+    );
+    Ok(if by_class != Relation::NO {
+        found
+    } else if has_arguments && found.is_subtype() == Ok(false) {
+        Relation::NO
+    } else {
+        Relation::unknown(Unknown::LowerBound)
+    })
 }
 
 /// Why none of several methods with equivalent signatures is preferred.

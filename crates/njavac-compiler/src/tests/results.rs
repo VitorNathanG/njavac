@@ -331,8 +331,14 @@ fn the_type_of_a_call_covers_the_result_of_each_method_that_can_be_preferred() {
     let object = Ok("(Ljava/lang/Object;)V".to_owned());
     let conflict = Err("reference to method `m` is ambiguous".to_owned());
     for (results, use_, expected) in [
+        // Only the raw array converts to both others.
+        (
+            &["[LList;", "[LList<{I}>;", "[LList<{S}>;"][..],
+            "[0].get()",
+            &object,
+        ),
         // A subtype of all others is preferred, also over a raw type.
-        (&["LList<{S}>;", "LList;"][..], ".get()", &text),
+        (&["LList<{S}>;", "LList;"], ".get()", &text),
         (&["LList;", "LList<{S}>;"], ".get()", &text),
         (&["[LList;", "[LList<{S}>;"], "[0].get()", &text),
         (

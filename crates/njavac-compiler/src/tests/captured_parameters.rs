@@ -460,6 +460,12 @@ const INHERITED: &str = "
       abstract wide({O}){S}
       abstract raw({O})LList;
       abstract same({O}){O}
+    interface PickOf = <T:{O}U:{O}>{O}
+      abstract same({O}){O} = (TT;)TU;
+    interface Picks : - PickOf ResultObject = <T:{O}U:{O}>{O}LPickOf<TT;TU;>;LResultObject;
+    interface PickAny = <V:{O}>{O}
+      abstract same({O}){O} = ({O})TV;
+    interface TwoPicks : - PickOf PickAny = <T:{O}U:{O}V:{O}>{O}LPickOf<TT;TU;>;LPickAny<TV;>;
     interface Results : - ResultOf ResultObject = <T:{O}>{O}LResultOf<TT;>;LResultObject;
     class Use
       three()LThree; = ()LThree<-{O}>;
@@ -469,6 +475,8 @@ const INHERITED: &str = "
       ones()LOnes; = ()LOnes<-{O}-{O}>;
       lists()LLists; = ()LLists<-LList<{S}>;>;
       strings()LList; = ()LList<{S}>;
+      twoPicks()LTwoPicks; = ()LTwoPicks<-{O}**>;
+      picks()LPicks; = ()LPicks<-{O}*>;
       results()LResults; = ()LResults<-{O}>;";
 
 #[test]
@@ -492,6 +500,11 @@ fn a_call_that_fits_override_equivalent_signatures_selects_one_or_is_ambiguous()
             "(Ljava/lang/Object;Ljava/lang/Object;)V",
         ),
         ("o(u.results().wide(1));", "(Ljava/lang/String;)V"),
+        // `Object` is the lower bound of the other result.
+        (
+            "u.results().same(1);",
+            "(Ljava/lang/Object;)Ljava/lang/Object;",
+        ),
         // Only the signature with `Object` is a subsignature of the other one.
         ("o(u.results().raw(1).get());", "(Ljava/lang/Object;)V"),
     ] {
@@ -499,6 +512,17 @@ fn a_call_that_fits_override_equivalent_signatures_selects_one_or_is_ambiguous()
         let last = found.last().unwrap();
         assert!(last.ends_with(descriptor), "{code}: {last}");
     }
+    // Neither type variable is below the other one or is an erasure.
+    let (code, message) = refusal(&library, &method("u.twoPicks().same(1);"));
+    assert_eq!(code, SemanticError, "{message}");
+    assert!(message.contains("is ambiguous"), "{message}");
+    // `Object` is not below the other result `U`, but it is the erasure of it.
+    let (code, message) = refusal(&library, &method("u.picks().same(1);"));
+    assert_eq!(code, UnsupportedSemantic, "{message}");
+    assert!(
+        message.contains("several methods with equivalent"),
+        "{message}"
+    );
     for call in [
         // The descriptors differ.
         "num().put(null)",
@@ -517,11 +541,4 @@ fn a_call_that_fits_override_equivalent_signatures_selects_one_or_is_ambiguous()
         assert_eq!(code, SemanticError, "{call}: {message}");
         assert!(message.contains("is ambiguous"), "{call}: {message}");
     }
-    // Only one of the results is a type variable.
-    let (code, message) = refusal(&library, &method("u.results().same(1);"));
-    assert_eq!(code, UnsupportedSemantic, "{message}");
-    assert!(
-        message.contains("several methods with equivalent"),
-        "{message}"
-    );
 }

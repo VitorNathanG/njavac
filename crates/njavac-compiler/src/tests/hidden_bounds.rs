@@ -21,6 +21,15 @@ const CLASSES: &str = "
       over({I})V
     class Cell : - Tk
       over({O})V
+    interface Lines = <E:{O}>{O}
+      abstract lines()LBase; = ()LBase<{S}>;
+    interface LinesOne = <T:{O}>{O}
+      abstract m()LLines; = ()LLines<TT;>;
+    interface LinesTwo = <U:{O}>{O}
+      abstract m()LLines; = ()LLines<TU;>;
+    interface LinesRaw
+      abstract m()LLines;
+    interface LinesOfAll : - LinesOne LinesTwo LinesRaw = <T:{O}U:{O}>{O}LLinesOne<TT;>;LLinesTwo<TU;>;LLinesRaw;
     class Num = <T:{N}>{O}
       in()LNum$In; = ()LNum<TT;>.In;
       self()LNum; = ()LNum<TT;>;
@@ -72,6 +81,8 @@ const CLASSES: &str = "
       over(LList;)V = (LList<TT;>;)V
       over({O})V
     class Use
+      linesOfText()LLinesOfAll; = ()LLinesOfAll<{S}{I}>;
+      linesOfInteger()LLinesOfAll; = ()LLinesOfAll<{I}{S}>;
       ofText()LHolder; = ()LHolder<{S}>;
       ofInteger()LHolder; = ()LHolder<{I}>;
       anyList()LList; = ()LList<*>;
@@ -201,6 +212,19 @@ fn an_unknown_type_without_a_lower_bound_changes_no_call() {
         ),
     ];
     select(&library, &calls);
+}
+
+/// `Lines<T>` and `Lines<U>` look the same if neither type argument is known, but the raw `Lines` is
+/// the only result that can take the place of both.
+#[test]
+fn two_results_with_unknown_type_arguments_are_not_one_type() {
+    let (_root, library) = library();
+    let calls = ["Take.text((c ? u.linesOfText() : u.linesOfInteger()).m().lines().x())"];
+    refuse(
+        &library,
+        &calls,
+        "a type argument whose effect is not known in the result of method `x`",
+    );
 }
 
 /// A type is above the lower bound of a type variable and below its declared bound, so the least

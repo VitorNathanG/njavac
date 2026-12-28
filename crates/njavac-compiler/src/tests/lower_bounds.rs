@@ -425,6 +425,31 @@ const CLASSES: &str = "
     interface GetNumber = <Y:{N}>{O}
       abstract w(){N} = ()TY;
     interface GetParts : - GetRuns GetNumber = <T::LRuns;:{C}S:{I}>{O}LGetRuns<TT;>;LGetNumber<TS;>;
+    interface GetApart : - GetRuns GetNumber = <A::LRuns;B:{N}C::LRuns;>{O}LGetRuns<TA;>;LGetNumber<TB;>;
+    interface GetAnyNumber
+      abstract w(){N}
+    interface GetNumbers : - GetInteger GetAnyNumber = <T:{I}>{O}LGetInteger;LGetAnyNumber;
+    interface GetListOf = <T:LList;>{O}
+      abstract w()LList; = ()TT;
+    interface GetVariable : - GetListOf GetList = <T:LList;>{O}LGetListOf<TT;>;LGetList;
+    interface GetInteger
+      abstract w(){I}
+    interface GetMixed : - GetInteger GetList = <T:LArray;>{O}LGetInteger;LGetList;
+    class Shape = {O}
+    class Shapes : Shape List = <E:{O}>LShape;LList<TE;>;
+    interface GetShape
+      abstract w()LShape;
+    interface GetShapes
+      abstract w()LShapes;
+    interface GetShapeFirst : - GetShape GetShapes GetList = <T:LList;>{O}LGetShape;LGetShapes;LGetList;
+    interface GetTexts : - GetList GetRawList = <T:LList<{S}>;>{O}LGetList;LGetRawList;
+    interface GetRawList
+      abstract w()LList;
+    interface GetEither : - GetArray GetList = <T:LArray<*>;U:LList<{S}>;>{O}LGetArray;LGetList;
+    class Small : Array = <E:{O}>{O}LArray<TE;>;
+    interface GetSmall
+      abstract w()LSmall;
+    interface GetThree : - GetArray GetSmall GetList = <T:LSmall;>{O}LGetArray;LGetSmall;LGetList;
     class Meet = <T:LNum<-{S}>;:LRunsNames;>{O}
       get()LNum; = ()TT;
     class Map = <K:{N}V::{C}E:{N}>{O}
@@ -632,6 +657,16 @@ const CLASSES: &str = "
       gone()LAny; = ()LAny<-LGone;>;
       getBoth()LGetBoth; = ()LGetBoth<-LList<{S}>;>;
       getAny()LGetBoth; = ()LGetBoth<*>;
+      getOther()LGetBoth; = ()LGetBoth<-LList<{I}>;>;
+      getOpen()LGetBoth; = ()LGetBoth<-LGone;>;
+      shapeFirst()LGetShapeFirst; = ()LGetShapeFirst<-LShape;>;
+      getVariable()LGetVariable; = ()LGetVariable<*>;
+      getEither()LGetEither; = ()LGetEither<-LList<{S}>;-LArray;>;
+      getMixed()LGetMixed; = ()LGetMixed<-{I}>;
+      getTexts()LGetTexts; = ()LGetTexts<-LList;>;
+      getThree()LGetThree; = ()LGetThree<-LArray;>;
+      getApart()LGetApart; = ()LGetApart<**-{N}>;
+      getNumbers()LGetNumbers; = ()LGetNumbers<-{N}>;
       getParts()LGetParts; = ()LGetParts<-{I}*>;
       meet()LMeet; = ()LMeet<*>;
       map()LMap; = ()LMap<-{I}-{S}-{S}>;
@@ -1215,14 +1250,61 @@ fn a_call_that_no_lower_bound_can_change_selects_a_method() {
 }
 
 #[test]
-fn a_lower_bound_can_change_which_result_takes_the_place_of_others() {
+fn a_lower_bound_decides_which_result_takes_the_place_of_others() {
     let (_root, library) = library();
-    let found = references(&library, &in_method("u.getAny().w();"));
-    let last = found.last().unwrap();
-    assert!(last.contains("w:()LArray;"), "{last}");
-    // `List<String>` is a subtype of the raw `Array` here, and not the other way round.
-    // An `Integer` is one of `Runs & CharSequence` there.
-    for call in ["u.getBoth().w();", "u.getParts().w();"] {
+    for (call, method) in [
+        ("u.getAny().w();", "w:()LArray;"),
+        // `List<String>` is a subtype of the raw `Array` here, and not the other way round.
+        ("u.getBoth().w();", "w:()LList;"),
+        (
+            "u.getBoth().w().get().length();",
+            "java/lang/String.length:()I",
+        ),
+        // `List<String>` is not below the lower bound `List<Integer>`, so no result is a subtype of
+        // the other one, and the raw `Array` converts to `List<String>`.
+        ("u.getOther().w();", "w:()LArray;"),
+        // The type variable with the bound `Integer` is below the one with that lower bound.
+        (
+            "u.getParts().w().intValue();",
+            "java/lang/Integer.intValue:()I",
+        ),
+        // `Number` and `Integer` are subtypes of each other, and the class of one tells it.
+        ("u.getNumbers().w();", "w:()Ljava/lang/Integer;"),
+        // Lower bounds make the raw `Array` and `List<String>` subtypes of each other. The classes
+        // tell neither, so either one can be chosen.
+        ("u.getEither().w();", "w:()LList;"),
+        // The raw `Shapes` converts to `List<String>`. `Shape` is no subtype of `Shapes`, so it does
+        // not matter that a lower bound leads from it to `List`.
+        ("u.shapeFirst().w();", "w:()LShapes;"),
+        // The raw `List` and `List<String>` are subtypes of each other here.
+        (
+            "u.getTexts().w().get().length();",
+            "java/lang/String.length:()I",
+        ),
+    ] {
+        let found = references(&library, &in_method(call));
+        let last = found.last().unwrap();
+        assert!(last.contains(method), "{call}: {last}");
+    }
+    for call in [
+        // The lower bound of another type variable leads from the bound of one result to that of the
+        // other one, but not to its type variable.
+        "u.getApart().w();",
+        // A type variable is not raw, although its bound is.
+        "u.getVariable().w();",
+    ] {
+        let (code, message) = refusal(&library, &in_method(call));
+        assert_eq!(code, SemanticError, "{call}: {message}");
+        assert!(message.contains("is ambiguous"), "{call}: {message}");
+    }
+    for call in [
+        // It is not known whether `List<String>` is below the lower bound.
+        "u.getOpen().w();",
+        // The raw `Array` and `Small` are subtypes of each other and convert to `List<String>`.
+        "u.getThree().w();",
+        // `Integer` is below the raw `Array` only through the lower bound, and is not raw itself.
+        "u.getMixed().w();",
+    ] {
         let (code, message) = refusal(&library, &in_method(call));
         assert_eq!(code, UnsupportedSemantic, "{call}: {message}");
         let expected = "several methods with equivalent signatures";
