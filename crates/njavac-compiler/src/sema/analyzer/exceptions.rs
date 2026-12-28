@@ -6,11 +6,12 @@ use crate::library::JAVA_LANG_THROWABLE;
 use crate::source_type::{ClassType, SourceType, UpperType, any_holds, known_if};
 use crate::span::Span;
 
+use super::super::conversion::{Context, Holder};
 use super::super::subtyping::{is_class_subtype, least_upper_bound};
 use super::super::throws::{
     Knowledge, Thrown, is_checked, is_permitted, is_subclass, is_throwable, resolve_exception,
 };
-use super::super::{Finality, LocalId, ResolvedVar};
+use super::super::{Finality, LocalId, ResolvedVar, UseConversion};
 use super::{DaDuState, Jump, LocalBitSet, MethodAnalyzer, Permitted, intersect};
 
 /// A `try` block that is being analyzed.
@@ -93,15 +94,26 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         exprs: &ExprArena,
     ) -> SemaResult<()> {
         let value = self.validate_expr_value(expr, exprs)?;
-        let ty = self.class.classes.upper(value);
-        if !is_throwable(self.class.classes, ty)? {
-            return Err(Diagnostic::semantic(
-                exprs.span(expr),
-                "the thrown value is not a `Throwable`",
-            )
-            .into());
+        let classes = self.class.classes;
+        let throwable = SourceType::erased(classes.class_type(JAVA_LANG_THROWABLE)?);
+        let has_class = is_throwable(classes, classes.upper(value))?;
+        if !has_class {
+            let context = Context::Assignment(None, Holder::None);
+            if !value.is_reference() || !self.convert(value, throwable, context, expr, exprs)? {
+                let message = "the thrown value is not a `Throwable`";
+                return Err(Diagnostic::semantic(exprs.span(expr), message).into());
+            }
         }
-        let thrown = if let Some(rethrown) = self.rethrown(expr, exprs) {
+        // An object that can lack the class of its type is checked only as a `Throwable`.
+        if self.leave_unchecked(expr, exprs)? && has_class {
+            let cast = UseConversion::Cast(throwable.erasure(classes));
+            self.expr_facts.record_use_conversion(expr, cast);
+        }
+        let thrown = if !has_class {
+            // Only a path through a lower bound makes it a `Throwable`. The bound on that path is
+            // not looked up, so the value counts as any `Throwable`.
+            vec![Thrown::exact(throwable)]
+        } else if let Some(rethrown) = self.rethrown(expr, exprs) {
             rethrown
         } else {
             Vec::from_iter(Thrown::of_value(self.class.classes, value))

@@ -570,3 +570,54 @@ fn a_bridge_declares_the_exceptions_of_the_overridden_declaration() {
         ]
     );
 }
+
+#[test]
+fn a_lower_bound_can_make_a_thrown_value_a_throwable() {
+    let (_root, library) = class_path(
+        "class Odd : java/lang/Throwable
+         interface Num = <T:Ljava/lang/Exception;>{O}
+         class Two = <A:Ljava/lang/Number;B:Ljava/lang/Throwable;>{O}
+           get()Ljava/lang/Number; = ()TA;
+         class Low = <T:Ljava/lang/Number;>{O}
+           get()Ljava/lang/Number; = ()TT;
+         class V
+           num()LNum; = ()LNum<-Ljava/lang/Object;>;
+           any()LNum; = ()LNum<*>;
+           lost()LNum; = ()LNum<-LGone;>;
+           two()LTwo; = ()LTwo<*-Ljava/lang/Number;>;
+           low()LLow; = ()LLow<-Ljava/io/IOException;>;",
+    );
+    let throwing = |body: &str| format!("class X {{ void f(V v) {{ {body} }} }}");
+    let no_throwable = Some("the thrown value is not a `Throwable`");
+    for (value, expected) in [
+        // `Num` and `Number` are below the lower bound, whose type variable is a `Throwable`.
+        ("v.num()", None),
+        ("v.two().get()", None),
+        ("v.any()", no_throwable),
+        // The lower bound is below the type of the value and not above it.
+        ("v.low().get()", no_throwable),
+    ] {
+        let source = throwing(&format!(
+            "try {{ throw {value}; }} catch (Throwable e) {{ }}"
+        ));
+        check(&library, &source, expected);
+    }
+    // The value counts as any `Throwable`, so each clause is reachable, and a handler for the bound
+    // of the type variable is not enough.
+    let narrow = "try { throw v.num(); } catch (Exception e) { }";
+    check(&library, &throwing(narrow), Some("thrown by `throw`"));
+    let both = "try { throw v.num(); } catch (Odd e) { } catch (Throwable e) { }";
+    check(&library, &throwing(both), None);
+    let rethrown = "try { try { throw v.num(); } catch (Throwable t) { throw t; } } \
+                    catch (Exception e) { }";
+    check(&library, &throwing(rethrown), Some("thrown by `throw`"));
+    let cast = "try { throw (Exception) v.num(); } catch (Exception e) { }";
+    check(&library, &throwing(cast), None);
+    let lost = "try { throw v.lost(); } catch (Throwable e) { }";
+    let (code, message) = refusal(&library, &throwing(lost));
+    assert_eq!(code, UnsupportedSemantic);
+    assert!(
+        message.contains("in a conversion of `Num` to `Throwable`"),
+        "{message}"
+    );
+}

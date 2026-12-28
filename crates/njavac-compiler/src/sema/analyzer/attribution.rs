@@ -3416,7 +3416,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
 
     /// Convert `expr`, of the type `source`, to `target` if a context that does not compare type
     /// arguments permits it. Returns whether it does.
-    fn convert(
+    pub(super) fn convert(
         &mut self,
         source: SourceType,
         target: SourceType,
