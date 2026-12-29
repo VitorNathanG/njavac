@@ -2,13 +2,13 @@
 
 use std::sync::Arc;
 
-use super::class_file::MAX_NESTING;
 use super::generic::{GenericElement, GenericType, ParsedLevelArguments, ParsedTypeArgument};
 use super::signature::TypeParameter;
 use super::{
     ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ClassFileRecord, ErasedType, Kind, Library,
     LibraryError, Origin,
 };
+use crate::fxhash::FxHashSet;
 use crate::source_type::{
     Capture, CaptureId, Certain, ClassType, Hidden, JAVA_LANG_OBJECT, LevelArguments,
     LibraryClassId, SourceType, Substitution, TypeArgument, TypeArguments, TypeParameterId,
@@ -739,15 +739,15 @@ impl Scope {
         scope.add(class, |name| table.class_named(name));
         let mut origin = class.origin;
         let mut next = class.enclosing_instance.map(str::to_owned);
-        let mut files = 0;
+        let mut known: FxHashSet<String> = FxHashSet::default();
+        known.insert(class.name.to_owned());
         while let Some(name) = next {
             let file;
             let outer = match source.enclosing(origin, &name) {
                 Some(outer) => outer,
                 // A malformed class file can make a class its own outer class.
-                None if files == MAX_NESTING => break,
+                None if !known.insert(name.clone()) => break,
                 None => {
-                    files += 1;
                     let Some(found) = library.find(&name)? else {
                         scope.missing = Some(name);
                         break;

@@ -754,6 +754,31 @@ fn a_class_can_enclose_itself() {
 }
 
 #[test]
+fn the_type_parameters_around_many_classes_count() {
+    let name = |level: usize| format!("java/lang/N{level}");
+    let mut classes = vec![
+        object_class(),
+        ClassSpec::new(PUBLIC, &name(0)).signed("<T:Ljava/lang/Object;>Ljava/lang/Object;"),
+    ];
+    for level in 1..=300 {
+        let (own, outer) = (name(level), name(level - 1));
+        let class = ClassSpec::new(PUBLIC, &own).inner(PUBLIC, &own, Some(&outer), Some("In"));
+        classes.push(class);
+    }
+    let last = classes.pop().unwrap();
+    // The type of the field is erased, because the type of the value is raw.
+    classes.push(last.field(PUBLIC, "x", "Ljava/lang/Object;").signed("TT;"));
+    classes.push(ClassSpec::new(PUBLIC, "java/lang/Sample").method(
+        PUBLIC,
+        "raw",
+        "()Ljava/lang/N300;",
+    ));
+    let library = library_of(&classes);
+    let class = "class C { Object f(Sample s) { return s.raw().x; } }";
+    assert!(compile_with(class, &library).is_ok());
+}
+
+#[test]
 fn descriptors_are_checked() {
     let is_read = |class: ClassSpec| library_of(&[class]).find("java/lang/Sample").is_ok();
     let method = |flags: u16, descriptor: &str| {
