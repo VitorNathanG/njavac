@@ -795,7 +795,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         let permitted = match class.anonymous_creation() {
             Some(creation) => Permitted::All(&creation.thrown),
             None if is_static => Permitted::Clause(&[]),
-            None => Permitted::Constructors(&class.members.constructor_headers),
+            None => Permitted::Constructors(class.members.headers.constructors()),
         };
         let mut analyzer =
             Self::new_method(class, SourceType::Void, permitted, !is_static, expr_facts);
@@ -951,7 +951,9 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         });
         let caller = ConstructorCaller::Constructor;
         let ty = self.class.classes.type_in_body(class);
-        let (id, call) = self.select_constructor(ty, &name, args, caller, None, exprs)?;
+        let (selected, call) = self.select_constructor(ty, &name, args, caller, None, exprs)?;
+        let position = selected.place().position();
+        let id = self.class.members.headers.constructor_id(position);
         for field in self.class.own_fields() {
             self.require_field_unassigned(field.id, span)?;
         }
@@ -985,16 +987,10 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 ))
             }
             ClassType::Object => Err(object_takes_no_arguments(span).into()),
-            ClassType::Source(_) => {
+            _ => {
                 let name = self.class_name_at(class, span);
                 let (_, call) =
                     self.select_constructor(ty, &name, args, caller, qualifier, exprs)?;
-                Ok(call.with_enclosing(enclosing))
-            }
-            _ => {
-                let name = self.class_name_at(class, span);
-                let (_, _, call) =
-                    self.select_library_constructor(ty, &name, args, caller, qualifier, exprs)?;
                 Ok(call.with_enclosing(enclosing))
             }
         }

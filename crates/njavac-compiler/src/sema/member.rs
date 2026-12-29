@@ -291,7 +291,7 @@ impl<'a> Members<'a> {
     }
 
     /// The method at `place`, which the class at `position` of the hierarchy of `class` declares.
-    pub(super) fn library_method(
+    fn library_method(
         self,
         class: ClassUse,
         capture: CaptureId,
@@ -313,6 +313,25 @@ impl<'a> Members<'a> {
             place,
             view,
         })
+    }
+
+    /// The method or constructor at `place`, which a search in `class` finds in the type at
+    /// `position` of its hierarchy. `declaring` is the class of the place if the source declares it.
+    pub(super) fn found_method(
+        self,
+        declaring: Option<ClassId>,
+        class: ClassUse,
+        capture: CaptureId,
+        position: usize,
+        place: MethodPlace<'a>,
+    ) -> Result<FoundMethod<'a>, LibraryError> {
+        match declaring {
+            Some(class) => Ok(FoundMethod::Source {
+                header: self.of(class).headers.at(place.position()),
+                place,
+            }),
+            None => self.library_method(class, capture, position, place),
+        }
     }
 
     /// The fields `name` of `class` that code with `access` can use. The supertypes are
@@ -426,13 +445,13 @@ impl<'a> Members<'a> {
             let record = &class.methods[member.position];
             let flags = record.flags;
             let place = MethodPlace::new(class, member.position);
-            let method = match self.source_class(class) {
-                Some(class) => FoundMethod::Source {
-                    header: &self.of(class).method_headers[member.position],
-                    place,
-                },
-                None => self.library_method(searched, capture, member.owner, place)?,
-            };
+            let method = self.found_method(
+                self.source_class(class),
+                searched,
+                capture,
+                member.owner,
+                place,
+            )?;
             if accepts(method) {
                 found.add(class, flags, method, access);
             }

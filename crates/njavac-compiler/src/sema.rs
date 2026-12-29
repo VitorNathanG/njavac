@@ -1471,8 +1471,8 @@ fn analyze_classes(
     for (members, bodies) in all_members.iter_mut().zip(&mut facts.class_bodies) {
         let bodies = bodies.as_mut().expect("the analysis reaches each class");
         members
-            .constructor_headers
-            .extend(bodies.anonymous_header.take());
+            .headers
+            .add_constructor(bodies.anonymous_header.take());
     }
     let members = Members {
         classes,
@@ -1508,7 +1508,7 @@ fn analyze_classes(
         }
         let captured = &captured[position];
         if !captured.is_empty() {
-            for header in &mut all_members[position].constructor_headers {
+            for header in all_members[position].headers.constructors_mut() {
                 header.add_captured(classes, captured);
             }
         }
@@ -1522,24 +1522,26 @@ fn analyze_classes(
         .zip(captured)
         .zip(accessors)
         .map(
-            |(((((members, bodies), bridges), outer_field), captured), accessors)| ClassAnalysis {
-                id: members.id,
-                fields: members.fields,
-                constructors: members
-                    .constructor_headers
-                    .into_iter()
-                    .zip(bodies.constructors)
-                    .map(|(header, analyzed)| analyzed.into_info(header))
-                    .collect(),
-                instance_init: bodies.instance_init.into_body(),
-                method_headers: members.method_headers,
-                methods: bodies.methods,
-                bridges,
-                accessors,
-                outer_field,
-                captured,
-                clinit: bodies.clinit,
-                assertion_status: bodies.assertion_status,
+            |(((((members, bodies), bridges), outer_field), captured), accessors)| {
+                let (method_headers, constructor_headers) = members.headers.into_parts();
+                ClassAnalysis {
+                    id: members.id,
+                    fields: members.fields,
+                    constructors: constructor_headers
+                        .into_iter()
+                        .zip(bodies.constructors)
+                        .map(|(header, analyzed)| analyzed.into_info(header))
+                        .collect(),
+                    instance_init: bodies.instance_init.into_body(),
+                    method_headers,
+                    methods: bodies.methods,
+                    bridges,
+                    accessors,
+                    outer_field,
+                    captured,
+                    clinit: bodies.clinit,
+                    assertion_status: bodies.assertion_status,
+                }
             },
         )
         .collect();
@@ -1666,7 +1668,7 @@ fn check_hidden_slots(
         _ => None,
     });
     let spans = declared.chain([class.name_span]);
-    for (header, span) in members.constructor_headers.iter().zip(spans) {
+    for (header, span) in members.headers.constructors().iter().zip(spans) {
         let captured = captured.iter().map(|it| it.ty);
         let types = all_parameter_types(header.outer.map(ClassType::Source), &header.params, &[])
             .chain(captured);
@@ -1701,7 +1703,8 @@ fn scopes_of_bodies<'a>(
     scopes.collect()
 }
 
-/// The fields and methods of each source class for the search of members by class record.
+/// The fields, methods and constructors of each source class for the search of members by class
+/// record.
 fn recorded_members(
     classes: &ClassTable<'_>,
     all_members: &[ClassMembers<'_>],
@@ -1716,7 +1719,7 @@ fn recorded_members(
                 let ty = erased_type(classes, field.ty);
                 FieldRecord::declared(field.flags(), field.name.clone(), descriptor, ty)
             });
-            let methods = members.method_headers.iter().map(|header| {
+            let methods = members.headers.all().iter().map(|header| {
                 let (name, descriptor) = (header.name.clone(), header.descriptor.clone());
                 let signature = erased_signature(classes, &header.params, header.return_type);
                 let names = header
@@ -1725,7 +1728,16 @@ fn recorded_members(
                     .map(|&it| exception_name(classes, it));
                 let exceptions = names.map(|it| DeclaredException::of_class(it.to_owned()));
                 let exceptions = exceptions.collect();
-                MethodRecord::declared(header.flags(), name, descriptor, signature, exceptions)
+                MethodRecord {
+                    takes_enclosing: header.outer.is_some(),
+                    ..MethodRecord::declared(
+                        header.flags(),
+                        name,
+                        descriptor,
+                        signature,
+                        exceptions,
+                    )
+                }
             });
             SourceMembers {
                 class: members.id,
@@ -1919,7 +1931,7 @@ fn check_interface_assertions(
     if !context.own_fields().iter().any(has_initializer) {
         return Ok(());
     }
-    let headers = &context.members.method_headers;
+    let headers = context.members.headers.methods();
     let instance_methods = headers.iter().zip(methods).filter(|(it, _)| !it.is_static);
     match instance_methods
         .filter_map(|(_, it)| it.live_assertion)
@@ -1956,12 +1968,14 @@ fn analyze_class_bodies(
     };
     let instance_init = analyzer::analyze_instance_init(class, context, exprs, expr_facts)?;
 
-    let mut constructors = Vec::with_capacity(members.constructor_headers.len());
-    let mut methods = Vec::with_capacity(members.method_headers.len());
+    let (method_headers, constructor_headers) =
+        (members.headers.methods(), members.headers.constructors());
+    let mut constructors = Vec::with_capacity(constructor_headers.len());
+    let mut methods = Vec::with_capacity(method_headers.len());
     for member in &class.members {
         match member {
             ClassMember::Constructor(constructor) => {
-                let header = &members.constructor_headers[constructors.len()];
+                let header = &constructor_headers[constructors.len()];
                 constructors.push(analyzer::analyze_constructor(
                     Some(constructor),
                     constructor.name_span,
@@ -1973,7 +1987,7 @@ fn analyze_class_bodies(
                 )?);
             }
             ClassMember::Method(method) => {
-                let header = &members.method_headers[methods.len()];
+                let header = &method_headers[methods.len()];
                 methods.push(analyzer::analyze_method(
                     method, header, context, exprs, expr_facts,
                 )?);
@@ -1992,7 +2006,7 @@ fn analyze_class_bodies(
         constructors.push(analyzer::analyze_constructor(
             None,
             class.name_span,
-            &members.constructor_headers[0],
+            &constructor_headers[0],
             context,
             &instance_init,
             exprs,
@@ -2174,12 +2188,64 @@ pub(super) struct ClassMembers<'a> {
     /// The positions of its fields among those of the program.
     fields: Range<usize>,
     field_by_name: FxHashMap<&'a str, FieldId>,
-    /// The declared constructors, or the implicit one. That of an anonymous class is added after
-    /// the bodies.
-    constructor_headers: Vec<MethodHeader>,
-    method_headers: Vec<MethodHeader>,
+    headers: Headers,
     /// The order of each initializer block, static or not.
     initializer_block_orders: Vec<MemberOrder>,
+}
+
+/// The headers of the methods of a class and then those of its constructors, each in textual order.
+/// The record of the class has the same order.
+#[derive(Default)]
+struct Headers {
+    all: Vec<MethodHeader>,
+    method_count: usize,
+}
+
+impl Headers {
+    /// `constructors` has the declared ones or the implicit one, and none for an anonymous class.
+    fn new(methods: Vec<MethodHeader>, constructors: Vec<MethodHeader>) -> Self {
+        let method_count = methods.len();
+        let mut all = methods;
+        all.extend(constructors);
+        Self { all, method_count }
+    }
+
+    fn all(&self) -> &[MethodHeader] {
+        &self.all
+    }
+
+    fn methods(&self) -> &[MethodHeader] {
+        &self.all[..self.method_count]
+    }
+
+    fn constructors(&self) -> &[MethodHeader] {
+        &self.all[self.method_count..]
+    }
+
+    fn constructors_mut(&mut self) -> &mut [MethodHeader] {
+        &mut self.all[self.method_count..]
+    }
+
+    /// The method or constructor at `position` in the record of the class.
+    fn at(&self, position: usize) -> &MethodHeader {
+        &self.all[position]
+    }
+
+    /// The constructor at `position` in the record of the class.
+    fn constructor_id(&self, position: usize) -> ConstructorId {
+        ConstructorId(position - self.method_count)
+    }
+
+    /// Add the constructor of an anonymous class, which is known after the analysis of the bodies.
+    /// The record of the class lacks it.
+    fn add_constructor(&mut self, header: Option<MethodHeader>) {
+        self.all.extend(header);
+    }
+
+    fn into_parts(mut self) -> (Vec<MethodHeader>, Vec<MethodHeader>) {
+        let constructors = self.all.split_off(self.method_count);
+        (self.all, constructors)
+    }
 }
 
 impl ClassMembers<'_> {
@@ -2322,8 +2388,7 @@ impl ClassMembers<'_> {
             id,
             fields: 0..0,
             field_by_name: FxHashMap::default(),
-            constructor_headers: Vec::new(),
-            method_headers: Vec::new(),
+            headers: Headers::default(),
             initializer_block_orders: Vec::new(),
         }
     }
@@ -2504,8 +2569,7 @@ fn collect_class_headers<'a>(
         id: class_id,
         fields: first_field..fields.len(),
         field_by_name,
-        constructor_headers,
-        method_headers,
+        headers: Headers::new(method_headers, constructor_headers),
         initializer_block_orders,
     })
 }
@@ -3940,10 +4004,10 @@ mod tests {
         let mut classes = ClassTable::new(standard());
         let this_class = classes.declare("", "X", 0).unwrap();
         let members = [ClassMembers {
-            method_headers: headers,
+            headers: super::Headers::new(headers, Vec::new()),
             ..ClassMembers::empty(this_class)
         }];
-        let headers = &members[0].method_headers;
+        let headers = members[0].headers.methods();
         let unit = super::UnitScope::unnamed();
         let class_ctx = super::ClassContext {
             scope: super::Scope::outside(&classes, &unit),

@@ -22,12 +22,11 @@ pub(crate) struct Member<'t> {
     pub(crate) method: &'t MethodRecord,
 }
 
-/// The place of a method that a search has found: its identity in all hierarchies.
+/// The place of a method or constructor that a search has found: its identity in all hierarchies.
 #[derive(Clone, Copy)]
 pub(crate) struct MethodPlace<'c> {
     declaring: &'c ClassFileRecord,
-    /// The position among the methods of the record. A constructor of a source class, which its
-    /// record does not have, has the position among the constructors of the class.
+    /// The position among the methods and constructors of the record.
     position: usize,
 }
 
@@ -48,7 +47,7 @@ impl<'c> MethodPlace<'c> {
         self.position
     }
 
-    /// The record of the method, which is no constructor of a source class.
+    /// The record of the method.
     pub(crate) fn method(self) -> &'c MethodRecord {
         &self.declaring.methods[self.position]
     }

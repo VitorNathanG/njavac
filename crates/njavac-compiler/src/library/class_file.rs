@@ -56,7 +56,8 @@ pub(crate) enum Origin {
 }
 
 /// The declarations of one class. Synthetic fields are left out. The record of a source class
-/// has neither its constructors nor the values of its constants.
+/// lacks the values of its constants, the constructor of an anonymous class, and the parameters of
+/// constructors for captured variables.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ClassFileRecord {
     pub(crate) origin: Origin,
@@ -66,6 +67,7 @@ pub(crate) struct ClassFileRecord {
     pub(crate) interfaces: Vec<String>,
     pub(crate) signature: Option<ClassSignature>,
     pub(crate) fields: Vec<FieldRecord>,
+    /// The methods and the constructors.
     pub(crate) methods: Vec<MethodRecord>,
     pub(crate) method_names: MethodNames,
     /// The synthetic methods, which source code cannot name but the JVM finds.
@@ -186,7 +188,7 @@ impl FieldRecord {
 }
 
 impl MethodRecord {
-    /// A method that the source declares with the types that `descriptor` has.
+    /// A method or constructor that the source declares with the types that `descriptor` has.
     pub(crate) fn declared(
         flags: u16,
         name: String,
@@ -338,9 +340,9 @@ impl ClassFileRecord {
         });
         let name_of = |it: usize| self.methods[it].name.as_str();
         let start = positions.partition_point(|&it| name_of(it) < name);
-        let named = positions[start..].iter();
-        let count = named.take_while(|&&it| name_of(it) == name).count();
-        let positions = positions[start..start + count].iter();
+        let from_start = &positions[start..];
+        let count = from_start.partition_point(|&it| name_of(it) == name);
+        let positions = from_start[..count].iter();
         positions.map(|&it| (it, &self.methods[it]))
     }
 

@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 
+use super::attribution::MethodCandidate;
 use super::{AnonymousCreation, ConstructorCaller, MethodAnalyzer, object_takes_no_arguments};
 use crate::ast::{ExprArena, ExprId, Name, NewObjectExpr, Visibility};
 use crate::diagnostic::{Diagnostic, SemaResult};
@@ -134,52 +135,36 @@ impl MethodAnalyzer<'_, '_, '_> {
         let superclass = classes.superclass(class);
         let superclass_type = classes.declared_supertype(class, superclass);
         let caller = ConstructorCaller::AnonymousClass(class);
-        let (call, params, is_variable_arity, exceptions) = match superclass {
-            ClassType::Object => {
-                return match args {
-                    [] => Ok(SuperclassConstructor {
-                        params: Vec::new(),
-                        erased_params: Vec::new(),
-                        is_variable_arity: false,
-                        arguments: Arguments::fixed(0),
-                        exceptions: Vec::new(),
-                    }),
-                    _ if classes.parents(class).interfaces.is_empty() => {
-                        Err(object_takes_no_arguments(name.span).into())
-                    }
-                    _ => {
-                        let message = "an anonymous class of an interface takes no arguments";
-                        Err(Diagnostic::semantic(name.span, message).into())
-                    }
-                };
+        if superclass == ClassType::Object {
+            return match args {
+                [] => Ok(SuperclassConstructor {
+                    params: Vec::new(),
+                    erased_params: Vec::new(),
+                    is_variable_arity: false,
+                    arguments: Arguments::fixed(0),
+                    exceptions: Vec::new(),
+                }),
+                _ if classes.parents(class).interfaces.is_empty() => {
+                    Err(object_takes_no_arguments(name.span).into())
+                }
+                _ => {
+                    let message = "an anonymous class of an interface takes no arguments";
+                    Err(Diagnostic::semantic(name.span, message).into())
+                }
+            };
+        }
+        let (selected, call) =
+            self.select_constructor(superclass_type, name, args, caller, qualifier, exprs)?;
+        let is_variable_arity = selected.is_variable_arity();
+        let (params, exceptions) = match selected {
+            MethodCandidate::Declared { header, .. } => {
+                (header.source_params.clone(), header.exceptions.clone())
             }
-            ClassType::Source(source) => {
-                let (id, call) =
-                    self.select_constructor(superclass_type, name, args, caller, qualifier, exprs)?;
-                let headers = &self.class.all.of(source).constructor_headers;
-                let selected = &headers[id.0];
-                let params = selected.source_params.clone();
+            MethodCandidate::Library { method, params, .. } => {
+                let params = params.expect("the parameters are known").into_iter();
                 (
-                    call,
-                    params,
-                    selected.is_variable_arity,
-                    selected.exceptions.clone(),
-                )
-            }
-            _ => {
-                let (selected, params, call) = self.select_library_constructor(
-                    superclass_type,
-                    name,
-                    args,
-                    caller,
-                    qualifier,
-                    exprs,
-                )?;
-                (
-                    call,
-                    params,
-                    selected.is_variable_arity(),
-                    read_exceptions(classes, selected)?,
+                    params.map(|it| it.target).collect(),
+                    read_exceptions(classes, method)?,
                 )
             }
         };

@@ -93,7 +93,8 @@ impl MethodAnalyzer<'_, '_, '_> {
                 .iter()
                 .any(|it| it.name == name.text && it.visibility == Visibility::Private),
             MemberKind::Method => members
-                .method_headers
+                .headers
+                .methods()
                 .iter()
                 .any(|it| it.name == name.text && it.visibility == Visibility::Private),
             MemberKind::Class => {

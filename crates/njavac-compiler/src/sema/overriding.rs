@@ -117,7 +117,7 @@ pub(super) fn check_methods(
         ClassMember::Method(method) => Some(method.name.span),
         _ => None,
     });
-    let headers = &members.of(id).method_headers;
+    let headers = members.of(id).headers.methods();
     let mut bridges: Vec<Bridge> = Vec::new();
     let mut names: FxHashMap<&str, NamedMethods<'_>> = FxHashMap::default();
     let methods = headers.iter().zip(&types[0].record.methods).zip(spans);

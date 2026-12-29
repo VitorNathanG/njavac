@@ -91,7 +91,7 @@ impl Parents {
     };
 }
 
-/// The fields and the methods without the constructors that a source class declares, in
+/// The fields that a source class declares, and its methods and then its constructors, each in
 /// textual order.
 #[derive(Debug)]
 pub(crate) struct SourceMembers {

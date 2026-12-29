@@ -43,11 +43,11 @@ use super::super::subtyping::{
 };
 use super::super::throws::{Clause, Thrown, exceptions_of_call};
 use super::super::{
-    Arguments, ArrayType, CONSTRUCTOR_NAME, CallReceiver, ConditionalKind, ConstructorId,
-    Conversion, DirectAttribution, EnclosingInstance, ExprFacts, FieldAccess, Implementation,
-    MemberValue, MethodHeader, ResolvedCall, ResolvedInvocation, ResolvedVar, UseConversion,
-    binary_promote, conditional_numeric_type, erasures, is_integral, is_numeric, resolve_type,
-    select_chain_root, unary_promote,
+    Arguments, ArrayType, CONSTRUCTOR_NAME, CallReceiver, ConditionalKind, Conversion,
+    DirectAttribution, EnclosingInstance, ExprFacts, FieldAccess, Implementation, MemberValue,
+    MethodHeader, ResolvedCall, ResolvedInvocation, ResolvedVar, UseConversion, binary_promote,
+    conditional_numeric_type, erasures, is_integral, is_numeric, resolve_type, select_chain_root,
+    unary_promote,
 };
 use super::type_variables::{MemberKind, kind_of_variable, require_no_type_variable};
 use super::{
@@ -2907,87 +2907,6 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Err(Diagnostic::semantic(callee.name.span, message).into())
     }
 
-    /// Select a constructor of the library class of `ty` for `new` or `super(args)`. Return its
-    /// declaration, the types to which arguments convert, and the call. The expression that gives
-    /// the enclosing instance has the type `qualifier`.
-    /// Outside `validate_new_object`, whose stack frame repeats for nested creations.
-    #[inline(never)]
-    pub(super) fn select_library_constructor(
-        &mut self,
-        ty: ClassUse,
-        name: &Name,
-        args: &[ExprId],
-        caller: ConstructorCaller,
-        qualifier: Option<SourceType>,
-        exprs: &ExprArena,
-    ) -> SemaResult<(&'c MethodRecord, Vec<SourceType>, ResolvedCall)> {
-        let classes = self.class.classes;
-        let class = ty.class;
-        let record = classes.record(class)?;
-        require_instantiable(record, name, caller)?;
-        let constructors = record
-            .methods_named(CONSTRUCTOR_NAME)
-            .filter(|(_, it)| it.is_potentially_applicable(args.len()));
-        let mut found = Found::nothing();
-        let access = self.constructor_access(caller);
-        let capture = classes.new_capture(ty);
-        for (position, constructor) in constructors {
-            let method = self.class.all.library_method(
-                ty,
-                capture,
-                0,
-                MethodPlace::new(record, position),
-            )?;
-            found.add(record, constructor.flags, method, access);
-        }
-        let outer = classes.enclosing_instance(class)?;
-        let mut usable = self.candidates_of(class, found.usable)?;
-        for candidate in &mut usable {
-            // The parameters of a constructor of an inner class without the enclosing instance
-            // are not understood.
-            if let MethodCandidate::Library { method, params, .. } = candidate
-                && outer.is_some()
-                && !method.takes_enclosing
-            {
-                *params = Err(NoType::Unknown(Unknown::Mismatch));
-            }
-        }
-        let candidates = Candidates {
-            usable,
-            denied: found.denied,
-        };
-        let callee = Callee {
-            kind: CalleeKind::Constructor,
-            name,
-        };
-        let (chosen, arg_types) =
-            self.select_candidate(candidates, callee, qualifier, args, exprs)?;
-        self.check_exceptions(&chosen, ty, callee)?;
-        let MethodCandidate::Library {
-            method,
-            params: Ok(params),
-            ..
-        } = chosen.method
-        else {
-            unreachable!("the candidates with known parameters are constructors of a library class")
-        };
-        if method.preview {
-            return Err(preview_member(callee).into());
-        }
-        let params = params.iter().map(|it| it.target).collect();
-        let arguments = arg_types.arguments();
-        let invocation = ResolvedInvocation::with_outer(
-            classes,
-            class,
-            CONSTRUCTOR_NAME,
-            outer,
-            erased_parameters(classes, method)?,
-            Type::Void,
-        );
-        let call = ResolvedCall::new(caller.receiver(), invocation, arguments);
-        Ok((method, params, call))
-    }
-
     /// Check that the analyzed code may throw the exceptions of a call (JLS 25 §11.2.1).
     /// Outside `resolve_method_call`, whose stack frame repeats for nested calls.
     #[inline(never)]
@@ -3013,9 +2932,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
     }
 
-    /// Validate the arguments and select a constructor of the source class of `ty`. Return its
-    /// identifier and the call, still without the enclosing instance that one of an inner class
-    /// takes.
+    /// Validate the arguments and select a constructor of the class of `ty`, which is not `Object`.
+    /// Return the constructor and the call, still without the enclosing instance that one of an
+    /// inner class takes. The expression that gives this instance has the type `qualifier`.
+    /// Outside `validate_new_object`, whose stack frame repeats for nested creations.
+    #[inline(never)]
     pub(super) fn select_constructor(
         &mut self,
         ty: ClassUse,
@@ -3024,29 +2945,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         caller: ConstructorCaller,
         qualifier: Option<SourceType>,
         exprs: &ExprArena,
-    ) -> SemaResult<(ConstructorId, ResolvedCall)> {
-        let owner = ty.class;
-        let ClassType::Source(class) = owner else {
-            unreachable!("the class is declared in source");
-        };
-        let headers = &self.class.all.of(class).constructor_headers;
-        let record = self.class.classes.record(owner)?;
-        require_instantiable(record, name, caller)?;
-        let mut found = Found::nothing();
-        let access = self.constructor_access(caller);
-        for (position, header) in headers
-            .iter()
-            .enumerate()
-            .filter(|(_, it)| it.is_potentially_applicable(args.len()))
-        {
-            let place = MethodPlace::new(record, position);
-            let method = FoundMethod::Source { header, place };
-            found.add(record, header.flags(), method, access);
-        }
-        let candidates = Candidates {
-            usable: self.candidates_of(owner, found.usable)?,
-            denied: found.denied,
-        };
+    ) -> SemaResult<(MethodCandidate<'c>, ResolvedCall)> {
+        let candidates = self.constructors(ty, name, args.len(), caller)?;
         let callee = Callee {
             kind: CalleeKind::Constructor,
             name,
@@ -3054,21 +2954,90 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let (chosen, arg_types) =
             self.select_candidate(candidates, callee, qualifier, args, exprs)?;
         self.check_exceptions(&chosen, ty, callee)?;
-        let user = match caller {
-            ConstructorCaller::AnonymousClass(class) => (class, false),
-            _ => (self.class.this_class(), !self.has_this),
+        let call = self.constructor_call(&chosen.method, callee, caller, arg_types.arguments())?;
+        Ok((chosen.method, call))
+    }
+
+    /// Make the call of the selected `constructor`, and record that the code creates an object of a
+    /// source class, for which it needs the values that the class captures.
+    /// Outside `select_constructor`, whose stack frame repeats for nested creations.
+    #[inline(never)]
+    fn constructor_call(
+        &mut self,
+        constructor: &MethodCandidate<'_>,
+        callee: Callee<'_>,
+        caller: ConstructorCaller,
+        arguments: Arguments,
+    ) -> SemaResult<ResolvedCall> {
+        let classes = self.class.classes;
+        let class = constructor.owner();
+        let parameters = match constructor {
+            MethodCandidate::Declared { header, .. } => header.params.clone(),
+            MethodCandidate::Library { method, .. } if method.preview => {
+                return Err(preview_member(callee).into());
+            }
+            MethodCandidate::Library { method, .. } => erased_parameters(classes, method)?,
         };
-        let captures = &mut self.expr_facts.captures;
-        captures.add_creation(self.class.classes, user, class, name.span);
-        let index = chosen.method.place().position();
-        let call = ResolvedCall::declared(
-            self.class.classes,
-            owner,
-            caller.receiver(),
-            &headers[index],
-            arg_types.arguments(),
+        if let ClassType::Source(class) = class {
+            let user = match caller {
+                ConstructorCaller::AnonymousClass(class) => (class, false),
+                _ => (self.class.this_class(), !self.has_this),
+            };
+            let captures = &mut self.expr_facts.captures;
+            captures.add_creation(classes, user, class, callee.name.span);
+        }
+        let invocation = ResolvedInvocation::with_outer(
+            classes,
+            class,
+            CONSTRUCTOR_NAME,
+            classes.enclosing_instance(class)?,
+            parameters,
+            Type::Void,
         );
-        Ok((ConstructorId(index), call))
+        Ok(ResolvedCall::new(caller.receiver(), invocation, arguments))
+    }
+
+    /// The constructors of the class of `ty` that `caller` can select with `argument_count`
+    /// arguments.
+    /// Outside `select_constructor`, whose stack frame repeats for nested creations.
+    #[inline(never)]
+    fn constructors(
+        &self,
+        ty: ClassUse,
+        name: &Name,
+        argument_count: usize,
+        caller: ConstructorCaller,
+    ) -> SemaResult<Candidates<'c>> {
+        let classes = self.class.classes;
+        let record = classes.record(ty.class)?;
+        require_instantiable(record, name, caller)?;
+        let mut found = Found::nothing();
+        let access = self.constructor_access(caller);
+        let capture = classes.new_capture(ty);
+        let source = ty.class.as_source();
+        for (position, constructor) in record.methods_named(CONSTRUCTOR_NAME) {
+            if constructor.is_potentially_applicable(argument_count) {
+                let place = MethodPlace::new(record, position);
+                let method = self.class.all.found_method(source, ty, capture, 0, place)?;
+                found.add(record, constructor.flags, method, access);
+            }
+        }
+        let has_outer = classes.enclosing_instance(ty.class)?.is_some();
+        let mut usable = self.candidates_of(ty.class, found.usable)?;
+        for candidate in &mut usable {
+            // The parameters of a constructor of an inner class without the enclosing instance
+            // are not understood.
+            if let MethodCandidate::Library { method, params, .. } = candidate
+                && has_outer
+                && !method.takes_enclosing
+            {
+                *params = Err(NoType::Unknown(Unknown::Mismatch));
+            }
+        }
+        Ok(Candidates {
+            usable,
+            denied: found.denied,
+        })
     }
 
     fn validate_new_object(
@@ -3101,27 +3070,16 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             }
         };
         let call = match class_type {
-            ClassType::Source(_) => {
-                let (_, call) = self.select_constructor(
-                    created,
-                    name,
-                    &new_object.args,
-                    ConstructorCaller::Creation,
-                    qualifier,
-                    exprs,
-                )?;
-                call
-            }
             ClassType::Object if new_object.args.is_empty() => {
                 let invocation = ResolvedInvocation::object_constructor(self.class.classes);
                 ResolvedCall::new(CallReceiver::NewObject, invocation, Arguments::fixed(0))
             }
             ClassType::Object => return Err(object_takes_no_arguments(name.span).into()),
-            ClassType::String | ClassType::Library(_) => {
+            ClassType::Source(_) | ClassType::String | ClassType::Library(_) => {
                 let args = &new_object.args;
                 let caller = ConstructorCaller::Creation;
-                let (_, _, call) =
-                    self.select_library_constructor(created, name, args, caller, qualifier, exprs)?;
+                let (_, call) =
+                    self.select_constructor(created, name, args, caller, qualifier, exprs)?;
                 call
             }
         };
@@ -3907,7 +3865,7 @@ impl<'c> MethodCandidate<'c> {
         }
     }
 
-    fn is_variable_arity(&self) -> bool {
+    pub(super) fn is_variable_arity(&self) -> bool {
         match self {
             MethodCandidate::Declared { header, .. } => header.is_variable_arity,
             MethodCandidate::Library { method, .. } => method.is_variable_arity(),
