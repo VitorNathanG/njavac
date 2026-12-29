@@ -823,6 +823,60 @@ fn jumps_and_exceptions_stay_in_the_class() {
 }
 
 #[test]
+fn a_call_throws_the_local_class_that_the_method_declares() {
+    let (_root, library) = class_files();
+    let declared = "class E extends Exception {} class C { void m() throws E {} }";
+    let caught =
+        format!("class A {{ void f() {{ {declared} try {{ new C().m(); }} catch (E e) {{}} }} }}");
+    accept(&library, &caught);
+    let thrown = format!("class A {{ void f() {{ {declared} new C().¦m(); }} }}");
+    let message = "unreported checked exception thrown by method `m`";
+    refuse(&library, &[(SemanticError, message, &[&thrown])]);
+}
+
+#[test]
+fn a_creation_passes_the_enclosing_instance_the_arguments_and_the_captured_values() {
+    let (_root, library) = class_files();
+    let program = "class A { class In { In(int a) {} In(long... a) {} } static class Nested { Nested(int a) {} } \
+         void f(int v) { class L { int q = v; L(long a) {} } \
+         new In(1); new In(1L, 2L); new Nested(3); new L(1L); new In(2) {}; new L(2L) {}; } \
+         static void g(int v) { class L { int q = v; L(long a) {} } new L(1L); new L(2L) {}; } }";
+    let classes = accept(&library, program);
+    let constructors = |class: &DecodedFullClass, name: &str| {
+        let method = class.methods.iter().find(|it| it.name == name).unwrap();
+        let mut found = method_references(class, method);
+        found.retain(|it| it.contains(".<init>:"));
+        found
+    };
+    let outer = class(&classes, "A");
+    assert_eq!(
+        constructors(outer, "f"),
+        [
+            "special A$In.<init>:(LA;I)V",
+            "special A$In.<init>:(LA;[J)V",
+            "special A$Nested.<init>:(I)V",
+            "special A$1L.<init>:(LA;JI)V",
+            "special A$1.<init>:(LA;I)V",
+            "special A$2.<init>:(LA;JI)V",
+        ]
+    );
+    assert_eq!(
+        constructors(outer, "g"),
+        ["special A$2L.<init>:(JI)V", "special A$3.<init>:(JI)V"]
+    );
+    for (anonymous, expected) in [
+        ("A$1", "special A$In.<init>:(LA;I)V"),
+        ("A$2", "special A$1L.<init>:(LA;JI)V"),
+        ("A$3", "special A$2L.<init>:(JI)V"),
+    ] {
+        assert_eq!(
+            constructors(class(&classes, anonymous), "<init>"),
+            [expected]
+        );
+    }
+}
+
+#[test]
 fn an_assertion_asks_for_the_status_of_the_top_level_class() {
     let (_root, library) = class_files();
     let program = "class A { void f() { class X { void g(int x) { assert x > 0; } } } }";
