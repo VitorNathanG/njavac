@@ -238,7 +238,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let has_code =
             !record.is_interface() || methods.any(|it| it.flags & (ACC_ABSTRACT | ACC_STATIC) == 0);
         has_code
-            && match self.class.all.source_class(record) {
+            && match record.source_class() {
                 Some(class) => self.has_initializer(class),
                 None => record.methods.iter().any(|it| it.name == "<clinit>"),
             }

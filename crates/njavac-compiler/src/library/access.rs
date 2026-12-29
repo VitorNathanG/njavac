@@ -43,15 +43,15 @@ pub(crate) struct MemberClass<'a> {
     pub(crate) entry: &'a InnerClassRecord,
     /// The binary name of the class that declares it.
     outer: &'a str,
-    /// The origin of the class that has the entry.
-    origin: Origin,
+    is_of_jdk: bool,
     /// The top-level class whose body contains it, if the source declares it. Its nest is the
     /// only one that contains code.
     top_level: Option<&'a str>,
 }
 
 impl<'a> MemberClass<'a> {
-    /// The class of `entry`, unless that is a local or anonymous one.
+    /// The class of `entry`, unless that is a local or anonymous one. A class with the entry has the
+    /// `origin`.
     pub(crate) fn new(
         entry: &'a InnerClassRecord,
         origin: Origin,
@@ -60,7 +60,7 @@ impl<'a> MemberClass<'a> {
         Some(Self {
             entry,
             outer: entry.outer.as_deref()?,
-            origin,
+            is_of_jdk: origin == Origin::Jdk,
             top_level,
         })
     }
@@ -113,7 +113,7 @@ impl<'a> Access<'a> {
         let MemberClass {
             entry,
             outer,
-            origin,
+            is_of_jdk,
             top_level,
         } = member;
         if entry.flags & ACC_PRIVATE != 0 {
@@ -121,7 +121,7 @@ impl<'a> Access<'a> {
         }
         let package = outer.rsplit_once('/').map_or("", |(package, _)| package);
         entry.flags & ACC_PUBLIC != 0
-            || origin != Origin::Jdk && package == self.package
+            || !is_of_jdk && package == self.package
             || entry.flags & ACC_PROTECTED != 0 && self.is_subclass_of(outer)
     }
 

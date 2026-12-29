@@ -71,7 +71,7 @@ use crate::java_string::JavaString;
 use crate::library::{
     ACC_ABSTRACT, ACC_FINAL, ACC_NATIVE, ACC_STATIC, ACC_SYNCHRONIZED, ACC_TRANSIENT, ACC_VARARGS,
     ACC_VOLATILE, Access, Body, DeclaredException, FieldRecord, JAVA_LANG_CLASS, Library,
-    LibraryError, MethodRecord, Origin, SERIALIZABLE, Selection, Supertype,
+    LibraryError, MethodRecord, SERIALIZABLE, Selection, Supertype,
 };
 use crate::primitive::PrimitiveType;
 use crate::source_type::{
@@ -1413,8 +1413,7 @@ fn analyze_classes(
         }
         // The check of a class needs the bridges of its supertypes, which come after it.
         for ty in classes.supertypes(ClassType::Source(own.id))?.iter().rev() {
-            let id = (ty.record.origin == Origin::Source).then(|| classes.find(&ty.record.name));
-            if let Some(id) = id.flatten()
+            if let Some(id) = ty.record.source_class()
                 && bridges[id.index()].is_none()
             {
                 let class = &program.classes[id.index()];

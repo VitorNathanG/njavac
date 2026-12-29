@@ -11,8 +11,7 @@ use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::library::{
     ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, Access, ErasedType, JvmMethod,
-    LibraryError, Member, NamedMethods, Origin, Selection, Supertype, conflicting_supertype,
-    is_supertype,
+    LibraryError, Member, NamedMethods, Selection, Supertype, conflicting_supertype, is_supertype,
 };
 use crate::source_type::{Certain, ClassId, JAVA_LANG_OBJECT, Unknown, any_holds, known_if};
 use crate::types::{ClassTable, Type};
@@ -232,7 +231,7 @@ impl<'a> Inheritance<'a> {
             // also a class that is not abstract can lack an implementation. A bridge of the source
             // may not stand in for it; those of class files are as another compiler wrote them.
             let is_bridge = |it: JvmMethod<'_>| {
-                self.types[it.owner].record.origin == Origin::Source && it.method.call.is_some()
+                self.types[it.owner].record.source_class().is_some() && it.method.call.is_some()
             };
             let is_checked = !run.method.is_abstract()
                 || is_concrete && self.selected(method).is_some_and(is_bridge);

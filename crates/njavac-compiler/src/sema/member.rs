@@ -8,7 +8,7 @@ use crate::ast::Name;
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::library::{
     ACC_PRIVATE, ACC_PROTECTED, ACC_STATIC, Access, ClassFileRecord, FieldRecord, LibraryError,
-    MethodPlace, MethodRecord, Origin, Supertype, View, is_inherited,
+    MethodPlace, MethodRecord, Supertype, View, is_inherited,
 };
 use crate::source_type::{CaptureId, ClassId, ClassType, ClassUse, Unknown};
 use crate::span::Span;
@@ -233,13 +233,6 @@ impl<'a> Members<'a> {
         &self.declared[class.index()]
     }
 
-    /// The source class that `record` describes, or nothing for one of the library and for one that
-    /// an intersection type induces.
-    pub(super) fn source_class(self, record: &ClassFileRecord) -> Option<ClassId> {
-        let is_source = record.origin == Origin::Source;
-        is_source.then(|| self.classes.find(&record.name)).flatten()
-    }
-
     /// How a type of `class` sees the members of the one at `position` of its hierarchy.
     fn member_view(
         self,
@@ -316,16 +309,15 @@ impl<'a> Members<'a> {
     }
 
     /// The method or constructor at `place`, which a search in `class` finds in the type at
-    /// `position` of its hierarchy. `declaring` is the class of the place if the source declares it.
+    /// `position` of its hierarchy.
     pub(super) fn found_method(
         self,
-        declaring: Option<ClassId>,
         class: ClassUse,
         capture: CaptureId,
         position: usize,
         place: MethodPlace<'a>,
     ) -> Result<FoundMethod<'a>, LibraryError> {
-        match declaring {
+        match place.declaring().source_class() {
             Some(class) => Ok(FoundMethod::Source {
                 header: self.of(class).headers.at(place.position()),
                 place,
@@ -371,7 +363,7 @@ impl<'a> Members<'a> {
         for (owner, position) in recorded_fields(types, name) {
             let class = &types[owner].record;
             let record = &class.fields[position];
-            let field = match self.source_class(class) {
+            let field = match class.source_class() {
                 Some(class) => FoundField::Source(self.of(class).field_at(position)),
                 None => self.library_field(searched, capture, owner, class, record)?,
             };
@@ -445,13 +437,7 @@ impl<'a> Members<'a> {
             let record = &class.methods[member.position];
             let flags = record.flags;
             let place = MethodPlace::new(class, member.position);
-            let method = self.found_method(
-                self.source_class(class),
-                searched,
-                capture,
-                member.owner,
-                place,
-            )?;
+            let method = self.found_method(searched, capture, member.owner, place)?;
             if accepts(method) {
                 found.add(class, flags, method, access);
             }

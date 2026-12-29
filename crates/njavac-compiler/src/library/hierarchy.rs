@@ -133,7 +133,7 @@ impl<'f> SourceClasses<'f> {
         match origin {
             Origin::Jdk => None,
             Origin::ClassPath if (self.is_in_local)(name) => None,
-            Origin::ClassPath | Origin::Source => (self.nested)(name),
+            Origin::ClassPath | Origin::Source(_) | Origin::Induced => (self.nested)(name),
         }
     }
 }
@@ -1046,20 +1046,20 @@ mod tests {
              class Outer$Mid$In",
         );
         let declared = library.require("Declared").unwrap();
+        let mut table = TypeTable::default();
+        let id = table.add_source_class("Outer");
+        let middle_id = table.add_source_class("Outer$Mid");
         let outer = NestedClass {
             name: "Outer",
-            origin: Origin::Source,
+            origin: Origin::Source(id),
             ..NestedClass::from(&*declared)
         };
         let middle = NestedClass {
             name: "Outer$Mid",
+            origin: Origin::Source(middle_id),
             parameters: &[],
             enclosing_instance: Some("Outer"),
-            ..outer
         };
-        let mut table = TypeTable::default();
-        let id = table.add_source_class("Outer");
-        table.add_source_class("Outer$Mid");
         let source = SourceClasses {
             table: &table,
             record_of: &|_| None,

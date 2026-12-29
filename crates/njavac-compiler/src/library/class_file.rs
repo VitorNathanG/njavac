@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock};
 
 use super::{CLONEABLE, MemberClass, SERIALIZABLE};
 use crate::primitive::PrimitiveType;
-use crate::source_type::{JAVA_LANG_OBJECT, JAVA_LANG_STRING};
+use crate::source_type::{ClassId, JAVA_LANG_OBJECT, JAVA_LANG_STRING};
 
 pub(crate) const ACC_PUBLIC: u16 = 0x0001;
 pub(crate) const ACC_PRIVATE: u16 = 0x0002;
@@ -51,8 +51,11 @@ pub(super) const MAX_NESTING: u32 = 255;
 pub(crate) enum Origin {
     Jdk,
     ClassPath,
-    /// The source files that are compiled.
-    Source,
+    /// The source files that are compiled, which declare this class. The identifier is valid only in
+    /// the table of classes that issued it.
+    Source(ClassId),
+    /// An intersection type, which induces a class without members of its own (JLS 25 §4.9).
+    Induced,
 }
 
 /// The declarations of one class. Synthetic fields are left out. The record of a source class
@@ -379,8 +382,9 @@ impl ClassFileRecord {
         self.synthetic.iter().chain(source_bridges)
     }
 
-    /// A source class whose members are not known yet.
+    /// A source class whose members are not known yet, or an induced class.
     pub(crate) fn declared(
+        origin: Origin,
         name: String,
         flags: u16,
         superclass: String,
@@ -388,7 +392,7 @@ impl ClassFileRecord {
         nesting: Nesting,
     ) -> Self {
         Self {
-            origin: Origin::Source,
+            origin,
             flags,
             name,
             superclass: Some(superclass),
@@ -419,6 +423,15 @@ impl ClassFileRecord {
     /// those of its class file.
     pub(crate) fn declared_flags(&self) -> u16 {
         self.own_inner_class().map_or(self.flags, |it| it.flags)
+    }
+
+    /// The class of the source that this describes. Another record can describe it, too, while its
+    /// supertypes are not known.
+    pub(crate) fn source_class(&self) -> Option<ClassId> {
+        match self.origin {
+            Origin::Source(class) => Some(class),
+            Origin::Jdk | Origin::ClassPath | Origin::Induced => None,
+        }
     }
 
     pub(crate) fn is_generic(&self) -> bool {
@@ -721,7 +734,7 @@ fn open(file: &[u8], origin: Origin) -> Decoded<(Reader<'_>, Pool<'_>, u16)> {
         Origin::ClassPath if minor == PREVIEW_MINOR_VERSION => {
             return Err("the class file uses preview features, which are unsupported".into());
         }
-        Origin::Jdk | Origin::ClassPath | Origin::Source => {}
+        Origin::Jdk | Origin::ClassPath | Origin::Source(_) | Origin::Induced => {}
     }
     let pool = Pool::read(file, &mut reader)?;
     Ok((reader, pool, major))

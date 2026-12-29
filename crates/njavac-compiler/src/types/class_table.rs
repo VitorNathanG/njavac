@@ -205,6 +205,7 @@ impl<'l> ClassTable<'l> {
         let name_of = |part: &ClassUse| part.class.internal_name(self).to_owned();
         let is_interface = intersection.class.class == ClassType::Object;
         let record = ClassFileRecord::declared(
+            Origin::Induced,
             name.clone(),
             if is_interface { ACC_INTERFACE } else { 0 },
             name_of(&intersection.class),
@@ -376,7 +377,7 @@ impl<'l> ClassTable<'l> {
         let outer = outer.filter(|_| self.local_scope(class).is_none());
         NestedClass {
             name: self.internal_name(class),
-            origin: Origin::Source,
+            origin: Origin::Source(class),
             // No class of the source can declare some.
             parameters: &[],
             enclosing_instance: outer.map(|it| self.internal_name(it)),
@@ -500,6 +501,7 @@ impl<'l> ClassTable<'l> {
             let name_of = |class: &ClassType| class.internal_name(self).to_owned();
             let parents = self.parents(class);
             Arc::new(ClassFileRecord::declared(
+                Origin::Source(class),
                 self.internal_name(class).to_owned(),
                 entry.flags,
                 name_of(&parents.superclass),
@@ -915,7 +917,7 @@ impl<'l> ClassTable<'l> {
     fn as_member_class(&self, class: ClassId) -> Option<MemberClass<'_>> {
         let (_, own) = self.own_inner_class(class)?;
         let top_level = self.internal_name(self.outermost(class));
-        MemberClass::new(own, Origin::Source, Some(top_level))
+        MemberClass::new(own, Origin::Source(class), Some(top_level))
     }
 
     /// The entry for `class` itself and its position, if it is a nested class.

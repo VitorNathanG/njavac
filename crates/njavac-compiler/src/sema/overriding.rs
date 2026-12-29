@@ -213,7 +213,7 @@ pub(super) fn check_methods(
     let superclass = classes.record(classes.superclass(id))?;
     let names_interfaces = !classes.parents(id).interfaces.is_empty();
     // A class that only extends one of the source has nothing that was not checked there.
-    if names_interfaces || superclass.origin != Origin::Source {
+    if names_interfaces || superclass.source_class().is_none() {
         check_inherited_methods(class, id, classes, types, &mut names, &mut bridges)?;
     }
     // A superclass that is not abstract leaves nothing open.

@@ -387,6 +387,7 @@ impl Headers<'_> {
                 let flags = self.classes.access_flags(class);
                 let superclass = JAVA_LANG_OBJECT.to_owned();
                 Arc::new(ClassFileRecord::declared(
+                    Origin::Source(class),
                     name.to_owned(),
                     flags,
                     superclass,

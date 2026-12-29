@@ -3014,11 +3014,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let mut found = Found::nothing();
         let access = self.constructor_access(caller);
         let capture = classes.new_capture(ty);
-        let source = ty.class.as_source();
         for (position, constructor) in record.methods_named(CONSTRUCTOR_NAME) {
             if constructor.is_potentially_applicable(argument_count) {
                 let place = MethodPlace::new(record, position);
-                let method = self.class.all.found_method(source, ty, capture, 0, place)?;
+                let method = self.class.all.found_method(ty, capture, 0, place)?;
                 found.add(record, constructor.flags, method, access);
             }
         }
