@@ -445,6 +445,21 @@ fn a_local_class_does_not_replace_the_class_file_that_encloses_another() {
 }
 
 #[test]
+fn a_local_class_can_extend_a_class_in_a_class_file_with_its_name() {
+    let open = |name: &str| ClassSpec::new(PUBLIC, name).method(PUBLIC, "<init>", "()V");
+    let inner = |class| nest_in("A$1B", class, PUBLIC, "In");
+    let deep = |class| nest_in("A$1B$In", class, PUBLIC | STATIC, "Deep");
+    let root = Root::with(&[
+        inner(open("A$1B")),
+        deep(inner(open("A$1B$In"))),
+        deep(inner(open("A$1B$In$Deep"))),
+        open("Lib").extends("A$1B$In"),
+    ]);
+    let source = "class A { void f() { class B extends Lib.Deep {} } }";
+    compile(&root.library(&["d"]), &[source]).unwrap();
+}
+
+#[test]
 fn the_class_file_that_is_used_first_describes_an_enclosing_class() {
     let member = |name: &str, flags| {
         let class =

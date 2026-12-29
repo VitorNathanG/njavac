@@ -432,6 +432,10 @@ impl Headers<'_> {
             return Ok(());
         }
         let record = self.classes.record(parent)?;
+        // The JDK is in no class of a program.
+        if record.origin == Origin::Jdk {
+            return Ok(());
+        }
         let entries = &record.inner_classes;
         let outer_of = |name: &str| {
             let entry = entries.iter().find(|it| it.class == name)?;
@@ -440,7 +444,12 @@ impl Headers<'_> {
         let enclosing = std::iter::successors(outer_of(&record.name), |name| outer_of(name));
         // A damaged file can have a cycle of entries.
         for outer in enclosing.take(entries.len()) {
-            self.add_dependencies(class, self.classes.class_type(outer)?)?;
+            let outer = self.classes.class_type(outer)?;
+            // A class file does not mean a local class.
+            let source = outer.as_source();
+            if !source.is_some_and(|it| self.classes.is_in_local(it)) {
+                self.add_dependencies(class, outer)?;
+            }
         }
         Ok(())
     }
