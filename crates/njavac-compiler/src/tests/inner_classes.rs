@@ -457,6 +457,7 @@ fn an_enclosing_instance_is_used_only_where_there_is_one() {
                 "`In` is an inner class, which needs an enclosing instance",
                 &[
                     "class A { class In {} static void f() { new ¦In(); } }",
+                    "class A { class In {} static void f() { new ¦In(1); } }",
                     "class A { class In {} static class B { void f() { new ¦In(); } } }",
                     "class A { class In {} } class X { void f() { new A.¦In(); } }",
                     "class A { class In {} A(In x) {} A() { this(new ¦In()); } }",
@@ -476,6 +477,7 @@ fn an_enclosing_instance_is_used_only_where_there_is_one() {
                     "class A { class In {} } class ¦X extends A.In {}",
                     "class A { class In {} } class X extends A.In { ¦X() {} }",
                     "class A { class In {} } class X extends A.In { X() { ¦super(); } }",
+                    "class A { class In {} } class X extends A.In { X() { ¦super(1); } }",
                 ],
             ),
             (
@@ -576,7 +578,11 @@ fn qualifiers_and_member_names_are_checked() {
             (
                 SemanticError,
                 "cannot find constructor `In` with 1 argument(s)",
-                &["class A { class In { In() {} } void f(A a) { a.new ¦In(a); } }"],
+                &[
+                    "class A { class In { In() {} } void f(A a) { a.new ¦In(a); } }",
+                    // The enclosing instance is missing too.
+                    "class A { class In {} static void f() { new ¦In(1) {}; } }",
+                ],
             ),
             (
                 SemanticError,

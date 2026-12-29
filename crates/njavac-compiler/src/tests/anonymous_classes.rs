@@ -469,6 +469,10 @@ fn the_expression_throws_what_the_initializers_and_the_superclass_throw() {
             "new Object() { { if (g() > 1) throw new l.Checked(); } };",
             &["java/io/IOException", "l/Checked"],
         ),
+        (
+            "class E extends Exception {} class T { void m() {} T(int x) {} T() throws E, Error {} } new T() {};",
+            &["A$1E"],
+        ),
         // The class of one exception includes another one.
         (
             "new Object() { { if (g() > 1) throw new l.Missing(); } };",

@@ -821,7 +821,7 @@ fn bridges_call_the_method_with_the_other_descriptor() {
         ),
         // The members of a class that is not public can be called by reflection.
         (
-            "public class X extends Y { public void own() {} } class Y { public int m() { return 1; } public void own() {} public final void last() {} public static void s() {} protected void p() {} }".to_owned(),
+            "public class X extends Y { public void own() {} } class Y { Y() {} public Y(int a) {} public int m() { return 1; } public void own() {} public final void last() {} public static void s() {} protected void p() {} }".to_owned(),
             &["1 m()I -> special Y.m()I"],
         ),
         (
