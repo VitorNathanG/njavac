@@ -835,6 +835,23 @@ fn a_call_throws_the_local_class_that_the_method_declares() {
 }
 
 #[test]
+fn a_call_uses_the_local_classes_in_the_types_of_the_method() {
+    let (_root, library) = class_files();
+    let program = "class A { void f() { class P {} class Q { Q(P p, P[] more) {} P m(P p) { return p; } P[] n(P... p) { return p; } } \
+         Q q = new Q(new P(), null); q.n(q.m(new P()), null); } }";
+    assert_eq!(
+        references_of(&accept(&library, program)[0]),
+        [
+            "special A$1P.<init>:(LA;)V",
+            "special A$1Q.<init>:(LA;LA$1P;[LA$1P;)V",
+            "special A$1P.<init>:(LA;)V",
+            "virtual A$1Q.m:(LA$1P;)LA$1P;",
+            "virtual A$1Q.n:([LA$1P;)[LA$1P;",
+        ]
+    );
+}
+
+#[test]
 fn a_creation_passes_the_enclosing_instance_the_arguments_and_the_captured_values() {
     let (_root, library) = class_files();
     let program = "class A { class In { In(int a) {} In(long... a) {} } static class Nested { Nested(int a) {} } \
