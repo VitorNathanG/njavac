@@ -255,6 +255,14 @@ fn a_call_finds_the_methods_of_the_class() {
          static int f(boolean c, A a, B b) { return (c ? a : b).m(); } } \
          | package p; public class S { protected int m() { return 1; } }",
     );
+    // The parts can be local classes.
+    let local = "class X { void f(boolean c) { interface I { void i(); } class S { void m() {} } \
+         abstract class A extends S implements I {} abstract class B extends S implements I {} \
+         A a = null; B b = null; (c ? a : b).i(); (c ? a : b).m(); } }";
+    assert_eq!(
+        references_of(&accept(&library, local)[0]),
+        ["interface X$1I.i:()V", "virtual X$1S.m:()V"]
+    );
     let created = with_family("void f(boolean c, A a, B b) { (c ? a : b).new ¦In(); }");
     let message = "using `In` of a value of type `S & I & K` is unsupported";
     refuse(&library, &[(UnsupportedSemantic, message, &[&created])]);
