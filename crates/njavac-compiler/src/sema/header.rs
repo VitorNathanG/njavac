@@ -403,15 +403,8 @@ impl Headers<'_> {
             Some(record) => record,
             None => library.require(name)?,
         };
-        let source = SourceClasses {
-            table: self.classes.types(),
-            record_of: &record_of,
-            is_in_local: &|name| {
-                let class = self.classes.find(name);
-                class.is_some_and(|it| self.classes.is_in_local(it))
-            },
-        };
-        library.supertypes(&record, source)
+        let supertypes = |source: SourceClasses<'_>| library.supertypes(&record, source);
+        self.classes.with_records(&record_of, supertypes)
     }
 
     fn add_dependencies(&self, class: ClassId, on: ClassType) -> Result<(), LibraryError> {

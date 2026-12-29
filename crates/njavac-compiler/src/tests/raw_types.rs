@@ -506,6 +506,7 @@ fn members_of_types_that_can_be_raw_are_refused() {
                 "boolean c, p.Base b, p.User u) { (c ? u.typed : b).get();",
                 "boolean c, p.Direct d) { (c ? p.Make.direct(null) : d).get();",
                 "boolean c, p.Direct d) { (c ? p.Make.direct(null) : d).names().get();",
+                "boolean c, p.User u, p.Outer.Within w) { (c ? u.within : w).own.get();",
                 // The argument can need an unchecked conversion.
                 "boolean c, p.User u, p.Base[] b) { p.Make.base((c ? u.all() : b)[0]).get();",
                 "boolean c, p.WithText[] t, p.WithRaw[] r) { p.Make.x((c ? t : r)[0]).get();",
@@ -616,7 +617,7 @@ fn an_import_by_name_hides_a_method_with_the_same_raw_parameters() {
 }
 
 #[test]
-fn a_comparison_with_a_raw_type_is_valid() {
+fn a_comparison_without_type_arguments_to_compare_is_valid() {
     let root = classes();
     let library = root.library(&["d"]);
     for body in [
@@ -624,6 +625,8 @@ fn a_comparison_with_a_raw_type_is_valid() {
         "p.Base b, p.User u) { return b == u.typed;",
         "p.Child c, p.User u) { return u.typed == c;",
         "p.Child[] c, p.User u) { return u.all() == c;",
+        // Only the class around this one has type parameters.
+        "p.User u) { return u.within == u.within;",
     ] {
         let source = format!("class X {{ boolean f({body} }} }}");
         references(&library, &source);

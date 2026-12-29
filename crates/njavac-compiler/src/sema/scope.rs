@@ -483,7 +483,7 @@ impl<'a> Scope<'a> {
         class: ClassType,
     ) -> SemaResult<ClassUse> {
         let raw = ClassUse::erased(class);
-        if self.classes.record(class)?.is_generic() || !self.classes.has_raw_type(class)? {
+        if self.classes.is_generic(class)? || !self.classes.has_raw_type(class)? {
             return Ok(raw);
         }
         let outer = member.outer.as_deref();

@@ -8,8 +8,8 @@ use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::library::{
     ACC_FINAL, ACC_INTERFACE, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, Access, Body,
     ClassFileRecord, FieldRecord, GenericType, Hierarchy, InducedPart, InducedTypes,
-    InnerClassRecord, Library, LibraryError, MemberClass, MethodNames, MethodRecord, Nesting,
-    Origin, SeenSupertype, SourceClasses, Supertype, TypeParameter, UsedClasses, View,
+    InnerClassRecord, Library, LibraryError, MemberClass, MethodNames, MethodRecord, NestedClass,
+    Nesting, Origin, SeenSupertype, SourceClasses, Supertype, TypeParameter, UsedClasses, View,
 };
 use crate::source_type::{
     CaptureId, ClassId, ClassType, ClassUse, Intersection, IntersectionId, JAVA_LANG_STRING,
@@ -293,8 +293,8 @@ impl<'l> ClassTable<'l> {
             TypeArguments::Perhaps(_) => View::Undecided(Unknown::TypeArguments),
             TypeArguments::None => {
                 let library = self.library.library();
-                let record = self.record(ty.class)?;
-                self.with_sources(|it| library.view_without_arguments(record, it))?
+                let class = self.nested_class(ty.class)?;
+                self.with_sources(|it| library.view_without_arguments(class, it))?
             }
         })
     }
@@ -303,8 +303,8 @@ impl<'l> ClassTable<'l> {
     /// other inner classes.
     pub(crate) fn is_in_generic_class(&self, class: ClassType) -> Result<bool, LibraryError> {
         let library = self.library.library();
-        let record = self.record(class)?;
-        self.with_sources(|it| library.is_in_generic_class(record, it))
+        let class = self.nested_class(class)?;
+        self.with_sources(|it| library.is_in_generic_class(class, it))
     }
 
     /// How the type `ty` sees the one at `position` of the hierarchy of its class (JLS 25 §4.8,
@@ -333,14 +333,59 @@ impl<'l> ClassTable<'l> {
 
     /// What `search` gives for the source classes.
     fn with_sources<T>(&self, search: impl FnOnce(SourceClasses<'_>) -> T) -> T {
+        let record_of = |name: &str| {
+            let class = self.find(name)?;
+            Some(Arc::clone(self.source_record(class)))
+        };
+        self.with_records(&record_of, search)
+    }
+
+    /// What `search` gives for the source classes with the records that `record_of` gives.
+    pub(crate) fn with_records<T>(
+        &self,
+        record_of: &dyn Fn(&str) -> Option<Arc<ClassFileRecord>>,
+        search: impl FnOnce(SourceClasses<'_>) -> T,
+    ) -> T {
         search(SourceClasses {
             table: &self.types,
-            record_of: &|name| {
-                let class = self.find(name)?;
-                Some(Arc::clone(self.source_record(class)))
-            },
+            record_of,
+            nested: &|name| Some(self.nested_source_class(self.find(name)?)),
             is_in_local: &|name| self.find(name).is_some_and(|it| self.is_in_local(it)),
         })
+    }
+
+    /// The nesting and the type parameters of a class. Those of a source class are known before
+    /// its supertypes.
+    fn nested_class(&self, class: ClassType) -> Result<NestedClass<'_>, LibraryError> {
+        Ok(match class {
+            ClassType::Source(class) => self.nested_source_class(class),
+            ClassType::Library(_) => self.record(class)?.into(),
+            // Their class files need not be read.
+            ClassType::Object | ClassType::String => NestedClass {
+                name: class.internal_name(self),
+                origin: Origin::Jdk,
+                parameters: &[],
+                enclosing_instance: None,
+            },
+        })
+    }
+
+    fn nested_source_class(&self, class: ClassId) -> NestedClass<'_> {
+        // A local or anonymous class is no member of the class around it.
+        let outer = self.instance_outer(class);
+        let outer = outer.filter(|_| self.local_scope(class).is_none());
+        NestedClass {
+            name: self.internal_name(class),
+            origin: Origin::Source,
+            // No class of the source can declare some.
+            parameters: &[],
+            enclosing_instance: outer.map(|it| self.internal_name(it)),
+        }
+    }
+
+    /// Whether the class itself has type parameters.
+    pub(crate) fn is_generic(&self, class: ClassType) -> Result<bool, LibraryError> {
+        Ok(!self.nested_class(class)?.parameters.is_empty())
     }
 
     /// The class with its supertypes, as `supertypes` gives them.
@@ -419,8 +464,9 @@ impl<'l> ClassTable<'l> {
     }
 
     /// The type of `class` in its own body, and that of the creation of an anonymous class. Its
-    /// type arguments are the type parameters of the class and of those around it up to a static
-    /// context (JLS 25 §8.1.2, §15.8.3). No class of the source can declare some.
+    /// type arguments are the type parameters of the class and of its enclosing instances, up to a
+    /// class that is no member of another one (JLS 25 §4.8, §15.8.3). No class of the source can
+    /// declare some.
     pub(crate) fn type_in_body(&self, class: ClassId) -> ClassUse {
         ClassUse::erased(ClassType::Source(class))
     }
@@ -956,6 +1002,36 @@ mod tests {
     use super::*;
     use crate::source_type::Hidden;
     use crate::test_library::class_files::class_path;
+
+    #[test]
+    fn only_an_inner_member_class_names_the_class_around_it() {
+        let mut classes = ClassTable::default();
+        let outer = classes.declare("p", "Outer", ACC_PUBLIC).unwrap();
+        classes.declare_member(outer, "In", 0).unwrap();
+        classes.declare_member(outer, "Nested", ACC_STATIC).unwrap();
+        // Its objects have an enclosing instance, but it is no member.
+        let scope = LocalScope {
+            previous: None,
+            context: LocalContext::Instance,
+        };
+        let taken = FxHashSet::default();
+        let local = classes.declare_local(outer, Some("Local"), "Local", 0, scope, &taken);
+        classes.declare_member(local.unwrap(), "In", 0).unwrap();
+        for (name, expected) in [
+            ("p/Outer", None),
+            ("p/Outer$In", Some("p/Outer")),
+            ("p/Outer$Nested", None),
+            ("p/Outer$1Local", None),
+            ("p/Outer$1Local$In", Some("p/Outer$1Local")),
+        ] {
+            let class = classes.find(name).unwrap();
+            classes.with_sources(|it| {
+                let found = (it.nested)(name).unwrap();
+                assert_eq!(found.enclosing_instance, expected, "{name}");
+                assert_eq!(found, NestedClass::from(&**classes.source_record(class)));
+            });
+        }
+    }
 
     #[test]
     fn induced_classes_of_one_package_have_different_type_parameters() {

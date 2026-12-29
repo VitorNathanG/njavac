@@ -253,7 +253,7 @@ impl<'a> Members<'a> {
         let own_view = (position == 0).then(|| classes.own_view(class));
         let own_view = own_view.transpose()?;
         if let Some(view) = own_view
-            && (view != View::NotRaw || !classes.record(class.class)?.is_generic())
+            && (view != View::NotRaw || !classes.is_generic(class.class)?)
         {
             return Ok(MemberView {
                 view,

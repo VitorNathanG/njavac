@@ -740,14 +740,17 @@ fn copies_of_a_shared_string_are_limited() {
 }
 
 #[test]
-fn a_class_that_encloses_itself_is_listed_once() {
+fn a_class_can_enclose_itself() {
     let name = "java/lang/Own";
     let library = library_of(&[
-        ClassSpec::new(PUBLIC, name).inner(PUBLIC, name, Some(name), Some("Own")),
+        ClassSpec::new(PUBLIC, name)
+            .method(PUBLIC, "own", "()Ljava/lang/Own;")
+            .inner(PUBLIC, name, Some(name), Some("Own")),
         ClassSpec::new(PUBLIC, "java/lang/Sample").extends(name),
         object_class(),
     ]);
-    assert!(compile_with("class C { Sample s; }", &library).is_ok());
+    // A call asks for the type parameters of the enclosing classes, and the class file names them.
+    assert!(compile_with("class C { void f(Sample s) { s.own().own(); } }", &library).is_ok());
 }
 
 #[test]

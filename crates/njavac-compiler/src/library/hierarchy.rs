@@ -120,8 +120,47 @@ pub(crate) struct SourceClasses<'f> {
     pub(crate) table: &'f TypeTable,
     /// The declarations of a class, whose supertypes cannot change after this.
     pub(crate) record_of: &'f dyn Fn(&str) -> Option<Arc<ClassFileRecord>>,
+    /// The nesting and the type parameters of a class. They do not need its supertypes, which can
+    /// still change.
+    pub(crate) nested: &'f dyn Fn(&str) -> Option<NestedClass<'f>>,
     /// Whether the class is local or anonymous or in one, so that no class file can mean it.
     pub(crate) is_in_local: &'f dyn Fn(&str) -> bool,
+}
+
+impl<'f> SourceClasses<'f> {
+    /// The source class that a class from `origin` names as `name`, that of its enclosing instance.
+    fn enclosing(&self, origin: Origin, name: &str) -> Option<NestedClass<'f>> {
+        match origin {
+            Origin::Jdk => None,
+            Origin::ClassPath if (self.is_in_local)(name) => None,
+            Origin::ClassPath | Origin::Source => (self.nested)(name),
+        }
+    }
+}
+
+/// What a class adds to the type parameters that can have arguments in a type of it or of a
+/// class in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NestedClass<'a> {
+    /// The binary name with slashes.
+    pub(crate) name: &'a str,
+    pub(crate) origin: Origin,
+    pub(crate) parameters: &'a [TypeParameter],
+    /// The class of the immediately enclosing instance, if this is an inner member class (JLS 25
+    /// §8.1.3).
+    pub(crate) enclosing_instance: Option<&'a str>,
+}
+
+impl<'a> From<&'a ClassFileRecord> for NestedClass<'a> {
+    fn from(class: &'a ClassFileRecord) -> Self {
+        let signature = class.signature.as_ref();
+        Self {
+            name: &class.name,
+            origin: class.origin,
+            parameters: signature.map_or(&[], |it| &it.parameters),
+            enclosing_instance: class.enclosing_instance(),
+        }
+    }
 }
 
 /// The class and its supertypes, each once and before its own supertypes. The last one is
@@ -203,7 +242,7 @@ pub(super) fn supertypes(
         let induced = induced.filter(|_| position == 0);
         ty.scope = match induced {
             Some(induced) => Scope::of_induced(&ty.record, induced.class, source.table),
-            None => Scope::of(library, &ty.record, source)?,
+            None => Scope::of(library, (&*ty.record).into(), source)?,
         };
     }
     for position in 0..types.len() {
@@ -382,7 +421,7 @@ fn link(
 ) -> Result<Link, LibraryError> {
     let (record, scope) = (&supertype.record, &supertype.scope);
     // The type is raw if an enclosing class has type parameters. Its file is needed to know.
-    if arguments.is_empty() && scope.has_outer_parameters(library, record)? {
+    if arguments.is_empty() && scope.has_outer_parameters(library, &record.name)? {
         return Ok(Link::Raw);
     }
     let mut types = Vec::new();
@@ -673,7 +712,10 @@ struct Level {
     parameters: Vec<TypeParameter>,
 }
 
-/// The type parameters in scope in a class (JLS 25 §6.3).
+/// The type parameters that can have arguments in a type of a class: its own and those of its
+/// enclosing instances, up to a class that is no member of another one (JLS 25 §4.8, §8.1.3). In
+/// the body of a local class, others can be in scope, too. The comments here mean only the former
+/// by the type parameters in scope in a class.
 #[derive(Debug, Default)]
 pub(super) struct Scope {
     /// The class of the scope, if there are type parameters.
@@ -689,27 +731,37 @@ pub(super) struct Scope {
 impl Scope {
     fn of(
         library: &Library,
-        class: &ClassFileRecord,
+        class: NestedClass<'_>,
         source: SourceClasses<'_>,
     ) -> Result<Self, LibraryError> {
         let table = source.table;
         let mut scope = Self::default();
         scope.add(class, |name| table.class_named(name));
-        let mut next = enclosing_file(class, source);
-        // A malformed class file can make a class its own outer class.
-        for _ in 0..MAX_NESTING {
-            let Some(name) = next else {
-                break;
+        let mut origin = class.origin;
+        let mut next = class.enclosing_instance.map(str::to_owned);
+        let mut files = 0;
+        while let Some(name) = next {
+            let file;
+            let outer = match source.enclosing(origin, &name) {
+                Some(outer) => outer,
+                // A malformed class file can make a class its own outer class.
+                None if files == MAX_NESTING => break,
+                None => {
+                    files += 1;
+                    let Some(found) = library.find(&name)? else {
+                        scope.missing = Some(name);
+                        break;
+                    };
+                    file = found;
+                    NestedClass::from(&*file)
+                }
             };
-            let Some(outer) = library.find(&name)? else {
-                scope.missing = Some(name);
-                break;
-            };
-            scope.add(&outer, |name| table.class_named(name));
-            next = enclosing_file(&outer, source);
+            scope.add(outer, |name| table.class_named(name));
+            origin = outer.origin;
+            next = outer.enclosing_instance.map(str::to_owned);
         }
         if !scope.levels.is_empty() {
-            scope.class = Some(table.class_named(&class.name));
+            scope.class = Some(table.class_named(class.name));
         }
         scope.types = scope.own_types(table);
         Ok(scope)
@@ -718,20 +770,19 @@ impl Scope {
     /// That of `record`, which an intersection type induces and which no class encloses.
     fn of_induced(record: &ClassFileRecord, class: LibraryClassId, table: &TypeTable) -> Self {
         let mut scope = Self::default();
-        scope.add(record, |_| ClassType::Library(class));
+        scope.add(record.into(), |_| ClassType::Library(class));
         scope.class = scope.levels.first().map(|it| it.class);
         scope.types = scope.own_types(table);
         scope
     }
 
     /// Add the type parameters of `class`, whose identifier `id_of` gives for its name.
-    fn add(&mut self, class: &ClassFileRecord, id_of: impl Fn(&str) -> ClassType) {
-        let parameters = class.signature.as_ref().map(|it| &it.parameters);
-        if let Some(parameters) = parameters.filter(|it| !it.is_empty()) {
+    fn add(&mut self, class: NestedClass<'_>, id_of: impl Fn(&str) -> ClassType) {
+        if !class.parameters.is_empty() {
             self.levels.push(Level {
-                class: id_of(&class.name),
-                name: class.name.as_str().into(),
-                parameters: parameters.clone(),
+                class: id_of(class.name),
+                name: class.name.into(),
+                parameters: class.parameters.to_vec(),
             });
         }
     }
@@ -768,13 +819,10 @@ impl Scope {
         }
     }
 
-    /// Whether an enclosing instance of `class`, which has this scope, has type parameters.
-    fn has_outer_parameters(
-        &self,
-        library: &Library,
-        class: &ClassFileRecord,
-    ) -> Result<bool, LibraryError> {
-        if self.levels.iter().any(|it| *it.name != *class.name) {
+    /// Whether an enclosing instance of the class `class`, which has this scope, has type
+    /// parameters.
+    fn has_outer_parameters(&self, library: &Library, class: &str) -> Result<bool, LibraryError> {
+        if self.levels.iter().any(|it| *it.name != *class) {
             return Ok(true);
         }
         match &self.missing {
@@ -828,29 +876,16 @@ impl Scope {
     }
 }
 
-/// The name of the class of the enclosing instance. There is none if this is a source class,
-/// which has no type parameters, and neither have the classes around it.
-fn enclosing_file(class: &ClassFileRecord, source: SourceClasses<'_>) -> Option<String> {
-    let name = class.enclosing_instance()?;
-    let is_replaced = match class.origin {
-        Origin::Jdk => false,
-        // A class file does not mean a local class.
-        Origin::ClassPath if (source.is_in_local)(name) => false,
-        _ => source.table.source_class(name).is_some(),
-    };
-    (!is_replaced).then(|| name.to_owned())
-}
-
 /// How a type of `class` without type arguments sees its class (JLS 25 §4.8).
 pub(super) fn view_without_arguments(
     library: &Library,
-    class: &ClassFileRecord,
+    class: NestedClass<'_>,
     source: SourceClasses<'_>,
 ) -> Result<View, LibraryError> {
-    if class.is_generic() {
+    if !class.parameters.is_empty() {
         return Ok(View::Raw);
     }
-    if class.enclosing_instance().is_none() {
+    if class.enclosing_instance.is_none() {
         return Ok(View::NotRaw);
     }
     let scope = Scope::of(library, class, source)?;
@@ -867,10 +902,10 @@ pub(super) fn view_without_arguments(
 /// other inner classes.
 pub(super) fn is_in_generic_class(
     library: &Library,
-    class: &ClassFileRecord,
+    class: NestedClass<'_>,
     source: SourceClasses<'_>,
 ) -> Result<bool, LibraryError> {
-    Scope::of(library, class, source)?.has_outer_parameters(library, class)
+    Scope::of(library, class, source)?.has_outer_parameters(library, class.name)
 }
 
 /// A supertype that others give different type arguments, or of which one names the raw type
@@ -964,7 +999,9 @@ pub(crate) fn is_supertype(types: &[Supertype], supertype: usize, of: usize) -> 
 #[cfg(test)]
 mod tests {
     use super::Unknown::{ClassFile, Limit, Mismatch};
-    use super::{Link, MAX_WAYS, Scope, SourceClasses, TypeParameterId, View, add_way};
+    use super::{
+        Link, MAX_WAYS, NestedClass, Origin, Scope, SourceClasses, TypeParameterId, View, add_way,
+    };
     use crate::source_type::{ClassType, Hidden, SourceElement, SourceType, TypeTable};
     use crate::test_library::class_files::class_path;
 
@@ -991,14 +1028,48 @@ mod tests {
         let source = SourceClasses {
             table: &table,
             record_of: &|_| None,
+            nested: &|_| None,
             is_in_local: &|_| false,
         };
-        let types = Scope::of(&library, &class, source).unwrap().types;
+        let types = Scope::of(&library, (&*class).into(), source).unwrap().types;
         let given =
             [1, 2].map(|dims| SourceType::with_dims(SourceElement::Unknown(Hidden::Nothing), dims));
         let arguments = types.parameters().cloned().zip(given).collect();
         assert_eq!(types.replaced_by(&table, &arguments), arguments);
         assert_eq!(table.equals(types.at(0), types.at(1)), Ok(false));
+    }
+
+    #[test]
+    fn the_type_parameters_around_several_source_classes_count() {
+        let (_root, library) = class_path(
+            "class Declared = <T:{O}>{O}
+             class Outer$Mid$In",
+        );
+        let declared = library.require("Declared").unwrap();
+        let outer = NestedClass {
+            name: "Outer",
+            origin: Origin::Source,
+            ..NestedClass::from(&*declared)
+        };
+        let middle = NestedClass {
+            name: "Outer$Mid",
+            parameters: &[],
+            enclosing_instance: Some("Outer"),
+            ..outer
+        };
+        let mut table = TypeTable::default();
+        let id = table.add_source_class("Outer");
+        table.add_source_class("Outer$Mid");
+        let source = SourceClasses {
+            table: &table,
+            record_of: &|_| None,
+            nested: &|name| [outer, middle].into_iter().find(|it| it.name == name),
+            is_in_local: &|_| false,
+        };
+        let class = library.require("Outer$Mid$In").unwrap();
+        let types = Scope::of(&library, (&*class).into(), source).unwrap().types;
+        let found: Vec<_> = types.parameters().map(|it| (it.class, &*it.name)).collect();
+        assert_eq!(found, [(ClassType::Source(id), "T")]);
     }
 
     #[test]

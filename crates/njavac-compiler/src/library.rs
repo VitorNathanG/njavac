@@ -35,10 +35,10 @@ pub(crate) use class_file::{
 pub(crate) use dispatch::JvmMethod;
 pub(crate) use generic::GenericType;
 pub(crate) use hierarchy::{
-    CapturedParameter, InducedPart, InducedTypes, SeenSupertype, SourceClasses, Supertype, View,
-    arguments_in_scope, bounds_of_parameter, bounds_with_types, conflicting_supertype,
-    direct_supertypes, is_inherited, is_overridable, is_supertype, types_in_supertype,
-    types_of_parameters, unknown_types,
+    CapturedParameter, InducedPart, InducedTypes, NestedClass, SeenSupertype, SourceClasses,
+    Supertype, View, arguments_in_scope, bounds_of_parameter, bounds_with_types,
+    conflicting_supertype, direct_supertypes, is_inherited, is_overridable, is_supertype,
+    types_in_supertype, types_of_parameters, unknown_types,
 };
 #[cfg(test)]
 pub(crate) use inflate::{checksum, inflate};
@@ -366,7 +366,7 @@ impl Library {
     /// known to have some and the class file of one is missing.
     pub(crate) fn view_without_arguments(
         &self,
-        class: &ClassFileRecord,
+        class: NestedClass<'_>,
         source: SourceClasses<'_>,
     ) -> Result<View, LibraryError> {
         hierarchy::view_without_arguments(self, class, source)
@@ -376,7 +376,7 @@ impl Library {
     /// other inner classes.
     pub(crate) fn is_in_generic_class(
         &self,
-        class: &ClassFileRecord,
+        class: NestedClass<'_>,
         source: SourceClasses<'_>,
     ) -> Result<bool, LibraryError> {
         hierarchy::is_in_generic_class(self, class, source)

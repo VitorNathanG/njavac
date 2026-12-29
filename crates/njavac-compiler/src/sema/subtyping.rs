@@ -11,8 +11,8 @@ use crate::library::{
 };
 use crate::primitive::PrimitiveType;
 use crate::source_type::{
-    ClassType, ClassUse, Intersection, IntersectionId, JAVA_LANG_OBJECT, LibraryClassId,
-    SourceElement, SourceType, TypeArgument, TypeArguments, UpperType, arguments_of,
+    ClassType, ClassUse, Intersection, IntersectionId, JAVA_LANG_OBJECT, SourceElement, SourceType,
+    TypeArgument, TypeArguments, UpperType, arguments_of,
 };
 use crate::types::{ArrayElement, ClassTable, Type};
 
@@ -146,16 +146,12 @@ pub(super) fn class_of(ty: UpperType) -> Option<ClassType> {
 
 /// How `ty`, or its element, sees `class`, which is its class or a supertype of it. The parts of
 /// an intersection that have the class must agree.
-pub(super) fn view(
-    classes: &ClassTable<'_>,
-    ty: UpperType,
-    class: LibraryClassId,
-) -> Result<View, LibraryError> {
+fn view(classes: &ClassTable<'_>, ty: UpperType, class: ClassType) -> Result<View, LibraryError> {
     if let Some(parts) = parts(classes, ty) {
         let mut seen = None;
         for part in parts {
             let part_class = class_of(part).expect("each part is a class");
-            if !is_class_subtype(classes, part_class, ClassType::Library(class))? {
+            if !is_class_subtype(classes, part_class, class)? {
                 continue;
             }
             let mut part_view = view(classes, part, class)?;
@@ -177,27 +173,19 @@ pub(super) fn view(
         class: own_class,
         arguments: ty.arguments(),
     };
-    if own_class == ClassType::Library(class) {
+    if own_class == class {
         return classes.own_view(ty);
     }
-    let name = classes.types().library_class_name(class);
+    let name = class.internal_name(classes);
     let mut supertypes = classes.supertypes(own_class)?.iter();
     let position = supertypes.position(|it| it.record.name == name);
     let view = position.map(|it| classes.seen(ty, it)).transpose()?;
     Ok(view.map_or(View::NotRaw, |(view, _)| view))
 }
 
-/// The class of the library that `ty` is or has as array element.
-pub(super) fn library_class(ty: UpperType) -> Option<LibraryClassId> {
-    match class_of(ty)? {
-        ClassType::Library(class) => Some(class),
-        ClassType::Object | ClassType::String | ClassType::Source(_) => None,
-    }
-}
-
 /// Whether `ty` is a class of the library or an array of one.
 pub(super) fn uses_library(ty: UpperType) -> bool {
-    library_class(ty).is_some()
+    matches!(class_of(ty), Some(ClassType::Library(_)))
 }
 
 /// What the language says about the two operands of `==`, in the order in which the answers for the
@@ -240,7 +228,7 @@ pub(super) fn reference_comparison(
     if a.intersection().or(b.intersection()).is_some() {
         return Ok(Support::Valid);
     }
-    let has_raw = match generic_class(classes, wider) {
+    let has_raw = match generic_class(classes, wider)? {
         None => true,
         Some(class) => {
             view(classes, a, class)? == View::Raw || view(classes, b, class)? == View::Raw
@@ -264,8 +252,14 @@ fn parts_and_other(
 }
 
 /// The class with type parameters that `ty` is or has as array element.
-fn generic_class(classes: &ClassTable<'_>, ty: UpperType) -> Option<LibraryClassId> {
-    library_class(ty).filter(|&it| classes.library().record(it).is_generic())
+fn generic_class(
+    classes: &ClassTable<'_>,
+    ty: UpperType,
+) -> Result<Option<ClassType>, LibraryError> {
+    let Some(class) = class_of(ty) else {
+        return Ok(None);
+    };
+    Ok(classes.is_generic(class)?.then_some(class))
 }
 
 /// Whether a cast converts a value of the class, interface, intersection, array, or `null` type
@@ -514,10 +508,10 @@ fn with_common_arguments(
     ty: UpperType,
     types: &[UpperType],
 ) -> Result<UpperType, LibraryError> {
-    let Some(class) = library_class(ty) else {
+    let Some(class) = class_of(ty) else {
         return Ok(ty);
     };
-    if !classes.has_raw_type(ClassType::Library(class))? {
+    if !classes.has_raw_type(class)? {
         return Ok(ty);
     }
     let mut views = Vec::with_capacity(types.len());
