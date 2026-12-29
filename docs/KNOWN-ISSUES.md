@@ -10,10 +10,10 @@ Evidence: static inspection across `crates/njavac-compiler/src/{ast.rs,parser/,s
 
 | Shape | Release | Debug |
 | --- | --- | --- |
-| Concatenation in nested call arguments `q(q("s" + 1) + 1)` | 1,580 | 180 |
-| Plain nested calls `q(q(s))` | 1,860 | 260 |
-| Nested anonymous classes `new X(new X(null) { }) { }` | 2,110 | 310 |
-| Nested object creations `new X(new X(null))` | 2,620 | 440 |
+| Concatenation in nested call arguments `q(q("s" + 1) + 1)` | 1,620 | 180 |
+| Plain nested calls `q(q(s))` | 1,930 | 280 |
+| Nested anonymous classes `new X(new X(null) { }) { }` | 2,070 | 310 |
+| Nested object creations `new X(new X(null))` | 2,660 | 440 |
 | Nested `try` statements with `catch` and `finally` | 2,800 | 160 |
 | Flat `a.clone().clone()` chain | 3,750 | 510 |
 | `else if` chain, nested blocks | 3,830 | 390 |

@@ -35,7 +35,7 @@ use super::accessor::FieldUse;
 use super::capture::{AnonymousCreation, Environment, OuterVariable, VariableId, VisibleVariable};
 use super::constants::{CompileConstant, PrimitiveConstant};
 use super::conversion::{Context, Holder, conversion};
-use super::library_member::library_field;
+use super::library_member::{Parameter, library_field};
 use super::member::{FoundField, NamedVariable};
 use super::scope;
 use super::static_import::ImportedField;
@@ -751,14 +751,14 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     }
 
     /// Declare the parameters, which are assigned on entry.
-    fn declare_params(&mut self, params: &[Param], types: &[SourceType]) -> SemaResult<()> {
-        for (param, &ty) in params.iter().zip(types) {
+    fn declare_params(&mut self, params: &[Param], types: &[Parameter]) -> SemaResult<()> {
+        for (param, ty) in params.iter().zip(types) {
             let finality = if param.is_final {
                 Finality::NonBlankFinal
             } else {
                 Finality::Mutable
             };
-            let local = self.declare(&param.name, ty, finality)?;
+            let local = self.declare(&param.name, ty.ty, finality)?;
             self.initialize_local(local);
         }
         Ok(())

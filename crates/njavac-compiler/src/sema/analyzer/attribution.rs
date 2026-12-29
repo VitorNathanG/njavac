@@ -1,6 +1,6 @@
 use crate::ast::{
     BinOp, CmpOp, ExprArena, ExprId, ExprKind, LogOp, Name, NewArrayExpr, NewArrayKind,
-    NewObjectExpr, QualifiedName, ReturnTypeSyntax, TypeSyntax, UnaryOp, Visibility,
+    NewObjectExpr, QualifiedName, ReturnTypeSyntax, TypeSyntax, UnaryOp,
 };
 use crate::primitive::PrimitiveType;
 use crate::source_type::{
@@ -8,14 +8,15 @@ use crate::source_type::{
     SourceType, TypeArguments, Unknown, UpperType, all_hold, any_holds,
 };
 use crate::types::{ClassTable, Type};
+use std::borrow::Cow;
 use std::fmt;
 use std::iter;
 
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::{
-    ACC_PRIVATE, ACC_PROTECTED, ACC_STATIC, Access, CLONEABLE, ClassFileRecord, JAVA_LANG_CLASS,
-    JvmMethod, LibraryError, MethodPlace, MethodRecord, NamedMethods, Origin, SERIALIZABLE,
-    Selection, Supertype, is_inherited, is_supertype,
+    ACC_PRIVATE, ACC_STATIC, Access, CLONEABLE, ClassFileRecord, JAVA_LANG_CLASS, JvmMethod,
+    LibraryError, MethodPlace, MethodRecord, NamedMethods, Origin, SERIALIZABLE, Selection,
+    Supertype, is_inherited, is_supertype,
 };
 use crate::span::Span;
 
@@ -29,11 +30,10 @@ use super::super::conversion::{
     step_of_permitted, with_cast,
 };
 use super::super::library_member::{
-    MemberView, NoType, Parameter, declared_type, erased_parameters, is_abstract,
-    is_signature_polymorphic, parameter_types, record_lower_bound, result_type,
+    NoType, Parameter, declared_type, erased_parameters, is_abstract, is_signature_polymorphic,
+    record_lower_bound,
 };
 use super::super::member::{Denied, Found, FoundMethod, undecided_methods};
-use super::super::overriding::invocation;
 use super::super::relation::{
     CallTypes, Relation, can_be_below_lower_bound, hidden_in, permits_other_classes, relation,
 };
@@ -41,13 +41,12 @@ use super::super::subtyping::{
     Support, boxed_value, is_erased_subtype, is_interface, is_of_interface, is_reference_subtype,
     least_upper_bound, reference_comparison, type_of_two_values, unboxed_type,
 };
-use super::super::throws::{Clause, Thrown, exceptions_of_call};
+use super::super::throws::{Thrown, exceptions_of_call};
 use super::super::{
     Arguments, ArrayType, CONSTRUCTOR_NAME, CallReceiver, ConditionalKind, Conversion,
-    DirectAttribution, EnclosingInstance, ExprFacts, FieldAccess, Implementation, MemberValue,
-    MethodHeader, ResolvedCall, ResolvedInvocation, ResolvedVar, UseConversion, binary_promote,
-    conditional_numeric_type, erasures, is_integral, is_numeric, resolve_type, select_chain_root,
-    unary_promote,
+    DirectAttribution, EnclosingInstance, ExprFacts, FieldAccess, MemberValue, ResolvedCall,
+    ResolvedInvocation, ResolvedVar, UseConversion, binary_promote, conditional_numeric_type,
+    erasures, is_integral, is_numeric, resolve_type, select_chain_root, unary_promote,
 };
 use super::type_variables::{MemberKind, kind_of_variable, require_no_type_variable};
 use super::{
@@ -445,7 +444,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             kind: CalleeKind::Method,
             name,
         };
-        if chosen.method.is_static() {
+        if chosen.method.record().is_static() {
             let message = format!("a call of the static {callee} through `super` is unsupported");
             return Err(Diagnostic::unsupported_semantic(name.span, message).into());
         }
@@ -453,7 +452,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             return Err(abstract_super_call(callee).into());
         }
         // No other supertype can override it.
-        if chosen.method.is_private() {
+        if chosen.method.record().flags & ACC_PRIVATE != 0 {
             return Ok(());
         }
         let classes = self.class.classes;
@@ -1952,28 +1951,15 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let mut candidates = Vec::with_capacity(methods.len());
         for method in methods {
             let declaring = method.place().declaring();
-            candidates.push(match method {
-                FoundMethod::Source { header, place } => MethodCandidate::Declared {
-                    owner,
-                    header,
-                    place,
+            candidates.push(MethodCandidate {
+                // JLS 25 §13.1
+                owner: if declaring.name == JAVA_LANG_OBJECT && !declaring.is_interface() {
+                    ClassType::Object
+                } else {
+                    owner
                 },
-                FoundMethod::Library {
-                    method,
-                    place,
-                    view,
-                } => MethodCandidate::Library {
-                    // JLS 25 §13.1
-                    owner: if declaring.name == JAVA_LANG_OBJECT && !declaring.is_interface() {
-                        ClassType::Object
-                    } else {
-                        owner
-                    },
-                    method,
-                    place,
-                    view,
-                    params: parameter_types(self.class.classes, method, view)?,
-                },
+                found: method,
+                parameters: method.parameters(self.class.classes)?,
             });
         }
         Ok(candidates)
@@ -2027,20 +2013,22 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let on_demand = found.iter().filter(|(is_by_name, ..)| !is_by_name);
         let shadowable: Vec<_> = on_demand
             .flat_map(|(.., methods)| methods)
-            .filter(|it| it.accepts(argument_count))
-            .map(|it| it.parameter_count())
+            .filter(|it| it.record().is_potentially_applicable(argument_count))
+            .map(|it| it.record().signature.parameters.len())
             .collect();
         let mut candidates: Vec<MethodCandidate<'c>> = Vec::new();
         let mut by_name = 0;
         for (is_by_name, owner, mut methods) in found {
             methods.retain(|&it| {
                 let is_known = candidates.iter().any(|known| known.is_same_method(it));
-                let is_shadowing = is_by_name && shadowable.contains(&it.parameter_count());
-                !is_known && (it.accepts(argument_count) || is_shadowing)
+                let record = it.record();
+                let is_shadowing =
+                    is_by_name && shadowable.contains(&record.signature.parameters.len());
+                !is_known && (record.is_potentially_applicable(argument_count) || is_shadowing)
             });
             let (methods, hiding): (Vec<_>, Vec<_>) = methods
                 .into_iter()
-                .partition(|it| it.accepts(argument_count));
+                .partition(|it| it.record().is_potentially_applicable(argument_count));
             let mut methods = self.candidates_of(owner, methods)?;
             for method in hiding {
                 // The call does not need the classes in the types of a method that can only hide
@@ -2064,7 +2052,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 by_name = candidates.len();
             }
         }
-        candidates.retain(|it| it.is_potentially_applicable(argument_count));
+        candidates.retain(|it| it.record().is_potentially_applicable(argument_count));
         Ok(candidates)
     }
 
@@ -2077,7 +2065,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             return Err(undecided_methods(&name.text, reason, name.span));
         }
         let mut methods = found.usable;
-        methods.retain(|method| method.is_static());
+        methods.retain(|method| method.record().is_static());
         Ok(methods)
     }
 
@@ -2505,7 +2493,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     ) -> SemaResult<()> {
         let classes = self.class.classes;
         let place = chosen.method.place();
-        let descriptor = chosen.method.descriptor();
+        let descriptor = &chosen.method.record().descriptor;
         let record = classes.record(class)?;
         // The JVM finds a method of the class itself first.
         if place.declaring().is_same(record) {
@@ -2540,17 +2528,18 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         } else {
             true
         };
-        let is_abstract = chosen.method.is_abstract();
+        let is_abstract = chosen.method.record().is_abstract();
         // The class can have several methods with override-equivalent signatures, of which the
         // call selects one (JLS 25 §15.12.2.5).
         let is_alternative = |it: JvmMethod<'_>| {
             let mut others = chosen.others.iter();
-            others.any(|other| match other {
-                // A bridge passes the call to the method of its class.
-                MethodCandidate::Declared { place, .. } => {
-                    place.declaring().is_same(&types[it.owner].record)
+            others.any(|other| {
+                let place = other.place();
+                match place.declaring().source_class() {
+                    // A bridge passes the call to the method of its class.
+                    Some(_) => place.declaring().is_same(&types[it.owner].record),
+                    None => it.place(types) == Some(place),
                 }
-                MethodCandidate::Library { place, .. } => it.place(types) == Some(*place),
             })
         };
         let runs_chosen = |it: JvmMethod<'_>| {
@@ -2560,13 +2549,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         };
         let is_same = is_usable
             && match found {
-                _ if chosen.method.is_static() => false,
+                _ if chosen.method.record().is_static() => false,
                 // Without one among several `default` methods, the class of the object has its own.
                 None => is_abstract || selected_from.is_some() && !chosen.others.is_empty(),
                 // A bridge can pass the call on.
                 Some(it) => {
                     let path = it.path(types);
-                    path.take_while(|it| it.method.descriptor == descriptor)
+                    path.take_while(|it| it.method.descriptor == *descriptor)
                         .any(runs_chosen)
                 }
             };
@@ -2607,14 +2596,16 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         types: &[Supertype],
         found: Option<JvmMethod<'_>>,
     ) -> bool {
-        let Some(found) = found.filter(|it| it.method.is_abstract() && !chosen.is_static()) else {
+        let Some(found) =
+            found.filter(|it| it.method.is_abstract() && !chosen.record().is_static())
+        else {
             return false;
         };
         // A synthetic method is none that the class declares.
         let Some(found) = found.as_member() else {
             return false;
         };
-        let named = NamedMethods::new(self.class.classes.types(), types, chosen.name());
+        let named = NamedMethods::new(self.class.classes.types(), types, &chosen.record().name);
         named.is_equivalent(&chosen.place().member_of(types), &found) == Ok(true)
     }
 
@@ -2691,11 +2682,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
 
         let enclosing = match (qualifier, class) {
             (MethodQualifier::None, ClassType::Source(class))
-                if !is_imported && !chosen.method.is_static() && class != this_class =>
+                if !is_imported && !chosen.method.record().is_static() && class != this_class =>
             {
                 Some(class)
             }
-            (MethodQualifier::EnclosingSuper(object), _) if !chosen.method.is_static() => {
+            (MethodQualifier::EnclosingSuper(object), _) if !chosen.method.record().is_static() => {
                 Some(object)
             }
             _ => None,
@@ -2707,7 +2698,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             }
             self.use_instance(class);
         }
-        let is_static = chosen.method.is_static();
+        let is_static = chosen.method.record().is_static();
         let is_super = matches!(qualifier, MethodQualifier::EnclosingSuper(_)) && !is_static;
         let host = if is_super {
             enclosing
@@ -2721,16 +2712,12 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         if let MethodQualifier::SuperOf(interface) = qualifier {
             self.check_super_interface_call(interface, name, &chosen)?;
         }
-        let library_result = match &chosen.method {
-            MethodCandidate::Library { method, view, .. } => {
-                if method.preview {
-                    return Err(preview_member(callee).into());
-                }
-                let result = result_type(self.class.classes, method, *view)?;
-                Some(result.map_err(|reason| undecided_result(callee, reason))?)
-            }
-            _ => None,
-        };
+        let method = chosen.method.record();
+        if method.preview {
+            return Err(preview_member(callee).into());
+        }
+        let result = chosen.method.found.result(self.class.classes)?;
+        let result = result.map_err(|reason| undecided_result(callee, reason))?;
         let receiver = match (qualifier, is_static) {
             (
                 MethodQualifier::None
@@ -2792,59 +2779,44 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let owner = part.unwrap_or(chosen.method.owner());
         let call_type = chosen.result;
         let conversion = chosen.conversion;
-        let (invocation, arguments, result) = match chosen.method {
-            MethodCandidate::Declared { header, .. } => {
-                let call =
-                    ResolvedCall::declared(classes, owner, receiver, header, arg_types.arguments());
-                let call = self.through_accessor(host, call, is_static, is_super)?;
-                let value = call_type.unwrap_or(header.source_return_type);
-                return Ok((call, value));
+        let mut result = call_type.unwrap_or(result);
+        let is_erased = conversion.is_subtype() != Ok(true);
+        if result.is_of_type_variable() && is_erased {
+            return Err(Diagnostic::unsupported_semantic(
+                name.span,
+                format!("the result of an unchecked call of {callee} is unsupported"),
+            )
+            .into());
+        }
+        // An unchecked conversion erases the type of the call (JLS 25 §15.12.2.6).
+        match conversion.is_subtype() {
+            Ok(true) => {}
+            Ok(false) => result = result.with_arguments(TypeArguments::None),
+            Err(_) if result.arguments() == TypeArguments::None => {}
+            Err(_) => {
+                let hidden = hidden_in(classes, [result]);
+                result = result.with_arguments(TypeArguments::Perhaps(hidden));
             }
-            MethodCandidate::Library { method, .. } => {
-                let result = library_result.expect("the result of a library method is known");
-                let mut result = call_type.unwrap_or(result);
-                let is_erased = conversion.is_subtype() != Ok(true);
-                if result.is_of_type_variable() && is_erased {
-                    return Err(Diagnostic::unsupported_semantic(
-                        name.span,
-                        format!("the result of an unchecked call of {callee} is unsupported"),
-                    )
-                    .into());
-                }
-                // An unchecked conversion erases the type of the call (JLS 25 §15.12.2.6).
-                match conversion.is_subtype() {
-                    Ok(true) => {}
-                    Ok(false) => result = result.with_arguments(TypeArguments::None),
-                    Err(_) if result.arguments() == TypeArguments::None => {}
-                    Err(_) => {
-                        let hidden = hidden_in(classes, [result]);
-                        result = result.with_arguments(TypeArguments::Perhaps(hidden));
-                    }
-                }
-                if is_polymorphic {
-                    // The descriptor has the erasure of the type variable, which is that of its
-                    // first bound and can differ from the type of the value (JLS 25 §15.12.3).
-                    for (&arg, &ty) in args.iter().zip(&arg_types.types) {
-                        require_no_type_variable(ty, exprs.span(arg), "this call with")?;
-                    }
-                    let params = self.polymorphic_parameters(callee, &arg_types.types)?;
-                    let result = result_use.of_polymorphic(result);
-                    let name = method.name.clone();
-                    let erased = erasures(classes, &params);
-                    let invocation = ResolvedInvocation::new(
-                        classes,
-                        owner,
-                        name,
-                        erased,
-                        result.erasure(self.class.classes),
-                    );
-                    (invocation, arg_types.arguments(), result)
-                } else {
-                    let invocation = invocation(classes, owner, method)?;
-                    (invocation, arg_types.arguments(), result)
-                }
+        }
+        let invocation = if is_polymorphic {
+            // The descriptor has the erasure of the type variable, which is that of its first bound
+            // and can differ from the type of the value (JLS 25 §15.12.3).
+            for (&arg, &ty) in args.iter().zip(&arg_types.types) {
+                require_no_type_variable(ty, exprs.span(arg), "this call with")?;
             }
+            let params = self.polymorphic_parameters(callee, &arg_types.types)?;
+            result = result_use.of_polymorphic(result);
+            ResolvedInvocation::new(
+                classes,
+                owner,
+                method.name.clone(),
+                erasures(classes, &params),
+                result.erasure(classes),
+            )
+        } else {
+            chosen.method.found.invocation(classes, owner)?
         };
+        let arguments = arg_types.arguments();
         let call = ResolvedCall::new(receiver, invocation, arguments);
         let call = self.through_accessor(host, call, is_static, is_super)?;
         Ok((call, result))
@@ -2971,13 +2943,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     ) -> SemaResult<ResolvedCall> {
         let classes = self.class.classes;
         let class = constructor.owner();
-        let parameters = match constructor {
-            MethodCandidate::Declared { header, .. } => header.params.clone(),
-            MethodCandidate::Library { method, .. } if method.preview => {
-                return Err(preview_member(callee).into());
-            }
-            MethodCandidate::Library { method, .. } => erased_parameters(classes, method)?,
-        };
+        let record = constructor.record();
+        if record.preview {
+            return Err(preview_member(callee).into());
+        }
+        let parameters = erased_parameters(classes, record)?;
         if let ClassType::Source(class) = class {
             let user = match caller {
                 ConstructorCaller::AnonymousClass(class) => (class, false),
@@ -3026,11 +2996,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         for candidate in &mut usable {
             // The parameters of a constructor of an inner class without the enclosing instance
             // are not understood.
-            if let MethodCandidate::Library { method, params, .. } = candidate
-                && has_outer
-                && !method.takes_enclosing
-            {
-                *params = Err(NoType::Unknown(Unknown::Mismatch));
+            if has_outer && !candidate.record().takes_enclosing {
+                candidate.parameters = Err(NoType::Unknown(Unknown::Mismatch));
             }
         }
         Ok(Candidates {
@@ -3606,9 +3573,8 @@ fn position_of(
 fn only_concrete(candidates: &[MethodCandidate<'_>]) -> Option<usize> {
     let mut concrete = candidates.iter().enumerate().filter(|(_, candidate)| {
         let is_default = candidate.place().declaring().is_interface()
-            && !candidate.is_static()
-            && !candidate.is_private();
-        !candidate.is_abstract() && !is_default
+            && candidate.record().flags & (ACC_STATIC | ACC_PRIVATE) == 0;
+        !candidate.record().is_abstract() && !is_default
     });
     let (position, _) = concrete.next()?;
     concrete.next().is_none().then_some(position)
@@ -3706,8 +3672,7 @@ fn holder_of(target: ActiveTarget) -> Holder {
 fn captures_of_receiver(candidates: &[MethodCandidate<'_>]) -> Vec<Capture> {
     let mut found = Vec::new();
     for candidate in candidates {
-        if let MethodCandidate::Library { view, .. } = candidate
-            && let Some(capture) = view.capture()
+        if let Some(capture) = candidate.found.capture()
             && !found.contains(&capture)
         {
             found.push(capture);
@@ -3734,53 +3699,36 @@ fn usable_candidates<'c>(
 }
 
 /// A method that overload resolution can select.
-pub(super) enum MethodCandidate<'c> {
-    /// A method that the source declares, selected from the type `owner`.
-    Declared {
-        owner: ClassType,
-        header: &'c MethodHeader,
-        place: MethodPlace<'c>,
-    },
-    /// A method of a class file, selected from the type `owner`, or a method of the class `Object`
-    /// with that class as the `owner`.
-    Library {
-        owner: ClassType,
-        method: &'c MethodRecord,
-        place: MethodPlace<'c>,
-        view: MemberView<'c>,
-        /// If the type of a parameter is missing, it can be known that the method is not
-        /// applicable, but never that it is.
-        params: Result<Vec<Parameter>, NoType>,
-    },
+pub(super) struct MethodCandidate<'c> {
+    /// The type from which it is selected, or `Object` for a method that this class declares.
+    owner: ClassType,
+    found: FoundMethod<'c>,
+    /// If the type of a parameter is missing, it can be known that the method is not applicable,
+    /// but never that it is.
+    parameters: Result<Cow<'c, [Parameter]>, NoType>,
 }
 
 impl<'c> MethodCandidate<'c> {
     pub(super) fn place(&self) -> MethodPlace<'c> {
-        match self {
-            MethodCandidate::Declared { place, .. } | MethodCandidate::Library { place, .. } => {
-                *place
-            }
-        }
+        self.found.place()
     }
 
-    /// The number of the parameters, which are known.
+    pub(super) fn record(&self) -> &'c MethodRecord {
+        self.found.record()
+    }
+
+    /// The parameters, which are known.
+    pub(super) fn known_parameters(&self) -> &[Parameter] {
+        self.parameters.as_ref().expect("the parameters are known")
+    }
+
     fn parameter_count(&self) -> usize {
-        match self {
-            MethodCandidate::Declared { header, .. } => header.source_params.len(),
-            MethodCandidate::Library { params, .. } => {
-                params.as_ref().expect("the parameters are known").len()
-            }
-        }
+        self.known_parameters().len()
     }
 
     /// The parameter at `position`, whose type is known.
     fn parameter(&self, position: usize) -> Parameter {
-        match self {
-            MethodCandidate::Declared { header, .. } => header.source_params[position].into(),
-            MethodCandidate::Library { params, .. } => {
-                params.as_ref().expect("the parameters are known")[position]
-            }
-        }
+        self.known_parameters()[position]
     }
 
     fn last_parameter(&self) -> Parameter {
@@ -3807,30 +3755,12 @@ impl<'c> MethodCandidate<'c> {
     }
 
     pub(super) fn owner(&self) -> ClassType {
-        match self {
-            MethodCandidate::Declared { owner, .. } | MethodCandidate::Library { owner, .. } => {
-                *owner
-            }
-        }
-    }
-
-    pub(super) fn name(&self) -> &str {
-        match self {
-            MethodCandidate::Declared { header, .. } => &header.name,
-            MethodCandidate::Library { method, .. } => &method.name,
-        }
-    }
-
-    pub(super) fn descriptor(&self) -> &str {
-        match self {
-            MethodCandidate::Declared { header, .. } => &header.descriptor,
-            MethodCandidate::Library { method, .. } => &method.descriptor,
-        }
+        self.owner
     }
 
     /// The part of the descriptor with the parameters.
     fn parameter_descriptors(&self) -> &str {
-        let descriptor = self.descriptor();
+        let descriptor = &self.record().descriptor;
         let end = descriptor.find(')').expect("a method descriptor");
         &descriptor[..end]
     }
@@ -3840,46 +3770,16 @@ impl<'c> MethodCandidate<'c> {
         self.place() == found.place()
     }
 
-    pub(super) fn is_protected(&self) -> bool {
-        match self {
-            MethodCandidate::Declared { header, .. } => header.visibility == Visibility::Protected,
-            MethodCandidate::Library { method, .. } => method.flags & ACC_PROTECTED != 0,
-        }
-    }
-
     /// Whether this is the method `getClass()` of `Object`, which no class or interface can
     /// declare itself.
     fn is_get_class(&self) -> bool {
-        let MethodCandidate::Library { method, .. } = self else {
-            return false;
-        };
+        let method = self.record();
         method.name == "getClass" && method.signature.parameters.is_empty()
     }
 
     /// Why the type of a parameter is missing, if one is.
     fn missing_type(&self) -> Option<NoType> {
-        match self {
-            MethodCandidate::Declared { .. } => None,
-            MethodCandidate::Library { params, .. } => params.as_ref().err().copied(),
-        }
-    }
-
-    pub(super) fn is_variable_arity(&self) -> bool {
-        match self {
-            MethodCandidate::Declared { header, .. } => header.is_variable_arity,
-            MethodCandidate::Library { method, .. } => method.is_variable_arity(),
-        }
-    }
-
-    fn is_potentially_applicable(&self, argument_count: usize) -> bool {
-        match self {
-            MethodCandidate::Declared { header, .. } => {
-                header.is_potentially_applicable(argument_count)
-            }
-            MethodCandidate::Library { method, .. } => {
-                method.is_potentially_applicable(argument_count)
-            }
-        }
+        self.parameters.as_ref().err().copied()
     }
 
     /// The type of the parameter at `position` in the declaration of the method, without type
@@ -3889,10 +3789,10 @@ impl<'c> MethodCandidate<'c> {
         classes: &ClassTable<'_>,
         position: usize,
     ) -> Result<SourceType, LibraryError> {
-        let MethodCandidate::Library { method, .. } = self else {
-            return Ok(self.parameter(position).target);
-        };
-        declared_type(classes, &method.signature.parameters[position].erased)
+        declared_type(
+            classes,
+            &self.record().signature.parameters[position].erased,
+        )
     }
 
     /// Whether the argument at `position` is an element of the array that a call with variable
@@ -3920,24 +3820,20 @@ impl<'c> MethodCandidate<'c> {
         operands: &[Operand],
         phase: Phase,
     ) -> Result<Result<Relation, NoType>, LibraryError> {
-        if let MethodCandidate::Library {
-            method,
-            params: Err(reason),
-            ..
-        } = self
-        {
+        let method = self.record();
+        if let Some(reason) = self.missing_type() {
             let is_excluded = is_excluded_by_erasure(classes, method, call, operands, phase);
             return Ok(if is_excluded {
                 Ok(Relation::NO)
             } else {
-                Err(*reason)
+                Err(reason)
             });
         }
         let count = argument_count(operands);
         let fits = match phase {
             Phase::Strict | Phase::Loose => count == self.parameter_count(),
             Phase::VariableArity => {
-                self.is_variable_arity() && self.is_potentially_applicable(count)
+                method.is_variable_arity() && method.is_potentially_applicable(count)
             }
         };
         if !fits {
@@ -4000,49 +3896,15 @@ impl<'c> MethodCandidate<'c> {
         Ok(argument_relation(call, from, to, Phase::Strict)?.is_subtype())
     }
 
-    /// Whether one class file declares this method and `other`, and both or none are `static`.
+    /// Whether one class declares this method and `other`, and both or none are `static`.
     fn is_declared_beside(&self, other: &Self) -> bool {
-        matches!(self, MethodCandidate::Library { .. })
-            && self.is_static() == other.is_static()
+        self.record().is_static() == other.record().is_static()
             && self.place().declaring().is_same(other.place().declaring())
     }
 
-    fn is_abstract(&self) -> bool {
-        match self {
-            MethodCandidate::Declared { header, .. } => {
-                header.implementation == Implementation::Abstract
-            }
-            MethodCandidate::Library { method, .. } => method.is_abstract(),
-        }
-    }
-
-    fn clause(&self) -> Clause<'_> {
-        match self {
-            MethodCandidate::Declared { header, .. } => Clause::Declared(&header.exceptions),
-            MethodCandidate::Library { place, .. } => Clause::Library(*place),
-        }
-    }
-
-    fn is_private(&self) -> bool {
-        match self {
-            MethodCandidate::Declared { header, .. } => header.visibility == Visibility::Private,
-            MethodCandidate::Library { method, .. } => method.flags & ACC_PRIVATE != 0,
-        }
-    }
-
-    pub(super) fn is_static(&self) -> bool {
-        match self {
-            MethodCandidate::Declared { header, .. } => header.is_static,
-            MethodCandidate::Library { method, .. } => method.is_static(),
-        }
-    }
-
     fn is_signature_polymorphic(&self, classes: &ClassTable<'_>) -> Result<bool, LibraryError> {
-        let MethodCandidate::Library { owner, method, .. } = self else {
-            return Ok(false);
-        };
-        let owner = classes.record(*owner)?;
-        Ok(is_signature_polymorphic(owner, method))
+        let owner = classes.record(self.owner)?;
+        Ok(is_signature_polymorphic(owner, self.record()))
     }
 }
 
@@ -4238,7 +4100,7 @@ impl<'c> Chosen<'c> {
 
     /// One of several inherited methods counts as abstract (JLS 25 §15.12.2.5).
     fn is_abstract(&self) -> bool {
-        self.method.is_abstract() || !self.others.is_empty()
+        self.method.record().is_abstract() || !self.others.is_empty()
     }
 
     /// The exceptions that the call on a value of the type `receiver` can throw.
@@ -4248,12 +4110,12 @@ impl<'c> Chosen<'c> {
         receiver: ClassUse,
     ) -> Result<Vec<Thrown>, LibraryError> {
         // Most methods have no `throws` clause.
-        if self.method.clause().is_empty() {
+        if self.method.record().exceptions.is_empty() {
             return Ok(Vec::new());
         }
         let methods = iter::once(&self.method).chain(&self.others);
-        let clauses: Vec<_> = methods.map(MethodCandidate::clause).collect();
-        exceptions_of_call(classes, receiver, &clauses)
+        let places: Vec<_> = methods.map(MethodCandidate::place).collect();
+        exceptions_of_call(classes, receiver, &places)
     }
 }
 
@@ -4271,14 +4133,13 @@ fn preferred_candidate(
 ) -> Result<Result<(usize, SourceType), NotPreferred>, LibraryError> {
     let mut results = Vec::with_capacity(candidates.len());
     for candidate in candidates {
-        let result = match candidate {
-            MethodCandidate::Declared { header, .. } => Some(header.source_return_type),
-            MethodCandidate::Library { method, .. } if method.preview => None,
-            MethodCandidate::Library { method, view, .. } => {
-                result_type(classes, method, *view)?.ok()
-            }
+        let record = candidate.record();
+        let result = if record.preview {
+            None
+        } else {
+            candidate.found.result(classes)?.ok()
         };
-        let Some(result) = result.filter(|_| !candidate.is_static()) else {
+        let Some(result) = result.filter(|_| !record.is_static()) else {
             return Ok(Err(NotPreferred::Undecided));
         };
         if result.is_of_type_variable() {

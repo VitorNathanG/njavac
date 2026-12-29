@@ -1,18 +1,20 @@
 //! The fields and methods that classes have, declared or inherited (JLS 25 §8.2).
 
 use super::capture::{Environment, VisibleVariable};
-use super::library_member::{MemberView, NoType};
+use super::library_member::{MemberView, NoType, Parameter, parameter_types, result_type};
+use super::overriding::invocation;
 use super::scope::Scope;
-use super::{ClassMembers, FieldId, FieldInfo, MethodHeader};
+use super::{ClassMembers, FieldId, FieldInfo, MethodHeader, ResolvedInvocation};
 use crate::ast::Name;
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::library::{
-    ACC_PRIVATE, ACC_PROTECTED, ACC_STATIC, Access, ClassFileRecord, FieldRecord, LibraryError,
-    MethodPlace, MethodRecord, Supertype, View, is_inherited,
+    ACC_PRIVATE, ACC_PROTECTED, Access, ClassFileRecord, FieldRecord, LibraryError, MethodPlace,
+    MethodRecord, Supertype, View, is_inherited,
 };
-use crate::source_type::{CaptureId, ClassId, ClassType, ClassUse, Unknown};
+use crate::source_type::{Capture, CaptureId, ClassId, ClassType, ClassUse, SourceType, Unknown};
 use crate::span::Span;
 use crate::types::ClassTable;
+use std::borrow::Cow;
 
 /// The classes of a program and the members that the source declares.
 #[derive(Clone, Copy)]
@@ -57,49 +59,82 @@ pub(super) enum NamedVariable<'a> {
     Outer(ClassId, VisibleVariable),
 }
 
-/// The declaration of a method or constructor.
+/// A method or constructor that a search found.
 #[derive(Clone, Copy)]
-pub(super) enum FoundMethod<'a> {
-    Source {
-        header: &'a MethodHeader,
-        place: MethodPlace<'a>,
-    },
-    Library {
-        method: &'a MethodRecord,
-        place: MethodPlace<'a>,
-        view: MemberView<'a>,
-    },
+pub(super) struct FoundMethod<'a> {
+    place: MethodPlace<'a>,
+    types: TypeSource<'a>,
+}
+
+/// Where the types of a method as a member come from.
+#[derive(Clone, Copy)]
+enum TypeSource<'a> {
+    /// The declaration in the source. The names in its record cannot replace it, because a name is
+    /// read as one of a class file, which means no local class. The types do not depend on the
+    /// receiver, because no class of the source has type parameters.
+    Header(&'a MethodHeader),
+    /// The record of a class file, as the type in which the method was found sees it.
+    Record(MemberView<'a>),
 }
 
 impl<'a> FoundMethod<'a> {
     pub(super) fn place(self) -> MethodPlace<'a> {
-        match self {
-            FoundMethod::Source { place, .. } | FoundMethod::Library { place, .. } => place,
+        self.place
+    }
+
+    pub(super) fn record(self) -> &'a MethodRecord {
+        self.place.method()
+    }
+
+    /// The capture of the receiver whose type variables the types can name.
+    pub(super) fn capture(self) -> Option<Capture> {
+        match self.types {
+            TypeSource::Header(_) => None,
+            TypeSource::Record(view) => view.capture(),
         }
     }
 
-    pub(super) fn is_static(self) -> bool {
-        self.flags() & ACC_STATIC != 0
+    /// The parameters as those of a member, without the ones that a constructor takes implicitly.
+    pub(super) fn parameters(
+        self,
+        classes: &ClassTable<'_>,
+    ) -> Result<Result<Cow<'a, [Parameter]>, NoType>, LibraryError> {
+        Ok(match self.types {
+            TypeSource::Header(header) => Ok(Cow::Borrowed(&header.source_params)),
+            TypeSource::Record(view) => {
+                parameter_types(classes, self.record(), view)?.map(Cow::Owned)
+            }
+        })
     }
 
-    fn flags(self) -> u16 {
-        match self {
-            FoundMethod::Source { header, .. } => header.flags(),
-            FoundMethod::Library { method, .. } => method.flags,
-        }
+    /// The call of the method, which is no constructor, as one of `owner` with the types of its
+    /// declaration. The header has the types of the record without a lookup of their names.
+    pub(super) fn invocation(
+        self,
+        classes: &ClassTable<'_>,
+        owner: ClassType,
+    ) -> Result<ResolvedInvocation, LibraryError> {
+        let TypeSource::Header(header) = self.types else {
+            return invocation(classes, owner, self.record());
+        };
+        let (name, params) = (header.name.clone(), header.params.clone());
+        Ok(ResolvedInvocation::new(
+            classes,
+            owner,
+            name,
+            params,
+            header.return_type,
+        ))
     }
 
-    pub(super) fn parameter_count(self) -> usize {
-        match self {
-            FoundMethod::Source { header, .. } => header.params.len(),
-            FoundMethod::Library { method, .. } => method.signature.parameters.len(),
-        }
-    }
-
-    pub(super) fn accepts(self, argument_count: usize) -> bool {
-        match self {
-            FoundMethod::Source { header, .. } => header.is_potentially_applicable(argument_count),
-            FoundMethod::Library { method, .. } => method.is_potentially_applicable(argument_count),
+    /// The type of the result as that of a member.
+    pub(super) fn result(
+        self,
+        classes: &ClassTable<'_>,
+    ) -> Result<Result<SourceType, NoType>, LibraryError> {
+        match self.types {
+            TypeSource::Header(header) => Ok(Ok(header.source_return_type)),
+            TypeSource::Record(view) => result_type(classes, self.record(), view),
         }
     }
 }
@@ -283,33 +318,10 @@ impl<'a> Members<'a> {
         })
     }
 
-    /// The method at `place`, which the class at `position` of the hierarchy of `class` declares.
-    fn library_method(
-        self,
-        class: ClassUse,
-        capture: CaptureId,
-        position: usize,
-        place: MethodPlace<'a>,
-    ) -> Result<FoundMethod<'a>, LibraryError> {
-        let method = place.method();
-        // Unmatched parameters stay unknown in a raw type too.
-        let has_view = !method.signature.is_erased()
-            && !method.is_static()
-            && method.signature.unmatched.is_none();
-        let view = if has_view {
-            self.member_view(class, capture, position)?
-        } else {
-            MemberView::DECLARED
-        };
-        Ok(FoundMethod::Library {
-            method,
-            place,
-            view,
-        })
-    }
-
     /// The method or constructor at `place`, which a search in `class` finds in the type at
     /// `position` of its hierarchy.
+    // Each candidate of a call needs this.
+    #[inline]
     pub(super) fn found_method(
         self,
         class: ClassUse,
@@ -317,12 +329,31 @@ impl<'a> Members<'a> {
         position: usize,
         place: MethodPlace<'a>,
     ) -> Result<FoundMethod<'a>, LibraryError> {
-        match place.declaring().source_class() {
-            Some(class) => Ok(FoundMethod::Source {
-                header: self.of(class).headers.at(place.position()),
-                place,
-            }),
-            None => self.library_method(class, capture, position, place),
+        let types = match place.declaring().source_class() {
+            Some(class) => TypeSource::Header(self.of(class).headers.at(place.position())),
+            None => TypeSource::Record(self.method_view(class, capture, position, place)?),
+        };
+        Ok(FoundMethod { place, types })
+    }
+
+    /// How `class` sees the method of a class file at `place`, which the type at `position` of its
+    /// hierarchy declares.
+    fn method_view(
+        self,
+        class: ClassUse,
+        capture: CaptureId,
+        position: usize,
+        place: MethodPlace<'_>,
+    ) -> Result<MemberView<'a>, LibraryError> {
+        let method = place.method();
+        // Unmatched parameters stay unknown in a raw type too.
+        let has_view = !method.signature.is_erased()
+            && !method.is_static()
+            && method.signature.unmatched.is_none();
+        if has_view {
+            self.member_view(class, capture, position)
+        } else {
+            Ok(MemberView::DECLARED)
         }
     }
 
@@ -420,8 +451,9 @@ impl<'a> Members<'a> {
     ) -> Result<Found<FoundMethod<'a>>, LibraryError> {
         let class = searched.class;
         let capture = self.classes.new_capture(searched);
-        let accepts =
-            |method: FoundMethod<'_>| argument_count.is_none_or(|count| method.accepts(count));
+        let accepts = |method: &MethodRecord| {
+            argument_count.is_none_or(|count| method.is_potentially_applicable(count))
+        };
         let mut found = Found::nothing();
         let hierarchy = self.classes.hierarchy(class)?;
         let members = match hierarchy.methods(self.classes.types(), name) {
@@ -435,11 +467,10 @@ impl<'a> Members<'a> {
         for member in members.iter() {
             let class = &hierarchy.types[member.owner].record;
             let record = &class.methods[member.position];
-            let flags = record.flags;
             let place = MethodPlace::new(class, member.position);
             let method = self.found_method(searched, capture, member.owner, place)?;
-            if accepts(method) {
-                found.add(class, flags, method, access);
+            if accepts(record) {
+                found.add(class, record.flags, method, access);
             }
         }
         Ok(found)
@@ -457,7 +488,7 @@ impl<'a> Members<'a> {
         let methods = self.find_methods(class, name, None, access)?;
         Ok(methods.undecided.is_some()
             || fields.usable.into_iter().any(|it| self.is_static(it))
-            || methods.usable.into_iter().any(FoundMethod::is_static))
+            || methods.usable.iter().any(|it| it.record().is_static()))
     }
 
     /// The class that declares `field`.

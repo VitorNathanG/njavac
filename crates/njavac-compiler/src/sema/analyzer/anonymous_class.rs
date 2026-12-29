@@ -2,7 +2,6 @@
 
 use std::cell::RefCell;
 
-use super::attribution::MethodCandidate;
 use super::{AnonymousCreation, ConstructorCaller, MethodAnalyzer, object_takes_no_arguments};
 use crate::ast::{ExprArena, ExprId, Name, NewObjectExpr, Visibility};
 use crate::diagnostic::{Diagnostic, SemaResult};
@@ -108,9 +107,15 @@ impl MethodAnalyzer<'_, '_, '_> {
         );
         let this_class = self.class.this_class();
         let enclosing = self.implicit_instance(ClassType::Source(class), Some(this_class), name)?;
-        let class_type = ClassType::Source(class);
-        let receiver = CallReceiver::NewObject;
-        let call = ResolvedCall::declared(classes, class_type, receiver, &header, arguments);
+        let invocation = ResolvedInvocation::with_outer(
+            classes,
+            ClassType::Source(class),
+            CONSTRUCTOR_NAME,
+            header.outer.map(ClassType::Source),
+            header.params.clone(),
+            Type::Void,
+        );
+        let call = ResolvedCall::new(CallReceiver::NewObject, invocation, arguments);
         let call = call.with_enclosing(enclosing);
         self.expr_facts.set_anonymous_constructor(class, header);
         let user = (this_class, !self.has_this);
@@ -155,21 +160,15 @@ impl MethodAnalyzer<'_, '_, '_> {
         }
         let (selected, call) =
             self.select_constructor(superclass_type, name, args, caller, qualifier, exprs)?;
-        let is_variable_arity = selected.is_variable_arity();
-        let (params, exceptions) = match selected {
-            MethodCandidate::Declared { header, .. } => {
-                (header.source_params.clone(), header.exceptions.clone())
-            }
-            MethodCandidate::Library { method, params, .. } => {
-                let params = params.expect("the parameters are known").into_iter();
-                (
-                    params.map(|it| it.target).collect(),
-                    read_exceptions(classes, method)?,
-                )
-            }
-        };
+        let record = selected.record();
+        let is_variable_arity = record.is_variable_arity();
+        let exceptions = read_exceptions(classes, record)?;
         Ok(SuperclassConstructor {
-            params,
+            params: selected
+                .known_parameters()
+                .iter()
+                .map(|it| it.target)
+                .collect(),
             erased_params: call.invocation().parameter_types().to_vec(),
             is_variable_arity,
             arguments: call.arguments,

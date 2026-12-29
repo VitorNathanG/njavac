@@ -132,7 +132,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             .expect("a class is a supertype of itself")
             .record;
         let is_declared = || {
-            last.jvm_method(method.name(), method.descriptor())
+            last.jvm_method(&method.record().name, &method.record().descriptor)
                 .is_some()
         };
         Ok(last.is_interface() && is_declared())

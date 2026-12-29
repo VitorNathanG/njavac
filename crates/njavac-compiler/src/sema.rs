@@ -86,7 +86,7 @@ use accessor::{Accessors, NAME_PREFIX};
 use analyzer::AnalyzedConstructor;
 use capture::{AnonymousCreation, Captures, Environment, OuterVariable};
 pub(crate) use capture::{CapturedVariable, VariableId};
-use library_member::{LibraryField, erased_signature, library_field};
+use library_member::{LibraryField, Parameter, erased_signature, library_field};
 use member::{FoundField, Members, NamedVariable};
 use qualified::{FoundSuperclasses, QualifiedSuperclasses};
 use relation::is_known_subtype;
@@ -244,7 +244,8 @@ pub struct MethodHeader {
     pub(crate) outer: Option<ClassId>,
     /// The erasures of the declared parameters.
     pub(crate) params: Vec<Type>,
-    source_params: Vec<SourceType>,
+    /// The declared parameters.
+    source_params: Vec<Parameter>,
     /// The parameters of a constructor for the captured variables of its class, which follow the
     /// declared ones. They are known after the bodies.
     pub(crate) captured: Vec<Type>,
@@ -265,13 +266,6 @@ impl MethodHeader {
         let (outer, declared) = (self.outer.map(ClassType::Source), &self.params);
         self.descriptor =
             method_descriptor(classes, outer, declared, &self.captured, self.return_type);
-    }
-
-    /// Whether a call with `argument_count` arguments can select this method or constructor,
-    /// whatever the types are (JLS 25 §15.12.2.1).
-    fn is_potentially_applicable(&self, argument_count: usize) -> bool {
-        let arity = self.params.len();
-        arity == argument_count || (self.is_variable_arity && argument_count + 1 >= arity)
     }
 
     /// The access flags in the class file.
@@ -1094,25 +1088,6 @@ impl ResolvedCall {
     fn with_enclosing(self, enclosing: Option<EnclosingInstance>) -> Self {
         assert_eq!(self.invocation.outer.is_some(), enclosing.is_some());
         Self { enclosing, ..self }
-    }
-
-    /// Select a method or constructor that the source declares, as a member of `owner`.
-    fn declared(
-        classes: &ClassTable<'_>,
-        owner: ClassType,
-        receiver: CallReceiver,
-        header: &MethodHeader,
-        arguments: Arguments,
-    ) -> Self {
-        let invocation = ResolvedInvocation::with_outer(
-            classes,
-            owner,
-            header.name.clone(),
-            header.outer.map(ClassType::Source),
-            header.params.clone(),
-            header.return_type,
-        );
-        Self::new(receiver, invocation, arguments)
     }
 
     pub(crate) fn receiver(&self) -> CallReceiver {
@@ -2371,7 +2346,7 @@ fn constructor_header(
         ),
         outer,
         params: erased,
-        source_params: params,
+        source_params: params.into_iter().map(Parameter::from).collect(),
         captured: Vec::new(),
         return_type: Type::Void,
         source_return_type: SourceType::Void,
@@ -2534,7 +2509,7 @@ fn collect_class_headers<'a>(
                     is_variable_arity: has_variable_arity(&method.params),
                     outer: None,
                     params: erased,
-                    source_params: params,
+                    source_params: params.into_iter().map(Parameter::from).collect(),
                     captured: Vec::new(),
                     return_type: result,
                     source_return_type: return_type,

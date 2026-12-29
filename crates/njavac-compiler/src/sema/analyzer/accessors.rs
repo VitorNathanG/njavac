@@ -68,7 +68,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         object: Option<ClassId>,
         access: Access<'c>,
     ) -> SemaResult<Option<ClassId>> {
-        if access.bodies.len() < 2 || !method.is_protected() {
+        if access.bodies.len() < 2 || method.record().flags & ACC_PROTECTED == 0 {
             return Ok(None);
         }
         let access = match object {
@@ -85,7 +85,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             Ok(found.usable.into_iter().any(|it| method.is_same_method(it)))
         })?;
         if let Some(host) = host
-            && method.is_static()
+            && method.record().is_static()
         {
             self.check_initialization(host, method.place().declaring(), callee)?;
         }

@@ -62,7 +62,7 @@ fn erased_exception(classes: &ClassTable<'_>, name: &str) -> SourceType {
     SourceType::erased(classes.types().class_named(name))
 }
 
-/// `erased_exceptions` for a class file that names them, so that a missing class is an error.
+/// `erased_exceptions` for a use of the method, so that a missing class is an error.
 pub(super) fn read_exceptions(
     classes: &ClassTable<'_>,
     method: &MethodRecord,
@@ -202,39 +202,19 @@ impl Exception {
     }
 }
 
-/// A `throws` clause of one of the methods that a call selects.
-#[derive(Clone, Copy)]
-pub(super) enum Clause<'c> {
-    Declared(&'c [SourceType]),
-    /// That of a method of a class file.
-    Library(MethodPlace<'c>),
-}
-
-impl Clause<'_> {
-    pub(super) fn is_empty(self) -> bool {
-        match self {
-            Clause::Declared(clause) => clause.is_empty(),
-            Clause::Library(place) => place.method().exceptions.is_empty(),
-        }
-    }
-}
-
-/// The exceptions that a call can throw which selects a method with the first one of `clauses` in
+/// The exceptions that a call can throw which selects the method at the first one of `places` in
 /// the type `receiver`. The others are those of the other inherited methods with the signature. A
 /// type of one clause counts if each other clause has a supertype of it (JLS 25 §15.12.2.5).
 pub(super) fn exceptions_of_call(
     classes: &ClassTable<'_>,
     receiver: ClassUse,
-    clauses: &[Clause<'_>],
+    places: &[MethodPlace<'_>],
 ) -> Result<Vec<Thrown>, LibraryError> {
     // The type variables of all clauses belong to one capture. No other type names them.
     let id = classes.new_capture(receiver);
-    let mut types = Vec::with_capacity(clauses.len());
-    for clause in clauses {
-        let clause = match clause {
-            Clause::Declared(clause) => clause.iter().map(|&it| Exception::of_class(it)).collect(),
-            Clause::Library(place) => exceptions_of(classes, receiver, id, *place)?,
-        };
+    let mut types = Vec::with_capacity(places.len());
+    for &place in places {
+        let clause = exceptions_of(classes, receiver, id, place)?;
         if clause.is_empty() {
             return Ok(Vec::new());
         }
@@ -324,7 +304,7 @@ pub(super) fn exceptions_of_member(
     receiver: ClassUse,
     place: MethodPlace<'_>,
 ) -> Result<Vec<Thrown>, LibraryError> {
-    exceptions_of_call(classes, receiver, &[Clause::Library(place)])
+    exceptions_of_call(classes, receiver, &[place])
 }
 
 /// The exceptions in the `throws` clause of the method at `place` as a member of the type

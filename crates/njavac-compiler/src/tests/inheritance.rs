@@ -1152,6 +1152,17 @@ fn a_source_class_is_no_supertype_of_the_jdk() {
 }
 
 #[test]
+fn a_source_method_can_use_a_source_class_in_a_hidden_package_of_the_jdk() {
+    let mut classes = standard_classes();
+    classes.push(ClassSpec::new(PUBLIC, "hidden/Event"));
+    let program = "package hidden; class A { void f(Own o) { o.take(o); } } class Own { Own take(Own o) { return o; } }";
+    assert_eq!(
+        references_of(&accept(&library_of(&classes), program)[0]),
+        ["virtual hidden/Own.take:(Lhidden/Own;)Lhidden/Own;"]
+    );
+}
+
+#[test]
 fn a_source_class_encloses_no_class_of_the_jdk() {
     let inner = |class| nest_in("hidden/Outer", class, PUBLIC, "In");
     let mut classes = standard_classes();
