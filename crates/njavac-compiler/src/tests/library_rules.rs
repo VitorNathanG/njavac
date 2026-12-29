@@ -137,6 +137,9 @@ static MEMBERS: LazyLock<Library> = LazyLock::new(|| {
             .throws(&["java/lang/Exception"])
             .method(PUBLIC, "<init>", "(Ljava/lang/String;)V")
             .preview()
+            .method(PUBLIC, "<init>", "(Z)V")
+            .throws(&["java/lang/Exception"])
+            .preview()
             .method(PUBLIC, "clone", "()Ljava/lang/Object;"),
         interface("java/lang/Holder")
             .signed("<T:Ljava/lang/Object;>Ljava/lang/Object;")
@@ -702,7 +705,10 @@ fn members_that_cannot_be_selected_are_refused() {
         (
             SemanticError,
             "unreported checked exception thrown by constructor `Maker`",
-            &["void f() { new ¦Maker(1); }"],
+            &[
+                "void f() { new ¦Maker(1); }",
+                "void f() { new ¦Maker(true); }",
+            ],
         ),
         (
             UnsupportedSemantic,

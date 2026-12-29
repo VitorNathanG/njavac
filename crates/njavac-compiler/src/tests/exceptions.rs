@@ -174,7 +174,7 @@ fn an_initializer_throws_what_every_constructor_permits() {
     accept_all(
         &library,
         &[
-            "class X { { if (true) throw new E(); } X() throws E {} X(int a) throws Exception {} }",
+            "class X { { if (true) throw new E(); } void m() {} X() throws E {} X(int a) throws Exception {} }",
             "class X { { g(); } int a = g(); static int g() throws F { return 1; } X() throws E {} }",
             "class X { { if (true) throw new U(); } final int a; { a = 1; } }",
         ],
