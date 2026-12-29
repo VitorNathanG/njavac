@@ -745,7 +745,7 @@ impl Scope {
             let file;
             let outer = match source.enclosing(origin, &name) {
                 Some(outer) => outer,
-                // A malformed class file can make a class its own outer class.
+                // Malformed class files can form a cycle.
                 None if !known.insert(name.clone()) => break,
                 None => {
                     let Some(found) = library.find(&name)? else {

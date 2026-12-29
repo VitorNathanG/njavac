@@ -740,17 +740,23 @@ fn copies_of_a_shared_string_are_limited() {
 }
 
 #[test]
-fn a_class_can_enclose_itself() {
-    let name = "java/lang/Own";
-    let library = library_of(&[
-        ClassSpec::new(PUBLIC, name)
-            .method(PUBLIC, "own", "()Ljava/lang/Own;")
-            .inner(PUBLIC, name, Some(name), Some("Own")),
-        ClassSpec::new(PUBLIC, "java/lang/Sample").extends(name),
-        object_class(),
-    ]);
-    // A call asks for the type parameters of the enclosing classes, and the class file names them.
-    assert!(compile_with("class C { void f(Sample s) { s.own().own(); } }", &library).is_ok());
+fn enclosing_classes_can_form_a_cycle() {
+    let nested = |name: &str, outer: &str| {
+        ClassSpec::new(PUBLIC, name).inner(PUBLIC, name, Some(outer), Some("In"))
+    };
+    for outer in ["java/lang/Own", "java/lang/First"] {
+        let library = library_of(&[
+            nested("java/lang/Own", outer).method(PUBLIC, "own", "()Ljava/lang/Own;"),
+            nested("java/lang/First", "java/lang/Second"),
+            nested("java/lang/Second", "java/lang/First"),
+            ClassSpec::new(PUBLIC, "java/lang/Sample").extends("java/lang/Own"),
+            object_class(),
+        ]);
+        // A call asks for the type parameters of the enclosing classes, and the class file names
+        // them.
+        let class = "class C { void f(Sample s) { s.own().own(); } }";
+        assert!(compile_with(class, &library).is_ok(), "{outer}");
+    }
 }
 
 #[test]
