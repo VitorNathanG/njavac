@@ -6,6 +6,7 @@ import java.util.function.Supplier;
 public class Source<S> {
     public static final Source<String> TEXT = new Source<>(() -> new String[] {"text"});
     public static final Source<Object> FIVE = new Source<>(() -> new Object[] {5});
+    public static final Source<Object> MIXED = new Source<>(() -> new Object[] {5, "mixed"});
 
     private final Num<? super S> num;
     private final Whole<? super S> whole;

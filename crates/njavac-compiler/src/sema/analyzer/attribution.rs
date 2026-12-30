@@ -741,8 +741,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             return Ok(());
         }
         let classes = self.class.classes;
-        let can_lack_class = self.leave_unchecked(inner, exprs)?;
-        if !can_lack_class && self.is_below_by_class(source, target)? {
+        if !self.can_lack_class(inner, exprs) && self.is_below_by_class(source, target)? {
             let target = target.erasure(classes);
             self.take(inner, target, exprs)?;
             // The code can access the type, because the cast names it.
@@ -768,12 +767,25 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         is_reference_subtype(classes, classes.upper(source), UpperType::of_target(target))
     }
 
-    /// Whether the value of `expr`, which is no conditional expression, need not have the class of
-    /// its type: that of a cast that checked nothing, of an element of an array without the class, or
-    /// of a type variable that permits other classes. Such a value is always among the values of
-    /// members. For one of another type, a test finds an object without the class.
+    /// Whether the value of `expr`, or of an operand of a reference conditional expression, need not
+    /// have the class of its type: that of a cast that checked nothing, of an element of an array
+    /// without the class, or of a type variable that permits other classes. Such a value is always
+    /// among the values of members. For one of another type, a test finds an object without the
+    /// class.
     fn can_lack_class(&self, expr: ExprId, exprs: &ExprArena) -> bool {
+        if self.expr_facts.member_values.is_empty() {
+            return false;
+        }
         let inner = exprs.unwrap_parens(expr);
+        if let ExprKind::Conditional {
+            then_expr,
+            else_expr,
+            ..
+        } = exprs[inner]
+            && self.expr_facts.is_ref_conditional(inner)
+        {
+            return self.can_lack_class(then_expr, exprs) || self.can_lack_class(else_expr, exprs);
+        }
         let value = self.expr_facts.member_values.get(&inner);
         value.is_some_and(|it| {
             it.can_lack_class
@@ -839,18 +851,6 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Ok(is_left)
     }
 
-    /// Decide the cast of `expr` for a use that takes each object. Returns whether an operand can
-    /// lack the class of its type.
-    pub(super) fn take_any_object(
-        &mut self,
-        expr: ExprId,
-        exprs: &ExprArena,
-    ) -> Result<bool, LibraryError> {
-        let can_lack_class = self.leave_unchecked(expr, exprs)?;
-        self.take(expr, Type::object(), exprs)?;
-        Ok(can_lack_class)
-    }
-
     /// Decide the cast of `operand` of a string concatenation, which has the type `ty`. A
     /// `String` is used without a conversion, and each other reference is converted as an object.
     fn take_concatenated(
@@ -862,7 +862,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         if ty.erasure(self.class.classes).is_string() {
             self.leave_unchecked(operand, exprs)?;
         } else {
-            self.take_any_object(operand, exprs)?;
+            self.take(operand, Type::object(), exprs)?;
         }
         Ok(())
     }
@@ -886,7 +886,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         if !self.is_converted(found, source, target, span)? {
             return Err(self.incompatible(source, target, span).into());
         }
-        let can_lack_class = self.take_any_object(inner, exprs)?;
+        let can_lack_class = self.can_lack_class(inner, exprs);
+        self.take(inner, Type::object(), exprs)?;
         // A cast that checks nothing succeeds for each object. Without such a value, the test of
         // the class finds an object that does not have it.
         let tests_class =
@@ -914,7 +915,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             return Err(self.incompatible(source, target, exprs.span(expr)).into());
         };
         if found.step.is_some_and(UseConversion::begins_with_cast) {
-            self.take_any_object(expr, exprs)?;
+            self.take(expr, Type::object(), exprs)?;
         }
         Ok(found.step.is_some())
     }
@@ -1764,7 +1765,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             return Ok(Place::element(upper));
         };
         let required = SourceType::from(declared);
-        // The operands of a conditional expression are cast to its type, that of the field.
+        // The operands of a conditional expression keep its type, that of the field.
         let kept = if is_conditional { upper } else { required };
         self.place_of_declared(required, kept)
     }
@@ -2271,18 +2272,12 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             let place = if chosen.method.is_element(position, chosen.phase) {
                 Place::element(param.target)
             } else {
-                // A value that only a lower bound of a wildcard permits need not have the type that
-                // the parameter has in the call. A type variable of a capture is such a type, too.
-                let can_have_path = operands.iter().any(|it| call.can_have_path(it.ty));
-                // A cast to the type of the call would fail if the code cannot access it.
-                let uses_declaration = can_have_path
-                    || !self
-                        .class
-                        .is_accessible_erasure(param.target.erasure(classes))?;
-                let required = if uses_declaration && !is_polymorphic {
-                    chosen.method.declared_parameter(classes, position)?
-                } else {
+                // An argument needs the type that the parameter has in the declaration, and not the
+                // one in the call (JLS 25 §15.12.4.5).
+                let required = if is_polymorphic {
                     param.target
+                } else {
+                    chosen.method.declared_parameter(classes, position)?
                 };
                 self.place_of_declared(required, param.target)?
             };
@@ -2313,12 +2308,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let mut given = place.kept;
         for operand in operands {
             let step = step_of_permitted(classes, operand.ty, ty, context)?;
-            let mut fitted = self.fit(operand.ty, step, place, exprs.span(operand.expr))?;
-            // The use, or the store to an array, takes each object.
-            if place.required == SourceType::object() && self.can_lack_class(operand.expr, exprs) {
-                fitted.given = place.required;
-                fitted.accepted = place.required;
-            }
+            // A value that can lack the class of its type gets no other than the use needs.
+            let kept = if self.can_lack_class(operand.expr, exprs) {
+                place.required
+            } else {
+                place.kept
+            };
+            let needed = Place { kept, ..place };
+            let fitted = self.fit(operand.ty, step, needed, exprs.span(operand.expr))?;
             if fitted.given != place.kept {
                 given = fitted.given;
             }
@@ -3276,7 +3273,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         exprs: &ExprArena,
     ) -> SemaResult<DirectAttribution> {
         for (operand, _) in operands {
-            self.take_any_object(operand, exprs)?;
+            self.take(operand, Type::object(), exprs)?;
         }
         let [left, right] = operands.map(|(_, ty)| ty);
         let classes = self.class.classes;
@@ -3600,8 +3597,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// Decide the cast of the value of `expr` for a use that takes each object of the type `target`.
-    /// Returns whether the value has that type then, as `set_cast` does.
-    fn take(
+    /// Returns whether the value has that type then, as `set_cast` does. The operands of a
+    /// conditional expression keep their casts, but not those that can lack the class of their type.
+    pub(super) fn take(
         &mut self,
         expr: ExprId,
         target: Type,
@@ -3611,6 +3609,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             return Ok(true);
         }
         let expr = exprs.unwrap_parens(expr);
+        if self.expr_facts.is_ref_conditional(expr) {
+            self.take_unchecked(expr, target, exprs)?;
+            // The target is `Object` or a supertype of a wrapper class, which each code can access.
+            return Ok(true);
+        }
         if let Some(value) = self.expr_facts.member_values.get_mut(&expr) {
             let previous = value.taken.replace(target);
             assert!(
@@ -4156,16 +4159,20 @@ impl<'c> MethodCandidate<'c> {
 struct Place {
     /// The type that each value has. Another value is cast to it.
     required: SourceType,
-    /// The type that a value keeps if it has it.
+    /// The type that a value keeps if it has it. One that can lack the class of its type does not.
     kept: SourceType,
 }
 
 impl Place {
-    /// An element of an array of the type `component`. It takes any object, because the virtual
-    /// machine checks it when it is stored.
+    /// An element of an array of the type `component`. One of a reference type takes any object,
+    /// because the virtual machine checks it when it is stored.
     fn element(component: SourceType) -> Self {
         Self {
-            required: SourceType::object(),
+            required: if component.is_reference() {
+                SourceType::object()
+            } else {
+                component
+            },
             kept: component,
         }
     }

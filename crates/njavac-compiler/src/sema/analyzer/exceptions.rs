@@ -5,6 +5,7 @@ use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::JAVA_LANG_THROWABLE;
 use crate::source_type::{ClassType, SourceType, UpperType, any_holds, known_if};
 use crate::span::Span;
+use crate::types::Type;
 
 use super::super::conversion::{Context, Holder};
 use super::super::subtyping::{is_class_subtype, least_upper_bound};
@@ -108,7 +109,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
                 return Err(Diagnostic::semantic(exprs.span(expr), message).into());
             }
             // The conversion casts the object.
-            self.take_any_object(expr, exprs)?;
+            self.take(expr, Type::object(), exprs)?;
         } else if self.leave_unchecked(expr, exprs)? {
             // An object that can lack the class of its type is checked only as a `Throwable`.
             let cast = UseConversion::Cast(throwable.erasure(classes));

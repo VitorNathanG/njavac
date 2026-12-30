@@ -17,6 +17,13 @@ public class ArrayThroughLowerBound {
         for (int item : Source.FIVE.whole().items) {
             System.out.println("whole " + item);
         }
+        System.out.println("count " + count(Source.FIVE.whole().items[0]));
+        // The conditional expressions have the type `Integer`, and each object fits.
+        Integer one = 1;
+        System.out.println("chosen " + choose(isEmpty, one));
+        ((Integer[]) Source.MIXED.whole().items)[0] =
+                isEmpty ? ((Integer[]) Source.MIXED.whole().items)[1] : one;
+        System.out.println("stored " + Source.MIXED.whole().items[0]);
         // This use needs the class of the bound.
         try {
             Number number = Source.TEXT.num().items[0];
@@ -24,5 +31,13 @@ public class ArrayThroughLowerBound {
         } catch (ClassCastException e) {
             System.out.println("no number");
         }
+    }
+
+    static Object choose(boolean isFirst, Integer other) {
+        return isFirst ? ((Integer[]) Source.MIXED.whole().items)[1] : other;
+    }
+
+    static int count(int... items) {
+        return items.length * 10 + items[0];
     }
 }

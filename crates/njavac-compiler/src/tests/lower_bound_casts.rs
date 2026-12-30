@@ -25,6 +25,13 @@ const CLASSES: &str = "
       field rows [[{O} = [[TT;
     class Keep = <E:{O}>{O}
       field kept {O} = TE;
+      put({O})V = (TE;)V
+    class Kept : Keep = LKeep<{N}>;
+    class Amount = <T:{N}>{O}
+      field value {N} = TT;
+    class Count : Amount = <T:{I}>LAmount<TT;>;
+    class Limit = <T:{N}>{O}
+      set({N})V = (TT;)V
     class Value = <T::LRuns;>{O}
       field value LRuns; = TT;
       field values [LRuns; = [TT;
@@ -54,6 +61,10 @@ const CLASSES: &str = "
       field dual LDual; = LDual<*-{S}>;
       both()LBoth; = ()LBoth<-{I}>;
       keep()LKeep; = ()LKeep<{N}>;
+      kept()LKept;
+      count()LCount; = ()LCount<-{O}>;
+      limit()LLimit; = ()LLimit<{I}>;
+      runsAboveInteger()LValue; = ()LValue<-{I}>;
       deep()LDeep; = ()LDeep<[{N}-{S}-{N}>;
       deepText()LDeep; = ()LDeep<{O}*-{S}>;
       ints()LDeep; = ()LDeep<[I-{O}-{N}>;
@@ -65,6 +76,7 @@ const CLASSES: &str = "
       two()LTwo; = ()LTwo<-{O}-{O}>;
       extending()LNums; = ()LNums<+{I}>;
       static varargs many([{N})V
+      static varargs sum([I)V
       static one({N})V
       num()LNum; = ()LNum<-{O}>;
       items()LItems; = ()LItems<-{S}>;
@@ -106,6 +118,7 @@ fn assert_refused(rows: &[(&str, DiagnosticCode, &str)]) {
 fn a_cast_to_a_type_above_a_lower_bound_checks_only_what_a_use_needs() {
     let (_root, library) = library();
     let number = "checkcast java/lang/Number";
+    let integer = "checkcast java/lang/Integer";
     let runs = "checkcast Runs";
     for (code, expected) in [
         ("o = (Number) u.num();", vec![]),
@@ -135,7 +148,48 @@ fn a_cast_to_a_type_above_a_lower_bound_checks_only_what_a_use_needs() {
             "Integer i = 1; b = (b ? (Integer) u.of() : i) == i;",
             vec![],
         ),
-        // Each other use casts to the class.
+        ("Integer i = 1; o = b ? (Integer) u.of() : i;", vec![]),
+        ("Integer i = 1; u.many(b ? (Integer) u.of() : i);", vec![]),
+        (
+            "Integer i = 1; Integer[] a = { b ? (Integer) u.of() : i };",
+            vec![],
+        ),
+        // The type of the parameter in the declaration decides, whatever gives that in the call.
+        ("u.kept().put((Number) u.num());", vec![]),
+        ("u.limit().set((Integer) u.of());", vec![number]),
+        (
+            "Integer i = 1; u.limit().set(b ? (Integer) u.of() : i);",
+            vec![number],
+        ),
+        ("u.limit().set(b ? (Integer) u.of() : null);", vec![number]),
+        // So does that of a field whose type is a type variable of a capture.
+        (
+            "u.count().value = b ? (Integer) u.of() : null;",
+            vec![number],
+        ),
+        // A primitive value needs its wrapper class, also as an element.
+        ("u.sum((Integer) u.of());", vec![integer]),
+        (
+            "Integer i = 1; u.sum(b ? (Integer) u.of() : i);",
+            vec![integer],
+        ),
+        (
+            "Integer i = 1; int k = b ? (Integer) u.of() : i;",
+            vec![integer],
+        ),
+        // Each other use casts to the class, that of the variable or parameter.
+        (
+            "Integer i = 1; java.io.Serializable s = b ? (Integer) u.of() : i;",
+            vec!["checkcast java/io/Serializable"],
+        ),
+        (
+            "Integer i = 1; u.runsAboveInteger().value = b ? (Integer) u.of() : i;",
+            vec![runs],
+        ),
+        (
+            "Integer i = 1; u.keep().kept = b ? (Integer) u.of() : i;",
+            vec![number],
+        ),
         ("n = (Number) u.num();", vec![number]),
         ("n = (Number) (b ? (Number) u.num() : n);", vec![number]),
         ("Runs r = (Runs) u.runs().value;", vec![runs]),

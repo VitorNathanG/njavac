@@ -45,7 +45,7 @@ Each entry below that uses these rules updates the evidence and mitigation of th
 
 ### Expressions
 
-- Do not cast the value of a cast that checks nothing, or of an element of an array behind such a cast, as an operand of a `?:` with two operands of one wrapper class that is assigned or passed on where a use takes each object, as in `Object o = b ? (Integer) of : i` for an `Integer` `i` and an `Of<? super Object>` with `class Of<T extends Integer>`. Settle from JLS 5.2, 5.3 and 15.12.4.5 whether such a value keeps its cast as an argument for a parameter `T` of a receiver without a wildcard and in the store to a field with a wider declaration, and correct the item on these uses in Known Issues. Treat the value of an assignment to an element of such an array like the element, so that `(((Number[][]) nums.rows)[0] = row).length` casts nothing.
+- Treat the value of an assignment to an element of an array like the element. With an array behind a cast that checks nothing, `(((Number[][]) nums.rows)[0] = (Number[]) nums.items).length` then casts nothing, and only the store checks the class (JLS 15.26.1). Remove what Known Issues says about it.
 
 ### Names and contexts
 
