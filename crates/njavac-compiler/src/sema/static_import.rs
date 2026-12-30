@@ -47,8 +47,8 @@ impl<'a> Members<'a> {
                 let fields = self
                     .find_fields(ClassUse::erased(owner), &name.text, access)?
                     .usable;
-                for field in fields.into_iter().filter(|&it| self.is_static(it)) {
-                    if found.is_some_and(|found| !found.field.is_same(field)) {
+                for field in fields.into_iter().filter(|it| it.is_static()) {
+                    if found.is_some_and(|found| found.field.place() != field.place()) {
                         return Err(Diagnostic::semantic(
                             name.span,
                             format!("reference to `{}` is ambiguous", name.text),

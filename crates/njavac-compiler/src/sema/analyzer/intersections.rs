@@ -147,7 +147,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     ) -> Result<Part, LibraryError> {
         self.part_with(id, |part| {
             let found = self.class.all.find_fields(part, &name.text, access)?;
-            Ok(found.usable.into_iter().any(|it| it.is_same(field)))
+            Ok(found
+                .usable
+                .into_iter()
+                .any(|it| it.place() == field.place()))
         })
     }
 

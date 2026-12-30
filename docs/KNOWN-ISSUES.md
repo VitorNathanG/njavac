@@ -20,10 +20,12 @@ Evidence: static inspection across `crates/njavac-compiler/src/{ast.rs,parser/,s
 | Nested `try` statements with `catch`, `finally`, or a resource; each resource of a list counts | 3,980 | 320 |
 | Nested `synchronized` statements | 3,980 | 380 |
 | Nested array creations `new int[]{new int[]{1}[0]}[0]` | 4,050 | 290 |
+| Chained assignments to a field `i = i = 1` | 5,670 | 570 |
 | Chained `?:` | 5,860 | 510 |
 | Flat `&&` chain | 5,920 | 570 |
 | Nested parenthesized `(a - (a - ...))` | 6,700 | 870 |
 | Nested indexing `a[a[0]]` | 9,160 | 510 |
+| Flat chain of field selections `n.n.n` | 13,760 | 3,420 |
 | Flat `a + a + ...` | 20,100 | 4,040 |
 | Nested array initializer braces `{{...}}` | 37,300 | 4,860 |
 

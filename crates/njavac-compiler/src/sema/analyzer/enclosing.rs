@@ -71,12 +71,9 @@ impl MethodAnalyzer<'_, '_, '_> {
 
     /// Record the use of an instance field of the enclosing class `class`. The value of a
     /// constant variable needs no instance.
-    pub(super) fn use_field_instance(&mut self, class: ClassId, field: ActiveTarget) {
-        let constant = match field {
-            ActiveTarget::Field { id, .. } => self.class.fields[id.index()].constant_value(),
-            ActiveTarget::LibraryField { id, .. } => {
-                self.expr_facts.library_field(id).constant.as_ref()
-            }
+    pub(super) fn use_field_instance(&mut self, class: ClassId, field: &ActiveTarget) {
+        let constant = match *field {
+            ActiveTarget::Field { field, .. } => self.field_constant(field),
             ActiveTarget::Local(_) | ActiveTarget::ArrayElement(_) => {
                 unreachable!("the target is a field")
             }

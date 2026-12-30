@@ -9,7 +9,7 @@ use crate::library::{
     ACC_ABSTRACT, ACC_PROTECTED, ACC_STATIC, Access, ClassFileRecord, LibraryError, Origin,
     SERIALIZABLE, Supertype, is_supertype,
 };
-use crate::sema::accessor::{AccessedMember, FieldUse};
+use crate::sema::accessor::FieldUse;
 use crate::sema::member::FoundField;
 use crate::sema::{FieldAccess, ResolvedCall, ResolvedVar};
 use crate::source_type::{ClassId, ClassType, ClassUse, UpperType};
@@ -28,13 +28,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     ) -> SemaResult<Option<ClassId>> {
         let members = self.class.all;
         if permission.bodies.len() < 2
-            || members.field_flags(field) & ACC_PROTECTED == 0
+            || field.record().flags & ACC_PROTECTED == 0
             || members.is_constant(field)
         {
             return Ok(None);
         }
         let permission = match access.enclosing_object() {
-            Some(object) if !members.is_static(field) => {
+            Some(object) if !field.is_static() => {
                 let object = UpperType::erased(ClassType::Source(object));
                 self.class.access_through(object)?
             }
@@ -42,16 +42,16 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         };
         let host = self.permitting_class(permission, |access| {
             let found = members.find_fields(ClassUse::erased(class), &name.text, access)?;
-            Ok(found.usable.iter().any(|it| it.is_same(field)))
+            Ok(found.usable.iter().any(|it| it.place() == field.place()))
         })?;
         if let Some(host) = host
-            && members.is_static(field)
+            && field.is_static()
         {
             let callee = Callee {
                 kind: CalleeKind::Field,
                 name,
             };
-            self.check_initialization(host, members.declaring_class(field), callee)?;
+            self.check_initialization(host, field.place().declaring(), callee)?;
         }
         Ok(host)
     }
@@ -118,27 +118,12 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let classes = self.class.classes;
         let facts = &mut *self.expr_facts;
         let variable = facts.variables[expr.index()].expect("the field is recorded");
-        let field = match variable {
-            ResolvedVar::Field { id, owner, .. } => {
-                let field = &self.class.fields[id.index()];
-                AccessedMember {
-                    variable,
-                    owner,
-                    name: &field.name,
-                    ty: field.ty,
-                    is_static: field.is_static,
-                }
-            }
-            ResolvedVar::LibraryField { id, .. } => {
-                let field = &facts.library_fields[id.0 as usize];
-                AccessedMember::of_library(field, variable)
-            }
-            ResolvedVar::Local(_) | ResolvedVar::Outer(_) | ResolvedVar::Accessed(_) => {
-                unreachable!("the expression denotes a field")
-            }
+        let ResolvedVar::Field { field, .. } = variable else {
+            unreachable!("the expression denotes a field")
         };
+        let member = field.facts(self.class.fields, &facts.library_fields);
         let accessors = &mut facts.accessors;
-        let id = accessors.add_field_use(classes, host, expr, &field, usage)?;
+        let id = accessors.add_field_use(classes, host, expr, variable, member, usage)?;
         facts.variables[expr.index()] = Some(ResolvedVar::Accessed(id));
         Ok(())
     }

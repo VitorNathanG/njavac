@@ -101,12 +101,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
             }
             // Each use in a class in the scope is checked.
             Some(ResolvedVar::Outer(_)) => return Ok(()),
-            Some(ResolvedVar::Field { id, .. }) => {
-                self.class.fields[id.index()].finality != Finality::Mutable
-            }
-            Some(ResolvedVar::LibraryField { id, .. }) => {
-                self.expr_facts.library_field(id).is_final
-            }
+            Some(ResolvedVar::Field { field, .. }) => self.field_facts(field).is_final,
             Some(ResolvedVar::Accessed(_)) | None => unreachable!("the resource is a variable"),
         };
         if is_final_field {

@@ -86,7 +86,7 @@ use accessor::{Accessors, NAME_PREFIX};
 use analyzer::AnalyzedConstructor;
 use capture::{AnonymousCreation, Captures, Environment, OuterVariable};
 pub(crate) use capture::{CapturedVariable, VariableId};
-use library_member::{LibraryField, Parameter, erased_signature, library_field};
+use library_member::{LibraryField, Parameter, erased_signature, field_type};
 use member::{FoundField, Members, NamedVariable};
 use qualified::{FoundSuperclasses, QualifiedSuperclasses};
 use relation::is_known_subtype;
@@ -110,11 +110,15 @@ impl LocalId {
 
 /// Stable identity of one field declared in the program.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct FieldId(usize);
+pub struct FieldId(u32);
 
 impl FieldId {
+    fn new(index: usize) -> Self {
+        Self(u32::try_from(index).expect("a program has fewer fields"))
+    }
+
     pub(crate) fn index(self) -> usize {
-        self.0
+        self.0 as usize
     }
 }
 
@@ -134,17 +138,73 @@ pub(crate) enum ResolvedVar {
     /// A local variable of the code around a local or anonymous class.
     Outer(VariableId),
     Field {
-        id: FieldId,
+        field: DeclaredField,
         /// The class that the reference in the class file names (JLS 25 §13.1).
         owner: ClassType,
         access: FieldAccess,
     },
-    LibraryField {
-        id: LibraryFieldId,
-        access: FieldAccess,
-    },
     /// A field that the code uses through accessors.
     Accessed(AccessedFieldId),
+}
+
+/// The declaration of a field that an expression selects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeclaredField {
+    Source(FieldId),
+    Library(LibraryFieldId),
+}
+
+impl DeclaredField {
+    /// `fields` are those of all source classes, and `library_fields` the selected ones of class
+    /// files.
+    fn facts<'a>(
+        self,
+        fields: &'a [FieldInfo],
+        library_fields: &'a [LibraryField],
+    ) -> FieldFacts<'a> {
+        match self {
+            Self::Source(id) => {
+                let field = &fields[id.index()];
+                FieldFacts {
+                    name: &field.name,
+                    ty: field.ty,
+                    is_static: field.is_static,
+                    is_final: field.is_final(),
+                }
+            }
+            Self::Library(id) => {
+                let field = &library_fields[id.0 as usize];
+                FieldFacts {
+                    name: &field.name,
+                    ty: field.ty,
+                    is_static: field.is_static,
+                    is_final: field.is_final,
+                }
+            }
+        }
+    }
+
+    /// The value of the field if it is a constant variable (JLS 25 §4.12.4).
+    fn constant<'a>(
+        self,
+        fields: &'a [FieldInfo],
+        library_fields: &'a [LibraryField],
+    ) -> Option<&'a CompileConstant> {
+        match self {
+            Self::Source(id) => fields[id.index()].constant_value(),
+            Self::Library(id) => library_fields[id.0 as usize].constant.as_ref(),
+        }
+    }
+}
+
+/// What the uses of a field need to know about its declaration, apart from its constant.
+#[derive(Clone, Copy)]
+pub(crate) struct FieldFacts<'a> {
+    pub(crate) name: &'a str,
+    /// The erasure of the declared type, which the descriptor has.
+    pub(crate) ty: Type,
+    pub(crate) is_static: bool,
+    pub(crate) is_final: bool,
 }
 
 /// Index of a selection of a library field in [`ExprFacts`].
@@ -490,7 +550,8 @@ struct ExprFacts {
     calls: Vec<ResolvedCall>,
     array_inits: Vec<Option<ArrayType>>,
     library_fields: Vec<LibraryField>,
-    library_field_ids: FxHashMap<(ClassType, String), LibraryFieldId>,
+    /// By the class that the reference names and the name of the field.
+    library_field_ids: FxHashMap<ClassType, FxHashMap<String, LibraryFieldId>>,
     accessors: Accessors,
     /// For each class, whether code reads the field with its enclosing instance.
     reads_outer_field: Vec<bool>,
@@ -640,14 +701,25 @@ impl ExprFacts {
         }
     }
 
-    /// The identifier of a field, the same for each selection from the same type.
-    fn library_field_id(&mut self, field: LibraryField) -> LibraryFieldId {
-        let key = (field.owner, field.name.clone());
-        *self.library_field_ids.entry(key).or_insert_with(|| {
-            let index = self.library_fields.len();
-            self.library_fields.push(field);
-            LibraryFieldId(u32::try_from(index).expect("a program has fewer selections"))
-        })
+    /// The identifier of `field`, the same for each selection as a member of `owner`. Its value has
+    /// the type `value`.
+    fn library_field_id(
+        &mut self,
+        classes: &ClassTable<'_>,
+        owner: ClassType,
+        field: &FieldRecord,
+        value: SourceType,
+    ) -> Result<LibraryFieldId, LibraryError> {
+        let ids = self.library_field_ids.entry(owner).or_default();
+        if let Some(&id) = ids.get(&field.name) {
+            return Ok(id);
+        }
+        let index = u32::try_from(self.library_fields.len());
+        let id = LibraryFieldId(index.expect("a program has fewer selections"));
+        let selected = LibraryField::new(classes, field, value)?;
+        self.library_fields.push(selected);
+        ids.insert(field.name.clone(), id);
+        Ok(id)
     }
 
     fn record_use_conversion(&mut self, expr: ExprId, conversion: UseConversion) {
@@ -656,10 +728,6 @@ impl ExprFacts {
 
     fn record_store_conversion(&mut self, assignment: ExprId, conversion: UseConversion) {
         record_conversion(&mut self.store_conversions, assignment, conversion);
-    }
-
-    fn library_field(&self, id: LibraryFieldId) -> &LibraryField {
-        &self.library_fields[id.0 as usize]
     }
 
     fn record_array_init(&mut self, id: ArrayInitId, ty: ArrayType) {
@@ -2090,16 +2158,16 @@ impl<'a> ClassContext<'a> {
         &self.fields[self.members.fields.clone()]
     }
 
-    /// Whether the analyzed class declares the field itself.
-    fn is_own_field(&self, field: FoundField<'_>) -> bool {
-        matches!(field, FoundField::Source(id) if self.members.fields.contains(&id.0))
+    /// The identity of the field if the analyzed class declares it itself.
+    fn own_field(&self, field: FoundField<'_>) -> Option<FieldId> {
+        let id = self.all.source_field(field)?;
+        self.members.fields.contains(&id.index()).then_some(id)
     }
 
     /// What the simple name `name`, which is not that of a variable of the analyzed code itself,
     /// denotes in the analyzed class or around it.
     fn variable_in_scope(&self, name: &Name) -> SemaResult<Option<NamedVariable<'a>>> {
-        if let Some(&id) = self.members.field_by_name.get(name.text.as_str()) {
-            let field = FoundField::Source(id);
+        if let Some(field) = self.all.declared_field(self.this_class(), &name.text) {
             return Ok(Some(NamedVariable::Field(self.this_class(), field)));
         }
         self.all
@@ -2225,7 +2293,14 @@ impl Headers {
 impl ClassMembers<'_> {
     /// The field at `position` among those of the class.
     fn field_at(&self, position: usize) -> FieldId {
-        FieldId(self.fields.start + position)
+        FieldId::new(self.fields.start + position)
+    }
+
+    /// The position among the fields of the class of the one that it declares as `name`.
+    #[inline]
+    fn position_of_field(&self, name: &str) -> Option<usize> {
+        let id = self.field_by_name.get(name)?;
+        Some(id.index() - self.fields.start)
     }
 }
 
@@ -2432,7 +2507,7 @@ fn collect_class_headers<'a>(
             ClassMember::Field(field) => {
                 for decl in &field.declarators {
                     let ty = resolve_declared_type(&field.ty, decl.extra_dims, scope)?;
-                    let id = FieldId(fields.len());
+                    let id = FieldId::new(fields.len());
                     let member_order = MemberOrder(next_order);
                     next_order += 1;
                     let finality = match (field.modifiers.is_final(), decl.init.is_some()) {
@@ -2638,8 +2713,7 @@ fn resolve_constant_values(
     }
 
     enum Variable<'a> {
-        /// A field and the class that has it.
-        Field(ClassType, FoundField<'a>),
+        Field(FoundField<'a>),
         /// A local variable around a local class.
         Outer(VariableId),
     }
@@ -2689,29 +2763,27 @@ fn resolve_constant_values(
                 .members
                 .variable_in_scope(scope, self.environment, name);
             Some(match self.found(variable)? {
-                Some(NamedVariable::Field(class, field)) => {
-                    Some(Variable::Field(ClassType::Source(class), field))
-                }
+                Some(NamedVariable::Field(_, field)) => Some(Variable::Field(field)),
                 Some(NamedVariable::Outer(_, variable)) => Some(Variable::Outer(variable.id)),
                 None => {
                     let imported = self.found(self.members.imported_field(scope, name))?;
-                    imported.map(|it| Variable::Field(it.owner, it.field))
+                    imported.map(|it| Variable::Field(it.field))
                 }
             })
         }
 
-        /// The type and the value of a field of `owner`.
+        /// The type and the value of `field`.
         fn field_fact(
             &mut self,
-            owner: ClassType,
             field: FoundField<'a>,
             span: Span,
         ) -> Option<(SourceType, ConstantFact)> {
-            let (ty, constant) = match field {
-                FoundField::Source(id) => (self.fields[id.0].source_type, self.resolve_field(id)),
-                FoundField::Library { field, view, .. } => {
-                    let field = library_field(self.classes, owner, field, view, span);
-                    let (field, ty) = self.found(field)?;
+            let (ty, constant) = match self.members.source_field(field) {
+                Some(id) => (self.fields[id.index()].source_type, self.resolve_field(id)),
+                None => {
+                    let record = field.record();
+                    let ty = self.found(field_type(self.classes, record, field.view(), span))?;
+                    let field = self.answer(LibraryField::new(self.classes, record, ty))?;
                     (ty, field.constant)
                 }
             };
@@ -2810,7 +2882,7 @@ fn resolve_constant_values(
         }
 
         fn resolve_field(&mut self, id: FieldId) -> Option<CompileConstant> {
-            let field = &self.fields[id.0];
+            let field = &self.fields[id.index()];
             if let Some(known) = field.constant_value.get() {
                 return known.clone();
             }
@@ -2888,17 +2960,17 @@ fn resolve_constant_values(
                     Value(CompileConstant::String(s.clone())),
                 )),
                 ExprKind::Name(name) => {
-                    let user_field = &self.fields[user.0];
-                    let (owner, field) = match self.simple_name(name, user_field.owner)?? {
-                        Variable::Field(owner, field) => (owner, field),
+                    let user_field = &self.fields[user.index()];
+                    let field = match self.simple_name(name, user_field.owner)?? {
+                        Variable::Field(field) => field,
                         Variable::Outer(id) => {
                             let OuterVariable { ty, constant, .. } = self.captures.variable(id);
                             let fact = constant.clone();
                             return Some((*ty, fact.map_or(NonConstant, Value)));
                         }
                     };
-                    if let FoundField::Source(id) = field {
-                        let target = &self.fields[id.0];
+                    if let Some(id) = self.members.source_field(field) {
+                        let target = &self.fields[id.index()];
                         if target.owner == user_field.owner
                             && target.is_static == user_field.is_static
                             && target.member_order >= user_field.member_order
@@ -2906,10 +2978,10 @@ fn resolve_constant_values(
                             return Some((target.source_type, NonConstant));
                         }
                     }
-                    self.field_fact(owner, field, name.span)
+                    self.field_fact(field, name.span)
                 }
                 ExprKind::Select { qualifier, name } => {
-                    let user = self.fields[user.0].owner;
+                    let user = self.fields[user.index()].owner;
                     let owner = self.qualifier_class(*qualifier, user)?;
                     let access = self.scopes[user.index()].access;
                     let field = self.found(self.members.find_field(
@@ -2917,9 +2989,8 @@ fn resolve_constant_values(
                         name,
                         access,
                     ))??;
-                    let (ty, fact) = self.field_fact(owner, field, name.span)?;
-                    let is_static = self.members.is_static(field);
-                    Some((ty, if is_static { fact } else { NonConstant }))
+                    let (ty, fact) = self.field_fact(field, name.span)?;
+                    Some((ty, if field.is_static() { fact } else { NonConstant }))
                 }
                 ExprKind::Paren(inner) => {
                     let (ty, fact) = self.eval_expr(*inner, user)?;
@@ -2958,7 +3029,7 @@ fn resolve_constant_values(
                     Some((target.into(), fold_cast(target, &inner_fact)))
                 }
                 ExprKind::ReferenceCast { ty, expr: inner } => {
-                    let scope = self.scopes[self.fields[user.0].owner.index()];
+                    let scope = self.scopes[self.fields[user.index()].owner.index()];
                     let target = self.found(resolve_type(&ty.base, ty.dims, ty.span, scope))?;
                     let (_, fact) = self.eval_expr(*inner, user)?;
                     Some((target, fold_reference_cast(target, &fact)))
@@ -3052,7 +3123,7 @@ fn resolve_constant_values(
     };
     for class in context.classes.with_member_classes(context.this_class()) {
         for position in context.all.of(class).fields.clone() {
-            resolver.resolve_field(FieldId(position));
+            resolver.resolve_field(FieldId::new(position));
         }
     }
     match resolver.failure {
@@ -3072,11 +3143,16 @@ impl<'l> Analysis<'l> {
     }
 
     pub fn field(&self, id: FieldId) -> &FieldInfo {
-        &self.fields[id.0]
+        &self.fields[id.index()]
     }
 
-    pub(crate) fn library_field(&self, id: LibraryFieldId) -> &LibraryField {
-        self.expr_facts.library_field(id)
+    pub(crate) fn field_facts(&self, field: DeclaredField) -> FieldFacts<'_> {
+        field.facts(&self.fields, &self.expr_facts.library_fields)
+    }
+
+    /// The value of a field that is a constant variable.
+    pub(crate) fn field_constant(&self, field: DeclaredField) -> Option<&CompileConstant> {
+        field.constant(&self.fields, &self.expr_facts.library_fields)
     }
 
     pub(crate) fn classes(&self) -> &ClassTable<'l> {
@@ -3684,6 +3760,7 @@ mod tests {
     #[test]
     fn dense_fact_layouts_stay_compact() {
         assert!(std::mem::size_of::<SourceType>() <= 8);
+        assert!(std::mem::size_of::<Option<super::ResolvedVar>>() <= 16);
         assert!(std::mem::size_of::<Option<SourceType>>() <= 8);
         assert!(std::mem::size_of::<crate::source_type::TypeArgument>() <= 9);
         assert_eq!(std::mem::size_of::<ExprKind>(), 48);

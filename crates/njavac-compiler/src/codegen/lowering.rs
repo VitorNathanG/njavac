@@ -26,8 +26,8 @@ use crate::desugar::{
 use crate::diagnostic::CompileResult;
 use crate::fxhash::FxHashMap;
 use crate::sema::{
-    Analysis, EnclosingInstance, FieldInfo, MethodInfo, ResolvedInvocation, all_parameter_types,
-    exception_name,
+    Analysis, DeclaredField, EnclosingInstance, FieldInfo, MethodInfo, ResolvedInvocation,
+    all_parameter_types, exception_name,
 };
 use crate::source_type::ClassType;
 use crate::span::Span;
@@ -426,8 +426,8 @@ impl<'m> Gen<'_, 'm> {
             self.emit_this()?;
         }
         self.gen_var_init(value, field.ty)?;
-        self.emit_put_field(SelectedField::Source {
-            id: field.id,
+        self.emit_put_field(SelectedField::Direct {
+            field: DeclaredField::Source(field.id),
             owner: ClassType::Source(field.owner),
         })
     }

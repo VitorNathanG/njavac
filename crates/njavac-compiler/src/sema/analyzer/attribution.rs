@@ -72,31 +72,16 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     self.expr_facts.captures.variable(id).constant.clone()
                 }
                 Some(ResolvedVar::Field {
-                    id,
+                    field,
                     access: FieldAccess::Direct | FieldAccess::Enclosing(_),
                     ..
-                }) => self.class.fields[id.index()].constant_value().cloned(),
-                Some(ResolvedVar::LibraryField {
-                    id,
-                    access: FieldAccess::Direct | FieldAccess::Enclosing(_),
-                }) => self.expr_facts.library_field(id).constant.clone(),
+                }) => self.field_constant(field).cloned(),
                 // JLS 25 §15.29 admits only simple names and `TypeName.Identifier`.
-                Some(
-                    ResolvedVar::Field {
-                        access:
-                            FieldAccess::Expression
-                            | FieldAccess::Super
-                            | FieldAccess::EnclosingSuper(_),
-                        ..
-                    }
-                    | ResolvedVar::LibraryField {
-                        access:
-                            FieldAccess::Expression
-                            | FieldAccess::Super
-                            | FieldAccess::EnclosingSuper(_),
-                        ..
-                    },
-                )
+                Some(ResolvedVar::Field {
+                    access:
+                        FieldAccess::Expression | FieldAccess::Super | FieldAccess::EnclosingSuper(_),
+                    ..
+                })
                 // No constant variable needs an accessor.
                 | Some(ResolvedVar::Accessed(_))
                 | None => None,
@@ -253,7 +238,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             let access = FieldAccess::Expression;
             let mut target =
                 self.resolve_member_field(expr, upper, name, access, !is_this, usage)?;
-            if let ActiveTarget::LibraryField { object, .. } = &mut target {
+            if let ActiveTarget::Field { object, .. } = &mut target {
                 *object = Some(receiver);
             }
             if is_own
@@ -329,7 +314,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             Some(id) => self.part_for_field(id, field, name, permission)?,
             None => searched.class,
         };
-        if access == FieldAccess::Direct && !self.class.all.is_static(field) {
+        if access == FieldAccess::Direct && !field.is_static() {
             return Err(Diagnostic::semantic(
                 name.span,
                 format!(
@@ -341,7 +326,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
         let host = self.field_host(class, field, name, access, permission)?;
         let target = self.record_field(expr, field, class, access, name, is_qualified)?;
-        self.find_lower_bound(self.target_type(target), usage)?;
+        self.find_lower_bound(self.target_type(&target), usage)?;
         if let Some(host) = host {
             self.use_field_accessors(host, expr, usage)?;
         }
@@ -1034,8 +1019,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 )?,
                 (None, _) => unreachable!("only `super` is no value"),
             };
-            self.record_field_value(step, target, name.span)?;
-            let ty = self.target_type(target);
+            self.record_field_value(step, &target, name.span)?;
+            let ty = self.target_type(&target);
             self.record_expr_facts(step, exprs, ty, DirectAttribution::Leaf);
             ty
         } else {
@@ -1054,9 +1039,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     let usage = FieldUse::Read;
                     let target =
                         self.resolve_member_field(step, upper, name, access, !is_this, usage)?;
-                    self.require_target_assigned(target, name.span)?;
-                    self.record_field_value(step, target, name.span)?;
-                    let field_ty = self.target_type(target);
+                    self.require_target_assigned(&target, name.span)?;
+                    self.record_field_value(step, &target, name.span)?;
+                    let field_ty = self.target_type(&target);
                     self.record_expr_facts(step, exprs, field_ty, DirectAttribution::Leaf);
                     field_ty
                 }
@@ -1573,7 +1558,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             unreachable!()
         };
         let span = exprs.span(exprs.unwrap_parens(target));
-        let var = self.resolve_target(target, exprs, FieldUse::Assign)?;
+        let var = &self.resolve_target(target, exprs, FieldUse::Assign)?;
         self.require_target_writable(var, span)?;
         let target_ty = self.target_type(var);
         if target_ty.is_of_type_variable() {
@@ -1611,7 +1596,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     fn validate_assigned_to_variable(
         &mut self,
         value: ExprId,
-        target: ActiveTarget,
+        target: &ActiveTarget,
         exprs: &ExprArena,
     ) -> SemaResult<SourceType> {
         let ty = self.target_type(target);
@@ -1644,7 +1629,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
 
     /// Whether `String` is a subtype of the type of `target`, a reference type that is no type
     /// variable and no array of one, also by a path through a lower bound (JLS 25 §5.5, §15.26.2).
-    fn is_string_below(&self, target: ActiveTarget) -> Result<Certain, LibraryError> {
+    fn is_string_below(&self, target: &ActiveTarget) -> Result<Certain, LibraryError> {
         let string = SourceType::string();
         let ty = self.target_type(target);
         if self.is_below_by_class(string, ty)? {
@@ -1656,7 +1641,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
 
     /// Whether a `String` can be cast to the type of `target`, a type variable or an array of one
     /// (JLS 25 §5.1.5, §5.1.6.1).
-    fn is_string_castable(&self, target: ActiveTarget) -> Result<Certain, LibraryError> {
+    fn is_string_castable(&self, target: &ActiveTarget) -> Result<Certain, LibraryError> {
         let classes = self.class.classes;
         let ty = self.target_type(target);
         let string = UpperType::erased(ClassType::String);
@@ -1682,7 +1667,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     fn convert_concatenation(
         &mut self,
         expr: ExprId,
-        target: ActiveTarget,
+        target: &ActiveTarget,
         span: Span,
     ) -> SemaResult<()> {
         let classes = self.class.classes;
@@ -1700,7 +1685,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// Where a value goes that is assigned to `target`.
-    fn place_of_variable(&self, target: ActiveTarget, is_conditional: bool) -> Place {
+    fn place_of_variable(&self, target: &ActiveTarget, is_conditional: bool) -> Place {
         let upper = self.class.classes.upper(self.target_type(target)).ty();
         match self.declared_field_type(target) {
             Some(declared) => {
@@ -1716,7 +1701,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     /// Check that a numeric compound assignment to `target` or an increment or decrement
     /// of it, can store its boxed result (JLS 25 §5.5, §15.15.1). If the type of `target` is a type
     /// variable, the result has the wrapper class that bounds it.
-    fn require_storable_result(&self, target: ActiveTarget, span: Span) -> SemaResult<()> {
+    fn require_storable_result(&self, target: &ActiveTarget, span: Span) -> SemaResult<()> {
         let ty = self.target_type(target);
         if !ty.is_type_variable() {
             return Ok(());
@@ -1732,10 +1717,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
 
     /// That a value of the type `ty` does not convert to the type of `target`, a type variable or
     /// an array of one.
-    fn not_within_variable(&self, ty: SourceType, target: ActiveTarget, span: Span) -> Diagnostic {
+    fn not_within_variable(&self, ty: SourceType, target: &ActiveTarget, span: Span) -> Diagnostic {
         let ty = ty.source_name(self.class.classes);
         let kind = kind_of_variable(self.target_type(target));
-        let target = match target {
+        let target = match *target {
             ActiveTarget::ArrayElement(_) => "an array element",
             _ => "a field",
         };
@@ -1744,9 +1729,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Diagnostic::semantic(span, message)
     }
 
-    fn unsupported_assignment(&self, target: ActiveTarget, span: Span) -> Diagnostic {
-        let target = if let ActiveTarget::LibraryField { id, .. } = target {
-            format!("field `{}`", self.expr_facts.library_field(id).name)
+    fn unsupported_assignment(&self, target: &ActiveTarget, span: Span) -> Diagnostic {
+        let target = if let ActiveTarget::Field { field, .. } = *target {
+            format!("field `{}`", self.field_facts(field).name)
         } else {
             let ty = self.target_type(target);
             if ty.is_of_type_variable() {
@@ -1769,7 +1754,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             unreachable!()
         };
         let span = exprs.span(exprs.unwrap_parens(target));
-        let var = self.resolve_target(target, exprs, FieldUse::Update)?;
+        let var = &self.resolve_target(target, exprs, FieldUse::Update)?;
         self.require_target_writable(var, span)?;
         self.require_target_assigned(var, span)?;
         let target_ty = self.target_type(var);
@@ -1835,7 +1820,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         exprs: &ExprArena,
     ) -> SemaResult<(SourceType, Option<BoolFlowState>)> {
         let span = exprs.span(exprs.unwrap_parens(target));
-        let var = self.resolve_target(target, exprs, FieldUse::Update)?;
+        let var = &self.resolve_target(target, exprs, FieldUse::Update)?;
         self.require_target_writable(var, span)?;
         self.require_target_assigned(var, span)?;
         let target_ty = self.target_type(var);
@@ -3322,26 +3307,29 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Err(Diagnostic::unsupported_semantic(span, message).into())
     }
 
-    /// The type of the field `target` in its descriptor.
-    fn declared_field_type(&self, target: ActiveTarget) -> Option<Type> {
-        let ActiveTarget::LibraryField { id, .. } = target else {
-            return None;
-        };
-        Some(self.expr_facts.library_field(id).ty)
-    }
-
     /// Record the value of `expr`, which has the type of the field `target`.
     pub(super) fn record_field_value(
         &mut self,
         expr: ExprId,
-        target: ActiveTarget,
+        target: &ActiveTarget,
         span: Span,
     ) -> SemaResult<()> {
-        if let ActiveTarget::LibraryField { id, ty, .. } = target {
-            let declared = self.expr_facts.library_field(id).ty;
+        let ty = self.target_type(target);
+        if let Some(declared) = self.declared_field_type(target)
+            // Most values have the type of the declaration, which leaves nothing to decide.
+            && ty != SourceType::from(declared)
+        {
             self.record_read_value(expr, declared, ty, span)?;
         }
         Ok(())
+    }
+
+    /// The type of the field `target` in its descriptor.
+    fn declared_field_type(&self, target: &ActiveTarget) -> Option<Type> {
+        match *target {
+            ActiveTarget::Field { field, .. } => Some(self.field_facts(field).ty),
+            ActiveTarget::Local(_) | ActiveTarget::ArrayElement(_) => None,
+        }
     }
 
     /// Record the value of the element `expr` of `array`, if its type `ty` has several bounds or is
@@ -3656,13 +3644,13 @@ pub(super) struct Candidates<'c> {
 }
 
 /// What holds the variable `target`.
-fn holder_of(target: ActiveTarget) -> Holder {
-    match target {
-        ActiveTarget::LibraryField {
+fn holder_of(target: &ActiveTarget) -> Holder {
+    match *target {
+        ActiveTarget::Field {
             object, capture, ..
         } => Holder::Object(object, capture),
         ActiveTarget::ArrayElement(ty) => Holder::ArrayOf(ty),
-        ActiveTarget::Local(_) | ActiveTarget::Field { .. } => Holder::None,
+        ActiveTarget::Local(_) => Holder::None,
     }
 }
 

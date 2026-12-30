@@ -1,7 +1,6 @@
 use crate::ast::{ExprId, ExprKind};
 use crate::sema::{
-    AccessedFieldId, CompileConstant, FieldAccess, FieldId, LibraryFieldId, LocalId, ResolvedVar,
-    VariableId,
+    AccessedFieldId, CompileConstant, DeclaredField, FieldAccess, LocalId, ResolvedVar, VariableId,
 };
 use crate::source_type::{ClassId, ClassType};
 use crate::types::Type;
@@ -14,12 +13,12 @@ use super::Gen;
 /// A field that an expression selects.
 #[derive(Clone, Copy)]
 pub(super) enum SelectedField {
-    Source {
-        id: FieldId,
+    /// The code itself uses the field.
+    Direct {
+        field: DeclaredField,
         /// The class that the reference names.
         owner: ClassType,
     },
-    Library(LibraryFieldId),
     /// Accessors read and write the field.
     Accessed(AccessedFieldId),
 }
@@ -28,8 +27,11 @@ impl SelectedField {
     /// The field that `variable` denotes, and how the source selects it.
     pub(super) fn of(variable: ResolvedVar) -> (Self, FieldAccess) {
         match variable {
-            ResolvedVar::Field { id, owner, access } => (Self::Source { id, owner }, access),
-            ResolvedVar::LibraryField { id, access } => (Self::Library(id), access),
+            ResolvedVar::Field {
+                field,
+                owner,
+                access,
+            } => (Self::Direct { field, owner }, access),
             ResolvedVar::Local(_) | ResolvedVar::Outer(_) | ResolvedVar::Accessed(_) => {
                 unreachable!("the variable is a field")
             }

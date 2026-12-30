@@ -43,10 +43,7 @@ impl MethodAnalyzer<'_, '_, '_> {
                 | ExprKind::Logical { .. } => {}
                 ExprKind::Select { qualifier, .. } => {
                     match self.expr_facts.denoted_variable(expr) {
-                        Some(
-                            ResolvedVar::Field { access, .. }
-                            | ResolvedVar::LibraryField { access, .. },
-                        ) => {
+                        Some(ResolvedVar::Field { access, .. }) => {
                             let object = &exprs[exprs.unwrap_parens(*qualifier)];
                             if access == FieldAccess::Expression
                                 && !matches!(object, ExprKind::This(_) | ExprKind::Name(_))

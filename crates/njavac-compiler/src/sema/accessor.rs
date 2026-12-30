@@ -1,7 +1,7 @@
 //! The synthetic methods through which code of a nested class uses members that only a class
 //! around it can use. The nest gives access only to `private` members (JVMS 25 §5.4.4).
 
-use super::{FieldAccess, LibraryField, ResolvedCall, ResolvedInvocation, ResolvedVar};
+use super::{FieldAccess, FieldFacts, ResolvedCall, ResolvedInvocation, ResolvedVar};
 use crate::ast::ExprId;
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::library::LibraryError;
@@ -96,27 +96,6 @@ pub(super) struct Accessors {
     fields: Vec<AccessedField>,
 }
 
-/// The facts of a field that its accessors need.
-pub(super) struct AccessedMember<'a> {
-    pub(super) variable: ResolvedVar,
-    pub(super) owner: ClassType,
-    pub(super) name: &'a str,
-    pub(super) ty: Type,
-    pub(super) is_static: bool,
-}
-
-impl<'a> AccessedMember<'a> {
-    pub(super) fn of_library(field: &'a LibraryField, variable: ResolvedVar) -> Self {
-        Self {
-            variable,
-            owner: field.owner,
-            name: &field.name,
-            ty: field.ty,
-            is_static: field.is_static,
-        }
-    }
-}
-
 impl Accessors {
     pub(super) fn is_empty(&self) -> bool {
         self.accessors.is_empty()
@@ -130,31 +109,32 @@ impl Accessors {
         &self.fields[id.0 as usize]
     }
 
-    /// Record that `expr` uses `field` through accessors of `host`.
+    /// Record that `expr` uses the field `variable` with `facts` through accessors of `host`.
     pub(super) fn add_field_use(
         &mut self,
         classes: &ClassTable<'_>,
         host: ClassId,
         expr: ExprId,
-        field: &AccessedMember<'_>,
+        variable: ResolvedVar,
+        facts: FieldFacts<'_>,
         usage: FieldUse,
     ) -> Result<AccessedFieldId, LibraryError> {
         let read = match usage {
             FieldUse::Read | FieldUse::Update => {
-                Some(self.field_accessor(classes, host, field, OperationKind::Read)?)
+                Some(self.field_accessor(classes, host, variable, facts, OperationKind::Read)?)
             }
             FieldUse::Assign => None,
         };
         let write = match usage {
             FieldUse::Assign | FieldUse::Update => {
-                Some(self.field_accessor(classes, host, field, OperationKind::Write)?)
+                Some(self.field_accessor(classes, host, variable, facts, OperationKind::Write)?)
             }
             FieldUse::Read => None,
         };
         let id = AccessedFieldId(index(self.fields.len()));
         self.fields.push(AccessedField {
             expr,
-            variable: field.variable,
+            variable,
             read,
             write,
         });
@@ -165,24 +145,33 @@ impl Accessors {
         &mut self,
         classes: &ClassTable<'_>,
         host: ClassId,
-        field: &AccessedMember<'_>,
+        variable: ResolvedVar,
+        facts: FieldFacts<'_>,
         kind: OperationKind,
     ) -> Result<AccessorId, LibraryError> {
+        let FieldFacts {
+            name,
+            ty,
+            is_static,
+            ..
+        } = facts;
+        let ResolvedVar::Field { owner, .. } = variable else {
+            unreachable!("accessors use a field")
+        };
         let key = Key {
             host,
             kind,
-            owner: field.owner,
-            member: field.name.to_owned(),
+            owner,
+            member: name.to_owned(),
             descriptor: String::new(),
         };
-        let variable = field.variable;
         let (params, result, operation) = if kind == OperationKind::Read {
-            (Vec::new(), field.ty, AccessorOperation::Read(variable))
+            (Vec::new(), ty, AccessorOperation::Read(variable))
         } else {
-            let params = vec![field.ty];
+            let params = vec![ty];
             (params, Type::Void, AccessorOperation::Write(variable))
         };
-        self.accessor_for(classes, key, params, result, field.is_static, operation)
+        self.accessor_for(classes, key, params, result, is_static, operation)
     }
 
     /// The accessor of `host` that performs `call`.

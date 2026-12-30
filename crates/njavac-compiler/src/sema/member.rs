@@ -8,8 +8,8 @@ use super::{ClassMembers, FieldId, FieldInfo, MethodHeader, ResolvedInvocation};
 use crate::ast::Name;
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::library::{
-    ACC_PRIVATE, ACC_PROTECTED, Access, ClassFileRecord, FieldRecord, LibraryError, MethodPlace,
-    MethodRecord, Supertype, View, is_inherited,
+    ACC_PRIVATE, ACC_PROTECTED, Access, ClassFileRecord, FieldPlace, FieldRecord, LibraryError,
+    MethodPlace, MethodRecord, Supertype, View, is_inherited,
 };
 use crate::source_type::{Capture, CaptureId, ClassId, ClassType, ClassUse, SourceType, Unknown};
 use crate::span::Span;
@@ -25,28 +25,30 @@ pub(super) struct Members<'a> {
     pub(super) fields: &'a [FieldInfo],
 }
 
-/// The declaration of a field.
+/// A field that a search found.
 #[derive(Clone, Copy)]
-pub(super) enum FoundField<'a> {
-    Source(FieldId),
-    Library {
-        /// The class that declares the field.
-        declaring: &'a ClassFileRecord,
-        field: &'a FieldRecord,
-        view: MemberView<'a>,
-    },
+pub(super) struct FoundField<'a> {
+    place: FieldPlace<'a>,
+    /// How the searched type sees the type of the field, if that depends on it. Most fields need no
+    /// view, and writing one for each use of a field takes measurable time.
+    view: Option<MemberView<'a>>,
 }
 
-impl FoundField<'_> {
-    /// Each class file has one record.
-    pub(super) fn is_same(self, other: Self) -> bool {
-        match (self, other) {
-            (FoundField::Source(id), FoundField::Source(other)) => id == other,
-            (FoundField::Library { field, .. }, FoundField::Library { field: other, .. }) => {
-                std::ptr::eq(field, other)
-            }
-            _ => false,
-        }
+impl<'a> FoundField<'a> {
+    pub(super) fn place(self) -> FieldPlace<'a> {
+        self.place
+    }
+
+    pub(super) fn record(self) -> &'a FieldRecord {
+        self.place.field()
+    }
+
+    pub(super) fn view(self) -> MemberView<'a> {
+        self.view.unwrap_or(MemberView::DECLARED)
+    }
+
+    pub(super) fn is_static(self) -> bool {
+        self.record().is_static()
     }
 }
 
@@ -297,25 +299,41 @@ impl<'a> Members<'a> {
         })
     }
 
-    /// `field` of `declaring`, the class at `position` of the hierarchy of `class`.
-    fn library_field(
+    /// The field at `place`, which a search in `class` finds in the type at `position` of its
+    /// hierarchy.
+    // Each use of a field needs this.
+    #[inline]
+    fn found_field(
         self,
         class: ClassUse,
         capture: CaptureId,
         position: usize,
-        declaring: &'a ClassFileRecord,
-        field: &'a FieldRecord,
+        place: FieldPlace<'a>,
     ) -> Result<FoundField<'a>, LibraryError> {
+        let field = place.field();
         let view = if field.ty.generic.is_some() && !field.is_static() {
-            self.member_view(class, capture, position)?
+            Some(self.member_view(class, capture, position)?)
         } else {
-            MemberView::DECLARED
+            None
         };
-        Ok(FoundField::Library {
-            declaring,
-            field,
-            view,
+        Ok(FoundField { place, view })
+    }
+
+    /// The field `name` that `class` declares.
+    #[inline]
+    pub(super) fn declared_field(self, class: ClassId, name: &str) -> Option<FoundField<'a>> {
+        let position = self.of(class).position_of_field(name)?;
+        Some(FoundField {
+            place: FieldPlace::new(self.classes.source_record(class), position),
+            view: None,
         })
+    }
+
+    /// The identity of `field` if a class of the source declares it.
+    #[inline]
+    pub(super) fn source_field(self, field: FoundField<'_>) -> Option<FieldId> {
+        let class = field.place.declaring().source_class()?;
+        Some(self.of(class).field_at(field.place.position()))
     }
 
     /// The method or constructor at `place`, which a search in `class` finds in the type at
@@ -368,24 +386,21 @@ impl<'a> Members<'a> {
         let class = searched.class;
         let capture = self.classes.new_capture(searched);
         let mut found = Found::nothing();
-        let own_field = match class {
-            ClassType::Source(id) => {
-                let own_field = self.of(id).field_by_name.get(name).copied();
-                if own_field.is_none() && !self.classes.has_supertypes(id) {
-                    return Ok(found);
-                }
-                own_field
+        if let ClassType::Source(id) = class {
+            if let Some(field) = self.declared_field(id, name) {
+                found.add(field.place.declaring(), field.record().flags, field, access);
+                return Ok(found);
             }
-            _ => None,
-        };
+            if !self.classes.has_supertypes(id) {
+                return Ok(found);
+            }
+        }
         let record = self.classes.record(class)?;
-        if let Some(field) = own_field {
-            let flags = self.fields[field.index()].flags();
-            found.add(record, flags, FoundField::Source(field), access);
-            return Ok(found);
-        } else if record.fields.iter().any(|it| it.name == name) {
-            for field in record.fields.iter().filter(|it| it.name == name) {
-                let member = self.library_field(searched, capture, 0, record, field)?;
+        if record.fields.iter().any(|it| it.name == name) {
+            let own_fields = record.fields.iter().enumerate();
+            for (position, field) in own_fields.filter(|(_, it)| it.name == name) {
+                let place = FieldPlace::new(record, position);
+                let member = self.found_field(searched, capture, 0, place)?;
                 found.add(record, field.flags, member, access);
             }
             return Ok(found);
@@ -393,13 +408,11 @@ impl<'a> Members<'a> {
         let types = self.classes.supertypes(class)?;
         for (owner, position) in recorded_fields(types, name) {
             let class = &types[owner].record;
-            let record = &class.fields[position];
-            let field = match class.source_class() {
-                Some(class) => FoundField::Source(self.of(class).field_at(position)),
-                None => self.library_field(searched, capture, owner, class, record)?,
-            };
-            if is_inherited(types, owner, record.flags) {
-                found.add(class, record.flags, field, access);
+            let place = FieldPlace::new(class, position);
+            let field = self.found_field(searched, capture, owner, place)?;
+            let flags = field.record().flags;
+            if is_inherited(types, owner, flags) {
+                found.add(class, flags, field, access);
             }
         }
         Ok(found)
@@ -487,37 +500,15 @@ impl<'a> Members<'a> {
         let fields = self.find_fields(class, name, access)?;
         let methods = self.find_methods(class, name, None, access)?;
         Ok(methods.undecided.is_some()
-            || fields.usable.into_iter().any(|it| self.is_static(it))
+            || fields.usable.into_iter().any(FoundField::is_static)
             || methods.usable.iter().any(|it| it.record().is_static()))
-    }
-
-    /// The class that declares `field`.
-    pub(super) fn declaring_class(self, field: FoundField<'a>) -> &'a ClassFileRecord {
-        match field {
-            FoundField::Source(id) => self.classes.source_record(self.fields[id.index()].owner),
-            FoundField::Library { declaring, .. } => declaring,
-        }
-    }
-
-    pub(super) fn field_flags(self, field: FoundField<'_>) -> u16 {
-        match field {
-            FoundField::Source(id) => self.fields[id.index()].flags(),
-            FoundField::Library { field, .. } => field.flags,
-        }
     }
 
     /// Whether the field is a constant variable (JLS 25 §4.12.4).
     pub(super) fn is_constant(self, field: FoundField<'_>) -> bool {
-        match field {
-            FoundField::Source(id) => self.fields[id.index()].constant_value().is_some(),
-            FoundField::Library { field, .. } => field.constant.is_some(),
-        }
-    }
-
-    pub(super) fn is_static(self, field: FoundField<'_>) -> bool {
-        match field {
-            FoundField::Source(id) => self.fields[id.index()].is_static,
-            FoundField::Library { field, .. } => field.is_static(),
+        match self.source_field(field) {
+            Some(id) => self.fields[id.index()].constant_value().is_some(),
+            None => field.record().constant.is_some(),
         }
     }
 }

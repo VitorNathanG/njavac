@@ -331,24 +331,14 @@ impl<'m> Gen<'_, 'm> {
                 let variable = self.analysis.accessed_field(id).variable;
                 self.field_reference(SelectedField::of(variable).0)
             }
-            SelectedField::Source { id, owner } => {
-                let field = self.analysis.field(id);
+            SelectedField::Direct { field, owner } => {
+                let facts = self.analysis.field_facts(field);
                 FieldReference {
                     owner,
-                    name: &field.name,
-                    ty: field.ty,
-                    is_static: field.is_static,
-                    constant: field.constant_value(),
-                }
-            }
-            SelectedField::Library(id) => {
-                let field = self.analysis.library_field(id);
-                FieldReference {
-                    owner: field.owner,
-                    name: &field.name,
-                    ty: field.ty,
-                    is_static: field.is_static,
-                    constant: field.constant.as_ref(),
+                    name: facts.name,
+                    ty: facts.ty,
+                    is_static: facts.is_static,
+                    constant: self.analysis.field_constant(field),
                 }
             }
         }

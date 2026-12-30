@@ -49,7 +49,9 @@ const CLASSES: &str = "
     class Lost = <T:LGone;>{O}
     class OfHidden = <T:Lp/Hidden;>{O}
       field value Lp/Hidden;
+    class BelowSource : Src = <T:{N}>LSrc;
     class Use
+      belowSource()LBelowSource; = ()LBelowSource<-{S}>;
       field number {N}
       field ints LList; = LList<{I}>;
       field texts LList; = LList<{S}>;
@@ -170,6 +172,35 @@ fn a_value_is_cast_to_the_type_to_which_a_lower_bound_leads() {
             .filter_map(|it| it.strip_prefix("checkcast "))
             .collect();
         assert_eq!(found, casts, "{code}");
+    }
+}
+
+/// The type of the object has a capture, although no class of the source has type parameters.
+#[test]
+fn a_lower_bound_counts_for_a_field_of_the_source() {
+    let (_root, library) = library();
+    for code in [
+        "u.belowSource().number = \"x\";",
+        "u.belowSource().number = b ? \"x\" : n;",
+        "u.belowSource().number += \"x\";",
+    ] {
+        let program = in_method(&format!("{code} return n;"));
+        let found = references(
+            &library,
+            &format!("{program} class Src {{ Number number; }}"),
+        );
+        let casts = found.iter().filter(|it| it.starts_with("checkcast"));
+        assert_eq!(
+            casts.collect::<Vec<_>>(),
+            ["checkcast java/lang/Number"],
+            "{code}"
+        );
+        let fields = found.iter().filter(|it| it.contains(".number:"));
+        let mut fields = fields.peekable();
+        assert!(fields.peek().is_some(), "{code}: {found:?}");
+        for field in fields {
+            assert!(field.contains("BelowSource.number:"), "{code}: {field}");
+        }
     }
 }
 

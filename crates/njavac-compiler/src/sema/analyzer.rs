@@ -35,7 +35,7 @@ use super::accessor::FieldUse;
 use super::capture::{AnonymousCreation, Environment, OuterVariable, VariableId, VisibleVariable};
 use super::constants::{CompileConstant, PrimitiveConstant};
 use super::conversion::{Context, Holder, conversion};
-use super::library_member::{Parameter, library_field};
+use super::library_member::{Parameter, field_type};
 use super::member::{FoundField, NamedVariable};
 use super::scope;
 use super::static_import::ImportedField;
@@ -43,10 +43,10 @@ use super::subtyping::{boxed_value, uses_library};
 use super::throws::Thrown;
 use super::{
     ASSERTIONS_DISABLED, Arguments, CallReceiver, ClassContext, ClosedResource, ConstructorCall,
-    ConstructorId, ConstructorInfo, EnclosingInstance, ExprFacts, FieldAccess, FieldId, Finality,
-    LibraryFieldId, LocalId, LocalInfo, MemberOrder, MethodHeader, MethodInfo, ResolvedCall,
-    ResolvedInvocation, ResolvedVar, SwitchDispatch, SwitchPlan, UseConversion, java_string_hash,
-    resolve_declared_type,
+    ConstructorId, ConstructorInfo, DeclaredField, EnclosingInstance, ExprFacts, FieldAccess,
+    FieldFacts, FieldId, Finality, LocalId, LocalInfo, MemberOrder, MethodHeader, MethodInfo,
+    ResolvedCall, ResolvedInvocation, ResolvedVar, SwitchDispatch, SwitchPlan, UseConversion,
+    java_string_hash, resolve_declared_type,
 };
 
 /// Dense active-scope index for DA/DU tracking. Indices `0..blank_final_count`
@@ -71,19 +71,15 @@ struct ResolvedLocal {
 enum ActiveTarget {
     Local(ResolvedLocal),
     Field {
-        id: FieldId,
-        /// Whether anything but `this` qualifies the field, or another class declares it.
-        qualified: bool,
-    },
-    /// A field of a library class. It is always initialized.
-    LibraryField {
-        id: LibraryFieldId,
+        field: DeclaredField,
         /// The type here, which can name type variables of `capture`.
         ty: SourceType,
         /// The type of the value before the dot, if the field is a member of one.
         object: Option<SourceType>,
         /// The capture of the type of the object.
         capture: Option<Capture>,
+        /// Whether anything but `this` qualifies the field.
+        is_qualified: bool,
     },
     /// An array element of this type: never `final` and always initialized.
     ArrayElement(SourceType),
@@ -1122,49 +1118,42 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         name: &Name,
         is_qualified: bool,
     ) -> SemaResult<ActiveTarget> {
-        let (target, var, ty, is_inherited) = match field {
-            FoundField::Source(id) => {
-                let info = &self.class.fields[id.index()];
-                let is_inherited = owner != ClassType::Source(info.owner);
-                let target = ActiveTarget::Field {
-                    id,
-                    qualified: is_qualified || !self.class.is_own_field(field),
-                };
-                let var = ResolvedVar::Field { id, owner, access };
-                (target, var, info.source_type, is_inherited)
-            }
-            FoundField::Library {
-                declaring,
-                field: record,
-                view,
-            } => {
-                let classes = self.class.classes;
-                let (field, ty) = library_field(classes, owner, record, view, name.span)?;
-                let id = self.expr_facts.library_field_id(field);
-                let target = ActiveTarget::LibraryField {
-                    id,
-                    ty,
-                    object: None,
-                    capture: view.capture(),
-                };
-                let own = self.class.classes.record(owner)?;
-                let is_inherited = !declaring.is_same(own);
-                (
-                    target,
-                    ResolvedVar::LibraryField { id, access },
-                    ty,
-                    is_inherited,
-                )
+        let classes = self.class.classes;
+        let (id, ty) = match self.class.all.source_field(field) {
+            Some(id) => (
+                DeclaredField::Source(id),
+                self.class.fields[id.index()].source_type,
+            ),
+            None => {
+                let record = field.record();
+                let ty = field_type(classes, record, field.view(), name.span)?;
+                let facts = &mut self.expr_facts;
+                let id = facts.library_field_id(classes, owner, record, ty)?;
+                (DeclaredField::Library(id), ty)
             }
         };
         // The class file names the field as a member of `owner`, which can have or inherit a
         // synthetic field with this name and type.
-        if is_inherited && name.text == ASSERTIONS_DISABLED && ty.is_boolean() {
+        if name.text == ASSERTIONS_DISABLED
+            && ty.is_boolean()
+            && !field.place().declaring().is_same(classes.record(owner)?)
+        {
             let message = format!("an inherited field `{ASSERTIONS_DISABLED}` is unsupported");
             return Err(Diagnostic::unsupported_semantic(name.span, message).into());
         }
-        self.expr_facts.record_variable(expr, var);
-        Ok(target)
+        let variable = ResolvedVar::Field {
+            field: id,
+            owner,
+            access,
+        };
+        self.expr_facts.record_variable(expr, variable);
+        Ok(ActiveTarget::Field {
+            field: id,
+            ty,
+            object: None,
+            capture: field.view().capture(),
+            is_qualified,
+        })
     }
 
     /// Resolve the name `expr`, which is no local of the analyzed body: as a field that the
@@ -1187,7 +1176,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         };
         let owner = ClassType::Source(class);
         self.check_unqualified_field_context(class, field, name, is_simple_assign)?;
-        let is_enclosing = class != self.class.this_class() && !self.class.all.is_static(field);
+        let is_enclosing = class != self.class.this_class() && !field.is_static();
         let (access, permission) = if is_enclosing {
             let through = self.class.access_through(UpperType::erased(owner))?;
             (FieldAccess::Enclosing(class), through)
@@ -1195,15 +1184,12 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             (FieldAccess::Direct, self.scope.access)
         };
         let host = self.field_host(owner, field, name, access, permission)?;
-        if !is_simple_assign
-            && let FoundField::Source(id) = field
-            && self.class.is_own_field(field)
-        {
+        if !is_simple_assign && let Some(id) = self.class.own_field(field) {
             self.check_unqualified_field_order(id, name.span)?;
         }
         let target = self.record_field(expr, field, owner, access, name, false)?;
         if is_enclosing {
-            self.use_field_instance(class, target);
+            self.use_field_instance(class, &target);
         }
         if let Some(host) = host {
             self.use_field_accessors(host, expr, usage)?;
@@ -1221,7 +1207,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         name: &Name,
         is_simple_assign: bool,
     ) -> SemaResult<()> {
-        if self.class.all.is_static(field) {
+        if field.is_static() {
             return Ok(());
         }
         if !self.reaches_instance(class) {
@@ -1251,15 +1237,12 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     /// `this`. Before the constructor call returns, it cannot assign an instance field
     /// that is inherited or has an initializer.
     fn check_early_assignment(&self, field: FoundField<'_>, name: &Name) -> SemaResult<()> {
-        if !self.early_construction || self.class.all.is_static(field) {
+        if !self.early_construction || field.is_static() {
             return Ok(());
         }
-        let FoundField::Source(id) = field else {
+        let Some(id) = self.class.own_field(field) else {
             return Err(early_field_reference(name).into());
         };
-        if !self.class.is_own_field(field) {
-            return Err(early_field_reference(name).into());
-        }
         if self.class.fields[id.index()].init.is_some() {
             return Err(Diagnostic::semantic(
                 name.span,
@@ -1317,7 +1300,10 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                         Some(NamedVariable::Outer(..)) => None,
                         None => self.class.imported_field(name)?.map(|it| it.field),
                     };
-                    matches!(field, Some(FoundField::Library { field, .. }) if field.constant.is_none())
+                    field.is_some_and(|it| {
+                        let is_of_source = self.class.all.source_field(it).is_some();
+                        !is_of_source && it.record().constant.is_none()
+                    })
                 }
                 _ => false,
             };
@@ -1337,9 +1323,9 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         }
         match self.resolve_outer_name(expr, name, FieldUse::Read)? {
             OuterTarget::Field(target) => {
-                self.require_target_assigned(target, name.span)?;
-                self.record_field_value(expr, target, name.span)?;
-                Ok(self.target_type(target))
+                self.require_target_assigned(&target, name.span)?;
+                self.record_field_value(expr, &target, name.span)?;
+                Ok(self.target_type(&target))
             }
             OuterTarget::Variable(class, variable) => {
                 self.read_outer_variable(expr, name, class, variable)
@@ -1347,12 +1333,20 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         }
     }
 
-    fn target_type(&self, target: ActiveTarget) -> SourceType {
-        match target {
+    fn target_type(&self, target: &ActiveTarget) -> SourceType {
+        match *target {
             ActiveTarget::Local(local) => self.local_type(local.id),
-            ActiveTarget::Field { id, .. } => self.class.fields[id.index()].source_type,
-            ActiveTarget::LibraryField { ty, .. } | ActiveTarget::ArrayElement(ty) => ty,
+            ActiveTarget::Field { ty, .. } | ActiveTarget::ArrayElement(ty) => ty,
         }
+    }
+
+    fn field_facts(&self, field: DeclaredField) -> FieldFacts<'_> {
+        field.facts(self.class.fields, &self.expr_facts.library_fields)
+    }
+
+    /// The value of a field that is a constant variable.
+    fn field_constant(&self, field: DeclaredField) -> Option<&CompileConstant> {
+        field.constant(self.class.fields, &self.expr_facts.library_fields)
     }
 
     fn local_type(&self, id: LocalId) -> SourceType {
@@ -1386,29 +1380,26 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         }
     }
 
-    fn mark_target_assigned(&mut self, target: ActiveTarget) {
-        match target {
+    fn mark_target_assigned(&mut self, target: &ActiveTarget) {
+        match *target {
             ActiveTarget::Local(local) => self.mark_local_assigned(local),
             ActiveTarget::Field {
-                id,
-                qualified: false,
+                field: DeclaredField::Source(id),
+                is_qualified: false,
+                ..
             } => {
                 if let Some(active) = self.tracked_blank_final(id) {
                     self.mark_blank_field_assigned(active);
                 }
             }
-            ActiveTarget::Field {
-                qualified: true, ..
-            }
-            | ActiveTarget::LibraryField { .. }
-            | ActiveTarget::ArrayElement(_) => {}
+            ActiveTarget::Field { .. } | ActiveTarget::ArrayElement(_) => {}
         }
     }
 
     /// Record an assignment to a variable that is blank `final` or not `final`, before the
     /// variable counts as assigned.
-    fn record_assignment(&mut self, target: ActiveTarget, span: Span) {
-        let active = match target {
+    fn record_assignment(&mut self, target: &ActiveTarget, span: Span) {
+        let active = match *target {
             ActiveTarget::Local(local) => {
                 let is_first = self.assignments[local.id.0] == Assignments::WhereUnassigned
                     && self.flow.du.contains(local.active);
@@ -1419,19 +1410,16 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 local.active
             }
             ActiveTarget::Field {
-                id,
-                qualified: false,
+                field: DeclaredField::Source(id),
+                is_qualified: false,
+                ..
             } => {
                 let Some(active) = self.tracked_blank_final(id) else {
                     return;
                 };
                 active
             }
-            ActiveTarget::Field {
-                qualified: true, ..
-            }
-            | ActiveTarget::LibraryField { .. }
-            | ActiveTarget::ArrayElement(_) => return,
+            ActiveTarget::Field { .. } | ActiveTarget::ArrayElement(_) => return,
         };
         let Some(&loop_idx) = self.active_loops.last() else {
             return;
@@ -1448,8 +1436,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         loop_state.record_first_assign(active, span);
     }
 
-    fn require_target_writable(&self, target: ActiveTarget, span: Span) -> SemaResult<()> {
-        match target {
+    fn require_target_writable(&self, target: &ActiveTarget, span: Span) -> SemaResult<()> {
+        match *target {
             ActiveTarget::Local(local) => {
                 if self.locals[local.id.0].finality == Finality::NonBlankFinal {
                     return Err(Diagnostic::semantic(
@@ -1463,30 +1451,24 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 }
                 Ok(())
             }
-            ActiveTarget::Field { id, qualified } => {
-                let field = &self.class.fields[id.index()];
-                let forbidden = match field.finality {
-                    Finality::Mutable => false,
-                    Finality::NonBlankFinal => true,
-                    Finality::BlankFinal => qualified || self.tracked_blank_final(id).is_none(),
+            ActiveTarget::Field {
+                field,
+                is_qualified,
+                ..
+            } => {
+                let is_writable = match field {
+                    // The analyzed code can be where a blank field is assigned.
+                    DeclaredField::Source(id)
+                        if self.class.fields[id.index()].finality == Finality::BlankFinal =>
+                    {
+                        !is_qualified && self.tracked_blank_final(id).is_some()
+                    }
+                    _ => !self.field_facts(field).is_final,
                 };
-                if forbidden {
-                    return Err(Diagnostic::semantic(
-                        span,
-                        format!("cannot assign a value to final variable `{}`", field.name),
-                    )
-                    .into());
-                }
-                Ok(())
-            }
-            ActiveTarget::LibraryField { id, .. } => {
-                let field = self.expr_facts.library_field(id);
-                if field.is_final {
-                    return Err(Diagnostic::semantic(
-                        span,
-                        format!("cannot assign a value to final variable `{}`", field.name),
-                    )
-                    .into());
+                if !is_writable {
+                    let name = self.field_facts(field).name;
+                    let message = format!("cannot assign a value to final variable `{name}`");
+                    return Err(Diagnostic::semantic(span, message).into());
                 }
                 Ok(())
             }
@@ -1508,27 +1490,24 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         Ok(())
     }
 
-    fn require_target_assigned(&self, target: ActiveTarget, span: Span) -> SemaResult<()> {
-        match target {
+    fn require_target_assigned(&self, target: &ActiveTarget, span: Span) -> SemaResult<()> {
+        match *target {
             ActiveTarget::Local(local) => self.require_local_assigned(local, span),
             ActiveTarget::Field {
-                id,
-                qualified: false,
+                field: DeclaredField::Source(id),
+                is_qualified: false,
+                ..
             } => self.require_field_assigned(id, span),
-            ActiveTarget::Field {
-                qualified: true, ..
-            }
-            | ActiveTarget::LibraryField { .. }
-            | ActiveTarget::ArrayElement(_) => Ok(()),
+            ActiveTarget::Field { .. } | ActiveTarget::ArrayElement(_) => Ok(()),
         }
     }
 
     fn require_target_blank_final_unassigned(
         &self,
-        target: ActiveTarget,
+        target: &ActiveTarget,
         span: Span,
     ) -> SemaResult<()> {
-        match target {
+        match *target {
             ActiveTarget::Local(local) => {
                 if self.locals[local.id.0].finality == Finality::BlankFinal
                     && !self.flow.du.contains(local.active)
@@ -1545,14 +1524,11 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 Ok(())
             }
             ActiveTarget::Field {
-                id,
-                qualified: false,
+                field: DeclaredField::Source(id),
+                is_qualified: false,
+                ..
             } => self.require_field_unassigned(id, span),
-            ActiveTarget::Field {
-                qualified: true, ..
-            }
-            | ActiveTarget::LibraryField { .. }
-            | ActiveTarget::ArrayElement(_) => Ok(()),
+            ActiveTarget::Field { .. } | ActiveTarget::ArrayElement(_) => Ok(()),
         }
     }
 

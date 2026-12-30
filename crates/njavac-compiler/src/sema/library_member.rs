@@ -424,11 +424,9 @@ fn bound_type(classes: &ClassTable<'_>, bound: SourceType) -> Result<ClassUse, T
     Ok(ty.expect("a bound is a class or interface"))
 }
 
-/// A field that an expression selects. `owner` is the class that the reference in
-/// the class file names (JLS 25 §13.1).
+/// A field of a class file that an expression selects.
 #[derive(Clone, Debug)]
 pub(crate) struct LibraryField {
-    pub(crate) owner: ClassType,
     pub(crate) name: String,
     /// The erasure of the declared type, which the descriptor has.
     pub(crate) ty: Type,
@@ -437,42 +435,43 @@ pub(crate) struct LibraryField {
     pub(crate) constant: Option<CompileConstant>,
 }
 
-/// The field `field` as a member of `owner`, and the type of an expression that reads it.
-pub(super) fn library_field(
+impl LibraryField {
+    /// The field `field`, whose value has the type `value`.
+    pub(super) fn new(
+        classes: &ClassTable<'_>,
+        field: &FieldRecord,
+        value: SourceType,
+    ) -> Result<Self, LibraryError> {
+        let constant_value = field.constant.as_ref();
+        Ok(Self {
+            name: field.name.clone(),
+            ty: to_type(classes, &field.ty.erased)?,
+            is_static: field.is_static(),
+            is_final: field.flags & ACC_FINAL != 0,
+            constant: constant_value.and_then(|it| constant(value, it)),
+        })
+    }
+}
+
+/// The type of an expression that reads the field `field` of a class file.
+pub(super) fn field_type(
     classes: &ClassTable<'_>,
-    owner: ClassType,
     field: &FieldRecord,
     view: MemberView<'_>,
     span: Span,
-) -> SemaResult<(LibraryField, SourceType)> {
+) -> SemaResult<SourceType> {
     let value = type_or_reason(value_type(classes, &field.ty, view))?;
     let refuse = |message| Err(Diagnostic::unsupported_semantic(span, message).into());
     let name = &field.name;
     if field.preview {
         return refuse(format!("the preview field `{name}` is unsupported"));
     }
-    let value = match value {
-        Ok(value) => value,
-        Err(reason) => {
-            let cause = reason.cause();
-            return refuse(format!(
-                "{cause} in the type of field `{name}` is unsupported"
-            ));
-        }
-    };
-    let is_final = field.flags & ACC_FINAL != 0;
-    let field = LibraryField {
-        owner,
-        name: field.name.clone(),
-        ty: to_type(classes, &field.ty.erased)?,
-        is_static: field.is_static(),
-        is_final,
-        constant: field
-            .constant
-            .as_ref()
-            .and_then(|constant_value| constant(value, constant_value)),
-    };
-    Ok((field, value))
+    value.or_else(|reason| {
+        let cause = reason.cause();
+        refuse(format!(
+            "{cause} in the type of field `{name}` is unsupported"
+        ))
+    })
 }
 
 /// The member classes `name` of `class` that code with `access` can use. One that the class

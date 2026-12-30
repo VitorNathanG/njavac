@@ -1,4 +1,5 @@
-//! The methods that a class has from its supertypes (JLS 25 §8.4.8, §9.4.1).
+//! The methods that a class has from its supertypes (JLS 25 §8.4.8, §9.4.1), and the identity of
+//! the members that a search finds.
 
 use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
@@ -7,7 +8,9 @@ use std::sync::Arc;
 use super::generic::{GenericSignature, GenericType, MemberTypes};
 use super::hierarchy::{Link, MAX_WAYS, Scope, SeenSupertype, Supertype, is_inherited, views_of};
 use super::signature::MethodSignature;
-use super::{ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, ClassFileRecord, MethodRecord};
+use super::{
+    ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, ClassFileRecord, FieldRecord, MethodRecord,
+};
 use crate::fxhash::FxHashMap;
 use crate::source_type::{
     Certain, SourceType, Substitution, TypeTable, Unknown, all_hold, any_holds, both,
@@ -64,6 +67,43 @@ impl<'c> MethodPlace<'c> {
 }
 
 impl PartialEq for MethodPlace<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.declaring.is_same(other.declaring) && self.position == other.position
+    }
+}
+
+/// The place of a field that a search has found: its identity in all hierarchies.
+#[derive(Clone, Copy)]
+pub(crate) struct FieldPlace<'c> {
+    declaring: &'c ClassFileRecord,
+    /// The position among the fields of the record.
+    position: usize,
+}
+
+impl<'c> FieldPlace<'c> {
+    pub(crate) fn new(declaring: &'c ClassFileRecord, position: usize) -> Self {
+        Self {
+            declaring,
+            position,
+        }
+    }
+
+    /// The class that declares the field.
+    pub(crate) fn declaring(self) -> &'c ClassFileRecord {
+        self.declaring
+    }
+
+    pub(crate) fn position(self) -> usize {
+        self.position
+    }
+
+    /// The record of the field.
+    pub(crate) fn field(self) -> &'c FieldRecord {
+        &self.declaring.fields[self.position]
+    }
+}
+
+impl PartialEq for FieldPlace<'_> {
     fn eq(&self, other: &Self) -> bool {
         self.declaring.is_same(other.declaring) && self.position == other.position
     }
