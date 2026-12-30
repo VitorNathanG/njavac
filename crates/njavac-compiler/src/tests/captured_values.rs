@@ -668,6 +668,7 @@ fn a_value_is_cast_to_its_type() {
         ),
         // Each operand of a reference conditional converts to the target.
         ("Object o = c ? u.ints().get() : 2.5;", &[]),
+        ("Object o = (c ? u.ints().get() : 2.5);", &[]),
         ("Object o = c ? (u.numInt().get()) : 'a';", &[]),
         // A wildcard in the type does not keep the value from being unboxed.
         ("int i = (int) u.comparable();", &[integer]),

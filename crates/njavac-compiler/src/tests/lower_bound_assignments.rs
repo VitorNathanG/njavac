@@ -104,6 +104,10 @@ fn a_value_is_cast_to_the_type_to_which_a_lower_bound_leads() {
             "Number[] a = new Number[1]; Number m = a[0] = u.num(); return m;",
             vec![number],
         ),
+        (
+            "Number[] a = new Number[1]; Number m = a[0] = (b ? u.num() : n); return m;",
+            vec![number],
+        ),
         // The virtual machine checks an element when it is stored, with an exception of its own
         // (JLS 25 §15.26.1).
         (

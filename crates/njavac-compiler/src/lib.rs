@@ -4107,6 +4107,10 @@ public class MethodOps {
             wrap_main(
                 "String s = \"ok\"; switch (s) { case true ? \"ok\" : 1 / 0 + (\"a\" + \"b\"): break; }",
             ),
+            // A conditional expression in an assignment keeps its value.
+            wrap_main(
+                "String s = \"a\"; final String k = (true ? (true ? \"a\" : \"b\") : \"c\"); switch (s) { case k: break; }",
+            ),
             format!(
                 "public class Pos {{ static final String A = \"{a40k}\"; static final String B = \"{b40k}\"; public static void main(String[] args) {{ if (false) {{ String r = A + B; }} boolean eq = (A + B) == (A + B); System.out.println(eq); }} }}"
             ),

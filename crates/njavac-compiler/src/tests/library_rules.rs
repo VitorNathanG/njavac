@@ -469,6 +469,22 @@ fn references_name_the_qualifying_type() {
                 "virtual java/io/PrintStream.print:(Ljava/lang/Object;)V",
             ],
         ),
+        // A numeric conditional has its own type, also as an argument.
+        (
+            "void g(Object o) {} void f(boolean b) { g(b ? 1 : 2L); }",
+            &[
+                "static java/lang/Long.valueOf:(J)Ljava/lang/Long;",
+                "virtual C.g:(Ljava/lang/Object;)V",
+            ],
+        ),
+        // The condition has a type of its own.
+        (
+            "void g(Object o) {} void f(boolean b, Boolean z) { g((b ? z : null) ? \"a\" : \"b\"); }",
+            &[
+                "virtual java/lang/Boolean.booleanValue:()Z",
+                "virtual C.g:(Ljava/lang/Object;)V",
+            ],
+        ),
         // Interfaces that redeclare methods of `Object` do not hide them.
         (
             "boolean f(Plain p) { p.toString(); return p.equals(p); }",
