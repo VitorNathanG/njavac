@@ -819,7 +819,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         );
 
         let is_static = !self.has_this;
-        let mut fields = self.class.own_fields().iter();
+        let mut fields = self.class.own_fields();
         let mut block_orders = self.class.members.initializer_block_orders.iter();
         for member in &class.members {
             match member {
@@ -889,7 +889,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 span,
                 format!(
                     "variable `{}` might not have been initialized",
-                    self.class.fields[id.index()].name
+                    self.class.fields[id].name
                 ),
             )
             .into());
@@ -907,7 +907,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 span,
                 format!(
                     "variable `{}` might already have been assigned",
-                    self.class.fields[id.index()].name
+                    self.class.fields[id].name
                 ),
             )
             .into());
@@ -1113,10 +1113,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     ) -> SemaResult<ActiveTarget> {
         let classes = self.class.classes;
         let (id, ty) = match self.class.all.source_field(field) {
-            Some(id) => (
-                DeclaredField::Source(id),
-                self.class.fields[id.index()].source_type,
-            ),
+            Some(id) => (DeclaredField::Source(id), self.class.fields[id].source_type),
             None => {
                 let record = field.record();
                 let ty = field_type(classes, record, field.view(), name.span)?;
@@ -1236,7 +1233,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         let Some(id) = self.class.own_field(field) else {
             return Err(early_field_reference(name).into());
         };
-        if self.class.fields[id.index()].init.is_some() {
+        if self.class.fields[id].init.is_some() {
             return Err(Diagnostic::semantic(
                 name.span,
                 format!(
@@ -1250,7 +1247,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     }
 
     fn check_unqualified_field_order(&self, id: FieldId, span: Span) -> SemaResult<()> {
-        let field = &self.class.fields[id.index()];
+        let field = &self.class.fields[id];
         let is_static = !self.has_this;
         if let AnalyzerMode::Initializer { current_order } = self.mode
             && field.is_static == is_static
@@ -1452,7 +1449,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 let is_writable = match field {
                     // The analyzed code can be where a blank field is assigned.
                     DeclaredField::Source(id)
-                        if self.class.fields[id.index()].finality == Finality::BlankFinal =>
+                        if self.class.fields[id].finality == Finality::BlankFinal =>
                     {
                         !is_qualified && self.tracked_blank_final(id).is_some()
                     }
@@ -1717,7 +1714,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         for (active, span) in loop_state.first_assigns {
             if !close.du_back_edge.contains(active) {
                 let var_name = match self.active_vars[active.0] {
-                    ActiveVar::BlankField(fid) => &self.class.fields[fid.index()].name,
+                    ActiveVar::BlankField(fid) => &self.class.fields[fid].name,
                     ActiveVar::Local(id) if self.locals[id.0].finality == Finality::Mutable => {
                         self.assignments[id.0] = Assignments::Repeated;
                         continue;
@@ -2435,10 +2432,11 @@ mod tests {
     use crate::primitive::PrimitiveType;
     use crate::sema::member::Members;
     use crate::sema::scope::{Scope, UnitScope};
-    use crate::sema::{ClassContext, ClassMembers, ExprFacts, Finality};
+    use crate::sema::{ClassContext, ClassMembers, ExprFacts, Fields, Finality};
     use crate::source_type::{ClassType, SourceType};
     use crate::span::Span;
     use crate::types::ClassTable;
+    use std::cell::OnceCell;
 
     fn string_array() -> SourceType {
         SourceType::with_dims(ClassType::String.into(), 1)
@@ -2446,20 +2444,21 @@ mod tests {
 
     fn empty_class_ctx<'a>(
         classes: &'a ClassTable,
-        members: &'a [ClassMembers<'a>],
+        members: &'a [OnceCell<ClassMembers>],
+        fields: &'a Fields,
         array_inits: &'a ArrayInitArena,
     ) -> ClassContext<'a> {
         static UNIT: LazyLock<UnitScope> = LazyLock::new(UnitScope::unnamed);
         ClassContext {
             scope: Scope::outside(classes, &UNIT),
             classes,
-            members: &members[0],
+            members: members[0].get().unwrap(),
             all: Members {
                 classes,
                 declared: members,
-                fields: &[],
+                fields,
             },
-            fields: &[],
+            fields,
             array_inits,
             source_classes: &[],
             scopes: &[],
@@ -2552,8 +2551,9 @@ mod tests {
     fn exit_scope_forgets_the_assignment_of_its_locals() {
         let array_inits = ArrayInitArena::default();
         let mut classes = ClassTable::default();
-        let members = [ClassMembers::empty(classes.declare("", "Test", 0).unwrap())];
-        let ctx = empty_class_ctx(&classes, &members, &array_inits);
+        let members = [ClassMembers::empty(classes.declare("", "Test", 0).unwrap()).into()];
+        let fields = Fields::default();
+        let ctx = empty_class_ctx(&classes, &members, &fields, &array_inits);
         let mut expr_facts = ExprFacts::new(0, 0, 0, 1);
         let mut analyzer = MethodAnalyzer::new_initializer(&ctx, true, &mut expr_facts);
         let name = |text: &str, start: usize| Name {
@@ -2643,8 +2643,9 @@ mod tests {
     fn sequential_sibling_scopes_keep_local_bitsets_bounded_to_active_depth() {
         let array_inits = ArrayInitArena::default();
         let mut classes = ClassTable::default();
-        let members = [ClassMembers::empty(classes.declare("", "Test", 0).unwrap())];
-        let ctx = empty_class_ctx(&classes, &members, &array_inits);
+        let members = [ClassMembers::empty(classes.declare("", "Test", 0).unwrap()).into()];
+        let fields = Fields::default();
+        let ctx = empty_class_ctx(&classes, &members, &fields, &array_inits);
         let mut expr_facts = ExprFacts::new(0, 0, 0, 1);
         let mut analyzer = MethodAnalyzer::new_initializer(&ctx, true, &mut expr_facts);
         let args = analyzer

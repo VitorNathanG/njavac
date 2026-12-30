@@ -89,8 +89,10 @@ impl MethodAnalyzer<'_, '_, '_> {
         };
         let members = self.class.all.of(class);
         let is_private = match kind {
-            MemberKind::Field => self.class.fields[members.fields.clone()]
-                .iter()
+            MemberKind::Field => self
+                .class
+                .fields
+                .at(members.fields.clone())
                 .any(|it| it.name == name.text && it.visibility == Visibility::Private),
             MemberKind::Method => members
                 .headers

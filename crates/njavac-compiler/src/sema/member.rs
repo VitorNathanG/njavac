@@ -4,7 +4,7 @@ use super::capture::{Environment, VisibleVariable};
 use super::library_member::{MemberView, NoType, Parameter, parameter_types, result_type};
 use super::overriding::invocation;
 use super::scope::Scope;
-use super::{ClassMembers, FieldId, FieldInfo, MethodHeader, ResolvedInvocation};
+use super::{ClassMembers, FieldId, Fields, MethodHeader, ResolvedInvocation};
 use crate::ast::Name;
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::library::{
@@ -15,14 +15,15 @@ use crate::source_type::{Capture, CaptureId, ClassId, ClassType, ClassUse, Sourc
 use crate::span::Span;
 use crate::types::ClassTable;
 use std::borrow::Cow;
+use std::cell::OnceCell;
 
 /// The classes of a program and the members that the source declares.
 #[derive(Clone, Copy)]
 pub(super) struct Members<'a> {
     pub(super) classes: &'a ClassTable<'a>,
-    pub(super) declared: &'a [ClassMembers<'a>],
+    pub(super) declared: &'a [OnceCell<ClassMembers>],
     /// The fields of all source classes.
-    pub(super) fields: &'a [FieldInfo],
+    pub(super) fields: &'a Fields,
 }
 
 /// A field that a search found.
@@ -266,8 +267,9 @@ pub(super) fn has_recorded_field(
 }
 
 impl<'a> Members<'a> {
-    pub(super) fn of(self, class: ClassId) -> &'a ClassMembers<'a> {
-        &self.declared[class.index()]
+    pub(super) fn of(self, class: ClassId) -> &'a ClassMembers {
+        let members = self.declared[class.index()].get();
+        members.expect("the members of the class are known")
     }
 
     /// How a type of `class` sees the members of the one at `position` of its hierarchy.
@@ -322,7 +324,7 @@ impl<'a> Members<'a> {
     /// The field `name` that `class` declares.
     #[inline]
     pub(super) fn declared_field(self, class: ClassId, name: &str) -> Option<FoundField<'a>> {
-        let position = self.of(class).position_of_field(name)?;
+        let position = self.of(class).position_of_field(self.fields, name)?;
         Some(FoundField {
             place: FieldPlace::new(self.classes.source_record(class), position),
             view: None,
@@ -507,7 +509,7 @@ impl<'a> Members<'a> {
     /// Whether the field is a constant variable (JLS 25 §4.12.4).
     pub(super) fn is_constant(self, field: FoundField<'_>) -> bool {
         match self.source_field(field) {
-            Some(id) => self.fields[id.index()].constant_value().is_some(),
+            Some(id) => self.fields[id].constant_value().is_some(),
             None => field.record().constant.is_some(),
         }
     }

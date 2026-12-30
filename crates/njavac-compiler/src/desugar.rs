@@ -196,7 +196,7 @@ fn desugar_class<'a>(
     assert_eq!(info.method_headers.len(), info.methods.len());
     let mut constructors = info.constructors.iter();
     let mut bodies = info.method_headers.iter().zip(&info.methods);
-    let mut fields = analysis.class_fields(info).iter();
+    let mut fields = analysis.class_fields(info);
     let mut methods = Vec::with_capacity(info.constructors.len() + info.methods.len() + 1);
     let mut instance_initializers = Vec::new();
     let mut static_initializers = Vec::new();

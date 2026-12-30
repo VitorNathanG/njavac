@@ -28,6 +28,7 @@ mod analyzer;
 mod capture;
 mod constants;
 mod conversion;
+mod fields;
 mod header;
 mod inheritance;
 mod library_member;
@@ -86,6 +87,7 @@ use accessor::{Accessors, NAME_PREFIX};
 use analyzer::AnalyzedConstructor;
 use capture::{AnonymousCreation, Captures, Environment, OuterVariable};
 pub(crate) use capture::{CapturedVariable, VariableId};
+use fields::Fields;
 use library_member::{LibraryField, Parameter, erased_signature, field_type};
 use member::{FoundField, Members, NamedVariable};
 use qualified::{FoundSuperclasses, QualifiedSuperclasses};
@@ -157,14 +159,10 @@ pub(crate) enum DeclaredField {
 impl DeclaredField {
     /// `fields` are those of all source classes, and `library_fields` the selected ones of class
     /// files.
-    fn facts<'a>(
-        self,
-        fields: &'a [FieldInfo],
-        library_fields: &'a [LibraryField],
-    ) -> FieldFacts<'a> {
+    fn facts<'a>(self, fields: &'a Fields, library_fields: &'a [LibraryField]) -> FieldFacts<'a> {
         match self {
             Self::Source(id) => {
-                let field = &fields[id.index()];
+                let field = &fields[id];
                 FieldFacts {
                     name: &field.name,
                     ty: field.ty,
@@ -187,11 +185,11 @@ impl DeclaredField {
     /// The value of the field if it is a constant variable (JLS 25 §4.12.4).
     fn constant<'a>(
         self,
-        fields: &'a [FieldInfo],
+        fields: &'a Fields,
         library_fields: &'a [LibraryField],
     ) -> Option<&'a CompileConstant> {
         match self {
-            Self::Source(id) => fields[id.index()].constant_value(),
+            Self::Source(id) => fields[id].constant_value(),
             Self::Library(id) => library_fields[id.0 as usize].constant.as_ref(),
         }
     }
@@ -1250,7 +1248,7 @@ pub struct Analysis<'l> {
     source_files: Vec<String>,
     classes: ClassTable<'l>,
     expr_facts: ExprFacts,
-    fields: Vec<FieldInfo>,
+    fields: Fields,
     /// One analysis per class in the order of the program.
     class_analyses: Vec<ClassAnalysis>,
 }
@@ -1288,8 +1286,8 @@ fn name_accessors(
 ) -> Result<Vec<Vec<AccessorId>>, LibraryError> {
     let mut taken = FxHashSet::default();
     if !accessors.is_empty() {
-        for class in members.declared {
-            for ty in classes.supertypes(ClassType::Source(class.id))? {
+        for position in 0..members.declared.len() {
+            for ty in classes.supertypes(ClassType::Source(classes.at(position)))? {
                 let methods = ty.record.methods().iter().chain(&ty.record.synthetic);
                 let names = methods.map(|it| &it.name);
                 taken.extend(names.filter(|it| it.starts_with(NAME_PREFIX)).cloned());
@@ -1388,7 +1386,7 @@ enum Pass {
 /// What an analysis finds beside the classes.
 struct Analyzed {
     expr_facts: ExprFacts,
-    fields: Vec<FieldInfo>,
+    fields: Fields,
     class_analyses: Vec<ClassAnalysis>,
 }
 
@@ -1428,20 +1426,24 @@ fn analyze_classes(
         let imported = scopes[position].import_static_classes(unit, own_classes, classes);
         imported.map_err(|error| error.in_unit(position))?;
     }
-    let mut fields = Vec::new();
-    let mut all_members = Vec::with_capacity(program.classes.len());
+    let fields = Fields::of_classes(&program.classes);
+    let mut all_members: Vec<OnceCell<ClassMembers>> = Vec::new();
+    all_members.resize_with(program.classes.len(), OnceCell::new);
     let bodies = class_bodies(classes, program.classes.len())?;
     let class_scopes = scopes_of_bodies(program, classes, &scopes, &bodies);
     for (position, (class, &scope)) in program.classes.iter().zip(&class_scopes).enumerate() {
-        if superclasses.leaves_out(position) {
-            classes.leave_out(classes.at(position));
-            all_members.push(ClassMembers::empty(classes.at(position)));
-            continue;
-        }
-        let members = collect_class_headers(class, scope, &mut fields);
-        all_members.push(members.map_err(|error| error.in_unit(class.unit))?);
+        let id = classes.at(position);
+        let members = if superclasses.leaves_out(position) {
+            classes.leave_out(id);
+            ClassMembers::empty(id)
+        } else {
+            let members = collect_class_headers(class, scope, &fields);
+            members.map_err(|error| error.in_unit(class.unit))?
+        };
+        record_members(classes, &members, &fields);
+        let is_new = all_members[position].set(members).is_ok();
+        assert!(is_new, "each class is reached once");
     }
-    record_members(classes, &all_members, &fields);
     let members = Members {
         classes,
         declared: &all_members,
@@ -1453,13 +1455,14 @@ fn analyze_classes(
     }
     let mut bridges: Vec<Option<Vec<Bridge>>> = Vec::new();
     bridges.resize_with(program.classes.len(), || None);
-    for own in &all_members {
+    for position in 0..program.classes.len() {
+        let own = classes.at(position);
         // Its supertypes are not known.
-        if classes.is_left_out(own.id) {
+        if classes.is_left_out(own) {
             continue;
         }
         // The check of a class needs the bridges of its supertypes, which come after it.
-        for ty in classes.supertypes(ClassType::Source(own.id))?.iter().rev() {
+        for ty in classes.supertypes(ClassType::Source(own))?.iter().rev() {
             if let Some(id) = ty.record.source_class()
                 && bridges[id.index()].is_none()
             {
@@ -1513,6 +1516,7 @@ fn analyze_classes(
     }
 
     for (members, bodies) in all_members.iter_mut().zip(&mut facts.class_bodies) {
+        let members = members.get_mut().expect("each class has its members");
         let bodies = bodies.as_mut().expect("the analysis reaches each class");
         members
             .headers
@@ -1525,9 +1529,9 @@ fn analyze_classes(
     };
     let captured = captured_variables(&program.classes, classes, members, &facts.captures)?;
     let mut outer_fields = Vec::with_capacity(all_members.len());
-    for members in &all_members {
-        let own_fields = &fields[members.fields.clone()];
-        let is_read = facts.reads_outer_field[members.id.index()];
+    for (position, &is_read) in facts.reads_outer_field.iter().enumerate() {
+        let members = members.of(classes.at(position));
+        let own_fields = fields.at(members.fields.clone());
         outer_fields.push(outer_field(classes, members.id, own_fields, is_read)?);
     }
     let accessors = name_accessors(classes, members, &mut facts.accessors)?;
@@ -1541,6 +1545,8 @@ fn analyze_classes(
         }
     };
     facts.calls.iter_mut().for_each(add_captured);
+    let known = |it: OnceCell<ClassMembers>| it.into_inner().expect("each class has its members");
+    let mut all_members: Vec<ClassMembers> = all_members.into_iter().map(known).collect();
     let mut all_bodies = Vec::with_capacity(all_members.len());
     for (position, bodies) in std::mem::take(&mut facts.class_bodies)
         .into_iter()
@@ -1600,10 +1606,10 @@ fn analyze_classes(
 /// The name of the field with the enclosing instance of `class`, if `class` is an inner class
 /// and has the field. The number is that of the classes around the enclosing instance without a
 /// static context between.
-fn outer_field(
+fn outer_field<'f>(
     classes: &ClassTable<'_>,
     class: ClassId,
-    own_fields: &[FieldInfo],
+    own_fields: impl Iterator<Item = &'f FieldInfo> + Clone,
     is_read: bool,
 ) -> Result<Option<String>, LibraryError> {
     let Some(outer) = classes.instance_outer(class) else {
@@ -1623,7 +1629,7 @@ fn outer_field(
     });
     let mut name = format!("this${}", around.count() - 1);
     let ty = Type::Class(ClassType::Source(outer));
-    while has_field(classes, own_fields, supertypes, &name, ty) {
+    while has_field(classes, own_fields.clone(), supertypes, &name, ty) {
         name.push('$');
     }
     Ok(Some(name))
@@ -1632,15 +1638,15 @@ fn outer_field(
 /// Whether a class with the fields `own_fields` declares a field `name`, or inherits one with
 /// the type `ty`. The class file names an inherited field as a member of the class that selects
 /// it.
-fn has_field(
+fn has_field<'f>(
     classes: &ClassTable<'_>,
-    own_fields: &[FieldInfo],
+    mut own_fields: impl Iterator<Item = &'f FieldInfo>,
     supertypes: &[Supertype],
     name: &str,
     ty: Type,
 ) -> bool {
     let mut inherited = supertypes.iter().flat_map(|it| it.record.fields());
-    own_fields.iter().any(|it| it.name == name)
+    own_fields.any(|it| it.name == name)
         || inherited.any(|it| {
             let mut descriptor = String::new();
             it.name == name && {
@@ -1663,10 +1669,10 @@ fn captured_variables(
         .iter()
         .enumerate()
     {
-        let own = &members.declared[position];
+        let own = members.of(classes.at(position));
         let mut captured: Vec<CapturedVariable> = Vec::with_capacity(ids.len());
         if !ids.is_empty() {
-            let fields = &members.fields[own.fields.clone()];
+            let fields = members.fields.at(own.fields.clone());
             let supertypes = classes.supertypes(ClassType::Source(own.id))?;
             for &id in ids {
                 let variable = captures.variable(id);
@@ -1674,7 +1680,7 @@ fn captured_variables(
                     captured.iter().any(|it| it.field == name)
                         || has_field(
                             classes,
-                            fields,
+                            fields.clone(),
                             supertypes,
                             name,
                             variable.ty.erasure(classes),
@@ -1704,7 +1710,7 @@ fn captured_variables(
 /// captured variables.
 fn check_hidden_slots(
     class: &Class,
-    members: &ClassMembers<'_>,
+    members: &ClassMembers,
     captured: &[CapturedVariable],
 ) -> Result<(), CompileError> {
     let declared = class.members.iter().filter_map(|member| match member {
@@ -1747,36 +1753,30 @@ fn scopes_of_bodies<'a>(
     scopes.collect()
 }
 
-/// Give the record of each source class its fields, methods and constructors.
-fn record_members(
-    classes: &ClassTable<'_>,
-    all_members: &[ClassMembers<'_>],
-    fields: &[FieldInfo],
-) {
-    for members in all_members {
-        let fields = fields[members.fields.clone()].iter().map(|field| {
-            let mut descriptor = String::new();
-            field.ty.write_descriptor(classes, &mut descriptor);
-            let ty = erased_type(classes, field.ty);
-            FieldRecord::declared(field.flags(), field.name.clone(), descriptor, ty)
-        });
-        let methods = members.headers.all().iter().map(|header| {
-            let (name, descriptor) = (header.name.clone(), header.descriptor.clone());
-            let signature = erased_signature(classes, &header.params, header.return_type);
-            let names = header
-                .exceptions
-                .iter()
-                .map(|&it| exception_name(classes, it));
-            let exceptions = names.map(|it| DeclaredException::of_class(it.to_owned()));
-            let exceptions = exceptions.collect();
-            MethodRecord {
-                takes_enclosing: header.outer.is_some(),
-                ..MethodRecord::declared(header.flags(), name, descriptor, signature, exceptions)
-            }
-        });
-        let record = classes.source_record(members.id);
-        record.set_members(fields.collect(), methods.collect());
-    }
+/// Give the record of the class of `members` its fields, methods and constructors.
+fn record_members(classes: &ClassTable<'_>, members: &ClassMembers, fields: &Fields) {
+    let fields = fields.at(members.fields.clone()).map(|field| {
+        let mut descriptor = String::new();
+        field.ty.write_descriptor(classes, &mut descriptor);
+        let ty = erased_type(classes, field.ty);
+        FieldRecord::declared(field.flags(), field.name.clone(), descriptor, ty)
+    });
+    let methods = members.headers.all().iter().map(|header| {
+        let (name, descriptor) = (header.name.clone(), header.descriptor.clone());
+        let signature = erased_signature(classes, &header.params, header.return_type);
+        let names = header
+            .exceptions
+            .iter()
+            .map(|&it| exception_name(classes, it));
+        let exceptions = names.map(|it| DeclaredException::of_class(it.to_owned()));
+        let exceptions = exceptions.collect();
+        MethodRecord {
+            takes_enclosing: header.outer.is_some(),
+            ..MethodRecord::declared(header.flags(), name, descriptor, signature, exceptions)
+        }
+    });
+    let record = classes.source_record(members.id);
+    record.set_members(fields.collect(), methods.collect());
 }
 
 /// Declare the packages and classes of source units with the names `source_files`.
@@ -1959,7 +1959,7 @@ fn check_interface_assertions(
     methods: &[MethodInfo],
 ) -> SemaResult<()> {
     let has_initializer = |it: &FieldInfo| it.init.is_some() && it.constant_value().is_none();
-    if !context.own_fields().iter().any(has_initializer) {
+    if !context.own_fields().any(has_initializer) {
         return Ok(());
     }
     let headers = context.members.headers.methods();
@@ -1986,7 +1986,6 @@ fn analyze_class_bodies(
     let members = context.members;
     let needs_clinit_analysis = context
         .own_fields()
-        .iter()
         .any(|f| f.is_static && (f.init.is_some() || f.finality == Finality::BlankFinal))
         || class
             .members
@@ -2081,11 +2080,11 @@ pub(super) struct ClassContext<'a> {
     scope: Scope<'a>,
     pub(super) classes: &'a ClassTable<'a>,
     /// The members of the analyzed class.
-    pub(super) members: &'a ClassMembers<'a>,
+    pub(super) members: &'a ClassMembers,
     all: Members<'a>,
     pub(super) array_inits: &'a ArrayInitArena,
     /// The fields of every class.
-    pub(super) fields: &'a [FieldInfo],
+    pub(super) fields: &'a Fields,
     /// The declaration and the scope of the body of every class.
     source_classes: &'a [Class],
     scopes: &'a [Scope<'a>],
@@ -2143,8 +2142,8 @@ impl<'a> ClassContext<'a> {
         self.members.id
     }
 
-    fn own_fields(&self) -> &'a [FieldInfo] {
-        &self.fields[self.members.fields.clone()]
+    fn own_fields(&self) -> impl Iterator<Item = &'a FieldInfo> + Clone + use<'a> {
+        self.fields.at(self.members.fields.clone())
     }
 
     /// The identity of the field if the analyzed class declares it itself.
@@ -2214,11 +2213,12 @@ impl<'a> ClassContext<'a> {
 }
 
 /// The resolved headers of the members that one class declares.
-pub(super) struct ClassMembers<'a> {
+pub(super) struct ClassMembers {
     id: ClassId,
     /// The positions of its fields among those of the program.
     fields: Range<usize>,
-    field_by_name: FxHashMap<&'a str, FieldId>,
+    /// The identities of its fields, sorted by name.
+    fields_by_name: Vec<FieldId>,
     headers: Headers,
     /// The order of each initializer block, static or not.
     initializer_block_orders: Vec<MemberOrder>,
@@ -2279,17 +2279,19 @@ impl Headers {
     }
 }
 
-impl ClassMembers<'_> {
+impl ClassMembers {
     /// The field at `position` among those of the class.
     fn field_at(&self, position: usize) -> FieldId {
         FieldId::new(self.fields.start + position)
     }
 
-    /// The position among the fields of the class of the one that it declares as `name`.
+    /// The position among the fields of the class of the one that it declares as `name`. `fields`
+    /// are those of the program.
     #[inline]
-    fn position_of_field(&self, name: &str) -> Option<usize> {
-        let id = self.field_by_name.get(name)?;
-        Some(id.index() - self.fields.start)
+    fn position_of_field(&self, fields: &Fields, name: &str) -> Option<usize> {
+        let by_name = &self.fields_by_name;
+        let found = by_name.binary_search_by(|&it| fields[it].name.as_str().cmp(name));
+        Some(by_name[found.ok()?].index() - self.fields.start)
     }
 }
 
@@ -2419,13 +2421,13 @@ fn constructor_header(
     }
 }
 
-impl ClassMembers<'_> {
+impl ClassMembers {
     /// A class without members, not even a constructor.
     fn empty(id: ClassId) -> Self {
         Self {
             id,
             fields: 0..0,
-            field_by_name: FxHashMap::default(),
+            fields_by_name: Vec::new(),
             headers: Headers::default(),
             initializer_block_orders: Vec::new(),
         }
@@ -2434,15 +2436,16 @@ impl ClassMembers<'_> {
 
 /// Check the member headers of `class` and resolve them, adding its fields to
 /// those of the program.
-fn collect_class_headers<'a>(
-    class: &'a Class,
+fn collect_class_headers(
+    class: &Class,
     scope: Scope<'_>,
-    fields: &mut Vec<FieldInfo>,
-) -> SemaResult<ClassMembers<'a>> {
+    fields: &Fields,
+) -> SemaResult<ClassMembers> {
     let classes = scope.classes;
     let class_id = scope.this_class();
     let outer = classes.instance_outer(class_id);
-    let first_field = fields.len();
+    let first_field = fields.start(class_id.index());
+    let mut next_field = first_field;
 
     // Duplicate names (NJS0001), which need no types.
     let mut seen_fields: FxHashSet<&str> = FxHashSet::default();
@@ -2485,7 +2488,6 @@ fn collect_class_headers<'a>(
     }
 
     // Unsupported-feature checks (NJS1001), type resolution, and member collection.
-    let mut field_by_name: FxHashMap<&str, FieldId> = FxHashMap::default();
     let mut constructor_headers = Vec::new();
     let mut method_headers = Vec::new();
     let mut initializer_block_orders = Vec::new();
@@ -2496,7 +2498,8 @@ fn collect_class_headers<'a>(
             ClassMember::Field(field) => {
                 for decl in &field.declarators {
                     let ty = resolve_declared_type(&field.ty, decl.extra_dims, scope)?;
-                    let id = FieldId::new(fields.len());
+                    let id = FieldId::new(next_field);
+                    next_field += 1;
                     let member_order = MemberOrder(next_order);
                     next_order += 1;
                     let finality = match (field.modifiers.is_final(), decl.init.is_some()) {
@@ -2504,7 +2507,7 @@ fn collect_class_headers<'a>(
                         (true, false) => Finality::BlankFinal,
                         (false, _) => Finality::Mutable,
                     };
-                    fields.push(FieldInfo {
+                    fields.set(FieldInfo {
                         id,
                         owner: class_id,
                         is_static: field.modifiers.is_static(),
@@ -2520,7 +2523,6 @@ fn collect_class_headers<'a>(
                         init: decl.init,
                         constant_value: OnceCell::new(),
                     });
-                    field_by_name.insert(decl.name.text.as_str(), id);
                 }
             }
             ClassMember::Constructor(constructor) => {
@@ -2603,10 +2605,12 @@ fn collect_class_headers<'a>(
         ));
     }
 
+    let mut fields_by_name: Vec<_> = (first_field..next_field).map(FieldId::new).collect();
+    fields_by_name.sort_unstable_by(|&a, &b| fields[a].name.cmp(&fields[b].name));
     Ok(ClassMembers {
         id: class_id,
-        fields: first_field..fields.len(),
-        field_by_name,
+        fields: first_field..next_field,
+        fields_by_name,
         headers: Headers::new(method_headers, constructor_headers),
         initializer_block_orders,
     })
@@ -2694,7 +2698,7 @@ fn resolve_constant_values(
         environment: Option<&'a Environment<'a>>,
         captures: &'a Captures,
         exprs: &'a ExprArena,
-        fields: &'a [FieldInfo],
+        fields: &'a Fields,
         /// The fields whose initializers are being evaluated.
         evaluating: Vec<FieldId>,
         /// The first failure of the library. It ends the compilation.
@@ -2768,7 +2772,7 @@ fn resolve_constant_values(
             span: Span,
         ) -> Option<(SourceType, ConstantFact)> {
             let (ty, constant) = match self.members.source_field(field) {
-                Some(id) => (self.fields[id.index()].source_type, self.resolve_field(id)),
+                Some(id) => (self.fields[id].source_type, self.resolve_field(id)),
                 None => {
                     let record = field.record();
                     let ty = self.found(field_type(self.classes, record, field.view(), span))?;
@@ -2871,7 +2875,7 @@ fn resolve_constant_values(
         }
 
         fn resolve_field(&mut self, id: FieldId) -> Option<CompileConstant> {
-            let field = &self.fields[id.index()];
+            let field = &self.fields[id];
             if let Some(known) = field.constant_value.get() {
                 return known.clone();
             }
@@ -2949,7 +2953,7 @@ fn resolve_constant_values(
                     Value(CompileConstant::String(s.clone())),
                 )),
                 ExprKind::Name(name) => {
-                    let user_field = &self.fields[user.index()];
+                    let user_field = &self.fields[user];
                     let field = match self.simple_name(name, user_field.owner)?? {
                         Variable::Field(field) => field,
                         Variable::Outer(id) => {
@@ -2959,7 +2963,7 @@ fn resolve_constant_values(
                         }
                     };
                     if let Some(id) = self.members.source_field(field) {
-                        let target = &self.fields[id.index()];
+                        let target = &self.fields[id];
                         if target.owner == user_field.owner
                             && target.is_static == user_field.is_static
                             && target.member_order >= user_field.member_order
@@ -2970,7 +2974,7 @@ fn resolve_constant_values(
                     self.field_fact(field, name.span)
                 }
                 ExprKind::Select { qualifier, name } => {
-                    let user = self.fields[user.index()].owner;
+                    let user = self.fields[user].owner;
                     let owner = self.qualifier_class(*qualifier, user)?;
                     let access = self.scopes[user.index()].access;
                     let field = self.found(self.members.find_field(
@@ -3018,7 +3022,7 @@ fn resolve_constant_values(
                     Some((target.into(), fold_cast(target, &inner_fact)))
                 }
                 ExprKind::ReferenceCast { ty, expr: inner } => {
-                    let scope = self.scopes[self.fields[user.index()].owner.index()];
+                    let scope = self.scopes[self.fields[user].owner.index()];
                     let target = self.found(resolve_type(&ty.base, ty.dims, ty.span, scope))?;
                     let (_, fact) = self.eval_expr(*inner, user)?;
                     Some((target, fold_reference_cast(target, &fact)))
@@ -3132,7 +3136,7 @@ impl<'l> Analysis<'l> {
     }
 
     pub fn field(&self, id: FieldId) -> &FieldInfo {
-        &self.fields[id.index()]
+        &self.fields[id]
     }
 
     pub(crate) fn field_facts(&self, field: DeclaredField) -> FieldFacts<'_> {
@@ -3153,8 +3157,11 @@ impl<'l> Analysis<'l> {
     }
 
     /// The fields of `class` in textual order.
-    pub(crate) fn class_fields(&self, class: &ClassAnalysis) -> &[FieldInfo] {
-        &self.fields[class.fields.clone()]
+    pub(crate) fn class_fields(
+        &self,
+        class: &ClassAnalysis,
+    ) -> impl ExactSizeIterator<Item = &FieldInfo> {
+        self.fields.at(class.fields.clone())
     }
 
     pub(crate) fn accessor(&self, id: AccessorId) -> &Accessor {
@@ -3361,6 +3368,8 @@ mod tests {
         ClassMember, ExprId, ExprKind, LocalDeclId, LocalDeclarator, MethodBody, MethodDecl,
         MethodModifiers, ReturnTypeSyntax, Stmt, StmtKind, VarInit,
     };
+    use std::cell::OnceCell;
+
     use crate::primitive::PrimitiveType;
     use crate::source_type::TypeTable;
     use crate::source_type::{ClassType, SourceElement, SourceType};
@@ -3368,8 +3377,9 @@ mod tests {
 
     use super::subtyping::{self, Support};
     use super::{
-        Bodies, ClassMembers, Conversion, ExpressionAttribution, Implementation, MethodHeader,
-        QualifiedSuperclasses, UseConversion, analyze, analyze_declared, declare_classes,
+        Bodies, ClassMembers, Conversion, ExpressionAttribution, FieldId, Implementation,
+        MethodHeader, QualifiedSuperclasses, UseConversion, analyze, analyze_declared,
+        declare_classes,
     };
     use crate::diagnostic::CompileError;
     use crate::span::Anchor;
@@ -4043,22 +4053,23 @@ mod tests {
         let headers = vec![header_one, header_two];
         let mut classes = ClassTable::new(standard());
         let this_class = classes.declare("", "X", 0).unwrap();
-        let members = [ClassMembers {
+        let members = [OnceCell::from(ClassMembers {
             headers: super::Headers::new(headers, Vec::new()),
             ..ClassMembers::empty(this_class)
-        }];
-        let headers = members[0].headers.methods();
+        })];
+        let fields = super::Fields::default();
+        let headers = members[0].get().unwrap().headers.methods();
         let unit = super::UnitScope::unnamed();
         let class_ctx = super::ClassContext {
             scope: super::Scope::outside(&classes, &unit),
             classes: &classes,
-            members: &members[0],
+            members: members[0].get().unwrap(),
             all: super::Members {
                 classes: &classes,
                 declared: &members,
-                fields: &[],
+                fields: &fields,
             },
-            fields: &[],
+            fields: &fields,
             array_inits: &crate::ast::ArrayInitArena::default(),
             source_classes: &[],
             scopes: &[],
@@ -4309,21 +4320,21 @@ mod tests {
         let analysis = analyze(&program, &["Main.java"], standard()).unwrap();
         let expected_long = format!("H{}T", "a".repeat(1_998));
         assert_eq!(
-            analysis.fields[0].constant_value().cloned(),
+            analysis.fields[FieldId::new(0)].constant_value().cloned(),
             Some(CompileConstant::String(JavaString::from(
                 expected_long.as_str()
             )))
         );
         assert_eq!(
-            analysis.fields[1].constant_value().cloned(),
+            analysis.fields[FieldId::new(1)].constant_value().cloned(),
             Some(CompileConstant::String(JavaString::from("abc")))
         );
         assert_eq!(
-            analysis.fields[2].constant_value().cloned(),
+            analysis.fields[FieldId::new(2)].constant_value().cloned(),
             Some(CompileConstant::String(JavaString::from("abcd")))
         );
         assert_eq!(
-            analysis.fields[3].constant_value().cloned(),
+            analysis.fields[FieldId::new(3)].constant_value().cloned(),
             Some(CompileConstant::String(JavaString::from("abcde")))
         );
         let mut retained: Vec<String> = analysis

@@ -232,9 +232,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     /// Whether the class file has an initializer. Even one that only stores literals is visible
     /// if the initialization of a superclass reads or writes the fields.
     fn has_initializer(&self, class: ClassId) -> bool {
-        let fields = &self.class.fields[self.class.all.of(class).fields.clone()];
+        let fields = self.class.all.of(class).fields.clone();
+        let fields = self.class.fields.at(fields);
         let source = &self.class.source_classes[class.index()];
-        let mut initialized = fields.iter().filter(|it| it.is_static && it.init.is_some());
+        let mut initialized = fields.filter(|it| it.is_static && it.init.is_some());
         let mut members = source.members.iter();
         source.has_assertion
             || members.any(|it| matches!(it, ClassMember::StaticInit(_)))

@@ -36,7 +36,6 @@ impl MethodAnalyzer<'_, '_, '_> {
         if self
             .class
             .own_fields()
-            .iter()
             .any(|it| it.name == ASSERTIONS_DISABLED && it.source_type.is_boolean())
         {
             let message = format!(
