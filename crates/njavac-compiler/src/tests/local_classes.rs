@@ -193,6 +193,11 @@ fn declarations_are_checked() {
             ),
             (
                 SemanticError,
+                "class `X` depends on itself through its supertypes",
+                &["class A { static class X {} void f() { class X extends ¦X {} } }"],
+            ),
+            (
+                SemanticError,
                 "unreachable statement",
                 &["class A { void f() { return; ¦class X {} } }"],
             ),
@@ -309,6 +314,8 @@ fn a_local_class_is_in_scope_from_its_declaration_to_the_end_of_the_block() {
             "class B { static class X {} } class A { void g() { class X {} class Y extends X {} } }",
             "A$1X",
         ),
+        // The members of a class are not in scope in its clauses.
+        ("class X {} class Y extends X { static class X {} }", "X"),
         // The chain goes on around the class that declares the inner one.
         (
             "class A { void g() { class X {} class B { void h() { class C {} class Y extends X {} } } } }",

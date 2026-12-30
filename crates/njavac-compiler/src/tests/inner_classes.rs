@@ -462,6 +462,7 @@ fn an_enclosing_instance_is_used_only_where_there_is_one() {
                     "class A { class In {} A(In x) {} A() { this(new ¦In()); } }",
                     "class A { class In {} class B extends A { static void f() { new ¦In(); } } }",
                     // The own instance of `B` does not exist yet, and no other class counts.
+                    "class A { class In {} class B extends A { B(In x) {} B() { this(new ¦In()); } } }",
                     "class A { class In {} } class C { class B extends A { B(int x) {} B() { this(g(new ¦In())); } static int g(A.In x) { return 1; } } }",
                     "class A { private class In {} static class B extends A { void f() { new ¦In(); } } }",
                     "class A { static class In2 { class In {} } class B extends In2 { static class C { void f() { new ¦In(); } } } }",
