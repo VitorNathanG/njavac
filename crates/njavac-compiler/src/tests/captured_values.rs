@@ -903,6 +903,7 @@ fn a_value_is_cast_to_its_type() {
         ),
         ("Right r = u.both().array()[0];", &["Right"]),
         ("Left l = u.both().array()[0];", &[]),
+        ("Object o = (Right) u.both().array()[0];", &["Right"]),
         ("int i = u.both().array()[0].right();", &["Right"]),
         ("Right r = c ? u.both().array()[0] : null;", &["Right"]),
         // The declaration of the parameter has another bound than the first one.
@@ -1141,7 +1142,7 @@ fn a_field_takes_the_values_within_the_lower_bound() {
             "u.hiddenAboveText().set(\"a\");",
         ],
     );
-    // The value of the assignment would be cast.
+    // The value of the assignment has the inaccessible type.
     unsupported(
         &library,
         "a value of the inaccessible type `p.Hidden` is unsupported",

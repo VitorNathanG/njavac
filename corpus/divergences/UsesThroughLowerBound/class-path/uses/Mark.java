@@ -1,0 +1,9 @@
+package uses;
+
+/** Has none of the interfaces of `Integer` and `String`. */
+public class Mark {
+    @Override
+    public String toString() {
+        return "mark";
+    }
+}

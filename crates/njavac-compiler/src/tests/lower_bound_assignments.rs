@@ -28,6 +28,7 @@ const CLASSES: &str = "
       field runs LRuns;
     class Keep = <E:{O}>{O}
       field kept {O} = TE;
+    class NumKeep : Keep = <T:{N}>LKeep<{N}>;
     class Pair = <A::LMark;B::LRuns;>{O}
       first()LMark; = ()TA;
     class Base = <X:{O}>{O}
@@ -35,11 +36,16 @@ const CLASSES: &str = "
     class Late : Base = <A::LMark;B::LRuns;>LBase<TA;>;
     class Lists = <T::LList<{I}>;>{O}
     class Self = <T:LSelf;>{O}
-    interface Red
+    package interface p/Hid
+    interface Red : - p/Hid
     interface Blue
     class Apple : - Red Blue
     class Berry : - Red Blue
     class Mixed = <T::LRed;:LBlue;>{O}
+    class Takes = <T::Lp/Hid;>{O}
+      set(Lp/Hid;)V = (TT;)V
+    class Reds = <T::LRed;>{O}
+      field value LRed; = TT;
     class Nested = <T::LList<TT;>;>{O}
       lists()[LList; = ()[LList<TT;>;
     class Raws = <T::LList;>{O}
@@ -60,6 +66,7 @@ const CLASSES: &str = "
       num()LNum; = ()LNum<-{O}>;
       textNum()LNum; = ()LNum<-{S}>;
       anyNum()LNum; = ()LNum<*>;
+      numKeep()LNumKeep; = ()LNumKeep<-{O}>;
       nums()[LNum; = ()[LNum<-{O}>;
       grid()[[LNum; = ()[[LNum<-{O}>;
       of()LOf; = ()LOf<-{O}>;
@@ -71,6 +78,8 @@ const CLASSES: &str = "
       apples()[LApple;
       berries()[LBerry;
       mixed()LMixed; = ()LMixed<-{O}>;
+      takes()LTakes; = ()LTakes<LRed;>;
+      reds()LReds; = ()LReds<-{S}>;
       nested()LNested; = ()LNested<-{S}>;
       late()LLate; = ()LLate<*-LMark;>;
       pair()LPair; = ()LPair<*-LMark;>;
@@ -100,6 +109,8 @@ fn a_value_is_cast_to_the_type_to_which_a_lower_bound_leads() {
         ("n = u.num().self(); return n;", vec![number]),
         ("u.number = u.num(); return n;", vec![number]),
         ("u.textNum().number += \"x\"; return n;", vec![number]),
+        // The declaration of the field gives `Object`, and its type is `Number`.
+        ("u.numKeep().kept += \"x\"; return n;", vec![number]),
         (
             "Number[] a = new Number[1]; Number m = a[0] = u.num(); return m;",
             vec![number],
@@ -155,11 +166,30 @@ fn a_value_is_cast_to_the_type_to_which_a_lower_bound_leads() {
         // The type of the array names the type variable.
         ("u.nested().lists()[0] = \"x\"; return n;", vec![]),
         ("u.nested().lists()[0] += \"x\"; return n;", vec![]),
+        // The value of the assignment is cast only where its use needs the class.
+        (
+            "synchronized (u.nested().lists()[0] += \"x\") { } return n;",
+            vec![],
+        ),
+        (
+            "List l = u.nested().lists()[0] += \"x\"; return n;",
+            vec!["List"],
+        ),
         // The element has the type `Red & Blue`.
         (
             "(b ? u.apples() : u.berries())[0] = u.mixed(); return n;",
             vec![],
         ),
+        (
+            "Object o = (Red) ((b ? u.apples() : u.berries())[0] = u.mixed()); return n;",
+            vec![],
+        ),
+        // The code cannot access the type of the parameter in the declaration.
+        (
+            "u.takes().set((b ? u.apples() : u.berries())[0] = u.mixed()); return n;",
+            vec!["Red"],
+        ),
+        ("u.takes().set(u.reds().value); return n;", vec![]),
         // The declaration has the type `Object`, but the field has the type `Runs`.
         (
             "u.keptRuns().kept = u.late().last(); return n;",

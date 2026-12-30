@@ -1,0 +1,17 @@
+conditional receiver: no such class
+chain: mark
+concatenation: amark
+receiver: no such class
+variable: no such class
+instanceof: true
+monitor: locked
+length: 2
+loop: 5
+mark
+field: true
+array field: 2
+interface of element: true
+cast to interface: mark
+interface of assignment: true
+interface of clone: true
+variable of interface: no such class

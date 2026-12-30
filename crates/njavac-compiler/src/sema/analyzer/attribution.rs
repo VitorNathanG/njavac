@@ -769,9 +769,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
 
     /// Whether the value of `expr`, or of an operand of a reference conditional expression, need not
     /// have the class of its type: that of a cast that checked nothing, of an element of an array
-    /// without the class, or of a type variable that permits other classes. Such a value is always
-    /// among the values of members. For one of another type, a test finds an object without the
-    /// class.
+    /// without the class, of a clone of such an array, of an assignment that stores such a value or
+    /// one that only a lower bound permits, or of a type variable that permits other classes. Such
+    /// a value is always among the values of members. For each other one, a test finds an object
+    /// without the class.
     fn can_lack_class(&self, expr: ExprId, exprs: &ExprArena) -> bool {
         if self.expr_facts.member_values.is_empty() {
             return false;
@@ -1642,16 +1643,16 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let var = &self.resolve_target(target, exprs, FieldUse::Assign)?;
         self.require_target_writable(var, span)?;
         let target_ty = self.target_type(var);
-        if target_ty.is_of_type_variable() {
-            let given = self.validate_assigned_to_variable(value, var, exprs)?;
-            self.record_member_value(expr, given.erasure(self.class.classes), target_ty, span)?;
+        let (given, can_lack_class) = if target_ty.is_of_type_variable() {
+            self.validate_assigned_to_variable(value, var, exprs)?
         } else {
             let declared = self.declared_field_type(var);
             let holder = holder_of(var);
             let given = self.validate_assigned(value, target_ty, holder, declared, exprs)?;
             self.record_field_value(expr, var, span)?;
-            self.record_member_value(expr, given.erasure(self.class.classes), target_ty, span)?;
-        }
+            (given, !self.is_told_by_class(given, target_ty))
+        };
+        self.record_assigned_value(expr, var, given, can_lack_class, span)?;
         self.require_target_blank_final_unassigned(var, span)?;
         self.record_assignment(var, span);
         self.mark_target_assigned(var);
@@ -1661,14 +1662,15 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
 
     /// Validate and convert `value`, which is assigned to `target`, whose type is a type variable
     /// or an array of one (JLS 25 §5.2). The conversions are those of an argument: constants are
-    /// narrowed only for a primitive type or a wrapper class. Returns the type of the stored value.
+    /// narrowed only for a primitive type or a wrapper class. Returns the type of the stored value,
+    /// and whether the value of the assignment can lack the class of the type of `target`.
     #[inline(never)]
     fn validate_assigned_to_variable(
         &mut self,
         value: ExprId,
         target: &ActiveTarget,
         exprs: &ExprArena,
-    ) -> SemaResult<SourceType> {
+    ) -> SemaResult<(SourceType, bool)> {
         let ty = self.target_type(target);
         self.validate_argument(value, exprs)?;
         let mut operands = Vec::new();
@@ -1694,7 +1696,17 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
         let place = self.place_of_variable(target, operands.len() > 1)?;
         let context = Context::Invocation(&types, Phase::Loose);
-        self.convert_to_place(value, &operands, ty, context, place, exprs)
+        let given = self.convert_to_place(value, &operands, ty, context, place, exprs)?;
+        let mut can_lack_class = false;
+        for operand in &operands {
+            let source = match operand.ty {
+                SourceType::Primitive(primitive) => SourceType::erased(self.wrapper(primitive)?),
+                source => source,
+            };
+            can_lack_class |=
+                self.can_lack_class(operand.expr, exprs) || !self.is_told_by_class(source, ty);
+        }
+        Ok((given, can_lack_class))
     }
 
     /// Whether `String` is a subtype of the type of `target`, a reference type that is no type
@@ -1740,8 +1752,6 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         target: &ActiveTarget,
         span: Span,
     ) -> SemaResult<()> {
-        let classes = self.class.classes;
-        let ty = self.target_type(target);
         let place = self.place_of_variable(target, false)?;
         let fitted = self.fit(SourceType::string(), None, place, span)?;
         let given = match fitted.step {
@@ -1751,7 +1761,34 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 fitted.given
             }
         };
-        self.record_member_value(expr, given.erasure(classes), ty, span)
+        let can_lack_class = !self.is_told_by_class(given, self.target_type(target));
+        self.record_assigned_value(expr, target, given, can_lack_class, span)
+    }
+
+    /// Whether the classes tell that a value of the type `given` has each class of `ty`, also of
+    /// the bounds of a type variable. They do not if one that is asked cannot be read.
+    fn is_told_by_class(&self, given: SourceType, ty: SourceType) -> bool {
+        let classes = self.class.classes;
+        given == ty
+            || is_reference_subtype(classes, classes.upper(given), classes.upper(ty)) == Ok(true)
+    }
+
+    /// Record the value of the assignment `expr` to `target`, which stores a value of the type
+    /// `given` that `can_lack_class` of the type of `target`.
+    fn record_assigned_value(
+        &mut self,
+        expr: ExprId,
+        target: &ActiveTarget,
+        given: SourceType,
+        can_lack_class: bool,
+        span: Span,
+    ) -> SemaResult<()> {
+        let ty = self.target_type(target);
+        self.record_member_value(expr, given.erasure(self.class.classes), ty, span)?;
+        if can_lack_class {
+            self.expr_facts.mark_without_class(expr);
+        }
+        Ok(())
     }
 
     /// Where a value goes that is assigned to `target`.
@@ -1764,7 +1801,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let Some(declared) = self.declared_field_type(target) else {
             return Ok(Place::element(upper));
         };
-        let required = SourceType::from(declared);
+        let required = if self.target_type(target).is_of_type_variable() {
+            SourceType::from(declared)
+        } else {
+            upper
+        };
         // The operands of a conditional expression keep its type, that of the field.
         let kept = if is_conditional { upper } else { required };
         self.place_of_declared(required, kept)
@@ -2309,7 +2350,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         for operand in operands {
             let step = step_of_permitted(classes, operand.ty, ty, context)?;
             // A value that can lack the class of its type gets no other than the use needs.
-            let kept = if self.can_lack_class(operand.expr, exprs) {
+            let kept = if self.can_lack_class(operand.expr, exprs)
+                && self.can_have(operand.expr, place.required.erasure(classes), exprs)?
+            {
                 place.required
             } else {
                 place.kept
@@ -2333,6 +2376,26 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             self.set_conditional_type(value, place.kept, given, exprs);
         }
         Ok(given)
+    }
+
+    /// Whether the value of `expr` has the type `required` by its declaration, or the code can
+    /// access that type to cast the value to it.
+    fn can_have(
+        &self,
+        expr: ExprId,
+        required: Type,
+        exprs: &ExprArena,
+    ) -> Result<bool, LibraryError> {
+        if self.class.is_accessible_erasure(required)? {
+            return Ok(true);
+        }
+        let value = self
+            .expr_facts
+            .member_values
+            .get(&exprs.unwrap_parens(expr));
+        value.map_or(Ok(true), |it| {
+            is_erased_subtype(self.class.classes, it.declared, required)
+        })
     }
 
     /// Add a cast to `step`, the conversion of a value of the type `source`, if `place` needs one.
@@ -3198,6 +3261,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             // The clone is cast to the class of the array type.
             let declared = receiver.erasure(self.class.classes);
             self.record_member_value(expr, declared, receiver, method_name.span)?;
+            if self.can_lack_class(qualifier, exprs) {
+                self.expr_facts.mark_without_class(expr);
+            }
             return Ok(receiver);
         }
         if !receiver.is_reference() {
@@ -3506,15 +3572,16 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
         let declared = self.declared_element(array, exprs);
         let own = ty.erasure(classes);
-        let can_lack_class = declared != own && !is_erased_subtype(classes, declared, own)?;
-        if !can_lack_class
+        let has_class = is_erased_subtype(classes, declared, own)?;
+        if has_class
             && classes.upper(ty).intersection().is_none()
             && classes.types().captured_variable(ty).is_none()
         {
             return Ok(());
         }
         self.record_read_value(expr, declared, ty, exprs.span(expr))?;
-        if can_lack_class {
+        // An array without its class can have elements without theirs.
+        if !has_class || self.can_lack_class(array, exprs) {
             self.expr_facts.mark_without_class(expr);
         }
         Ok(())
@@ -4159,7 +4226,8 @@ impl<'c> MethodCandidate<'c> {
 struct Place {
     /// The type that each value has. Another value is cast to it.
     required: SourceType,
-    /// The type that a value keeps if it has it. One that can lack the class of its type does not.
+    /// The type that a value keeps if it has it. One that can lack the class of its type does not,
+    /// unless the code cannot access `required` and its declaration does not tell that type.
     kept: SourceType,
 }
 

@@ -17,6 +17,8 @@ const CLASSES: &str = "
       field integer {I}
       get(){N} = ()TT;
     class Of = <T:{I}>{O}
+      field all [{O} = [TT;
+      field rows [[{O} = [[TT;
     class Task = <T::LRuns;>{O}
     class Both = <T:{N}:LRuns;>{O}
       field values [{N} = [TT;
@@ -45,6 +47,11 @@ const CLASSES: &str = "
     class Holds = <T:{O}>{O}
       field v {O} = TT;
     class Nums : Holds = <T:{N}>LHolds<TT;>;
+    class Lib : Gone
+    interface Tag
+    interface Low : - Tag
+    class Held : Holds Low = <T::LTag;>LHolds<TT;>;LLow;
+    class Outer : Holds = <X:LHeld<-LLow;>;>LHolds<TX;>;
     class Dual : Holds = <A:{N}B:TA;>LHolds<TA;>;
     class Deep : Holds = <A:{O}B:TA;T:{N}>LHolds<[TT;>;
     class Next : Holds = <T:{N}>LHolds<TT;>;
@@ -72,6 +79,9 @@ const CLASSES: &str = "
       within()LNext; = ()LNext<-{I}>;
       gone()LValue; = ()LValue<-LGone;>;
       field integers LNums; = LNums<-{I}>;
+      lib()LLib;
+      field libs LNums; = LNums<-LLib;>;
+      field outer LOuter; = LOuter<-{O}>;
       duo()LDuo; = ()LDuo<*-{O}>;
       two()LTwo; = ()LTwo<-{O}-{O}>;
       extending()LNums; = ()LNums<+{I}>;
@@ -153,6 +163,33 @@ fn a_cast_to_a_type_above_a_lower_bound_checks_only_what_a_use_needs() {
         (
             "Integer i = 1; Integer[] a = { b ? (Integer) u.of() : i };",
             vec![],
+        ),
+        // The store checks an object only for the class of the array, and gives the object.
+        (
+            "int i = (((Number[][]) u.items().rows)[0] = (Number[]) u.items().all).length;",
+            vec!["checkcast [Ljava/lang/Object;"],
+        ),
+        (
+            "Integer i = 1; Integer[] a = { i }; o = b ? (a[0] = (Integer) u.of()) : i;",
+            vec![],
+        ),
+        (
+            "Number[] a = { n }; int i = (a[0] = (Number) u.num()).intValue();",
+            vec![number],
+        ),
+        (
+            "u.keep().kept = ((Number[]) u.items().all)[0] = (Number) u.num();",
+            vec![number],
+        ),
+        // A clone has the class of the array.
+        (
+            "b = (b ? (Integer[][]) u.of().rows : new String[1][])[0].clone()[0] \
+             instanceof java.io.Serializable;",
+            vec![
+                "checkcast [Ljava/lang/Object;",
+                "checkcast [Ljava/lang/Object;",
+                "instanceof java/lang/Object",
+            ],
         ),
         // The type of the parameter in the declaration decides, whatever gives that in the call.
         ("u.kept().put((Number) u.num());", vec![]),
@@ -312,6 +349,38 @@ fn instanceof_is_true_for_each_object_whose_cast_checks_nothing() {
             "b = u.gone().value instanceof Runs;",
             "instanceof java/lang/Object",
         ),
+        // The field permits each object, although the bounds of its type permit only a `Number`.
+        (
+            "b = (u.integers.v = (Integer) u.of()) instanceof Number;",
+            "instanceof java/lang/Object",
+        ),
+        (
+            "b = (u.integers.v = u.of()) instanceof Number;",
+            "instanceof java/lang/Object",
+        ),
+        (
+            "b = (u.integers.v = 1) instanceof Number;",
+            "instanceof java/lang/Number",
+        ),
+        // The superclass of the value cannot be read.
+        (
+            "b = (u.libs.v = u.lib()) instanceof Number;",
+            "instanceof java/lang/Object",
+        ),
+        // The common type of the elements has only interfaces.
+        (
+            "b = (b ? (Integer[]) u.of().all : new String[1])[0] instanceof java.io.Serializable;",
+            "instanceof java/lang/Object",
+        ),
+        (
+            "b = ((b ? (Integer[]) u.of().all : new String[1])[0] = (Integer) u.of()) \
+             instanceof java.io.Serializable;",
+            "instanceof java/lang/Object",
+        ),
+        (
+            "b = (b ? new Integer[1] : new String[1])[0] instanceof java.io.Serializable;",
+            "instanceof java/io/Serializable",
+        ),
         // The lower bound is within the bound, or the conversion narrows.
         (
             "b = u.within().next().v instanceof Number;",
@@ -324,6 +393,17 @@ fn instanceof_is_true_for_each_object_whose_cast_checks_nothing() {
         ("b = u.num() instanceof Runs;", "instanceof Runs"),
     ] {
         assert_eq!(checks(&library, code), [expected], "{code}");
+    }
+    // Only the lower bound of the object that has the field permits the value.
+    for code in [
+        "b = (u.outer.v.v = b ? 1 : null) instanceof Tag;",
+        "b = (u.outer.v.v += \"x\") instanceof Tag;",
+    ] {
+        assert_eq!(
+            checks(&library, code),
+            ["checkcast Held", "instanceof java/lang/Object"],
+            "{code}"
+        );
     }
 }
 

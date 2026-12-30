@@ -473,7 +473,8 @@ impl UseConversion {
 }
 
 /// The reference that a call, a field, an array element or an assignment with a type variable in its
-/// declaration gives (JLS 25 §15.5), the clone of such an array, or a cast that checks nothing.
+/// declaration gives (JLS 25 §15.5), an assignment of a value with a wider type to an array
+/// element, the clone of such an array, or a cast that checks nothing.
 #[derive(Clone, Copy)]
 struct MemberValue {
     /// The erased type that it certainly has: that in the descriptor, or of the assigned
@@ -489,8 +490,9 @@ struct MemberValue {
     /// which the virtual machine does not check.
     is_unchecked: bool,
     /// Whether the object need not have the class of the type of the expression because of the
-    /// expression that gives it: a cast that checks nothing, or an access to an element of an array
-    /// without that class.
+    /// expression that gives it: a cast that checks nothing, an access to an element of an array
+    /// without that class, a clone of one, or an assignment that stores such a value or one that
+    /// only a lower bound permits.
     can_lack_class: bool,
 }
 
@@ -543,10 +545,11 @@ struct ExprFacts {
     constants: Vec<Option<ConstantFact>>,
     boolean_flows: Vec<Option<BooleanFlow>>,
     /// The values of members whose type is not that of the descriptor, has several bounds, or is an
-    /// interface that the object need not have, of clones of arrays with such a type, and of casts
-    /// that check nothing, by the expression without parentheses. Their cast comes before the
-    /// conversion of the use. The virtual machine guarantees the class of a value that is not here,
-    /// except that of a conditional expression.
+    /// interface that the object need not have, of assignments that store a value with a wider type
+    /// in an array element, of clones of arrays with such a type, and of casts that check nothing,
+    /// by the expression without parentheses. Their cast comes before the conversion of the use.
+    /// The virtual machine guarantees the class of a value that is not here, except that of a
+    /// conditional expression.
     member_values: FxHashMap<ExprId, MemberValue>,
     /// The erased type that a reference conditional expression gives, by the expression without
     /// parentheses, if that is not its type: an operand need not have the class, or the operands
@@ -786,7 +789,8 @@ impl ExprFacts {
     }
 
     /// Record that the object that `expr` gives need not have the class of its type, if it is among
-    /// the values of members. Each other expression gives an object with that class.
+    /// the values of members. Each other expression gives an object with that class, except a
+    /// conditional expression, whose operands tell it.
     fn mark_without_class(&mut self, expr: ExprId) {
         if let Some(value) = self.member_values.get_mut(&expr) {
             value.can_lack_class = true;

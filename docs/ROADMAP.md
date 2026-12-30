@@ -45,7 +45,7 @@ Each entry below that uses these rules updates the evidence and mitigation of th
 
 ### Expressions
 
-- Treat the value of an assignment to an element of an array like the element. With an array behind a cast that checks nothing, `(((Number[][]) nums.rows)[0] = (Number[]) nums.items).length` then casts nothing, and only the store checks the class (JLS 15.26.1). Remove what Known Issues says about it.
+- Cast each operand of a `?:` that is the receiver of `clone()` or of a method of an interface only to the class that the call names (JLS 13.1, 15.25), also if the type of the `?:` is an intersection or an array of one. `convert_receiver` leaves such a `?:` to its operands, and `validate_call` decides no cast for the receiver of `clone()`. Then remove what Known Issues says about it. A method of an interface still needs an object of that interface.
 
 ### Names and contexts
 
