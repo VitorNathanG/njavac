@@ -474,7 +474,10 @@ fn values_of_the_source_class_convert_only_to_itself_and_object() {
             ),
             (
                 "incompatible switch case label for reference selector",
-                &["void f(Negative c) { switch (c) { case 1: } }"],
+                &[
+                    "void f(Negative c) { switch (c) { case 1: } }",
+                    "static Object k; void f(Object o) { switch (o) { case k: } }",
+                ],
             ),
             (
                 "the switch statement does not cover all possible input values",

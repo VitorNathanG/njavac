@@ -835,6 +835,21 @@ fn a_call_throws_the_local_class_that_the_method_declares() {
 }
 
 #[test]
+fn a_field_has_the_local_class_that_its_declaration_names() {
+    let (_root, library) = class_files();
+    let program =
+        "class A { void f() { class L { L next; int v; } L l = new L(); l.next.v = 1; } }";
+    assert_eq!(
+        references_of(&accept(&library, program)[0]),
+        [
+            "special A$1L.<init>:(LA;)V",
+            "getfield A$1L.next:LA$1L;",
+            "putfield A$1L.v:I",
+        ]
+    );
+}
+
+#[test]
 fn a_call_uses_the_local_classes_in_the_types_of_the_method() {
     let (_root, library) = class_files();
     let program = "class A { void f() { class P {} class Q { Q(P p, P[] more) {} P m(P p) { return p; } P[] n(P... p) { return p; } } \

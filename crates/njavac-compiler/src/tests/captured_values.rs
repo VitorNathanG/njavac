@@ -23,6 +23,16 @@ const CLASSES: &str = "
     class Point
       field x I
       field y J
+    class Kept
+      field object {O}
+      field number Ljava/lang/Number;
+      field integer {I}
+      field text {S}
+      field left LLeft;
+      field right LRight;
+      field lefts [LLeft;
+      field integers [{I}
+      field size J
     class RightText : Box = <T:{S}:LRight;>LBox<TT;>;
     class Wraps = <A:Ljava/lang/Short;B:{I}>{O}
       same(I)V
@@ -754,6 +764,49 @@ fn a_value_is_cast_to_its_type() {
         ("Number n = u.numAboveText().array()[0] = \"a\";", &[number]),
     ] {
         assert_eq!(casts(&library, code), expected, "{code}");
+    }
+}
+
+#[test]
+fn a_field_of_the_source_is_used_like_one_of_a_class_file() {
+    let (_root, library) = library();
+    let own = "class Own { Object object; Number number; Integer integer; String text; \
+               Left left; Right right; Left[] lefts; Integer[] integers; long size; }";
+    for (code, expected) in [
+        ("o.object = u.ints().get();", &[][..]),
+        ("o.number = u.ints().v;", &["Number"]),
+        ("o.integer = u.ints().get();", &["Integer"]),
+        ("o.integer = c ? u.ints().get() : null;", &["Integer"]),
+        ("Object x = o.number = u.ints().get();", &["Number"]),
+        ("o.object = o.integer = u.ints().get();", &["Integer"]),
+        ("o.size = u.ints().v;", &["Integer"]),
+        ("o.text += u.ints().v;", &[]),
+        ("o.text = u.strs().get(); o.text.length();", &["String"]),
+        ("o.left = u.both().get();", &[]),
+        ("o.right = u.both().get();", &["Right"]),
+        ("o.right = c ? u.both().get() : null;", &["Right"]),
+        ("o.lefts = u.both().array();", &[]),
+        ("o.lefts[0] = u.both().get();", &[]),
+        ("o.integers = u.ints().array();", &["[Integer"]),
+        ("int x = o.integers[0] + o.integers.length;", &[]),
+    ] {
+        let use_of = |class: &str| {
+            let program = in_method(&format!("{class} o = null; {code}"));
+            references(&library, &format!("{program} {own}"))
+        };
+        let of_source = use_of("Own");
+        let of_file = use_of("Kept");
+        let renamed: Vec<_> = of_file.iter().map(|it| it.replace("Kept", "Own")).collect();
+        assert_eq!(of_source, renamed, "{code}");
+        let casts = of_source
+            .iter()
+            .filter_map(|it| it.strip_prefix("checkcast "));
+        let casts = casts.map(|it| {
+            it.replace("java/lang/", "")
+                .replace("[L", "[")
+                .replace(';', "")
+        });
+        assert_eq!(casts.collect::<Vec<_>>(), expected, "{code}");
     }
 }
 

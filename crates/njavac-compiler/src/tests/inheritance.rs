@@ -553,6 +553,15 @@ fn members_need_access_and_inheritance() {
                 "cannot assign a value to final variable `fixed`",
                 &["class X extends p.Base { X() { super(); ¦fixed = 1; } }"],
             ),
+            // Each class declares its field at the same position.
+            (
+                SemanticError,
+                "cannot assign a value to final variable `a`",
+                &[
+                    "class X extends Y { final int b; X() { ¦a = 2; b = 1; } } class Y { final int a; Y() { a = 1; } }",
+                    "class X extends Y { final int b; X() { b = 1; ¦a = 2; } } class Y { final int a; Y() { a = 1; } }",
+                ],
+            ),
             (
                 SemanticError,
                 "`super` cannot be referenced from a static context",

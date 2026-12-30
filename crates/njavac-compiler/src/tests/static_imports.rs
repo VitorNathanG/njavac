@@ -1,9 +1,12 @@
 //! Static imports (JLS 25 §7.5.3, §7.5.4).
 
+use super::inheritance;
 use super::library_rules::references_of;
 use super::units::{assert_refused, compile};
 use super::{DecodedFullClass, decode_full_class};
 use crate::diagnostic::DiagnosticCode::{self, ParseError, SemanticError, UnsupportedSemantic};
+use crate::test_library::class_files::Root;
+use crate::test_library::{ClassSpec, PUBLIC, STATIC};
 
 const P: &str = "package p; public class F1 { public static int x, y; static int near; public int i; \
     private static int own; protected static int kept; public static final int K = 7; \
@@ -250,6 +253,23 @@ fn imported_fields_behave_like_those_of_their_class() {
             "class D { int f() { return ¦x; } }",
         ],
     );
+}
+
+/// The JVM tells fields with the same name apart by their types.
+#[test]
+fn two_fields_of_one_class_file_with_the_same_name_are_ambiguous() {
+    let twice = ClassSpec::new(PUBLIC, "l/Twice")
+        .field(PUBLIC | STATIC, "x", "I")
+        .field(PUBLIC | STATIC, "x", "J");
+    let root = Root::with(&[twice]);
+    let library = root.library(&["d"]);
+    let programs = [
+        "class C { long f() { return l.Twice.¦x; } }",
+        "import static l.Twice.x; class C { long f() { return ¦x; } }",
+        "import static l.Twice.*; class C { void f() { ¦x = 1; } }",
+    ];
+    let message = "reference to `x` is ambiguous";
+    inheritance::refuse(&library, &[(SemanticError, message, &programs)]);
 }
 
 #[test]
