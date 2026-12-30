@@ -13,7 +13,7 @@ use crate::library::{
 };
 use crate::source_type::{Capture, CaptureId, ClassId, ClassType, ClassUse, SourceType, Unknown};
 use crate::span::Span;
-use crate::types::ClassTable;
+use crate::types::{ClassTable, SurroundingClass};
 use std::borrow::Cow;
 use std::cell::OnceCell;
 
@@ -53,13 +53,22 @@ impl<'a> FoundField<'a> {
     }
 }
 
-/// What a simple name denotes that is a variable of a class or of code around one.
+/// The variable that a simple name denotes, if it is no local variable of the code itself.
 #[derive(Clone, Copy)]
 pub(super) enum NamedVariable<'a> {
-    /// A field as a member of the class.
-    Field(ClassId, FoundField<'a>),
+    Field(NamedField<'a>),
     /// A local variable that is in scope at the declaration of the local class.
-    Outer(ClassId, VisibleVariable),
+    Outer(SurroundingClass, VisibleVariable),
+}
+
+/// A field that a simple name denotes.
+#[derive(Clone, Copy)]
+pub(super) struct NamedField<'a> {
+    pub(super) field: FoundField<'a>,
+    /// The class of which the field is a member for the name.
+    pub(super) owner: ClassType,
+    /// The class around the code that has the field, or nothing for an imported field.
+    pub(super) around: Option<SurroundingClass>,
 }
 
 /// A method or constructor that a search found.
@@ -430,29 +439,39 @@ impl<'a> Members<'a> {
         self.find_fields(class, &name.text, access)?.only(name)
     }
 
-    /// The variable that the simple name `name` denotes in the innermost possible class around
-    /// `scope`, or in the code around a local one, where `environment` is that of the innermost
-    /// local class. `name` is not that of a variable of the code at `scope` itself (JLS 25
-    /// §6.4.1).
-    pub(super) fn variable_in_scope(
+    /// The variable that the simple name `name` denotes at `scope`, if it is no local variable of
+    /// the code there (JLS 25 §6.4.1): a field of the innermost possible class around the code, a
+    /// variable around a local class, or an imported field. `environment` is that of the
+    /// innermost local class.
+    pub(super) fn named_variable(
         self,
         scope: Scope<'_>,
         mut environment: Option<&Environment<'_>>,
         name: &Name,
     ) -> SemaResult<Option<NamedVariable<'a>>> {
-        for class in scope.around().map(|it| it.class) {
-            let found = self.find_field(self.classes.type_in_body(class), name, scope.access)?;
-            if let Some(field) = found {
-                return Ok(Some(NamedVariable::Field(class, field)));
+        for around in scope.around() {
+            let class = around.class;
+            // Most names denote a field that the class declares. It hides the inherited ones.
+            let field = match self.declared_field(class, &name.text) {
+                Some(field) => Some(field),
+                None => self.find_field(self.classes.type_in_body(class), name, scope.access)?,
+            };
+            if let Some(field) = field {
+                return Ok(Some(NamedVariable::Field(NamedField {
+                    field,
+                    owner: ClassType::Source(class),
+                    around: Some(around),
+                })));
             }
-            if let Some(around) = environment.filter(|it| it.class == class) {
-                if let Some(&variable) = around.variables.get(&name.text) {
-                    return Ok(Some(NamedVariable::Outer(class, variable)));
+            if let Some(outside) = environment.filter(|it| it.class == class) {
+                if let Some(&variable) = outside.variables.get(&name.text) {
+                    return Ok(Some(NamedVariable::Outer(around, variable)));
                 }
-                environment = around.parent;
+                environment = outside.parent;
             }
         }
-        Ok(None)
+        let imported = self.imported_field(scope, name)?;
+        Ok(imported.map(NamedVariable::Field))
     }
 
     /// The methods `name` of `class` for `argument_count` arguments, or for any number,

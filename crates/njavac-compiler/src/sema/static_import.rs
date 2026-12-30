@@ -1,6 +1,6 @@
 //! The static members that a source unit imports (JLS 25 §7.5.3, §7.5.4).
 
-use super::member::{FoundField, Members};
+use super::member::{Members, NamedField};
 use super::scope::Scope;
 use crate::ast::Name;
 use crate::diagnostic::{Diagnostic, SemaResult};
@@ -24,13 +24,6 @@ impl StaticImport {
     }
 }
 
-/// A static field that is imported as a member of `owner`.
-#[derive(Clone, Copy)]
-pub(super) struct ImportedField<'a> {
-    pub(super) owner: ClassType,
-    pub(super) field: FoundField<'a>,
-}
-
 impl<'a> Members<'a> {
     /// The field that an import of the unit of `scope` gives the simple name `name`. One
     /// by name shadows those on demand (JLS 25 §6.4.1).
@@ -38,10 +31,10 @@ impl<'a> Members<'a> {
         self,
         scope: Scope<'_>,
         name: &Name,
-    ) -> SemaResult<Option<ImportedField<'a>>> {
+    ) -> SemaResult<Option<NamedField<'a>>> {
         let access = Access::outside(scope.unit.package());
         for is_by_name in [true, false] {
-            let mut found: Option<ImportedField<'a>> = None;
+            let mut found: Option<NamedField<'a>> = None;
             for import in scope.unit.static_imports(&name.text, is_by_name) {
                 let owner = import.class;
                 let fields = self
@@ -55,7 +48,11 @@ impl<'a> Members<'a> {
                         )
                         .into());
                     }
-                    found = found.or(Some(ImportedField { owner, field }));
+                    found = found.or(Some(NamedField {
+                        field,
+                        owner,
+                        around: None,
+                    }));
                 }
             }
             if found.is_some() {

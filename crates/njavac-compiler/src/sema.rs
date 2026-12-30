@@ -94,7 +94,6 @@ use library_member::{LibraryField, Parameter, erased_signature, field_type};
 use member::{FoundField, Members, NamedVariable};
 use relation::is_known_subtype;
 use scope::{Scope, UnitScope};
-use static_import::ImportedField;
 use subtyping::{Support, is_interface, least_upper_bound, reference_comparison};
 use throws::resolve_clause;
 
@@ -2123,31 +2122,15 @@ impl<'a> ClassContext<'a> {
         self.fields.at(self.members.fields.clone())
     }
 
+    /// Whether the analyzed class declares the field itself.
+    fn declares(&self, field: FieldId) -> bool {
+        self.members.fields.contains(&field.index())
+    }
+
     /// The identity of the field if the analyzed class declares it itself.
     fn own_field(&self, field: FoundField<'_>) -> Option<FieldId> {
         let id = self.sources.members.source_field(field)?;
-        self.members.fields.contains(&id.index()).then_some(id)
-    }
-
-    /// What the simple name `name`, which is not that of a variable of the analyzed code itself,
-    /// denotes in the analyzed class or around it.
-    fn variable_in_scope(&self, name: &Name) -> SemaResult<Option<NamedVariable<'a>>> {
-        if let Some(field) = self
-            .sources
-            .members
-            .declared_field(self.this_class(), &name.text)
-        {
-            return Ok(Some(NamedVariable::Field(self.this_class(), field)));
-        }
-        self.sources
-            .members
-            .variable_in_scope(self.scope, self.environment, name)
-    }
-
-    /// The field that an import gives the simple name `name`, which is not that of a
-    /// local variable or of a field of the analyzed class or one that encloses it.
-    fn imported_field(&self, name: &Name) -> SemaResult<Option<ImportedField<'a>>> {
-        self.sources.members.imported_field(self.scope, name)
+        self.declares(id).then_some(id)
     }
 
     /// The class in which a member of a value of type `ty` is searched, if it can have members
@@ -2687,12 +2670,6 @@ fn resolve_constant_values(
         failure: Option<LibraryError>,
     }
 
-    enum Variable<'a> {
-        Field(FoundField<'a>),
-        /// A local variable around a local class.
-        Outer(VariableId),
-    }
-
     impl<'a> Resolver<'a> {
         /// The answer of the library, or `None` after a failure.
         fn answer<T>(&mut self, answer: Result<T, LibraryError>) -> Option<T> {
@@ -2721,7 +2698,7 @@ fn resolve_constant_values(
         /// `user`.
         fn qualifier_class(&mut self, qualifier: ExprId, user: ClassId) -> Option<ClassType> {
             let root = select_chain_root(self.exprs, qualifier)?;
-            if self.simple_name(root, user)?.is_some() {
+            if self.named_variable(root, user)?.is_some() {
                 // The variable obscures the class or package.
                 return None;
             }
@@ -2732,19 +2709,14 @@ fn resolve_constant_values(
 
         /// The variable that the simple name `name` denotes in a field initializer of `user`,
         /// or `None` after an error.
-        fn simple_name(&mut self, name: &Name, user: ClassId) -> Option<Option<Variable<'a>>> {
+        fn named_variable(
+            &mut self,
+            name: &Name,
+            user: ClassId,
+        ) -> Option<Option<NamedVariable<'a>>> {
             let scope = self.sources.scope(user);
-            let variable = self
-                .members
-                .variable_in_scope(scope, self.environment, name);
-            Some(match self.found(variable)? {
-                Some(NamedVariable::Field(_, field)) => Some(Variable::Field(field)),
-                Some(NamedVariable::Outer(_, variable)) => Some(Variable::Outer(variable.id)),
-                None => {
-                    let imported = self.found(self.members.imported_field(scope, name))?;
-                    imported.map(|it| Variable::Field(it.field))
-                }
-            })
+            let environment = self.environment;
+            self.found(self.members.named_variable(scope, environment, name))
         }
 
         /// The type and the value of `field`.
@@ -2936,10 +2908,11 @@ fn resolve_constant_values(
                 )),
                 ExprKind::Name(name) => {
                     let user_field = &self.fields[user];
-                    let field = match self.simple_name(name, user_field.owner)?? {
-                        Variable::Field(field) => field,
-                        Variable::Outer(id) => {
-                            let OuterVariable { ty, constant, .. } = self.captures.variable(id);
+                    let field = match self.named_variable(name, user_field.owner)?? {
+                        NamedVariable::Field(it) => it.field,
+                        NamedVariable::Outer(_, variable) => {
+                            let outer = self.captures.variable(variable.id);
+                            let OuterVariable { ty, constant, .. } = outer;
                             let fact = constant.clone();
                             return Some((*ty, fact.map_or(NonConstant, Value)));
                         }

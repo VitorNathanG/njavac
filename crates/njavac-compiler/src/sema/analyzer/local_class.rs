@@ -9,7 +9,7 @@ use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::sema::ResolvedVar;
 use crate::source_type::{ClassId, SourceType};
 use crate::span::Span;
-use crate::types::CodeContext;
+use crate::types::{CodeContext, SurroundingClass};
 
 impl<'c> MethodAnalyzer<'_, 'c, '_> {
     /// Analyze the local class at `position` of the program, which is in scope from here on.
@@ -87,12 +87,12 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
     }
 
-    /// Read `variable`, which is around the local or anonymous class `class`, as the name `expr`.
+    /// Read `variable`, which is around the local or anonymous class `around`, as the name `expr`.
     pub(super) fn read_outer_variable(
         &mut self,
         expr: ExprId,
         name: &Name,
-        class: ClassId,
+        around: &SurroundingClass,
         variable: VisibleVariable,
     ) -> SemaResult<SourceType> {
         let refuse = |problem: &str| {
@@ -100,10 +100,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             Err(Diagnostic::semantic(name.span, message).into())
         };
         // The code cannot use the variable if it is in a static member, a static class or an
-        // interface inside the scope of the variable (JLS 25 §6.5.6.1). `class` itself can be the
+        // interface inside the scope of the variable (JLS 25 §6.5.6.1). `around` itself can be the
         // interface.
-        let is_static = self.class.classes.is_static(class);
-        if is_static || self.context_in(class) == CodeContext::Static {
+        let is_static = self.class.classes.is_static(around.class);
+        if is_static || around.context == CodeContext::Static {
             return refuse("cannot be referenced from a static context");
         }
         if !variable.is_assigned {

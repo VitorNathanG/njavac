@@ -44,14 +44,15 @@ use super::super::subtyping::{
 use super::super::throws::{Thrown, exceptions_of_call};
 use super::super::{
     Arguments, ArrayType, CONSTRUCTOR_NAME, CallReceiver, ConditionalKind, Conversion,
-    DirectAttribution, EnclosingInstance, ExprFacts, FieldAccess, MemberValue, ResolvedCall,
-    ResolvedInvocation, ResolvedVar, UseConversion, binary_promote, conditional_numeric_type,
-    erasures, is_integral, is_numeric, resolve_type, select_chain_root, unary_promote,
+    DeclaredField, DirectAttribution, EnclosingInstance, ExprFacts, FieldAccess, MemberValue,
+    ResolvedCall, ResolvedInvocation, ResolvedVar, UseConversion, binary_promote,
+    conditional_numeric_type, erasures, is_integral, is_numeric, resolve_type, select_chain_root,
+    unary_promote,
 };
 use super::type_variables::{MemberKind, kind_of_variable, require_no_type_variable};
 use super::{
     ActiveTarget, BoolFlowState, ConstructorCaller, DaDuState, MethodAnalyzer, NamedVariable,
-    OuterTarget, intersect, object_takes_no_arguments, unknown_symbol,
+    Variable, intersect, object_takes_no_arguments, unknown_symbol,
 };
 
 impl<'c> MethodAnalyzer<'_, 'c, '_> {
@@ -186,14 +187,17 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let inner = exprs.unwrap_parens(target);
         match &exprs[inner] {
             ExprKind::Name(name) => {
-                if let Some(local) = self.lookup_local(&name.text) {
-                    self.expr_facts
-                        .record_variable(inner, ResolvedVar::Local(local.id));
-                    return Ok(ActiveTarget::Local(local));
-                }
-                match self.resolve_outer_name(inner, name, usage)? {
-                    OuterTarget::Field(target) => Ok(target),
-                    OuterTarget::Variable(..) => {
+                let variable = self.named_variable(name)?;
+                match variable.ok_or_else(|| unknown_symbol(name))? {
+                    Variable::Local(local) => {
+                        self.expr_facts
+                            .record_variable(inner, ResolvedVar::Local(local.id));
+                        Ok(ActiveTarget::Local(local))
+                    }
+                    Variable::Outside(NamedVariable::Field(field)) => {
+                        self.resolve_named_field(inner, name, field, usage)
+                    }
+                    Variable::Outside(NamedVariable::Outer(..)) => {
                         let message = format!(
                             "cannot assign a value to local `{}` in a class in its scope",
                             name.text
@@ -265,9 +269,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             self.convert_object(qualifier, receiver, &target, exprs)?;
             if is_own
                 && self.is_early()
-                && let Some(NamedVariable::Field(_, field)) = self.class.variable_in_scope(name)?
+                && let ActiveTarget::Field { field, .. } = target
+                && !self.field_facts(field).is_static
             {
-                self.check_early_assignment(field, name)?;
+                let own = match field {
+                    DeclaredField::Source(id) if self.class.declares(id) => Some(id),
+                    _ => None,
+                };
+                self.check_early_assignment(own, name)?;
             }
             return Ok(target);
         }
@@ -309,7 +318,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         exprs: &ExprArena,
     ) -> SemaResult<Option<(ClassType, ExprId)>> {
         match select_chain_root(exprs, chain) {
-            Some(root) if !self.is_variable_in_scope(root)? => {
+            Some(root) if self.named_variable(root)?.is_none() => {
                 self.scope.resolve_qualifier(exprs, chain).map(Some)
             }
             _ => Ok(None),

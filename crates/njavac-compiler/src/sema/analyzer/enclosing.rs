@@ -14,15 +14,11 @@ use crate::span::Span;
 use crate::types::{CodeContext, SurroundingClass};
 
 impl MethodAnalyzer<'_, '_, '_> {
-    /// Which instance of `target`, which is around the code, the code has.
-    pub(super) fn context_in(&self, target: ClassId) -> CodeContext {
-        let found = self.scope.around().find(|it| it.class == target);
-        found.expect("the class is around the code").context
-    }
-
     /// Why the code cannot use an instance of `target`, which is around it, or `None` if it can.
     pub(super) fn why_unreachable(&self, target: ClassId) -> Option<&'static str> {
-        self.context_in(target).problem()
+        let found = self.scope.around().find(|it| it.class == target);
+        let around = found.expect("the class is around the code");
+        around.context.problem()
     }
 
     /// Record that the code loads the instance of `target`, which it reaches. A constructor

@@ -117,11 +117,11 @@ Evidence: executed differential reproducers; `require_blank_fields_assigned` in 
 
 Mitigation: assigning the field before the `return` or in such a `finally` block compiles. `njavac` deliberately follows the reference compiler, so a constructor that returns has assigned the field. Remove when both compilers follow the literal rule for all four forms, or when JLS adopts the rule of the reference compiler.
 
-## Assignment through `this` to an initialized field in `this(...)` arguments refused as in `javac`
+## Assignment through `this` to an initialized or inherited field in constructor call arguments refused as in `javac`
 
-Affected scope and observable limit: `int x = 1; C(int a) {} C() { this(this.x = 5); }` returns `NJS0001`. JLS 25 §6.5.6.1 forbids the simple name `x` there because the field has an initializer, but §15.8.3 states no such condition for `this.x`. The reference compiler refuses both forms.
+Affected scope and observable limit: `int x = 1; C(int a) {} C() { this(this.x = 5); }` returns `NJS0001`, and so does `super(this.y = 5)` with a field `y` of the superclass. JLS 25 §6.5.6.1 forbids the simple names there because `x` has an initializer and `y` is inherited, but §15.8.3 states no such condition for `this.x` and `this.y`. The reference compiler refuses all these forms. For `y`, the JVM would refuse the class (JVMS 25 §4.10.1.9).
 
-Evidence: executed differential reproducers; `check_early_assignment` in `crates/njavac-compiler/src/sema/analyzer.rs` applies to both forms. Impact 4: a program that a literal reading permits is refused by both compilers. Frequency 1 (estimate over supported compilations): requires an assignment in the arguments of `this(...)` to a field that also has an initializer.
+Evidence: executed differential reproducers; `check_early_assignment` in `crates/njavac-compiler/src/sema/analyzer.rs` applies to both forms. Impact 4: a program that a literal reading permits is refused by both compilers. Frequency 1 (estimate over supported compilations): requires an assignment in the arguments of `this(...)` or `super(...)` to a field that also has an initializer or is inherited.
 
 Mitigation: the initializer overwrites the field, so the assignment could affect only code that reads the field before its initializer runs. `njavac` deliberately follows the reference compiler. Remove when the reference compiler accepts the form and `njavac` does too.
 

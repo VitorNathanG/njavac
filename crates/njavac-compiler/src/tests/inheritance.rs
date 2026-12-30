@@ -698,6 +698,7 @@ fn a_constructor_calls_one_of_the_superclass() {
                 &[
                     "class X extends Y { X() { super(¦a); } } class Y { int a; Y(int a) {} }",
                     "class X extends Y { X() { super(¦a = 1); } } class Y { int a; Y(int a) {} }",
+                    "class X extends Y { X() { super(this.¦a = 1); } } class Y { int a; Y(int a) {} }",
                     "class X extends Y { X() { this(¦a); } X(int b) { super(b); } } class Y { int a; Y(int a) {} }",
                 ],
             ),

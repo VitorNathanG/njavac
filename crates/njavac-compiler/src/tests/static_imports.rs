@@ -290,6 +290,8 @@ fn the_nearest_declaration_of_a_field_wins() {
         "static boolean x; boolean f() { return x; }",
         "boolean f(boolean x) { return x; }",
         "boolean f() { boolean x = true; return x; }",
+        "boolean x; class In { boolean f() { return x; } }",
+        "void f(boolean x) { class In { boolean f() { return x; } } }",
     ] {
         accept(&format!("import static p.F1.x; class C {{ {members} }}"));
     }

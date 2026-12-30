@@ -45,7 +45,6 @@ Each entry below that uses these rules updates the evidence and mitigation of th
 
 ### Names and contexts
 
-- Return one description of a variable for a simple name, in place of `NamedVariable`, `OuterTarget`, `resolve_outer_name` and the second search for `this.x`. The search starts from the scope of the code and not from that of the body in `ClassContext`, so that the walk that finds the variable also gives its context. A name still denotes the declaration found first; if a static context makes that unusable, it is an error and the search does not continue, also if a field with the name exists further out (JLS 6.4.1, 6.5.6.1). Types, methods and variables keep separate namespaces. Check shadowing across method and class boundaries.
 - Return from the resolution of a header whether the result is final, provisional or an error, and on which classes it depends. Delete the side states `is_undecided`, `unsure` and `error` in `header.rs`.
 
 ### Definite assignment and exceptions

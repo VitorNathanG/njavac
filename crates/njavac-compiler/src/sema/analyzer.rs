@@ -30,16 +30,15 @@ use crate::library::Access;
 use crate::primitive::PrimitiveType;
 use crate::source_type::{Capture, ClassId, ClassType, SourceType, UpperType};
 use crate::span::Span;
-use crate::types::{CodeContext, Type};
+use crate::types::{CodeContext, SurroundingClass, Type};
 
 use super::accessor::FieldUse;
 use super::capture::{AnonymousCreation, Environment, OuterVariable, VariableId, VisibleVariable};
 use super::constants::{CompileConstant, PrimitiveConstant};
 use super::conversion::{Context, Holder, conversion};
 use super::library_member::{Parameter, field_type};
-use super::member::{FoundField, NamedVariable};
+use super::member::{FoundField, NamedField, NamedVariable};
 use super::scope;
-use super::static_import::ImportedField;
 use super::subtyping::{boxed_value, uses_library};
 use super::throws::Thrown;
 use super::{
@@ -611,11 +610,11 @@ enum Assignments {
     Repeated,
 }
 
-/// What a simple name denotes that is no local of the analyzed body.
-enum OuterTarget {
-    Field(ActiveTarget),
-    /// A local variable around this local class.
-    Variable(ClassId, VisibleVariable),
+/// The variable that a simple name denotes.
+enum Variable<'c> {
+    /// A local of the analyzed body.
+    Local(ResolvedLocal),
+    Outside(NamedVariable<'c>),
 }
 
 struct MethodAnalyzer<'a, 'c, 'm> {
@@ -1074,18 +1073,14 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             .find_map(|scope| scope.symbols.get(text).copied())
     }
 
-    fn is_variable_in_scope(&self, name: &Name) -> SemaResult<bool> {
-        Ok(self.lookup_local(&name.text).is_some()
-            || self.class.variable_in_scope(name)?.is_some()
-            || self.class.imported_field(name)?.is_some())
-    }
-
-    /// Resolve the name `expr` as an imported field.
-    fn resolve_imported_field(&mut self, expr: ExprId, name: &Name) -> SemaResult<ActiveTarget> {
-        let Some(ImportedField { owner, field }) = self.class.imported_field(name)? else {
-            return Err(unknown_symbol(name).into());
-        };
-        self.record_field(expr, field, owner, FieldAccess::Direct, name, true)
+    /// The variable that `name` denotes in the code (JLS 25 §6.4.1).
+    fn named_variable(&self, name: &Name) -> SemaResult<Option<Variable<'c>>> {
+        if let Some(local) = self.lookup_local(&name.text) {
+            return Ok(Some(Variable::Local(local)));
+        }
+        let members = self.class.sources.members;
+        let variable = members.named_variable(self.scope, self.class.environment, name)?;
+        Ok(variable.map(Variable::Outside))
     }
 
     /// Record that `name` in `expr` selects `field` as a member of `owner`. `is_qualified` tells
@@ -1134,26 +1129,26 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         })
     }
 
-    /// Resolve the name `expr`, which is no local of the analyzed body: as a field that the
-    /// analyzed class or one that encloses it declares or inherits, as a local variable around
-    /// a local class, or as an imported field. Only the target of a simple assignment can be a
-    /// field that is not initialized yet.
-    fn resolve_outer_name(
+    /// Resolve the name `expr` as the field `named`. Only the target of a simple assignment can be
+    /// a field that is not initialized yet.
+    fn resolve_named_field(
         &mut self,
         expr: ExprId,
         name: &Name,
+        named: NamedField<'c>,
         usage: FieldUse,
-    ) -> SemaResult<OuterTarget> {
-        let is_simple_assign = usage == FieldUse::Assign;
-        let (class, field) = match self.class.variable_in_scope(name)? {
-            Some(NamedVariable::Field(class, field)) => (class, field),
-            Some(NamedVariable::Outer(class, variable)) => {
-                return Ok(OuterTarget::Variable(class, variable));
-            }
-            None => return Ok(OuterTarget::Field(self.resolve_imported_field(expr, name)?)),
+    ) -> SemaResult<ActiveTarget> {
+        let NamedField {
+            field,
+            owner,
+            around,
+        } = named;
+        let Some(around) = around else {
+            return self.record_field(expr, field, owner, FieldAccess::Direct, name, true);
         };
-        let owner = ClassType::Source(class);
-        self.check_unqualified_field_context(class, field, name, is_simple_assign)?;
+        let is_simple_assign = usage == FieldUse::Assign;
+        self.check_unqualified_field_context(&around, field, name, is_simple_assign)?;
+        let class = around.class;
         let is_enclosing = class != self.class.this_class() && !field.is_static();
         let (access, permission) = if is_enclosing {
             let through = self.class.access_through(UpperType::erased(owner))?;
@@ -1172,15 +1167,15 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         if let Some(host) = host {
             self.use_field_accessors(host, expr, usage)?;
         }
-        Ok(OuterTarget::Field(target))
+        Ok(target)
     }
 
-    /// Check a field of `class` selected by simple name: an instance field needs an instance of
-    /// `class`. Before the constructor call returns, one of the own class can only be the
-    /// target of a simple assignment, if the class declares it itself.
+    /// Check a field of the class `around` selected by simple name: an instance field needs an
+    /// instance of the class. Before the constructor call returns, one of the own class can only be
+    /// the target of a simple assignment, if the class declares it itself.
     fn check_unqualified_field_context(
         &self,
-        class: ClassId,
+        around: &SurroundingClass,
         field: FoundField<'_>,
         name: &Name,
         is_simple_assign: bool,
@@ -1188,14 +1183,13 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         if field.is_static() {
             return Ok(());
         }
-        let is_early = class == self.class.this_class() && self.is_early();
-        if is_early && is_simple_assign {
-            return self.check_early_assignment(field, name);
+        if around.class == self.class.this_class() && self.is_early() {
+            return match is_simple_assign {
+                true => self.check_early_assignment(self.class.own_field(field), name),
+                false => Err(early_field_reference(name).into()),
+            };
         }
-        if is_early {
-            return Err(early_field_reference(name).into());
-        }
-        if let Some(problem) = self.why_unreachable(class) {
+        if let Some(problem) = around.context.problem() {
             let message = format!(
                 "non-static field `{}` cannot be referenced {problem}",
                 name.text
@@ -1205,14 +1199,11 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         Ok(())
     }
 
-    /// Check a simple assignment to a field selected by simple name or through
-    /// `this`. Before the constructor call returns, it cannot assign an instance field
-    /// that is inherited or has an initializer.
-    fn check_early_assignment(&self, field: FoundField<'_>, name: &Name) -> SemaResult<()> {
-        if !self.is_early() || field.is_static() {
-            return Ok(());
-        }
-        let Some(id) = self.class.own_field(field) else {
+    /// Check a simple assignment to an instance field, selected by simple name or through `this`,
+    /// before the constructor call returns: it cannot assign one that is inherited or has an
+    /// initializer. `own` is the field if the class declares it itself.
+    fn check_early_assignment(&self, own: Option<FieldId>, name: &Name) -> SemaResult<()> {
+        let Some(id) = own else {
             return Err(early_field_reference(name).into());
         };
         if self.class.fields[id].init.is_some() {
@@ -1266,17 +1257,13 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             };
             let can_be_enum_constant = match &exprs[exprs.unwrap_parens(*expr)] {
                 ExprKind::Select { .. } => true,
-                ExprKind::Name(name) if self.lookup_local(&name.text).is_none() => {
-                    let field = match self.class.variable_in_scope(name)? {
-                        Some(NamedVariable::Field(_, field)) => Some(field),
-                        Some(NamedVariable::Outer(..)) => None,
-                        None => self.class.imported_field(name)?.map(|it| it.field),
-                    };
-                    field.is_some_and(|it| {
-                        let is_of_source = self.class.sources.members.source_field(it).is_some();
-                        !is_of_source && it.record().constant.is_none()
-                    })
-                }
+                ExprKind::Name(name) => match self.named_variable(name)? {
+                    Some(Variable::Outside(NamedVariable::Field(NamedField { field, .. }))) => {
+                        let members = self.class.sources.members;
+                        members.source_field(field).is_none() && field.record().constant.is_none()
+                    }
+                    _ => false,
+                },
                 _ => false,
             };
             if can_be_enum_constant {
@@ -1287,20 +1274,22 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     }
 
     fn read_name(&mut self, expr: ExprId, name: &Name) -> SemaResult<SourceType> {
-        if let Some(local) = self.lookup_local(&name.text) {
-            self.expr_facts
-                .record_variable(expr, ResolvedVar::Local(local.id));
-            self.require_local_assigned(local, name.span)?;
-            return Ok(self.local_type(local.id));
-        }
-        match self.resolve_outer_name(expr, name, FieldUse::Read)? {
-            OuterTarget::Field(target) => {
+        let variable = self.named_variable(name)?;
+        match variable.ok_or_else(|| unknown_symbol(name))? {
+            Variable::Local(local) => {
+                self.expr_facts
+                    .record_variable(expr, ResolvedVar::Local(local.id));
+                self.require_local_assigned(local, name.span)?;
+                Ok(self.local_type(local.id))
+            }
+            Variable::Outside(NamedVariable::Field(field)) => {
+                let target = self.resolve_named_field(expr, name, field, FieldUse::Read)?;
                 self.require_target_assigned(&target, name.span)?;
                 self.record_field_value(expr, &target, name.span)?;
                 Ok(self.target_type(&target))
             }
-            OuterTarget::Variable(class, variable) => {
-                self.read_outer_variable(expr, name, class, variable)
+            Variable::Outside(NamedVariable::Outer(around, variable)) => {
+                self.read_outer_variable(expr, name, &around, variable)
             }
         }
     }
