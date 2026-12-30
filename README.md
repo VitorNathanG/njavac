@@ -14,6 +14,7 @@ make test FILE=fixtures/basics/Arith.java  # focused behavioral check for one fi
 make test TEST=pattern                     # focused Rust unit/integration test filter
 make corpus                                # programs that the compilers refuse or treat differently (or FILE=corpus/...)
 make fmt                                   # format all Rust through the pinned Docker toolchain
+make gate                                  # everything before a commit: make ci, then make speed
 make ci                                    # hermetic release CI build and full verification
 make inspect FILE=Probe.java               # compile one source, or a directory of sources, with njavac and inspect via javap
 make help                                  # list all Docker-backed targets

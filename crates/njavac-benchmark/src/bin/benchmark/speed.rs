@@ -8,7 +8,8 @@ use super::measurement::{self, SourceSize};
 use super::model::summary;
 use super::report::metadata;
 
-/// Compile all fixtures together and print the speed with files and in memory.
+/// Compile all fixtures together and print the speed with files and in memory. Fail if the fastest
+/// run in memory misses the minimum.
 pub(super) fn run(config: &Config, fixtures: &[Fixture], out_dir: &Path) -> Result<(), String> {
     let loaded = measurement::load_fixtures(fixtures, &config.library)?;
     let size = SourceSize::of(&loaded);
@@ -21,7 +22,7 @@ pub(super) fn run(config: &Config, fixtures: &[Fixture], out_dir: &Path) -> Resu
     print_speed("with files", lines, &times.with_files)?;
     let fastest = print_speed("in memory", lines, &times.in_memory)?;
     if let Some(minimum) = config.minimum_speed {
-        println!("{}", verdict(fastest, minimum as f64));
+        println!("{}", verdict(fastest, minimum as f64)?);
     }
     Ok(())
 }
@@ -46,16 +47,16 @@ fn print_speed(name: &str, lines: f64, times_ns: &[u64]) -> Result<f64, String> 
     Ok(fastest)
 }
 
-/// How the fastest run in memory compares with the minimum.
-fn verdict(fastest: f64, minimum: f64) -> String {
+/// How the fastest run in memory compares with the minimum. A miss is an error.
+fn verdict(fastest: f64, minimum: f64) -> Result<String, String> {
     let difference = (fastest / minimum - 1.0) * 100.0;
-    let result = if difference < 0.0 {
+    let rule = format!("minimum {minimum} kLOC/s for the fastest in memory");
+    if difference < 0.0 {
         // A speed below the minimum never seems equal to it.
-        format!("missed by {:.1} %", (-difference).max(0.1))
+        Err(format!("{rule}: missed by {:.1} %", (-difference).max(0.1)))
     } else {
-        format!("met, {difference:.1} % above")
-    };
-    format!("minimum {minimum} kLOC/s for the fastest in memory: {result}")
+        Ok(format!("{rule}: met, {difference:.1} % above"))
+    }
 }
 
 #[cfg(test)]
@@ -70,15 +71,15 @@ mod tests {
         assert_eq!(fastest, 250.0);
         assert_eq!(
             verdict(fastest, 250.0),
-            "minimum 250 kLOC/s for the fastest in memory: met, 0.0 % above"
+            Ok("minimum 250 kLOC/s for the fastest in memory: met, 0.0 % above".to_string())
         );
         assert_eq!(
             verdict(249.99, 250.0),
-            "minimum 250 kLOC/s for the fastest in memory: missed by 0.1 %"
+            Err("minimum 250 kLOC/s for the fastest in memory: missed by 0.1 %".to_string())
         );
         assert_eq!(
             verdict(240.0, 250.0),
-            "minimum 250 kLOC/s for the fastest in memory: missed by 4.0 %"
+            Err("minimum 250 kLOC/s for the fastest in memory: missed by 4.0 %".to_string())
         );
     }
 }

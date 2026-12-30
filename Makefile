@@ -5,6 +5,7 @@
 #   make test [FILE=fixtures/x/F.java or a directory] [TEST=pat]  # full compiler validation (or focused fixture/test)
 #   make corpus [FILE=corpus/x]                    # programs that the compilers refuse or treat differently
 #   make fmt                                       # format all Rust with the pinned toolchain
+#   make gate                                      # everything before a commit: make ci, then make speed
 #   make ci                                        # hermetic release CI build and full verification
 #   make probe       FILE=Probe.java               # disassemble a source, or a directory of sources, with reference javac via javap
 #   make inspect     FILE=Probe.java               # compile a source, or a directory of sources, with njavac and inspect via javap
@@ -130,7 +131,7 @@ define RUN_HARNESS
 	' _ $(1) '$(subst ','\'',$(FILE))'
 endef
 
-.PHONY: help dev-image image test corpus fmt ci probe inspect speed benchmark benchmark-help clean-cache
+.PHONY: help dev-image image test corpus fmt gate ci probe inspect speed benchmark benchmark-help clean-cache
 
 help:  ## show this help
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | sed -E 's/:.*## /\t/' | sort
@@ -196,6 +197,16 @@ fmt: dev-image  ## format all Rust with the pinned Docker toolchain
 	  --workdir /work \
 	  "$(DEV_IMAGE)" \
 	  cargo fmt --all
+
+# One after the other also with -j, because a build beside the measurement would slow it down.
+gate:  ## validate a change before a commit: make ci, then make speed
+	@set -e; start=$$(date +%s); \
+	$(MAKE) --no-print-directory ci; checked=$$(date +%s); \
+	$(MAKE) --no-print-directory speed; measured=$$(date +%s); \
+	echo "gate passed: checks $$((checked - start)) s, speed $$((measured - checked)) s"; \
+	if [ -z "$(SPEED_MINIMUM)" ]; then \
+	  echo "The speed was only measured: no minimum applies to $(BENCH_POWER_MODE)."; \
+	fi
 
 ci:  ## run the hermetic release CI build and full verification
 	docker build --target ci -t $(CI_IMAGE) .
