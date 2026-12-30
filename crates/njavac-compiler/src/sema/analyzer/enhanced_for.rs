@@ -7,10 +7,11 @@ use crate::span::Span;
 
 use super::super::conversion::{Context, Holder, conversion, has_paths, is_below_by_path};
 use super::super::relation::permits_other_classes;
-use super::super::subtyping::{is_of_interface, is_reference_subtype};
+use super::super::subtyping::{is_erased_subtype, is_of_interface, is_reference_subtype};
 use super::super::{Finality, UseConversion, resolve_declared_type};
 use super::{DaDuState, LoopClose, MethodAnalyzer, merge_with_opt};
 use crate::source_type::{SourceType, UpperType};
+use crate::types::Type;
 
 impl<'m> MethodAnalyzer<'_, '_, 'm> {
     /// Validate a statement that can be reached. It can always complete normally.
@@ -32,7 +33,9 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         };
         let local = self.declare(&statement.name, ty, finality)?;
         self.expr_facts.record_local(statement.id, local.id);
-        self.convert_element(statement.id, component, ty, exprs.span(statement.array))?;
+        let declared = self.declared_element(statement.array, component, exprs);
+        let span = exprs.span(statement.array);
+        self.convert_element(statement.id, declared, component, ty, span)?;
         self.initialize_local(local);
 
         let continue_active_base = self.active_vars.len();
@@ -77,11 +80,12 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         Err(Diagnostic::semantic(span, message).into())
     }
 
-    /// Record how an element of the type `source` becomes the value of the variable, which has
-    /// the type `target`, as in an assignment.
+    /// Record how an element of the type `source`, which has the type `declared` by the class of
+    /// the array, becomes the value of the variable of the type `target`, as in an assignment.
     fn convert_element(
         &mut self,
         variable: LocalDeclId,
+        declared: Type,
         source: SourceType,
         target: SourceType,
         span: Span,
@@ -91,13 +95,15 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         if !self.is_converted(found, source, target, span)? {
             return Err(self.not_assignable(source, target, span).into());
         }
-        // Nothing checks that the elements of an array have an interface.
+        // Nothing checks that the elements of an array have an interface. The class of an array
+        // whose elements have several bounds tells one of them, or none.
         let classes = self.class.classes;
         let erased = target.erasure(classes);
         let needs_cast = found.step.is_none()
             && source.is_reference()
             && is_of_interface(classes, erased)
-            && permits_other_classes(classes, source);
+            && (!is_erased_subtype(classes, declared, erased)?
+                || permits_other_classes(classes, source));
         let step = if needs_cast {
             Some(UseConversion::Cast(erased))
         } else {

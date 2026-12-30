@@ -20,12 +20,16 @@ const CLASSES: &str = "
     class Thing
       own()I
     package class p/Hidden
+    package interface p/Secret : - Left
+    class SecretThing : - p/Secret Right
+    class OtherSecretThing : - p/Secret Right
     class Point
       field x I
       field y J
     class Kept
       field object {O}
       field number Ljava/lang/Number;
+      field secret Lp/Secret;
       field integer {I}
       field text {S}
       field left LLeft;
@@ -44,6 +48,7 @@ const CLASSES: &str = "
       field arr [{O} = [TT;
       array(LList;)[{O} = (LList<{S}>;)[TT;
       get(){O} = ()TT;
+      put({O})V = (TT;)V
       get(LList;){O} = (LList<{S}>;)TT;
       pick(LList;){O} = (LList<*>;)TT;
       list()LList; = ()LList<TT;>;
@@ -107,6 +112,7 @@ const CLASSES: &str = "
       get()LLeft; = ()TT;
       set(LLeft;)V = (TT;)V
       array()[LLeft; = ()[TT;
+      grid()[[LLeft; = ()[[TT;
     class OfHidden = <T:Lp/Hidden;>{O}
       field v Lp/Hidden; = TT;
       array()[Lp/Hidden; = ()[TT;
@@ -115,6 +121,7 @@ const CLASSES: &str = "
     class Chained = <A::LRuns;B:{I}>{O}
       field v {I} = TB;
     class ThingBox : Box = <T:LThing;:LRight;>LBox<TT;>;
+    class Secrets : Box = <T::Lp/Secret;:LRight;>LBox<TT;>;
     class Rights = <T::LRight;>{O}
       right(LRight;)V = (TT;)V
     class LeftRights : Rights = <T::LLeft;:LRight;>LRights<TT;>;
@@ -244,11 +251,20 @@ const CLASSES: &str = "
       numBoxAboveText()LNumBox; = ()LNumBox<-{S}>;
       bothAboveText()LBoth; = ()LBoth<-{S}>;
       bothAboveInteger()LBoth; = ()LBoth<-{I}>;
+      bothAboveLeft()LBoth; = ()LBoth<-LLeft;>;
       rightAboveLeft()LLeftRights; = ()LLeftRights<-LLeft;>;
       left()LLeft;
+      right()LRight;
+      rightArray()[LRight;
       chained()LChained; = ()LChained<-{I}-LRuns;>;
       chainedAboveText()LChained; = ()LChained<-{S}-LRuns;>;
       bothBox()LThingBox; = ()LThingBox<*>;
+      secrets()LSecrets; = ()LSecrets<*>;
+      secret()Lp/Secret;
+      secretBox()LBox; = ()LBox<Lp/Secret;>;
+      secretThing()LSecretThing;
+      secretThings()[LSecretThing;
+      otherSecretThing()LOtherSecretThing;
       hiddenAboveText()LOfHidden; = ()LOfHidden<-{S}>;
       numTop()LNum; = ()LNum<-Ljava/lang/Number;>;
       numCmp()LNum; = ()LNum<+LCmp<{I}>;>;
@@ -275,6 +291,8 @@ const CLASSES: &str = "
       integers()LList; = ()LList<{I}>;
       strings()LList; = ()LList<{S}>;
     class Take
+      static secret(Lp/Secret;)V
+      static secrets([Lp/Secret;)V
       static integer({I})V
       varargs static all([{O})V";
 
@@ -602,6 +620,19 @@ fn a_value_without_one_type_is_refused() {
         "a value of the inaccessible type `p.Hidden` is unsupported",
         &["Object o = u.hidden().get();"],
     );
+    // The cast to `Left` relies on the interface, which the first operand can lack.
+    unsupported(
+        &library,
+        "a cast to the inaccessible type `p.Secret",
+        &[
+            "Left l = (Left) (c ? (d ? u.secrets().get() : null) : u.secret());",
+            "Kept k = null; k.secret = u.secrets().get();",
+            "Take.secret(u.secrets().get());",
+            "Take.secrets(u.secrets().array());",
+        ],
+    );
+    // The parameter has the type `Object` in the class file.
+    accepted(&library, &["u.secretBox().put(u.secrets().get());"]);
     // Neither result is a subtype of the other one: two type variables, or one and a class.
     for (call, name) in [
         ("u.mixedArraysAny().a()", "a"),
@@ -640,6 +671,7 @@ fn a_value_is_cast_to_its_type() {
     let integer = "java/lang/Integer";
     let integers = "[Ljava/lang/Integer;";
     let number = "java/lang/Number";
+    let objects = "[Ljava/lang/Object;";
     for (code, expected) in [
         ("u.ints().get();", &[][..]),
         ("Object o = u.ints().get();", &[]),
@@ -697,6 +729,30 @@ fn a_value_is_cast_to_its_type() {
         ("synchronized (u.ints().array()) { }", &[integers]),
         // The class of several interfaces is `Object`.
         ("int i = u.both().array().length;", &[]),
+        // The array has the first bound in its class file, but its clone has not.
+        ("for (Left l : u.both().array()) { }", &[]),
+        ("for (Right r : u.both().array()) { }", &["Right"]),
+        (
+            "for (Right r : u.bothBox().array()) { }",
+            &["[LThing;", "Right"],
+        ),
+        (
+            "for (Left l : u.both().array().clone()) { }",
+            &[objects, "Left"],
+        ),
+        (
+            "Left[] l = u.both().array().clone();",
+            &[objects, "[LLeft;"],
+        ),
+        (
+            "Left[] l = (Left[]) u.bothAboveText().array().clone();",
+            &[objects, "[LLeft;"],
+        ),
+        ("for (Right[] r : u.both().grid()) { }", &["[LRight;"]),
+        (
+            "for (Left l : (c ? u.both().array() : null)) { }",
+            &["Left"],
+        ),
         // The lower bound is not within the upper one.
         ("u.numAboveText().v = \"a\";", &[number]),
         ("u.numAboveText().v = null;", &[]),
@@ -713,6 +769,40 @@ fn a_value_is_cast_to_its_type() {
         ("Left l = u.both().get();", &[]),
         ("Right r = u.both().get();", &["Right"]),
         ("Object o = (Right) u.both().get();", &["Right"]),
+        ("Right r = (Right) (c ? u.both().get() : null);", &["Right"]),
+        // A conditional expression in another one, which has the type `Right`.
+        (
+            "Right r = (Right) (c ? (c ? u.both().get() : null) : u.right());",
+            &["Right"],
+        ),
+        (
+            "int i = (c ? (d ? u.both().get() : null) : u.right()).right();",
+            &["Right"],
+        ),
+        (
+            "Right r = (c ? u.both().array().clone() : u.rightArray())[0];",
+            &[objects, "[LRight;"],
+        ),
+        ("Left l = (Left) (c ? u.secrets().get() : null);", &["Left"]),
+        // Each operand has the inaccessible interface.
+        (
+            "boolean b = (c ? (d ? u.secretThing() : u.otherSecretThing()) : u.secret()) == null;",
+            &[],
+        ),
+        // The element has the type `Left & Right`.
+        (
+            "Right r = (c ? u.both().array() : u.secretThings())[0] = u.both().get();",
+            &["Right"],
+        ),
+        // The lower bound permits an object that is no `Right`, which the comparison takes.
+        (
+            "boolean b = (c ? (d ? u.bothAboveInteger().get() : null) : u.right()) == null;",
+            &[],
+        ),
+        (
+            "String s = \"a\" + (c ? (d ? u.bothAboveInteger().get() : null) : u.right());",
+            &[],
+        ),
         (
             "String s = \"a\"; s += (c ? u.numBoxAboveText().get() : null);",
             &[],
@@ -721,6 +811,11 @@ fn a_value_is_cast_to_its_type() {
         ("int i = u.both().get().right();", &["Right"]),
         ("int i = (u.bothBox().get()).right();", &["Thing", "Right"]),
         ("Right r = u.bothAboveText().v = null;", &["Right"]),
+        // The type of the conditional expression has the class `Object`, but the field is a `Left`.
+        (
+            "u.bothAboveLeft().v = c ? u.secrets().get() : null;",
+            &["Left"],
+        ),
         ("Right r = u.both().array()[0];", &["Right"]),
         ("Left l = u.both().array()[0];", &[]),
         ("int i = u.both().array()[0].right();", &["Right"]),

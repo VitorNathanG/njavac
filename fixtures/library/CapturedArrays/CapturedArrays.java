@@ -1,4 +1,5 @@
 import tables.CountTable;
+import tables.HeldActions;
 import tables.ItemTable;
 import tables.MemberTable;
 
@@ -43,6 +44,7 @@ public class CapturedArrays {
         }
         assignments();
         members();
+        wrongValues(isEmpty, null);
     }
 
     /** The array has the class `Object[]`, and nothing here needs another one. */
@@ -115,6 +117,29 @@ public class CapturedArrays {
         System.out.println(CountTable.shared.counts.length);
         ItemTable.numbers.rows[0][0] = null;
         System.out.println(ItemTable.numbers.rows[0][0]);
+    }
+
+    static void wrongValues(boolean isEmpty, Runnable other) {
+        try {
+            for (Runnable action : HeldActions.wrong().items) {
+                System.out.println("no cast in a loop");
+            }
+        } catch (ClassCastException e) {
+            System.out.println("cast in a loop");
+        }
+        try {
+            Runnable[] actions = HeldActions.wrong().items.clone();
+            System.out.println("no cast of a clone");
+        } catch (ClassCastException e) {
+            System.out.println("cast of a clone");
+        }
+        try {
+            Runnable action =
+                    (Runnable) (isEmpty ? (isEmpty ? HeldActions.wrong().value : null) : other);
+            System.out.println("no cast of a conditional");
+        } catch (ClassCastException e) {
+            System.out.println("cast of a conditional");
+        }
     }
 
     static void members() {

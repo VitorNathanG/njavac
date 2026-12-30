@@ -473,11 +473,11 @@ impl UseConversion {
 }
 
 /// The reference that a call, a field, an array element or an assignment with a type variable in its
-/// declaration gives (JLS 25 §15.5), or a cast that checks nothing.
+/// declaration gives (JLS 25 §15.5), the clone of such an array, or a cast that checks nothing.
 #[derive(Clone, Copy)]
 struct MemberValue {
     /// The erased type that it certainly has: that in the descriptor, or of the assigned
-    /// value or the operand of the cast.
+    /// value, the cloned array or the operand of the cast.
     declared: Type,
     /// The type to which it is cast, unless it has that: the type of the expression, that of a
     /// conditional expression around it, or the one that the use takes.
@@ -539,12 +539,14 @@ struct ExprFacts {
     constants: Vec<Option<ConstantFact>>,
     boolean_flows: Vec<Option<BooleanFlow>>,
     /// The values of members whose type is not that of the descriptor, has several bounds, or is an
-    /// interface that the object need not have, and of casts that check nothing, by the expression
-    /// without parentheses. Their cast comes before the conversion of the use. The virtual machine
-    /// guarantees the class of a value that is not here.
+    /// interface that the object need not have, of clones of arrays with such a type, and of casts
+    /// that check nothing, by the expression without parentheses. Their cast comes before the
+    /// conversion of the use. The virtual machine guarantees the class of a value that is not here,
+    /// except that of a conditional expression.
     member_values: FxHashMap<ExprId, MemberValue>,
     /// The erased type that a reference conditional expression gives, by the expression without
-    /// parentheses, if that is not its type, because an operand need not have the class.
+    /// parentheses, if that is not its type: an operand need not have the class, or the operands
+    /// are cast for the expression around it.
     merged_types: FxHashMap<ExprId, Type>,
     /// The conversion of each value that does not stay as it is, by the expression.
     use_conversions: FxHashMap<ExprId, UseConversion>,

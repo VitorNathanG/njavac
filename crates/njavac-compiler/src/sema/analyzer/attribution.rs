@@ -726,7 +726,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let classes = self.class.classes;
         let can_lack_class = self.leave_unchecked(inner, exprs)?;
         if !can_lack_class && self.is_below_by_class(source, target)? {
-            self.take(inner, target.erasure(classes), exprs)?;
+            let target = target.erasure(classes);
+            self.take(inner, target, exprs)?;
+            // The code can access the type, because the cast names it.
+            self.set_cast_of_operands(inner, target, exprs)?;
             return Ok(());
         }
         // The cast checks nothing. It gives the value of the operand, and a use casts it.
@@ -1554,8 +1557,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 self.box_value(arm, primitive)?;
             } else if ty.intersection().is_none() {
                 // The class of an intersection does not have the members of its interfaces.
-                let inner = exprs.unwrap_parens(arm);
-                self.set_cast(inner, ty.ty().erasure(self.class.classes))?;
+                let erased = ty.ty().erasure(self.class.classes);
+                if !self.set_cast_of_operands(arm, erased, exprs)? {
+                    return Err(self.inaccessible_cast(ty.ty(), exprs.span(arm)).into());
+                }
             }
         }
         Ok(Some(match arms.map(|(_, ty)| ty) {
@@ -1584,9 +1589,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             let holder = holder_of(var);
             let given = self.validate_assigned(value, target_ty, holder, declared, exprs)?;
             self.record_field_value(expr, var, span)?;
-            if given != target_ty {
-                self.record_member_value(expr, given.erasure(self.class.classes), target_ty, span)?;
-            }
+            self.record_member_value(expr, given.erasure(self.class.classes), target_ty, span)?;
         }
         self.require_target_blank_final_unassigned(var, span)?;
         self.record_assignment(var, span);
@@ -1628,7 +1631,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 .unsupported_assignment(target, exprs.span(value))
                 .into());
         }
-        let place = self.place_of_variable(target, operands.len() > 1);
+        let place = self.place_of_variable(target, operands.len() > 1)?;
         let context = Context::Invocation(&types, Phase::Loose);
         self.convert_to_place(value, &operands, ty, context, place, exprs)
     }
@@ -1678,7 +1681,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     ) -> SemaResult<()> {
         let classes = self.class.classes;
         let ty = self.target_type(target);
-        let place = self.place_of_variable(target, false);
+        let place = self.place_of_variable(target, false)?;
         let fitted = self.fit(SourceType::string(), None, place, span)?;
         let given = match fitted.step {
             None => SourceType::string(),
@@ -1691,17 +1694,39 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// Where a value goes that is assigned to `target`.
-    fn place_of_variable(&self, target: &ActiveTarget, is_conditional: bool) -> Place {
+    fn place_of_variable(
+        &self,
+        target: &ActiveTarget,
+        is_conditional: bool,
+    ) -> Result<Place, LibraryError> {
         let upper = self.class.classes.upper(self.target_type(target)).ty();
-        match self.declared_field_type(target) {
-            Some(declared) => {
-                let required = SourceType::from(declared);
-                // The operands of a conditional expression are cast to its type, that of the field.
-                let kept = if is_conditional { upper } else { required };
-                Place { required, kept }
-            }
-            None => Place::element(upper),
+        let Some(declared) = self.declared_field_type(target) else {
+            return Ok(Place::element(upper));
+        };
+        let required = SourceType::from(declared);
+        // The operands of a conditional expression are cast to its type, that of the field.
+        let kept = if is_conditional { upper } else { required };
+        self.place_of_declared(required, kept)
+    }
+
+    /// A parameter or field with the type `required` in its descriptor, whose values keep the type
+    /// `kept` if its class tells that of the descriptor, which can be one of several bounds, and if
+    /// the code can access it.
+    fn place_of_declared(
+        &self,
+        required: SourceType,
+        kept: SourceType,
+    ) -> Result<Place, LibraryError> {
+        if required == kept {
+            return Ok(Place { required, kept });
         }
+        let classes = self.class.classes;
+        let class = kept.erasure(classes);
+        let is_kept = !class.is_reference()
+            || is_erased_subtype(classes, class, required.erasure(classes))?
+                && self.class.is_accessible_erasure(class)?;
+        let kept = if is_kept { kept } else { required };
+        Ok(Place { required, kept })
     }
 
     /// Check that a numeric compound assignment to `target` or an increment or decrement
@@ -2188,22 +2213,20 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             let place = if chosen.method.is_element(position, chosen.phase) {
                 Place::element(param.target)
             } else {
-                let mut place = Place {
-                    required: param.target,
-                    kept: param.target,
-                };
                 // A value that only a lower bound of a wildcard permits need not have the type that
                 // the parameter has in the call. A type variable of a capture is such a type, too.
                 let can_have_path = operands.iter().any(|it| call.can_have_path(it.ty));
-                if can_have_path && !is_polymorphic {
-                    place.required = chosen.method.declared_parameter(classes, position)?;
-                    let kept = param.target.erasure(classes);
-                    // The declaration can have another one of several bounds.
-                    if !is_erased_subtype(classes, kept, place.required.erasure(classes))? {
-                        place.kept = place.required;
-                    }
-                }
-                place
+                // A cast to the type of the call would fail if the code cannot access it.
+                let uses_declaration = can_have_path
+                    || !self
+                        .class
+                        .is_accessible_erasure(param.target.erasure(classes))?;
+                let required = if uses_declaration && !is_polymorphic {
+                    chosen.method.declared_parameter(classes, position)?
+                } else {
+                    param.target
+                };
+                self.place_of_declared(required, param.target)?
             };
             let phase = if is_polymorphic {
                 Phase::Loose
@@ -2241,8 +2264,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             if fitted.given != place.kept {
                 given = fitted.given;
             }
-            if fitted.accepted.is_reference() {
-                self.take(operand.expr, fitted.accepted.erasure(classes), exprs)?;
+            if fitted.accepted.is_reference()
+                && !self.take(operand.expr, fitted.accepted.erasure(classes), exprs)?
+            {
+                let span = exprs.span(operand.expr);
+                return Err(self.inaccessible_cast(fitted.accepted, span).into());
             }
             if let Some(step) = fitted.step {
                 self.expr_facts.record_use_conversion(operand.expr, step);
@@ -2266,9 +2292,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         if !fits_after(classes, step, source, place.required)? {
             let target = place.required.erasure(classes);
             if !self.class.is_accessible_erasure(target)? {
-                let name = place.required.source_name(classes);
-                let message = format!("a cast to the inaccessible type `{name}` is unsupported");
-                return Err(Diagnostic::unsupported_semantic(span, message).into());
+                return Err(self.inaccessible_cast(place.required, span).into());
             }
             return Ok(Fitted {
                 step: Some(with_cast(step, target)),
@@ -3108,6 +3132,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.require_no_private_member(receiver, method_name, MemberKind::Method)?;
         if receiver.is_array() && method_name.text == "clone" && args.is_empty() {
             self.record_expr_facts(expr, exprs, receiver, DirectAttribution::ArrayClone);
+            // The clone is cast to the class of the array type.
+            let declared = receiver.erasure(self.class.classes);
+            self.record_member_value(expr, declared, receiver, method_name.span)?;
             return Ok(receiver);
         }
         if !receiver.is_reference() {
@@ -3283,7 +3310,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 self.set_cast(exprs.unwrap_parens(expr), taken)?;
                 taken = declared;
             }
-            self.take(expr, taken, exprs)?;
+            if !self.take(expr, taken, exprs)? {
+                return Err(self.inaccessible_cast(target, exprs.span(expr)).into());
+            }
         }
         Ok(if is_left {
             SourceType::object()
@@ -3393,13 +3422,24 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         {
             return Ok(());
         }
-        let array = self
+        let declared = self.declared_element(array, ty, exprs);
+        self.record_read_value(expr, declared, ty, exprs.span(expr))
+    }
+
+    /// The erased type that the elements of `array` have by the class of the array, where `ty` is
+    /// their type. The virtual machine does not check it if it is an interface.
+    pub(super) fn declared_element(
+        &self,
+        array: ExprId,
+        ty: SourceType,
+        exprs: &ExprArena,
+    ) -> Type {
+        let value = self
             .expr_facts
             .member_values
             .get(&exprs.unwrap_parens(array));
-        let array = array.and_then(|it| it.cast.unwrap_or(it.declared).as_array());
-        let declared = array.map_or_else(|| ty.erasure(classes), ArrayType::component_type);
-        self.record_read_value(expr, declared, ty, exprs.span(expr))
+        let array = value.and_then(|it| it.cast.unwrap_or(it.declared).as_array());
+        array.map_or_else(|| ty.erasure(self.class.classes), ArrayType::component_type)
     }
 
     /// Record the value that `expr`, of the type `ty`, reads from a member with the erased type
@@ -3462,10 +3502,22 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Ok(())
     }
 
+    fn inaccessible_cast(&self, target: SourceType, span: Span) -> Diagnostic {
+        let name = target.source_name(self.class.classes);
+        let message = format!("a cast to the inaccessible type `{name}` is unsupported");
+        Diagnostic::unsupported_semantic(span, message)
+    }
+
     /// Decide the cast of the value of `expr` for a use that takes each object of the type `target`.
-    fn take(&mut self, expr: ExprId, target: Type, exprs: &ExprArena) -> Result<(), LibraryError> {
+    /// Returns whether the value has that type then, as `set_cast` does.
+    fn take(
+        &mut self,
+        expr: ExprId,
+        target: Type,
+        exprs: &ExprArena,
+    ) -> Result<bool, LibraryError> {
         if self.expr_facts.member_values.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
         let expr = exprs.unwrap_parens(expr);
         if let Some(value) = self.expr_facts.member_values.get_mut(&expr) {
@@ -3480,17 +3532,58 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
 
     /// Cast the value of `expr`, which has no parentheses around it, to `target` unless it has that
     /// type. A cast to a class that the code cannot access would fail, so the value keeps its own.
-    fn set_cast(&mut self, expr: ExprId, target: Type) -> Result<(), LibraryError> {
+    /// Returns whether the declared type of the value or its cast gives that type then, which holds
+    /// for an expression that is no member value.
+    fn set_cast(&mut self, expr: ExprId, target: Type) -> Result<bool, LibraryError> {
         let Some(value) = self.expr_facts.member_values.get_mut(&expr) else {
-            return Ok(());
+            return Ok(true);
         };
-        let has_class = is_erased_subtype(self.class.classes, value.declared, target)?;
+        let classes = self.class.classes;
+        let has_class = is_erased_subtype(classes, value.declared, target)?;
         if has_class && !(value.is_unchecked && target != Type::object()) {
             value.cast = None;
         } else if self.class.is_accessible_erasure(target)? {
             value.cast = Some(target);
+        } else if !has_class {
+            return match value.cast {
+                Some(cast) => is_erased_subtype(classes, cast, target),
+                None => Ok(false),
+            };
         }
-        Ok(())
+        Ok(true)
+    }
+
+    /// Cast each operand of the conditional expression `expr`, or the value of another expression,
+    /// to `target` as `set_cast` does. The class of a conditional expression whose type has several
+    /// bounds tells one of them, or none. Returns whether `expr` gives a value of the type then.
+    fn set_cast_of_operands(
+        &mut self,
+        expr: ExprId,
+        target: Type,
+        exprs: &ExprArena,
+    ) -> Result<bool, LibraryError> {
+        let inner = exprs.unwrap_parens(expr);
+        let ExprKind::Conditional {
+            then_expr,
+            else_expr,
+            ..
+        } = exprs[inner]
+        else {
+            return self.set_cast(inner, target);
+        };
+        if !self.expr_facts.is_ref_conditional(inner) {
+            return Ok(true);
+        }
+        let given = self.expr_facts.given_type(inner, self.class.classes);
+        if is_erased_subtype(self.class.classes, given, target)? {
+            return Ok(true);
+        }
+        let has_type = self.set_cast_of_operands(then_expr, target, exprs)?
+            && self.set_cast_of_operands(else_expr, target, exprs)?;
+        if has_type {
+            self.expr_facts.merged_types.insert(inner, target);
+        }
+        Ok(has_type)
     }
 
     /// Cast the value of `expr`, which has an intersection type, to `owner`, which has the method
