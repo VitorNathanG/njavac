@@ -135,6 +135,12 @@ fn a_cast_to_a_type_above_a_lower_bound_checks_only_what_a_use_needs() {
         ("Runs r = (Runs) u.runs().value;", vec![runs]),
         ("Runs[] a = u.runs().values;", vec!["checkcast [LRuns;"]),
         ("int i = ((Number) u.num()).intValue();", vec![number]),
+        ("int i = ((Number) u.num()).hashCode();", vec![]),
+        // The other operand has the class of its type, and keeps its cast.
+        (
+            "int i = (b ? (Number) u.num() : u.keep().kept).hashCode();",
+            vec![number],
+        ),
         ("u.one((Number) u.num());", vec![number]),
         ("((Runs) u.late().last()).run();", vec![runs]),
         (

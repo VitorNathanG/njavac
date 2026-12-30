@@ -767,9 +767,16 @@ impl ExprFacts {
         assert_eq!(previous, None, "the expression has a type already");
     }
 
-    /// The type of the reference that `expr` gives, which is no member value and has no parentheses
-    /// around it.
+    /// The type of the value that `expr`, which has no parentheses around it, gives before the
+    /// conversion of its use. An object need not have the class of the type of `expr`.
     fn given_type(&self, expr: ExprId, classes: &ClassTable<'_>) -> Type {
+        if let Some(value) = self.member_values.get(&expr) {
+            return match value.cast {
+                Some(cast) => cast,
+                None if value.is_unchecked => Type::object(),
+                None => value.declared,
+            };
+        }
         let merged = self.merged_types.get(&expr).copied();
         merged.unwrap_or_else(|| self.expr_type(expr).erasure(classes))
     }
@@ -1109,6 +1116,9 @@ pub(crate) enum CallReceiver {
     Super,
     /// The value of the qualifier expression.
     Qualifier,
+    /// The value of the qualifier expression, which can be each object: `Object` declares the
+    /// method, and it is `public`.
+    AnyObject,
     /// Nothing, after evaluating the qualifier expression for its effects.
     DiscardedQualifier,
     /// The object that a creation expression allocates.
@@ -3145,8 +3155,9 @@ impl<'l> Analysis<'l> {
         self.expr_facts.expr_type(expr).erasure(self.classes())
     }
 
-    /// The type of the reference that the conditional expression `expr` gives.
-    pub(crate) fn merged_type(&self, expr: ExprId) -> Type {
+    /// The type of the value that `expr`, which has no parentheses around it, gives before the
+    /// conversion of its use. An object need not have the class of the type of `expr`.
+    pub(crate) fn given_type(&self, expr: ExprId) -> Type {
         self.expr_facts.given_type(expr, self.classes())
     }
 

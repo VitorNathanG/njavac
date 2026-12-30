@@ -185,6 +185,10 @@ fn each_use_casts_the_value_of_a_member_to_what_it_needs() {
         ("p.Text t) { t.get().length();", &[text]),
         ("p.Text t) { ((t.v)).hashCode();", &[text]),
         ("p.Text t) { t.get().valueOf(1);", &[text]),
+        (
+            "p.Text t) { Object o = t.get().CASE_INSENSITIVE_ORDER;",
+            &[text],
+        ),
         ("p.Run r) { r.get().run();", &[run]),
         ("p.Text t) { int i = t.a.length;", &["[Ljava/lang/String;"]),
         (

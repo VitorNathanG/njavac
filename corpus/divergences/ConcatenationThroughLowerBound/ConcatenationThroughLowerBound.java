@@ -11,5 +11,10 @@ public class ConcatenationThroughLowerBound {
         String text = "assigned ";
         text += isEmpty ? Source.TEXT.num().get() : null;
         System.out.println(text);
+        // The type has the class `String`, and the object is an `Integer`.
+        System.out.println("word " + Source.FIVE.word().get());
+        text = "chosen ";
+        text += isEmpty ? Source.FIVE.word().get() : null;
+        System.out.println(text);
     }
 }

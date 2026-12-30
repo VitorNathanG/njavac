@@ -260,6 +260,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             if let ActiveTarget::Field { object, .. } = &mut target {
                 *object = Some(receiver);
             }
+            self.leave_discarded_object(qualifier, &target, exprs)?;
             if is_own
                 && self.early_construction
                 && let Some(NamedVariable::Field(_, field)) = self.class.variable_in_scope(name)?
@@ -274,6 +275,22 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             format!("cannot assign to member `{}`", name.text)
         };
         Err(Diagnostic::semantic(name.span, message).into())
+    }
+
+    /// If `field` is `static`, its selection discards the value of `object` (JLS 25 §15.11.1).
+    /// Remove the casts of it, or of its operands, that can lack the class of their type.
+    fn leave_discarded_object(
+        &mut self,
+        object: ExprId,
+        field: &ActiveTarget,
+        exprs: &ExprArena,
+    ) -> Result<(), LibraryError> {
+        if let ActiveTarget::Field { field, .. } = field
+            && self.field_facts(*field).is_static
+        {
+            self.leave_unchecked(object, exprs)?;
+        }
+        Ok(())
     }
 
     /// The class that the start of the dotted name `chain` names, and the expression that
@@ -735,11 +752,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         // The cast checks nothing. It gives the value of the operand, and a use casts it.
         self.take(inner, Type::object(), exprs)?;
         let operand = exprs.unwrap_parens(inner);
-        let given = match self.expr_facts.member_values.get(&operand) {
-            Some(value) if value.is_unchecked => Type::object(),
-            Some(value) => value.declared,
-            None => self.expr_facts.given_type(operand, classes),
-        };
+        let given = self.expr_facts.given_type(operand, classes);
         self.record_member_value(expr, given, target, exprs.span(expr))
     }
 
@@ -807,6 +820,22 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let can_lack_class = self.leave_unchecked(expr, exprs)?;
         self.take(expr, Type::object(), exprs)?;
         Ok(can_lack_class)
+    }
+
+    /// Decide the cast of `operand` of a string concatenation, which has the type `ty`. A
+    /// `String` is used without a conversion, and each other reference is converted as an object.
+    fn take_concatenated(
+        &mut self,
+        operand: ExprId,
+        ty: SourceType,
+        exprs: &ExprArena,
+    ) -> Result<(), LibraryError> {
+        if ty.erasure(self.class.classes).is_string() {
+            self.leave_unchecked(operand, exprs)?;
+        } else {
+            self.take_any_object(operand, exprs)?;
+        }
+        Ok(())
     }
 
     /// Validate `inner instanceof ty` (JLS 25 §15.20.2).
@@ -1047,6 +1076,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     let target =
                         self.resolve_member_field(step, upper, name, access, !is_this, usage)?;
                     self.require_target_assigned(&target, name.span)?;
+                    self.leave_discarded_object(*qualifier, &target, exprs)?;
                     self.record_field_value(step, &target, name.span)?;
                     let field_ty = self.target_type(&target);
                     self.record_expr_facts(step, exprs, field_ty, DirectAttribution::Leaf);
@@ -1281,9 +1311,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     };
                     if matches!(attribution, DirectAttribution::StringConcat) {
                         for (operand, ty) in [(left_expr, left_ty), (right_expr, right_ty)] {
-                            if !ty.erasure(self.class.classes).is_string() {
-                                self.take_any_object(operand, exprs)?;
-                            }
+                            self.take_concatenated(operand, ty, exprs)?;
                         }
                         if left_val.is_constant_value() && right_val.is_constant_value() {
                             absorb_pending(self.expr_facts, left_expr, left_attr);
@@ -1813,9 +1841,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     }
         };
         let attribution = if is_concat {
-            if !source_ty.erasure(self.class.classes).is_string() {
-                self.take_any_object(value, exprs)?;
-            }
+            self.take_concatenated(value, source_ty, exprs)?;
             self.convert_concatenation(expr, var, span)?;
             DirectAttribution::StringConcat
         } else {
@@ -2733,6 +2759,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
         let result = chosen.method.found.result(self.class.classes)?;
         let result = result.map_err(|reason| undecided_result(callee, reason))?;
+        // The class that the call names (JLS 25 §13.1).
+        let owner = part.unwrap_or(chosen.method.owner());
         let receiver = match (qualifier, is_static) {
             (
                 MethodQualifier::None
@@ -2759,6 +2787,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 .into());
             }
             (MethodQualifier::Expression(_), true) => CallReceiver::DiscardedQualifier,
+            // The receiver of a `protected` method has to be of the class of the code (JVMS 25
+            // §4.10.1.8).
+            (MethodQualifier::Expression(_), false)
+                if owner == ClassType::Object && method.is_public() =>
+            {
+                CallReceiver::AnyObject
+            }
             (MethodQualifier::Expression(_), false) => CallReceiver::Qualifier,
             (MethodQualifier::None | MethodQualifier::EnclosingSuper(_), false)
                 if let Some(class) = enclosing =>
@@ -2791,7 +2826,6 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.check_resolution(qualifier, name, &chosen, part)?;
         self.check_exceptions(&chosen, searched, callee)?;
         let is_polymorphic = chosen.method.is_signature_polymorphic(classes)?;
-        let owner = part.unwrap_or(chosen.method.owner());
         let call_type = chosen.result;
         let conversion = chosen.conversion;
         let mut result = call_type.unwrap_or(result);
@@ -3155,6 +3189,12 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             exprs,
             result,
         )?;
+        if matches!(
+            call.receiver(),
+            CallReceiver::AnyObject | CallReceiver::DiscardedQualifier
+        ) {
+            self.leave_unchecked(qualifier, exprs)?;
+        }
         if self.class.classes.upper(receiver).intersection().is_some() {
             let owner = Type::Class(call.invocation().owner());
             self.convert_receiver(qualifier, receiver, owner, exprs)?;

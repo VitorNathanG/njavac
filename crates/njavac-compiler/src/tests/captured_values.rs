@@ -26,6 +26,8 @@ const CLASSES: &str = "
     class Point
       field x I
       field y J
+      static field zero I
+      static origin()I
     class Kept
       field object {O}
       field number Ljava/lang/Number;
@@ -122,6 +124,11 @@ const CLASSES: &str = "
       field v {I} = TB;
     class ThingBox : Box = <T:LThing;:LRight;>LBox<TT;>;
     class Secrets : Box = <T::Lp/Secret;:LRight;>LBox<TT;>;
+    class TextBox : Box = <T:{S}>LBox<TT;>;
+    class PointBox : Box = <T:LPoint;>LBox<TT;>;
+    class LeftBox : Box = <T::LLeft;>LBox<TT;>;
+    class OwnBox : Box = <T:LX;>LBox<TT;>;
+    class SidesBox : Box = <T::LLeft;:LRight;>LBox<TT;>;
     class Rights = <T::LRight;>{O}
       right(LRight;)V = (TT;)V
     class LeftRights : Rights = <T::LLeft;:LRight;>LRights<TT;>;
@@ -221,6 +228,7 @@ const CLASSES: &str = "
       sameTexts()LBox; = ()LBox<+Ljava/lang/Comparable<{S}>;>;
       rights()LBox; = ()LBox<+LRight;>;
       point()LPoint;
+      pointAboveText()LPointBox; = ()LPointBox<-{S}>;
       rightText()LRightText; = ()LRightText<*>;
       wraps()LWraps; = ()LWraps<-{S}-{S}>;
       box()LBox; = ()LBox<{I}>;
@@ -249,6 +257,11 @@ const CLASSES: &str = "
       numSup()LNum; = ()LNum<-{I}>;
       numAboveText()LNum; = ()LNum<-{S}>;
       numBoxAboveText()LNumBox; = ()LNumBox<-{S}>;
+      textBoxAboveInteger()LTextBox; = ()LTextBox<-{I}>;
+      leftBoxAboveText()LLeftBox; = ()LLeftBox<-{S}>;
+      ownBoxAboveText()LOwnBox; = ()LOwnBox<-{S}>;
+      sidesAboveText()LSidesBox; = ()LSidesBox<-{S}>;
+      thingAboveText()LThingBox; = ()LThingBox<-{S}>;
       bothAboveText()LBoth; = ()LBoth<-{S}>;
       bothAboveInteger()LBoth; = ()LBoth<-{I}>;
       bothAboveLeft()LBoth; = ()LBoth<-LLeft;>;
@@ -807,6 +820,44 @@ fn a_value_is_cast_to_its_type() {
             "String s = \"a\"; s += (c ? u.numBoxAboveText().get() : null);",
             &[],
         ),
+        ("String s = \"a\" + u.textBoxAboveInteger().get();", &[]),
+        (
+            "String s = \"a\"; s += (c ? (d ? (u.textBoxAboveInteger().v) : null) : \"b\");",
+            &[],
+        ),
+        (
+            "String s = \"a\" + (String) u.textBoxAboveInteger().get();",
+            &[],
+        ),
+        // `Object` declares the method, so the call needs no `Number`.
+        ("int i = u.numBoxAboveText().get().hashCode();", &[]),
+        (
+            "int i = (c ? (d ? (u.numBoxAboveText().v) : null) : null).hashCode();",
+            &[],
+        ),
+        ("int i = u.numBoxAboveText().array().hashCode();", &[]),
+        // The lower bound is within the bound.
+        ("int i = u.numBox().get().hashCode();", &[number]),
+        // The class of the bound overrides the method.
+        (
+            "String s = u.textBoxAboveInteger().get().toString();",
+            &["java/lang/String"],
+        ),
+        // An interface declares the method itself.
+        ("int i = u.leftBoxAboveText().get().hashCode();", &["Left"]),
+        // With several bounds, the call names `Object`.
+        ("int i = u.sidesAboveText().get().hashCode();", &[]),
+        ("int i = u.thingAboveText().get().hashCode();", &[]),
+        // The virtual machine requires an `X` for a `protected` method.
+        (
+            "try { u.ownBoxAboveText().get().finalize(); } catch (Throwable e) { }",
+            &["X"],
+        ),
+        // The object before a `static` member is discarded.
+        ("int i = u.pointAboveText().get().origin();", &[]),
+        ("int i = (c ? (u.pointAboveText().v) : null).zero;", &[]),
+        ("u.pointAboveText().get().zero = 1;", &[]),
+        ("int i = u.pointAboveText().get().x;", &["Point"]),
         ("int i = u.both().get().left();", &[]),
         ("int i = u.both().get().right();", &["Right"]),
         ("int i = (u.bothBox().get()).right();", &["Thing", "Right"]),
@@ -865,6 +916,22 @@ fn a_value_is_cast_to_its_type() {
     ] {
         assert_eq!(casts(&library, code), expected, "{code}");
     }
+}
+
+#[test]
+fn an_accessor_of_a_protected_method_takes_the_class_of_the_code() {
+    let (_root, library) = library();
+    let code = "new Object() { void g() throws Throwable { u.ownBoxAboveText().v.finalize(); } };";
+    accepted(&library, &[code]);
+}
+
+#[test]
+fn an_operand_becomes_a_text_before_the_next_one_is_evaluated() {
+    let (_root, library) = library();
+    let code = "String s = \"a\" + u.textBoxAboveInteger().get() + u.point();";
+    let found = references(&library, &in_method(code));
+    let place = |name| found.iter().position(|it| it.contains(name)).unwrap();
+    assert!(place("String.valueOf") < place("Use.point"), "{found:?}");
 }
 
 #[test]

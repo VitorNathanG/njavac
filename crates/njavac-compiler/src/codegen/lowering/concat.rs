@@ -88,7 +88,7 @@ impl Gen<'_, '_> {
             push_parameter(Type::string());
         }
         for expr in call.operands {
-            let ty = self.analysis.expr_type(expr);
+            let ty = self.analysis.given_type(expr);
             self.gen_value(expr)?;
             self.emit_string_conversion(ty)?;
             push_parameter(ty);

@@ -577,7 +577,7 @@ impl<'a, 'm> Gen<'a, 'm> {
                 self.emit_this()?;
                 opcode = INVOKESPECIAL;
             }
-            CallReceiver::Qualifier => self.gen_value(qualifier())?,
+            CallReceiver::Qualifier | CallReceiver::AnyObject => self.gen_value(qualifier())?,
             CallReceiver::NewObject => panic!("constructor call in a method call expression"),
         }
         self.gen_arguments(call, args)?;
@@ -1088,7 +1088,7 @@ impl<'a, 'm> Gen<'a, 'm> {
                 let base_stack = self.emitter.stack_snapshot();
                 let else_label = self.new_label();
                 let merge_label = self.new_label();
-                let merged_top = is_ref.then(|| stack_value(self.analysis.merged_type(expr)));
+                let merged_top = is_ref.then(|| stack_value(self.analysis.given_type(expr)));
                 self.mark_line(self.operand_line(cond));
                 self.gen_branch(cond, Some(else_label), false)?;
                 self.mark_line(self.operand_line(then_expr));

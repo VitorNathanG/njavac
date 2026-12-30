@@ -244,6 +244,10 @@ impl MethodRecord {
         }
     }
 
+    pub(crate) fn is_public(&self) -> bool {
+        self.flags & ACC_PUBLIC != 0
+    }
+
     pub(crate) fn is_static(&self) -> bool {
         self.flags & ACC_STATIC != 0
     }
