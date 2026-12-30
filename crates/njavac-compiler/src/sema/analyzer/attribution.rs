@@ -260,7 +260,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             if let ActiveTarget::Field { object, .. } = &mut target {
                 *object = Some(receiver);
             }
-            self.leave_discarded_object(qualifier, &target, exprs)?;
+            self.convert_object(qualifier, receiver, &target, exprs)?;
             if is_own
                 && self.early_construction
                 && let Some(NamedVariable::Field(_, field)) = self.class.variable_in_scope(name)?
@@ -277,18 +277,23 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Err(Diagnostic::semantic(name.span, message).into())
     }
 
-    /// If `field` is `static`, its selection discards the value of `object` (JLS 25 §15.11.1).
-    /// Remove the casts of it, or of its operands, that can lack the class of their type.
-    fn leave_discarded_object(
+    /// Decide the cast of `object`, of the type `ty`, for the selection of `field`. If that is
+    /// `static`, the value of `object` is discarded (JLS 25 §15.11.1).
+    fn convert_object(
         &mut self,
         object: ExprId,
+        ty: SourceType,
         field: &ActiveTarget,
         exprs: &ExprArena,
     ) -> Result<(), LibraryError> {
+        let classes = self.class.classes;
         if let ActiveTarget::Field { field, .. } = field
             && self.field_facts(*field).is_static
         {
             self.leave_unchecked(object, exprs)?;
+        } else {
+            // Of the parts of an intersection type, only the class has instance fields.
+            self.convert_receiver(object, ty, ty.erasure(classes), exprs)?;
         }
         Ok(())
     }
@@ -1107,7 +1112,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     let target =
                         self.resolve_member_field(step, upper, name, access, !is_this, usage)?;
                     self.require_target_assigned(&target, name.span)?;
-                    self.leave_discarded_object(*qualifier, &target, exprs)?;
+                    self.convert_object(*qualifier, ty, &target, exprs)?;
                     self.record_field_value(step, &target, name.span)?;
                     let field_ty = self.target_type(&target);
                     self.record_expr_facts(step, exprs, field_ty, DirectAttribution::Leaf);
@@ -3258,8 +3263,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.require_no_private_member(receiver, method_name, MemberKind::Method)?;
         if receiver.is_array() && method_name.text == "clone" && args.is_empty() {
             self.record_expr_facts(expr, exprs, receiver, DirectAttribution::ArrayClone);
-            // The clone is cast to the class of the array type.
+            // The call names the class of the array type, and the clone is cast to it.
             let declared = receiver.erasure(self.class.classes);
+            self.convert_receiver(qualifier, receiver, declared, exprs)?;
             self.record_member_value(expr, declared, receiver, method_name.span)?;
             if self.can_lack_class(qualifier, exprs) {
                 self.expr_facts.mark_without_class(expr);
@@ -3289,9 +3295,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             CallReceiver::AnyObject | CallReceiver::DiscardedQualifier
         ) {
             self.leave_unchecked(qualifier, exprs)?;
-        }
-        if self.class.classes.upper(receiver).intersection().is_some() {
-            let owner = Type::Class(call.invocation().owner());
+        } else {
+            let owner = match call.invocation().owner() {
+                // A `protected` method needs an object of the class of the code (JVMS 25
+                // §4.10.1.8).
+                ClassType::Object => receiver.erasure(self.class.classes),
+                owner => Type::Class(owner),
+            };
             self.convert_receiver(qualifier, receiver, owner, exprs)?;
         }
         self.record_method_call(expr, value, call, method_name.span, result, exprs)
@@ -3597,7 +3607,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
 
     /// Record the value that `expr`, of the type `ty`, reads from a member with the erased type
     /// `declared` in its descriptor. If that is an interface, the object need not have it, and is
-    /// cast where a use keeps it in a variable.
+    /// cast where a use needs it.
     fn record_read_value(
         &mut self,
         expr: ExprId,
@@ -3748,8 +3758,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Ok(has_type)
     }
 
-    /// Cast the value of `expr`, which has an intersection type, to `owner`, which has the method
-    /// that is called on it, unless its cast or its declaration has that type.
+    /// Cast the value of `expr`, of the type `ty`, to `owner`, the class or interface that a use of
+    /// its member needs. A value that can lack the class of its type gets no other cast. Another
+    /// one keeps its own, and only for an intersection type can that not give `owner`.
     fn convert_receiver(
         &mut self,
         expr: ExprId,
@@ -3757,9 +3768,15 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         owner: Type,
         exprs: &ExprArena,
     ) -> Result<(), LibraryError> {
+        if self.take_unchecked(expr, owner, exprs)? {
+            return Ok(());
+        }
         let classes = self.class.classes;
-        let inner = exprs.unwrap_parens(expr);
-        let Some(value) = self.expr_facts.member_values.get(&inner) else {
+        let Some(value) = self
+            .expr_facts
+            .member_values
+            .get(&exprs.unwrap_parens(expr))
+        else {
             return Ok(());
         };
         if !is_erased_subtype(classes, ty.erasure(classes), owner)?

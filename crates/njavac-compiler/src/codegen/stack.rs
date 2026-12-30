@@ -80,22 +80,21 @@ fn is_class_assignable(class: ClassType, expected: ClassType, classes: &ClassTab
     if class == expected || expected == ClassType::Object {
         return true;
     }
-    // `String` is final, and its record need not be read.
-    if class == ClassType::String && matches!(expected, ClassType::Source(_)) {
-        return false;
-    }
     let is_interface = match expected {
         ClassType::Library(expected) => classes.library().record(expected).is_interface(),
         ClassType::Source(expected) => classes.is_interface(expected),
         _ => false,
     };
+    // `String` is final, and its record need not be read.
+    let is_string_to_source =
+        class == ClassType::String && matches!(expected, ClassType::Source(_));
     let is_subclass = || {
         let expected = expected.internal_name(classes);
         let types = classes.supertypes(class);
         let types = types.expect("semantic analysis has read the supertypes");
         types.iter().any(|it| it.record.name == expected)
     };
-    is_interface || is_subclass()
+    is_interface || !is_string_to_source && is_subclass()
 }
 
 /// Whether the verifier widens every array to `class`.

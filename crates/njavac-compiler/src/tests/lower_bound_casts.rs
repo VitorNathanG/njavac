@@ -2,7 +2,7 @@
 //! makes a subtype (JLS 25 §4.10.2, §5.5, §15.20.2, §15.21.3): `Num<? super Object>` is below
 //! `Number`.
 
-use super::class_path::references;
+use super::class_path::{compile, references};
 use super::library_members::refusal;
 use crate::diagnostic::DiagnosticCode::{self, SemanticError, UnsupportedSemantic};
 use crate::library::Library;
@@ -19,8 +19,13 @@ const CLASSES: &str = "
     class Of = <T:{I}>{O}
       field all [{O} = [TT;
       field rows [[{O} = [[TT;
+    class Sub : X Runs
+    class Twin : X Runs
+    class Subs = <T:LSub;>{O}
+      field all [{O} = [TT;
     class Task = <T::LRuns;>{O}
     class Both = <T:{N}:LRuns;>{O}
+      field value {O} = TT;
       field values [{N} = [TT;
     class Items = <T:{N}>{O}
       field all [{O} = [TT;
@@ -92,6 +97,8 @@ const CLASSES: &str = "
       items()LItems; = ()LItems<-{S}>;
       textNum()LNum; = ()LNum<-{S}>;
       of()LOf; = ()LOf<-{O}>;
+      twin()LKeep; = ()LKeep<LTwin;>;
+      subs()LSubs; = ()LSubs<-{O}>;
       task()LTask; = ()LTask<-{O}>;
       runs()LValue; = ()LValue<-{S}>;
       loops()[LLoop; = ()[LLoop<-{O}>;
@@ -191,6 +198,28 @@ fn a_cast_to_a_type_above_a_lower_bound_checks_only_what_a_use_needs() {
                 "instanceof java/lang/Object",
             ],
         ),
+        // An object or operand that can lack its class is cast only to the class that the call
+        // names. Another operand keeps its cast.
+        (
+            "(b ? ((Sub[]) u.subs().all)[0] : u.twin().kept).run();",
+            vec!["checkcast Runs", "checkcast Twin"],
+        ),
+        (
+            "(b ? u.both().values[0] : null).run();",
+            vec!["checkcast Runs"],
+        ),
+        ("u.both().value.run();", vec!["checkcast Runs"]),
+        (
+            "(b ? (b ? ((Integer[]) u.of().all)[0] : null) : n).intValue();",
+            vec![number],
+        ),
+        (
+            "o = (b ? (Integer[]) u.of().all : new Long[1]).clone();",
+            vec![
+                "checkcast [Ljava/lang/Number;",
+                "checkcast [Ljava/lang/Number;",
+            ],
+        ),
         // The type of the parameter in the declaration decides, whatever gives that in the call.
         ("u.kept().put((Number) u.num());", vec![]),
         ("u.limit().set((Integer) u.of());", vec![number]),
@@ -281,7 +310,7 @@ fn a_cast_to_a_type_above_a_lower_bound_checks_only_what_a_use_needs() {
         ("o = (Runs) u.runs().value;", vec![]),
         ("Runs r = u.runs().value;", vec![runs]),
         // The call itself needs the interface.
-        ("u.runs().value.run();", vec![]),
+        ("u.runs().value.run();", vec!["checkcast Runs"]),
         ("for (Runs r : u.runs().values) { }", vec![runs]),
         // These uses need no object of the interface.
         ("int i = u.runs().values.length;", vec![]),
@@ -455,6 +484,47 @@ fn a_conversion_that_no_lower_bound_permits_is_refused() {
             "incomparable types",
         ),
     ]);
+}
+
+/// A `protected` method needs an object of the class of the code (JVMS 25 §4.10.1.8), and a field
+/// needs one of the class that declares the field.
+#[test]
+fn an_operand_has_the_class_that_the_use_of_a_member_needs() {
+    let (_root, library) = library();
+    let object = "(b ? ((Sub[]) u.subs().all)[0] : new Twin())";
+    let method = |code: &str| format!("void f(Use u, boolean b) throws Throwable {{ {code} }}");
+    for code in [
+        format!("{object}.clone();"),
+        format!("{object}.v++;"),
+        "int i = (b ? (b ? ((Sub[]) u.subs().all)[0] : null) : this).v;".to_owned(),
+    ] {
+        let found = references(&library, &format!("class X {{ int v; {} }}", method(&code)));
+        let casts: Vec<_> = found
+            .iter()
+            .filter(|it| it.starts_with("checkcast "))
+            .collect();
+        assert_eq!(casts, ["checkcast X"], "{code}");
+    }
+}
+
+/// The virtual machine lets each class widen to an interface (JVMS 25 §4.10.1.2), also `String`.
+#[test]
+fn an_operand_can_be_a_string_where_a_call_names_an_interface_of_the_source() {
+    let source = "interface Right { void m(); }
+        class X { void f(Use u, boolean b) {
+            (b ? ((Low[]) u.lows().all)[0] : u.words().value).m(); } }";
+    let (_root, library) = class_path(
+        "
+        class Low : - Right java/io/Serializable
+        class Lows = <T:LLow;>{O}
+          field all [{O} = [TT;
+        class Words = <T:{S}:LRight;>{O}
+          field value {S} = TT;
+        class Use
+          lows()LLows; = ()LLows<-{O}>;
+          words()LWords; = ()LWords<*>;",
+    );
+    compile(&library, &[source]).unwrap();
 }
 
 #[test]

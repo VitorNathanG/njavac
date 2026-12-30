@@ -6,6 +6,7 @@ public class UsesThroughLowerBound {
     public static void main(String[] args) {
         String[] uses = {
             "conditional receiver",
+            "clone of conditional",
             "chain",
             "concatenation",
             "receiver",
@@ -39,9 +40,11 @@ public class UsesThroughLowerBound {
     static void show(String use, boolean isFirst, Integer one, String[] texts) {
         Source.load();
         switch (use) {
-            // A conditional expression over an element.
+            // A conditional expression over an element or an array.
             case "conditional receiver" -> print(
                     (isFirst ? ((Integer[]) Source.any.whole.array)[1] : one).hashCode());
+            case "clone of conditional" -> print(
+                    (isFirst ? (Integer[]) Source.any.whole.array : texts).clone().length);
             // The value of an assignment to an element.
             case "chain" -> print(
                     ((Integer[]) Source.any.whole.array)[0]
