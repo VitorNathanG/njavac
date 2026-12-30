@@ -33,7 +33,7 @@ pub(super) struct OuterVariable {
 /// The variables of the enclosing code that are in scope at a local or anonymous class.
 pub(super) struct Environment<'a> {
     pub(super) class: ClassId,
-    pub(super) variables: FxHashMap<String, VisibleVariable>,
+    pub(super) variables: FxHashMap<String, VariableId>,
     /// That of the innermost local or anonymous class around the declaration.
     pub(super) parent: Option<&'a Environment<'a>>,
     /// Present for an anonymous class.
@@ -55,18 +55,10 @@ pub(super) struct AnonymousCreation<'a> {
     pub(super) thrown: RefCell<Vec<Thrown>>,
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct VisibleVariable {
-    pub(super) id: VariableId,
-    /// Whether it is definitely assigned before the body of the class.
-    pub(super) is_assigned: bool,
-}
-
 /// A use of a variable in the body of `class`, which is inside the class of the variable.
 struct Use {
     variable: VariableId,
     class: ClassId,
-    span: Span,
 }
 
 /// A constructor call in the body of `user`, with `new` or from a subclass.
@@ -105,21 +97,8 @@ impl Captures {
         &self.variables[id.0 as usize]
     }
 
-    pub(super) fn add_use(&mut self, variable: VariableId, class: ClassId, span: Span) {
-        self.uses.push(Use {
-            variable,
-            class,
-            span,
-        });
-    }
-
-    pub(super) fn use_count(&self) -> usize {
-        self.uses.len()
-    }
-
-    /// The uses that were added after the first `count` ones.
-    pub(super) fn uses_after(&self, count: usize) -> impl Iterator<Item = (VariableId, Span)> {
-        self.uses[count..].iter().map(|it| (it.variable, it.span))
+    pub(super) fn add_use(&mut self, variable: VariableId, class: ClassId) {
+        self.uses.push(Use { variable, class });
     }
 
     /// Record that `user` calls a constructor of `created`, if it can take captured values.

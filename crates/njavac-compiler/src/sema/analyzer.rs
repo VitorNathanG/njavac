@@ -13,8 +13,8 @@ mod resources;
 mod type_variables;
 
 use attribution::ResultUse;
-use exceptions::{Handler, TryBlock, innermost_finally};
-use jumps::{Arrivals, Jump, Jumps};
+use exceptions::{Clauses, Handler};
+use jumps::{Arrivals, Jumps};
 use type_variables::require_no_type_variable;
 
 use std::cell::RefCell;
@@ -35,7 +35,7 @@ use crate::span::Span;
 use crate::types::{CodeContext, SurroundingClass, Type};
 
 use super::accessor::FieldUse;
-use super::capture::{AnonymousCreation, Environment, OuterVariable, VariableId, VisibleVariable};
+use super::capture::{AnonymousCreation, Environment, OuterVariable, VariableId};
 use super::constants::{CompileConstant, PrimitiveConstant};
 use super::conversion::{Context, Holder, conversion};
 use super::library_member::{Parameter, field_type};
@@ -46,32 +46,14 @@ use super::throws::Thrown;
 use super::{
     ASSERTIONS_DISABLED, Arguments, CallReceiver, ClassContext, ClosedResource, ConstructorCall,
     ConstructorId, ConstructorInfo, DeclaredField, EnclosingInstance, ExprFacts, FieldAccess,
-    FieldFacts, FieldId, Finality, LocalId, LocalInfo, MemberOrder, MethodHeader, MethodInfo,
+    FieldFacts, FieldId, Finality, Jump, LocalId, LocalInfo, MemberOrder, MethodHeader, MethodInfo,
     ResolvedCall, ResolvedInvocation, ResolvedVar, SwitchDispatch, SwitchPlan, UseConversion,
     java_string_hash, resolve_declared_type,
 };
 
-/// Dense active-scope index for DA/DU tracking. Indices `0..blank_final_count`
-/// hold the blank `final` fields that the analyzed body can assign; indices
-/// `blank_final_count..` hold active locals.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-struct ActiveIndex(usize);
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum ActiveVar {
-    BlankField(FieldId),
-    Local(LocalId),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct ResolvedLocal {
-    id: LocalId,
-    active: ActiveIndex,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ActiveTarget {
-    Local(ResolvedLocal),
+    Local(LocalId),
     Field {
         field: DeclaredField,
         /// The type here, which can name type variables of `capture`.
@@ -94,200 +76,16 @@ enum AnalyzerMode {
     Initializer { current_order: MemberOrder },
 }
 
-/// Deterministic set of `ActiveIndex`es backed by canonical `u64` words with no
-/// trailing zero words (`words.last() != Some(&0)`).
-#[derive(Default, Clone, PartialEq, Eq, Debug)]
-struct LocalBitSet {
-    words: Vec<u64>,
-}
-
-impl LocalBitSet {
-    fn full(len: usize) -> Self {
-        let full_words = len / 64;
-        let rem = len % 64;
-        let mut words = vec![u64::MAX; full_words];
-        if rem != 0 {
-            words.push((1u64 << rem) - 1);
-        }
-        Self { words }
-    }
-
-    fn insert(&mut self, index: ActiveIndex) {
-        let word = index.0 / 64;
-        let mask = 1u64 << (index.0 % 64);
-        if word >= self.words.len() {
-            self.words.resize(word + 1, 0);
-        }
-        self.words[word] |= mask;
-    }
-
-    fn remove(&mut self, index: ActiveIndex) {
-        if let Some(bits) = self.words.get_mut(index.0 / 64) {
-            *bits &= !(1u64 << (index.0 % 64));
-            self.trim_trailing_zeros();
-        }
-    }
-
-    fn insert_all(&mut self, other: &Self) {
-        if self.words.len() < other.words.len() {
-            self.words.resize(other.words.len(), 0);
-        }
-        for (a, &b) in self.words.iter_mut().zip(&other.words) {
-            *a |= b;
-        }
-    }
-
-    fn remove_all(&mut self, other: &Self) {
-        for (a, &b) in self.words.iter_mut().zip(&other.words) {
-            *a &= !b;
-        }
-        self.trim_trailing_zeros();
-    }
-
-    fn truncate_above(&mut self, len: usize) {
-        let word_idx = len / 64;
-        if let Some(boundary) = self.words.get_mut(word_idx) {
-            *boundary &= (1u64 << (len % 64)) - 1;
-            self.words.truncate(word_idx + 1);
-            self.trim_trailing_zeros();
-        }
-    }
-
-    fn contains(&self, index: ActiveIndex) -> bool {
-        let word = index.0 / 64;
-        let mask = 1u64 << (index.0 % 64);
-        self.words.get(word).is_some_and(|bits| (*bits & mask) != 0)
-    }
-
-    fn intersect_with(&mut self, other: &Self) {
-        let len = self.words.len().min(other.words.len());
-        self.words.truncate(len);
-        for (a, &b) in self.words.iter_mut().zip(&other.words) {
-            *a &= b;
-        }
-        self.trim_trailing_zeros();
-    }
-
-    fn trim_trailing_zeros(&mut self) {
-        while self.words.last() == Some(&0) {
-            self.words.pop();
-        }
-    }
-}
-
-/// JLS 16 definite-assignment and definite-unassignment state paired with its
-/// loop-back-edge DU dependency depth (`dep_from`), which is `usize::MAX` when DU is
-/// independent of enclosing loop back-edges, or the 1-based depth `k` of the outermost
-/// active loop whose back-edge DU closes over this state.
-#[derive(Clone, Debug)]
-struct DaDuState {
-    da: LocalBitSet,
-    du: LocalBitSet,
-    dep_from: usize,
-}
-
-impl DaDuState {
-    fn entry() -> Self {
-        Self {
-            da: LocalBitSet::default(),
-            du: LocalBitSet::default(),
-            dep_from: usize::MAX,
-        }
-    }
-
-    fn truncate_above(&mut self, active_base: usize) {
-        self.da.truncate_above(active_base);
-        self.du.truncate_above(active_base);
-    }
-
-    /// The state after a `finally` block that runs from this state. `after` is the state after
-    /// the block if it runs from the start of the statement.
-    fn followed_by(mut self, after: &Self) -> Self {
-        self.da.insert_all(&after.da);
-        self.du.intersect_with(&after.du);
-        self.dep_from = self.dep_from.min(after.dep_from);
-        self
-    }
-}
-
-struct BoolFlowState {
-    when_true: DaDuState,
-    when_false: DaDuState,
-}
-
-fn intersect(mut a: DaDuState, b: &DaDuState) -> DaDuState {
-    a.da.intersect_with(&b.da);
-    a.du.intersect_with(&b.du);
-    a.dep_from = a.dep_from.min(b.dep_from);
-    a
-}
-
-fn merge_opt(acc: &mut Option<DaDuState>, incoming: DaDuState) {
-    match acc.take() {
-        None => *acc = Some(incoming),
-        Some(prev) => *acc = Some(intersect(prev, &incoming)),
-    }
-}
-
-fn merge_with_opt(base: DaDuState, opt: Option<DaDuState>) -> DaDuState {
-    match opt {
-        None => base,
-        Some(other) => intersect(base, &other),
-    }
-}
-
-/// Add a jump that leaves a statement with `state`.
-fn merge_jump(jumps: &mut Vec<(Jump, DaDuState)>, jump: Jump, state: DaDuState) {
-    if let Some((_, existing)) = jumps.iter_mut().find(|(it, _)| *it == jump) {
-        *existing = intersect(state, existing);
-    } else {
-        jumps.push((jump, state));
-    }
-}
-
-struct LoopState<'m> {
-    /// Label attached directly to this loop (`L: while (...)`), never a chained outer label.
-    immediate_label: Option<&'m str>,
-    /// Active vars at the loop header (before `while`/`do`, or after the declarations in
-    /// the header of a `for`).
-    continue_active_base: usize,
-    /// Single `dep_from` value shared by every non-vacuous state inside this loop.
-    entry_dep: usize,
-    continue_state: Option<DaDuState>,
-    /// The first assignment of each variable around the loop (`< continue_active_base`) that is
-    /// blank `final`, or can still be effectively final. It must be unassigned again whenever
-    /// the loop repeats.
-    first_assigns: BTreeMap<ActiveIndex, Span>,
-    /// The jumps out of the loop to a target around it.
-    outer_jumps: Vec<(Jump, DaDuState)>,
-}
-
-impl LoopState<'_> {
-    fn record_first_assign(&mut self, active: ActiveIndex, span: Span) {
-        if active.0 >= self.continue_active_base {
-            return;
-        }
-        self.first_assigns.entry(active).or_insert(span);
-    }
-}
-
-struct LoopClose {
-    cond_when_false: DaDuState,
-    du_back_edge: LocalBitSet,
-    has_for_scope: bool,
-}
-
-enum ControlTargetKind<'m> {
-    Labeled { name: &'m str },
-    Loop(Box<LoopState<'m>>),
+/// A statement that can be the target of jumps.
+enum ControlTarget<'m> {
+    Labeled {
+        name: &'m str,
+    },
+    Loop {
+        /// The label attached directly to this loop, never one before another label.
+        label: Option<&'m str>,
+    },
     Switch,
-}
-
-struct ControlTarget<'m> {
-    kind: ControlTargetKind<'m>,
-    /// Active vars before this statement (a `for` takes this before it enters its scope).
-    break_active_base: usize,
-    break_state: Option<DaDuState>,
 }
 
 pub(super) fn analyze_clinit(
@@ -298,27 +96,7 @@ pub(super) fn analyze_clinit(
 ) -> SemaResult<MethodInfo> {
     let mut analyzer = MethodAnalyzer::new_initializer(class, true, expr_facts);
     analyzer.validate_initializers(decl, exprs)?;
-    analyzer.require_blank_fields_assigned(None)?;
-    analyzer.finish()
-}
-
-/// The analyzed instance initializers of a class.
-pub(super) struct InstanceInit {
-    body: MethodInfo,
-    /// The blank `final` instance fields that are definitely assigned afterwards.
-    assigned: LocalBitSet,
-    /// The blank `final` instance fields that are definitely unassigned afterwards.
-    unassigned: LocalBitSet,
-}
-
-impl InstanceInit {
-    pub(super) fn body(&self) -> &MethodInfo {
-        &self.body
-    }
-
-    pub(super) fn into_body(self) -> MethodInfo {
-        self.body
-    }
+    Ok(analyzer.finish())
 }
 
 /// Analyze the instance field initializers and initializer blocks in textual
@@ -328,14 +106,10 @@ pub(super) fn analyze_instance_init(
     class: &ClassContext<'_>,
     exprs: &ExprArena,
     expr_facts: &mut ExprFacts,
-) -> SemaResult<InstanceInit> {
+) -> SemaResult<MethodInfo> {
     let mut analyzer = MethodAnalyzer::new_initializer(class, false, expr_facts);
     analyzer.validate_initializers(decl, exprs)?;
-    Ok(InstanceInit {
-        assigned: analyzer.flow.da.clone(),
-        unassigned: analyzer.flow.du.clone(),
-        body: analyzer.finish()?,
-    })
+    Ok(analyzer.finish())
 }
 
 /// The code that calls a constructor.
@@ -406,7 +180,6 @@ pub(super) fn analyze_constructor(
     name_span: Span,
     header: &MethodHeader,
     class: &ClassContext<'_>,
-    instance_init: &InstanceInit,
     exprs: &ExprArena,
     expr_facts: &mut ExprFacts,
 ) -> SemaResult<AnalyzedConstructor> {
@@ -437,7 +210,6 @@ pub(super) fn analyze_constructor(
     };
 
     let is_call_reachable = analyzer.validate_stmts(prologue, exprs)?;
-    let mut assigns_in_arguments = false;
     let (call, alternate) = match explicit_call {
         Some((_, _, _, span)) if !is_call_reachable => {
             return Err(unreachable_statement(span).into());
@@ -453,12 +225,10 @@ pub(super) fn analyze_constructor(
                 Some((_, qualifier, args, span)) => (qualifier, args.as_slice(), span),
                 None => (None, &[][..], name_span),
             };
-            let unassigned = analyzer.flow.du.clone();
             let around = analyzer.start_captures();
             let call = analyzer.validate_super_call(qualifier, args, span, exprs)?;
             class.classes.types().replace_next_capture(around);
-            assigns_in_arguments = analyzer.assigns_blank_field(&unassigned);
-            analyzer.finish_super_call(instance_init);
+            analyzer.finish_early_construction();
             (ConstructorCall::Super(call), None)
         }
     };
@@ -475,23 +245,8 @@ pub(super) fn analyze_constructor(
         };
         return Err(error.into());
     }
-    analyzer.require_blank_fields_assigned(decl.map(|decl| decl.name_span))?;
-    let body = analyzer.finish()?;
-    // Reported last, so that an invalid program is not refused as unsupported.
-    if let Some((_, _, _, span)) = explicit_call {
-        let unsupported = if !prologue.is_empty() {
-            Some("constructor call after another statement is unsupported")
-        } else if assigns_in_arguments {
-            Some("assigning a final field in the arguments of a constructor call is unsupported")
-        } else {
-            None
-        };
-        if let Some(unsupported) = unsupported {
-            return Err(Diagnostic::unsupported_semantic(span, unsupported).into());
-        }
-    }
     Ok(AnalyzedConstructor {
-        body,
+        body: analyzer.finish(),
         call,
         alternate,
     })
@@ -502,15 +257,13 @@ pub(super) fn analyze_constructor(
 pub(super) fn analyze_anonymous_constructor(
     creation: &AnonymousCreation<'_>,
     class: &ClassContext<'_>,
-    instance_init: &InstanceInit,
     expr_facts: &mut ExprFacts,
 ) -> SemaResult<AnalyzedConstructor> {
     let mut analyzer = MethodAnalyzer::new_constructor(class, &[], expr_facts);
     let call = analyzer.anonymous_super_call(creation)?;
-    analyzer.finish_super_call(instance_init);
-    analyzer.require_blank_fields_assigned(None)?;
+    analyzer.finish_early_construction();
     Ok(AnalyzedConstructor {
-        body: analyzer.finish()?,
+        body: analyzer.finish(),
         call: ConstructorCall::Super(call),
         alternate: None,
     })
@@ -583,35 +336,28 @@ pub(super) fn analyze_method(
     analyzer.declare_params(&method.params, &header.source_params)?;
     let completes = match &method.body {
         MethodBody::Block { stmts, .. } => analyzer.validate_stmts(stmts, exprs)?,
-        MethodBody::Native | MethodBody::Abstract => return analyzer.finish(),
+        MethodBody::Native | MethodBody::Abstract => return Ok(analyzer.finish()),
     };
     if !header.return_type.is_void() && completes {
         return Err(Diagnostic::semantic(method.span, "missing return statement").into());
     }
-    analyzer.finish()
-}
-
-struct Scope {
-    symbols: FxHashMap<String, ResolvedLocal>,
-    active_base: usize,
-}
-
-/// How the code assigns a local. One that is not `final` is effectively final unless it has
-/// `Repeated` assignments (JLS 25 §4.12.4).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Assignments {
-    /// Only its initializer does, or it is a parameter.
-    Initializer,
-    /// It has no initializer, and is definitely unassigned before each assignment.
-    WhereUnassigned,
-    Repeated,
+    Ok(analyzer.finish())
 }
 
 /// The variable that a simple name denotes.
 enum Variable<'c> {
     /// A local of the analyzed body.
-    Local(ResolvedLocal),
+    Local(LocalId),
     Outside(NamedVariable<'c>),
+}
+
+/// The blank `final` fields of its class that code can assign.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AssignableFields {
+    /// Those of a method.
+    None,
+    Static,
+    Instance,
 }
 
 struct MethodAnalyzer<'a, 'c, 'm> {
@@ -629,27 +375,22 @@ struct MethodAnalyzer<'a, 'c, 'm> {
     /// Whether a constant condition excludes the code, so that the class file does not have it.
     is_omitted: bool,
     locals: Vec<LocalInfo>,
-    /// The assignments of each local up to the current position.
-    assignments: Vec<Assignments>,
-    /// The uses of locals as resources that must be effectively final.
-    effectively_final_uses: Vec<(LocalId, Span)>,
     /// The locals that code of a local class can use, in the order of their declarations.
     outer_variables: Vec<(VariableId, LocalId)>,
-    /// The number of uses of outer variables that were recorded before the body.
-    first_outer_use: usize,
     switch_plans: FxHashMap<ExprId, SwitchPlan>,
-    scopes: Vec<Scope>,
-    active_vars: Vec<ActiveVar>,
-    blank_final_count: usize,
-    /// The active index of each field of the analyzed class that is tracked.
-    blank_final_active: Vec<Option<ActiveIndex>>,
+    /// The locals of each scope by their names.
+    scopes: Vec<FxHashMap<String, LocalId>>,
+    assignable_fields: AssignableFields,
     control_stack: Vec<ControlTarget<'m>>,
     /// Those of the code before this point. The block of a `try` statement with a `finally` clause
     /// has its own.
     jumps: Jumps,
-    active_loops: Vec<usize>,
-    /// The `try` blocks around the current position, from the outermost on.
-    try_blocks: Vec<TryBlock>,
+    /// The jumps of the `break` and `continue` statements so far.
+    recorded_jumps: FxHashMap<Span, Jump>,
+    /// The `try` statements whose `finally` block cannot complete normally.
+    abrupt_finally: FxHashSet<Span>,
+    /// Those of the `try` blocks around the current position, from the outermost on.
+    try_clauses: Vec<Clauses>,
     /// The `catch` clauses around the current position.
     handlers: Vec<Handler<'m>>,
     caught_classes: FxHashMap<LocalDeclId, Vec<ClassType>>,
@@ -658,7 +399,6 @@ struct MethodAnalyzer<'a, 'c, 'm> {
     /// By the condition.
     assertion_errors: FxHashMap<ExprId, ResolvedInvocation>,
     live_assertion: Option<Span>,
-    flow: DaDuState,
     expr_facts: &'a mut ExprFacts,
 }
 
@@ -679,39 +419,28 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             has_outer_parameter: false,
             is_omitted: false,
             locals: Vec::new(),
-            assignments: Vec::new(),
-            effectively_final_uses: Vec::new(),
             outer_variables: Vec::new(),
-            first_outer_use: expr_facts.captures.use_count(),
             switch_plans: FxHashMap::default(),
-            scopes: vec![Scope {
-                symbols: FxHashMap::default(),
-                active_base: 0,
-            }],
-            active_vars: Vec::new(),
-            blank_final_count: 0,
-            blank_final_active: vec![None; class.members.fields.len()],
+            scopes: vec![FxHashMap::default()],
+            assignable_fields: AssignableFields::None,
             control_stack: Vec::new(),
             jumps: Jumps::default(),
-            active_loops: Vec::new(),
-            try_blocks: Vec::new(),
+            recorded_jumps: FxHashMap::default(),
+            abrupt_finally: FxHashSet::default(),
+            try_clauses: Vec::new(),
             handlers: Vec::new(),
             caught_classes: FxHashMap::default(),
             closed_resources: FxHashMap::default(),
             element_conversions: FxHashMap::default(),
             assertion_errors: FxHashMap::default(),
             live_assertion: None,
-            flow: DaDuState::entry(),
             expr_facts,
         }
     }
 
-    fn finish(self) -> SemaResult<MethodInfo> {
+    fn finish(self) -> MethodInfo {
         debug_assert!(self.control_stack.is_empty());
-        debug_assert!(self.active_loops.is_empty());
-        self.require_effectively_final()?;
-        self.require_final_outer_variables()?;
-        Ok(MethodInfo {
+        MethodInfo {
             locals: self.locals,
             switch_plans: self.switch_plans,
             caught_classes: self.caught_classes,
@@ -720,10 +449,11 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             outer_variables: self.outer_variables,
             assertion_errors: self.assertion_errors,
             live_assertion: self.live_assertion,
-        })
+            jumps: self.recorded_jumps,
+            abrupt_finally: self.abrupt_finally,
+        }
     }
 
-    /// Declare the parameters, which are assigned on entry.
     fn declare_params(&mut self, params: &[Param], types: &[Parameter]) -> SemaResult<()> {
         for (param, ty) in params.iter().zip(types) {
             let finality = if param.is_final {
@@ -731,8 +461,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             } else {
                 Finality::Mutable
             };
-            let local = self.declare(&param.name, ty.ty, finality)?;
-            self.initialize_local(local);
+            self.declare(&param.name, ty.ty, finality)?;
         }
         Ok(())
     }
@@ -755,7 +484,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         let context = CodeContext::EarlyConstruction;
         let mut analyzer =
             Self::new_method(class, SourceType::Void, permitted, context, expr_facts);
-        analyzer.track_blank_finals(false);
+        analyzer.assignable_fields = AssignableFields::Instance;
         analyzer.has_outer_parameter = true;
         analyzer
     }
@@ -774,25 +503,12 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         let context = CodeContext::of_member(is_static);
         let mut analyzer =
             Self::new_method(class, SourceType::Void, permitted, context, expr_facts);
-        analyzer.track_blank_finals(is_static);
+        analyzer.assignable_fields = if is_static {
+            AssignableFields::Static
+        } else {
+            AssignableFields::Instance
+        };
         analyzer
-    }
-
-    /// Track the assignment of every static or every instance blank `final`
-    /// field, before any local is declared. All of them start unassigned.
-    fn track_blank_finals(&mut self, is_static: bool) {
-        debug_assert!(self.active_vars.is_empty());
-        for field in self.class.own_fields() {
-            if field.finality == Finality::BlankFinal && field.is_static == is_static {
-                let active = ActiveIndex(self.active_vars.len());
-                self.active_vars.push(ActiveVar::BlankField(field.id));
-                let position = field.id.index() - self.class.members.fields.start;
-                self.blank_final_active[position] = Some(active);
-                self.flow.du.insert(active);
-            }
-        }
-        self.blank_final_count = self.active_vars.len();
-        self.scopes[0].active_base = self.blank_final_count;
     }
 
     /// Validate the field initializers and initializer blocks of one kind in
@@ -845,54 +561,14 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         Ok(())
     }
 
-    /// Require that every tracked blank `final` field is assigned where a body
-    /// ends. Without a `span`, report the field.
-    fn require_blank_fields_assigned(&self, span: Option<Span>) -> SemaResult<()> {
-        for field in self.class.own_fields() {
-            self.require_field_assigned(field.id, span.unwrap_or(field.declaration))?;
-        }
-        Ok(())
-    }
-
-    fn tracked_blank_final(&self, id: FieldId) -> Option<ActiveIndex> {
-        let position = id.index().checked_sub(self.class.members.fields.start)?;
-        self.blank_final_active.get(position).copied().flatten()
-    }
-
-    /// Require that a field is definitely assigned if it is a tracked blank
-    /// `final` field.
-    fn require_field_assigned(&self, id: FieldId, span: Span) -> SemaResult<()> {
-        if let Some(active) = self.tracked_blank_final(id)
-            && !self.flow.da.contains(active)
-        {
-            return Err(Diagnostic::semantic(
-                span,
-                format!(
-                    "variable `{}` might not have been initialized",
-                    self.class.fields[id].name
-                ),
-            )
-            .into());
-        }
-        Ok(())
-    }
-
-    /// Require that a field is definitely unassigned if it is a tracked blank
-    /// `final` field.
-    fn require_field_unassigned(&self, id: FieldId, span: Span) -> SemaResult<()> {
-        if let Some(active) = self.tracked_blank_final(id)
-            && !self.flow.du.contains(active)
-        {
-            return Err(Diagnostic::semantic(
-                span,
-                format!(
-                    "variable `{}` might already have been assigned",
-                    self.class.fields[id].name
-                ),
-            )
-            .into());
-        }
-        Ok(())
+    /// Whether the code can assign the blank `final` field `id`.
+    fn can_assign(&self, id: FieldId) -> bool {
+        let kind = if self.class.fields[id].is_static {
+            AssignableFields::Static
+        } else {
+            AssignableFields::Instance
+        };
+        self.class.declares(id) && self.assignable_fields == kind
     }
 
     /// The name of `class`, as if it occurred at `span`.
@@ -903,8 +579,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         }
     }
 
-    /// Validate `this(args)`, which assigns every blank `final` instance field.
-    /// Return the identifier of the called constructor and the call.
+    /// Validate `this(args)`. Return the identifier of the called constructor and the call.
     fn validate_alternate_call(
         &mut self,
         args: &[ExprId],
@@ -923,12 +598,6 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         let (selected, call) = self.select_constructor(ty, &name, args, caller, None, exprs)?;
         let position = selected.place().position();
         let id = self.class.members.headers.constructor_id(position);
-        for field in self.class.own_fields() {
-            self.require_field_unassigned(field.id, span)?;
-        }
-        for index in 0..self.blank_final_count {
-            self.mark_blank_field_assigned(ActiveIndex(index));
-        }
         self.finish_early_construction();
         Ok((id, call.with_enclosing(enclosing)))
     }
@@ -965,26 +634,6 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         }
     }
 
-    /// Whether a blank `final` field of `unassigned` is no longer definitely unassigned.
-    fn assigns_blank_field(&self, unassigned: &LocalBitSet) -> bool {
-        let mut fields = (0..self.blank_final_count).map(ActiveIndex);
-        fields.any(|it| unassigned.contains(it) && !self.flow.du.contains(it))
-    }
-
-    /// Continue after the superclass constructor call and the instance
-    /// initializers.
-    fn finish_super_call(&mut self, instance_init: &InstanceInit) {
-        self.finish_early_construction();
-        for index in (0..self.blank_final_count).map(ActiveIndex) {
-            if instance_init.assigned.contains(index) {
-                self.flow.da.insert(index);
-            }
-            if !instance_init.unassigned.contains(index) {
-                self.flow.du.remove(index);
-            }
-        }
-    }
-
     /// Whether the code runs before the constructor call returns, when `this` is uninitialized.
     fn is_early(&self) -> bool {
         self.scope.innermost().context == CodeContext::EarlyConstruction
@@ -1000,40 +649,20 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         self.scope.innermost_mut().context = CodeContext::Instance;
     }
 
-    fn vacuous(&self) -> DaDuState {
-        let all = LocalBitSet::full(self.active_vars.len());
-        DaDuState {
-            da: all.clone(),
-            du: all,
-            dep_from: usize::MAX,
-        }
-    }
-
     fn enter_scope(&mut self) {
-        self.scopes.push(Scope {
-            symbols: FxHashMap::default(),
-            active_base: self.active_vars.len(),
-        });
+        self.scopes.push(FxHashMap::default());
     }
 
     fn exit_scope(&mut self) {
-        let scope = self.scopes.pop().expect("scope stack underflow");
+        self.scopes.pop().expect("scope stack underflow");
         assert!(!self.scopes.is_empty(), "cannot exit the root scope");
-        debug_assert!(scope.active_base >= self.blank_final_count);
-        self.active_vars.truncate(scope.active_base);
-        self.flow.truncate_above(scope.active_base);
     }
 
-    fn declare(
-        &mut self,
-        name: &Name,
-        ty: SourceType,
-        finality: Finality,
-    ) -> SemaResult<ResolvedLocal> {
+    fn declare(&mut self, name: &Name, ty: SourceType, finality: Finality) -> SemaResult<LocalId> {
         if self
             .scopes
             .iter()
-            .any(|scope| scope.symbols.contains_key(&name.text))
+            .any(|scope| scope.contains_key(&name.text))
         {
             return Err(Diagnostic::semantic(
                 name.span,
@@ -1042,12 +671,6 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             .into());
         }
         let id = LocalId(self.locals.len());
-        let active = ActiveIndex(self.active_vars.len());
-        debug_assert!(
-            !self.flow.da.contains(active) && !self.flow.du.contains(active),
-            "stale DA/DU bit at reused active index {active:?}"
-        );
-        let resolved = ResolvedLocal { id, active };
         self.locals.push(LocalInfo {
             name: name.text.clone(),
             declaration: name.span,
@@ -1056,22 +679,18 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             finality,
             constant: None,
         });
-        self.assignments.push(Assignments::WhereUnassigned);
-        self.active_vars.push(ActiveVar::Local(id));
         self.scopes
             .last_mut()
             .expect("root scope is missing")
-            .symbols
-            .insert(name.text.clone(), resolved);
-        self.flow.du.insert(active);
-        Ok(resolved)
+            .insert(name.text.clone(), id);
+        Ok(id)
     }
 
-    fn lookup_local(&self, text: &str) -> Option<ResolvedLocal> {
+    fn lookup_local(&self, text: &str) -> Option<LocalId> {
         self.scopes
             .iter()
             .rev()
-            .find_map(|scope| scope.symbols.get(text).copied())
+            .find_map(|scope| scope.get(text).copied())
     }
 
     /// The variable that `name` denotes in the code (JLS 25 §6.4.1).
@@ -1279,13 +898,11 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         match variable.ok_or_else(|| unknown_symbol(name))? {
             Variable::Local(local) => {
                 self.expr_facts
-                    .record_variable(expr, ResolvedVar::Local(local.id));
-                self.require_local_assigned(local, name.span)?;
-                Ok(self.local_type(local.id))
+                    .record_variable(expr, ResolvedVar::Local(local));
+                Ok(self.local_type(local))
             }
             Variable::Outside(NamedVariable::Field(field)) => {
                 let target = self.resolve_named_field(expr, name, field, FieldUse::Read)?;
-                self.require_target_assigned(&target, name.span)?;
                 self.record_field_value(expr, &target, name.span)?;
                 Ok(self.target_type(&target))
             }
@@ -1297,7 +914,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
 
     fn target_type(&self, target: &ActiveTarget) -> SourceType {
         match *target {
-            ActiveTarget::Local(local) => self.local_type(local.id),
+            ActiveTarget::Local(local) => self.local_type(local),
             ActiveTarget::Field { ty, .. } | ActiveTarget::ArrayElement(ty) => ty,
         }
     }
@@ -1315,98 +932,15 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         self.locals[id.0].source_type
     }
 
-    /// Assign the value of a parameter or of the initializer to a local.
-    fn initialize_local(&mut self, local: ResolvedLocal) {
-        self.assignments[local.id.0] = if self.flow.du.contains(local.active) {
-            Assignments::Initializer
-        } else {
-            Assignments::Repeated
-        };
-        self.mark_local_assigned(local);
-    }
-
-    fn mark_local_assigned(&mut self, local: ResolvedLocal) {
-        self.mark_assigned(local.active);
-    }
-
-    fn mark_blank_field_assigned(&mut self, active: ActiveIndex) {
-        debug_assert!(active.0 < self.blank_final_count);
-        self.mark_assigned(active);
-    }
-
-    fn mark_assigned(&mut self, active: ActiveIndex) {
-        self.flow.da.insert(active);
-        self.flow.du.remove(active);
-        if let Some(block) = self.try_blocks.last_mut() {
-            block.assigned.insert(active);
-        }
-    }
-
-    fn mark_target_assigned(&mut self, target: &ActiveTarget) {
-        match *target {
-            ActiveTarget::Local(local) => self.mark_local_assigned(local),
-            ActiveTarget::Field {
-                field: DeclaredField::Source(id),
-                is_qualified: false,
-                ..
-            } => {
-                if let Some(active) = self.tracked_blank_final(id) {
-                    self.mark_blank_field_assigned(active);
-                }
-            }
-            ActiveTarget::Field { .. } | ActiveTarget::ArrayElement(_) => {}
-        }
-    }
-
-    /// Record an assignment to a variable that is blank `final` or not `final`, before the
-    /// variable counts as assigned.
-    fn record_assignment(&mut self, target: &ActiveTarget, span: Span) {
-        let active = match *target {
-            ActiveTarget::Local(local) => {
-                let is_first = self.assignments[local.id.0] == Assignments::WhereUnassigned
-                    && self.flow.du.contains(local.active);
-                if self.locals[local.id.0].finality == Finality::Mutable && !is_first {
-                    self.assignments[local.id.0] = Assignments::Repeated;
-                    return;
-                }
-                local.active
-            }
-            ActiveTarget::Field {
-                field: DeclaredField::Source(id),
-                is_qualified: false,
-                ..
-            } => {
-                let Some(active) = self.tracked_blank_final(id) else {
-                    return;
-                };
-                active
-            }
-            ActiveTarget::Field { .. } | ActiveTarget::ArrayElement(_) => return,
-        };
-        let Some(&loop_idx) = self.active_loops.last() else {
-            return;
-        };
-        let d = self.active_loops.len();
-        let dep = self.flow.dep_from;
-        if dep > d {
-            return;
-        }
-        let ControlTargetKind::Loop(loop_state) = &mut self.control_stack[loop_idx].kind else {
-            unreachable!()
-        };
-        debug_assert_eq!(dep, loop_state.entry_dep);
-        loop_state.record_first_assign(active, span);
-    }
-
     fn require_target_writable(&self, target: &ActiveTarget, span: Span) -> SemaResult<()> {
         match *target {
             ActiveTarget::Local(local) => {
-                if self.locals[local.id.0].finality == Finality::NonBlankFinal {
+                if self.locals[local.0].finality == Finality::NonBlankFinal {
                     return Err(Diagnostic::semantic(
                         span,
                         format!(
                             "cannot assign a value to final variable `{}`",
-                            self.locals[local.id.0].name
+                            self.locals[local.0].name
                         ),
                     )
                     .into());
@@ -1419,11 +953,10 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 ..
             } => {
                 let is_writable = match field {
-                    // The analyzed code can be where a blank field is assigned.
                     DeclaredField::Source(id)
                         if self.class.fields[id].finality == Finality::BlankFinal =>
                     {
-                        !is_qualified && self.tracked_blank_final(id).is_some()
+                        !is_qualified && self.can_assign(id)
                     }
                     _ => !self.field_facts(field).is_final,
                 };
@@ -1438,62 +971,6 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         }
     }
 
-    fn require_local_assigned(&self, local: ResolvedLocal, span: Span) -> SemaResult<()> {
-        if !self.flow.da.contains(local.active) {
-            return Err(Diagnostic::semantic(
-                span,
-                format!(
-                    "local `{}` might not have been initialized",
-                    self.locals[local.id.0].name
-                ),
-            )
-            .into());
-        }
-        Ok(())
-    }
-
-    fn require_target_assigned(&self, target: &ActiveTarget, span: Span) -> SemaResult<()> {
-        match *target {
-            ActiveTarget::Local(local) => self.require_local_assigned(local, span),
-            ActiveTarget::Field {
-                field: DeclaredField::Source(id),
-                is_qualified: false,
-                ..
-            } => self.require_field_assigned(id, span),
-            ActiveTarget::Field { .. } | ActiveTarget::ArrayElement(_) => Ok(()),
-        }
-    }
-
-    fn require_target_blank_final_unassigned(
-        &self,
-        target: &ActiveTarget,
-        span: Span,
-    ) -> SemaResult<()> {
-        match *target {
-            ActiveTarget::Local(local) => {
-                if self.locals[local.id.0].finality == Finality::BlankFinal
-                    && !self.flow.du.contains(local.active)
-                {
-                    return Err(Diagnostic::semantic(
-                        span,
-                        format!(
-                            "variable `{}` might already have been assigned",
-                            self.locals[local.id.0].name
-                        ),
-                    )
-                    .into());
-                }
-                Ok(())
-            }
-            ActiveTarget::Field {
-                field: DeclaredField::Source(id),
-                is_qualified: false,
-                ..
-            } => self.require_field_unassigned(id, span),
-            ActiveTarget::Field { .. } | ActiveTarget::ArrayElement(_) => Ok(()),
-        }
-    }
-
     fn validate_local_decl(&mut self, decl: &LocalDecl, exprs: &ExprArena) -> SemaResult<()> {
         for item in &decl.declarators {
             let target = resolve_declared_type(&decl.ty, item.extra_dims, self.scope)?;
@@ -1503,7 +980,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 (false, _) => Finality::Mutable,
             };
             let local = self.declare(&item.name, target, finality)?;
-            self.expr_facts.record_local(item.id, local.id);
+            self.expr_facts.record_local(item.id, local);
             if let Some(init) = item.init {
                 self.validate_var_init(init, target, Holder::None, exprs)?;
                 let constant = match init {
@@ -1520,8 +997,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     }
                     VarInit::Expr(_) | VarInit::ArrayInit(_) => None,
                 };
-                self.locals[local.id.0].constant = constant;
-                self.initialize_local(local);
+                self.locals[local.0].constant = constant;
             }
         }
         Ok(())
@@ -1586,163 +1062,16 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         }
     }
 
-    fn push_loop(
-        &mut self,
-        immediate_label: Option<&'m str>,
-        break_active_base: usize,
-        continue_active_base: usize,
-    ) {
-        let loop_idx = self.control_stack.len();
-        let d = self.active_loops.len() + 1;
-        let entry_dep = self.flow.dep_from.min(d);
-        self.flow.dep_from = entry_dep;
-        self.control_stack.push(ControlTarget {
-            kind: ControlTargetKind::Loop(Box::new(LoopState {
-                immediate_label,
-                continue_active_base,
-                entry_dep,
-                continue_state: None,
-                first_assigns: BTreeMap::new(),
-                outer_jumps: Vec::new(),
-            })),
-            break_active_base,
-            break_state: None,
-        });
-        self.active_loops.push(loop_idx);
-    }
-
-    fn take_top_loop_continue(&mut self) -> Option<DaDuState> {
-        let &loop_idx = self.active_loops.last().expect("no active loop");
-        let ControlTargetKind::Loop(loop_state) = &mut self.control_stack[loop_idx].kind else {
-            unreachable!()
-        };
-        loop_state.continue_state.take()
-    }
-
-    /// Validate a `break` or `continue`.
-    fn validate_jump(&mut self, jump: Jump) {
+    /// Record the jump of the statement at `span`.
+    fn record_jump(&mut self, span: Span, jump: Jump) {
         self.jumps.add(jump);
-        let after = self.vacuous();
-        let state = std::mem::replace(&mut self.flow, after);
-        self.forward_jump(jump, state);
-    }
-
-    /// Bring a jump with `state` to its target, or to the end of the innermost loop or block
-    /// with a `finally` clause that it leaves.
-    fn forward_jump(&mut self, jump: Jump, mut state: DaDuState) {
-        let Jump {
-            target,
-            is_continue,
-        } = jump;
-        let finally = innermost_finally(&mut self.try_blocks).filter(|it| !it.contains(target));
-        let left_loop = self.active_loops.last().copied().filter(|&it| {
-            it > target && finally.as_ref().is_none_or(|finally| finally.contains(it))
-        });
-        if let Some(left_loop) = left_loop {
-            let ControlTargetKind::Loop(left_loop) = &mut self.control_stack[left_loop].kind else {
-                unreachable!()
-            };
-            merge_jump(&mut left_loop.outer_jumps, jump, state);
-        } else if let Some(finally) = finally {
-            merge_jump(&mut finally.jumps, jump, state);
-        } else {
-            let target = &mut self.control_stack[target];
-            match &mut target.kind {
-                ControlTargetKind::Loop(target) if is_continue => {
-                    state.truncate_above(target.continue_active_base);
-                    merge_opt(&mut target.continue_state, state);
-                }
-                _ => {
-                    assert!(!is_continue, "only a loop can be continued");
-                    state.truncate_above(target.break_active_base);
-                    merge_opt(&mut target.break_state, state);
-                }
-            }
-        }
-    }
-
-    /// Validate a `return` that leaves the body with the state `flow`, or the innermost block
-    /// with a `finally` clause, which can still assign fields.
-    fn validate_return_state(&mut self, span: Span) -> SemaResult<()> {
-        let mut fields = (0..self.blank_final_count).map(ActiveIndex);
-        if fields.any(|it| !self.flow.da.contains(it))
-            && let Some(finally) = innermost_finally(&mut self.try_blocks)
-        {
-            finally.returns.push((span, self.flow.clone()));
-            return Ok(());
-        }
-        self.require_blank_fields_assigned(Some(span))
+        self.recorded_jumps.insert(span, jump);
     }
 
     /// End the innermost statement that is the target of jumps. Return which of them reach it.
-    fn end_target(&mut self) -> (ControlTarget<'m>, Arrivals) {
-        let target = self.control_stack.pop().expect("control_stack underflow");
-        let arrivals = self.jumps.arrive_at(self.control_stack.len());
-        (target, arrivals)
-    }
-
-    /// End the innermost loop. Return which jumps reach it.
-    fn finalize_loop(&mut self, mut close: LoopClose) -> SemaResult<Arrivals> {
-        let d = self.active_loops.len();
-        let popped_loop_idx = self.active_loops.pop().expect("active_loops underflow");
-        let (target, arrivals) = self.end_target();
-        debug_assert_eq!(popped_loop_idx, self.control_stack.len());
-        let ControlTargetKind::Loop(loop_state) = target.kind else {
-            unreachable!()
-        };
-
-        let propagate_to_parent = loop_state.entry_dep < d;
-        for (active, span) in loop_state.first_assigns {
-            if !close.du_back_edge.contains(active) {
-                let var_name = match self.active_vars[active.0] {
-                    ActiveVar::BlankField(fid) => &self.class.fields[fid].name,
-                    ActiveVar::Local(id) if self.locals[id.0].finality == Finality::Mutable => {
-                        self.assignments[id.0] = Assignments::Repeated;
-                        continue;
-                    }
-                    ActiveVar::Local(id) => &self.locals[id.0].name,
-                };
-                return Err(Diagnostic::semantic(
-                    span,
-                    format!("variable `{var_name}` might be assigned in loop"),
-                )
-                .into());
-            }
-            if propagate_to_parent && let Some(&parent_idx) = self.active_loops.last() {
-                let ControlTargetKind::Loop(parent_loop) = &mut self.control_stack[parent_idx].kind
-                else {
-                    unreachable!()
-                };
-                parent_loop.record_first_assign(active, span);
-            }
-        }
-
-        if close.has_for_scope {
-            self.exit_scope();
-            close
-                .cond_when_false
-                .truncate_above(target.break_active_base);
-        }
-
-        let mut exit_state = merge_with_opt(close.cond_when_false, target.break_state);
-        if exit_state.dep_from <= d {
-            exit_state.du.intersect_with(&close.du_back_edge);
-        }
-        if exit_state.dep_from == d {
-            exit_state.dep_from = usize::MAX;
-        }
-        self.flow = exit_state;
-        for (jump, mut state) in loop_state.outer_jumps {
-            if state.dep_from <= d {
-                state.du.intersect_with(&close.du_back_edge);
-            }
-            if state.dep_from == d {
-                state.dep_from = usize::MAX;
-            }
-            self.forward_jump(jump, state);
-        }
-
-        Ok(arrivals)
+    fn end_target(&mut self) -> Arrivals {
+        self.control_stack.pop().expect("control_stack underflow");
+        self.jumps.arrive_at(self.control_stack.len())
     }
 
     fn const_bool_value(&self, expr: ExprId) -> Option<bool> {
@@ -1884,12 +1213,12 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                         }
                     }
                 }
-                self.validate_return_state(stmt.span)?;
-                self.flow = self.vacuous();
                 Ok(false)
             }
             StmtKind::Try { block, catches } => self.validate_try(block, catches, exprs),
-            StmtKind::TryFinally { block, finally } => self.validate_finally(block, finally, exprs),
+            StmtKind::TryFinally { block, finally } => {
+                self.validate_finally(block, finally, stmt.span, exprs)
+            }
             StmtKind::TryResource(statement) => self.validate_try_resource(statement, exprs),
             StmtKind::Synchronized(statement) => self.validate_synchronized(statement, exprs),
             StmtKind::Assert { condition, message } => {
@@ -1898,7 +1227,6 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             }
             StmtKind::Throw { expr } => {
                 self.validate_throw(*expr, stmt.span, exprs)?;
-                self.flow = self.vacuous();
                 Ok(false)
             }
             StmtKind::If {
@@ -1906,15 +1234,13 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 then_branch,
                 else_branch,
             } => {
-                let cond_bool = self.validate_condition(*cond, exprs, "if condition")?;
+                self.validate_condition(*cond, exprs, "if condition")?;
 
                 let taken = self.expr_facts.boolean_flow(*cond).code_free();
                 let is_omitted = self.is_omitted;
 
-                self.flow = cond_bool.when_true;
                 self.is_omitted = is_omitted || taken == Some(false);
                 let then_completes = self.validate_stmt(then_branch, exprs)?;
-                let then_after = std::mem::replace(&mut self.flow, cond_bool.when_false);
 
                 self.is_omitted = is_omitted || taken == Some(true);
                 let else_completes = if let Some(else_branch) = else_branch {
@@ -1923,33 +1249,23 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     true
                 };
                 self.is_omitted = is_omitted;
-                let else_after = std::mem::replace(&mut self.flow, DaDuState::entry());
-
-                self.flow = intersect(then_after, &else_after);
                 Ok(then_completes || else_completes)
             }
             StmtKind::Labeled { label, body } => {
                 if self.control_stack.iter().any(|target| {
-                    matches!(target.kind, ControlTargetKind::Labeled { name } if name == label.text.as_str())
+                    matches!(target, ControlTarget::Labeled { name } if *name == label.text)
                 }) {
                     return Err(Diagnostic::semantic(
                         label.span,
                         format!("duplicate label `{}`", label.text),
                     ).into());
                 }
-                let active_base = self.active_vars.len();
-                self.control_stack.push(ControlTarget {
-                    kind: ControlTargetKind::Labeled {
-                        name: label.text.as_str(),
-                    },
-                    break_active_base: active_base,
-                    break_state: None,
+                self.control_stack.push(ControlTarget::Labeled {
+                    name: label.text.as_str(),
                 });
                 let child_label = body.kind.is_loop().then_some(label.text.as_str());
                 let body_completes = self.validate_stmt_with_label(body, exprs, child_label)?;
-                let (target, arrivals) = self.end_target();
-                let body_after = std::mem::replace(&mut self.flow, DaDuState::entry());
-                self.flow = merge_with_opt(body_after, target.break_state);
+                let arrivals = self.end_target();
                 Ok(body_completes || arrivals.has_break)
             }
             StmtKind::Break { label } => {
@@ -1960,11 +1276,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                         .enumerate()
                         .rev()
                         .find_map(|(idx, target)| {
-                            matches!(
-                                target.kind,
-                                ControlTargetKind::Loop(_) | ControlTargetKind::Switch
-                            )
-                            .then_some(idx)
+                            matches!(target, ControlTarget::Loop { .. } | ControlTarget::Switch)
+                                .then_some(idx)
                         })
                         .ok_or_else(|| {
                             Diagnostic::semantic(stmt.span, "break outside switch or loop")
@@ -1974,10 +1287,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                         .iter()
                         .enumerate()
                         .rev()
-                        .find_map(|(idx, target)| match target.kind {
-                            ControlTargetKind::Labeled { name: target_name }
-                                if target_name == name.text.as_str() =>
-                            {
+                        .find_map(|(idx, target)| match target {
+                            ControlTarget::Labeled { name: label } if *label == name.text => {
                                 Some(idx)
                             }
                             _ => None,
@@ -1989,10 +1300,13 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                             )
                         })?,
                 };
-                self.validate_jump(Jump {
-                    target,
-                    is_continue: false,
-                });
+                self.record_jump(
+                    stmt.span,
+                    Jump {
+                        target,
+                        is_continue: false,
+                    },
+                );
                 Ok(false)
             }
             StmtKind::Continue { label } => {
@@ -2003,7 +1317,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                         .enumerate()
                         .rev()
                         .find_map(|(idx, target)| {
-                            matches!(target.kind, ControlTargetKind::Loop(_)).then_some(idx)
+                            matches!(target, ControlTarget::Loop { .. }).then_some(idx)
                         })
                         .ok_or_else(|| {
                             Diagnostic::semantic(stmt.span, "continue outside of loop")
@@ -2011,10 +1325,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     Some(name) => {
                         if let Some(found) =
                             self.control_stack.iter().enumerate().rev().find_map(
-                                |(idx, target)| match &target.kind {
-                                    ControlTargetKind::Loop(loop_state)
-                                        if loop_state.immediate_label == Some(name.text.as_str()) =>
-                                    {
+                                |(idx, target)| match target {
+                                    ControlTarget::Loop { label } if *label == Some(&name.text) => {
                                         Some(idx)
                                     }
                                     _ => None,
@@ -2023,7 +1335,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                         {
                             found
                         } else if self.control_stack.iter().any(|target| {
-                            matches!(target.kind, ControlTargetKind::Labeled { name: target_name } if target_name == name.text.as_str())
+                            matches!(target, ControlTarget::Labeled { name: label } if *label == name.text)
                         }) {
                             return Err(Diagnostic::semantic(
                                 name.span,
@@ -2037,37 +1349,26 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                         }
                     }
                 };
-                self.validate_jump(Jump {
-                    target,
-                    is_continue: true,
-                });
+                self.record_jump(
+                    stmt.span,
+                    Jump {
+                        target,
+                        is_continue: true,
+                    },
+                );
                 Ok(false)
             }
             StmtKind::While { cond, body, .. } => {
-                let active_base = self.active_vars.len();
-                self.push_loop(immediate_label, active_base, active_base);
-
-                let cond_bool = self.validate_condition(*cond, exprs, "while condition")?;
+                self.control_stack.push(ControlTarget::Loop {
+                    label: immediate_label,
+                });
+                self.validate_condition(*cond, exprs, "while condition")?;
                 let const_bool = self.const_bool_value(*cond);
-
-                self.flow = cond_bool.when_true;
                 self.validate_loop_body(body, const_bool, exprs)?;
-                let after_body = std::mem::replace(&mut self.flow, DaDuState::entry());
-
-                let cont_state = self.take_top_loop_continue();
-                let mut back_state = merge_with_opt(after_body, cont_state);
-                back_state.truncate_above(active_base);
-                let du_back_edge = back_state.du;
-
-                let arrivals = self.finalize_loop(LoopClose {
-                    cond_when_false: cond_bool.when_false,
-                    du_back_edge,
-                    has_for_scope: false,
-                })?;
+                let arrivals = self.end_target();
                 Ok(const_bool != Some(true) || arrivals.has_break)
             }
             StmtKind::For(for_stmt) => {
-                let break_active_base = self.active_vars.len();
                 self.enter_scope();
                 match &for_stmt.init {
                     ForInit::None => {}
@@ -2078,39 +1379,22 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                         }
                     }
                 }
-                let continue_active_base = self.active_vars.len();
-                self.push_loop(immediate_label, break_active_base, continue_active_base);
-
-                let (cond_when_true, cond_when_false, const_bool) = if let Some(cond) =
-                    &for_stmt.cond
-                {
-                    let cond_bool = self.validate_condition(cond.expr, exprs, "for condition")?;
-                    let const_bool = self.const_bool_value(cond.expr);
-                    (cond_bool.when_true, cond_bool.when_false, const_bool)
-                } else {
-                    (self.flow.clone(), self.vacuous(), Some(true))
+                self.control_stack.push(ControlTarget::Loop {
+                    label: immediate_label,
+                });
+                let const_bool = match &for_stmt.cond {
+                    Some(cond) => {
+                        self.validate_condition(cond.expr, exprs, "for condition")?;
+                        self.const_bool_value(cond.expr)
+                    }
+                    None => Some(true),
                 };
-
-                self.flow = cond_when_true;
                 self.validate_loop_body(&for_stmt.body, const_bool, exprs)?;
-                let after_body = std::mem::replace(&mut self.flow, DaDuState::entry());
-
-                let cont_state = self.take_top_loop_continue();
-                let mut after_body_and_cont = merge_with_opt(after_body, cont_state);
-                after_body_and_cont.truncate_above(continue_active_base);
-
-                self.flow = after_body_and_cont;
                 for item in &for_stmt.update {
                     self.validate_stmt_expr(item.expr, exprs)?;
                 }
-                self.flow.truncate_above(continue_active_base);
-                let du_back_edge = self.flow.du.clone();
-
-                let arrivals = self.finalize_loop(LoopClose {
-                    cond_when_false,
-                    du_back_edge,
-                    has_for_scope: true,
-                })?;
+                let arrivals = self.end_target();
+                self.exit_scope();
                 Ok(const_bool != Some(true) || arrivals.has_break)
             }
             StmtKind::EnhancedFor(statement) => {
@@ -2118,26 +1402,13 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 Ok(true)
             }
             StmtKind::Do { body, cond, .. } => {
-                let active_base = self.active_vars.len();
-                self.push_loop(immediate_label, active_base, active_base);
-
+                self.control_stack.push(ControlTarget::Loop {
+                    label: immediate_label,
+                });
                 let body_completes = self.validate_stmt(body, exprs)?;
-                let after_body = std::mem::replace(&mut self.flow, DaDuState::entry());
-
-                let cont_state = self.take_top_loop_continue();
-                let mut before_cond = merge_with_opt(after_body, cont_state);
-                before_cond.truncate_above(active_base);
-
-                self.flow = before_cond;
-                let cond_bool = self.validate_condition(*cond, exprs, "do-while condition")?;
+                self.validate_condition(*cond, exprs, "do-while condition")?;
                 let const_bool = self.const_bool_value(*cond);
-                let du_back_edge = cond_bool.when_true.du;
-
-                let arrivals = self.finalize_loop(LoopClose {
-                    cond_when_false: cond_bool.when_false,
-                    du_back_edge,
-                    has_for_scope: false,
-                })?;
+                let arrivals = self.end_target();
                 Ok(
                     ((body_completes || arrivals.has_continue) && const_bool != Some(true))
                         || arrivals.has_break,
@@ -2233,36 +1504,22 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     .into());
                 };
 
-                let after_selector = self.flow.clone();
-                let before_switch_active_base = self.active_vars.len();
-
                 self.enter_scope();
-                self.control_stack.push(ControlTarget {
-                    kind: ControlTargetKind::Switch,
-                    break_active_base: before_switch_active_base,
-                    break_state: None,
-                });
+                self.control_stack.push(ControlTarget::Switch);
 
                 let mut seen_int_cases: BTreeMap<i32, usize> = BTreeMap::new();
                 let mut seen_string_cases: FxHashSet<JavaString> = FxHashSet::default();
                 let mut seen_string_buckets: BTreeMap<i32, Vec<(JavaString, usize)>> =
                     BTreeMap::new();
                 let mut default_group: Option<usize> = None;
-                // The state after the block and whether it can complete normally: for groups after
-                // the last one, and for rules after all of them.
-                let (mut exit, mut completes) = match form {
-                    SwitchForm::Groups => (after_selector.clone(), true),
-                    SwitchForm::Rules => (self.vacuous(), false),
-                };
-                let mut direct_entry = after_selector.clone();
-                let mut direct_entry_du_end = before_switch_active_base;
-
+                // Whether the block can complete normally: for groups after the last one, and for
+                // rules after any of them.
+                let mut completes = *form == SwitchForm::Groups;
                 for (group_idx, group) in groups.iter().enumerate() {
                     for label in &group.labels {
                         match label {
                             SwitchLabel::Case(expr) => {
                                 let span = exprs.span(*expr);
-                                self.flow = after_selector.clone();
                                 let case_ty = self.validate_expr_value(*expr, exprs)?;
                                 match selector_kind {
                                     SwitchSelector::Integral(selector_prim) => {
@@ -2361,41 +1618,14 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                         }
                     }
 
-                    debug_assert!(self.active_vars.len() >= direct_entry_du_end);
-                    for i in direct_entry_du_end..self.active_vars.len() {
-                        direct_entry.du.insert(ActiveIndex(i));
-                    }
-                    direct_entry_du_end = self.active_vars.len();
-                    self.flow = match form {
-                        SwitchForm::Groups => intersect(exit.clone(), &direct_entry),
-                        SwitchForm::Rules => direct_entry.clone(),
-                    };
-
                     let group_completes = self.validate_group(&group.stmts, exprs)?;
-                    match form {
-                        SwitchForm::Groups => {
-                            exit = self.flow.clone();
-                            completes = group_completes;
-                        }
-                        SwitchForm::Rules => {
-                            exit = intersect(exit, &self.flow);
-                            completes |= group_completes;
-                        }
-                    }
+                    completes = match form {
+                        SwitchForm::Groups => group_completes,
+                        SwitchForm::Rules => completes || group_completes,
+                    };
                 }
-
-                let (target, arrivals) = self.end_target();
-                self.flow = exit;
+                let arrivals = self.end_target();
                 self.exit_scope();
-
-                let mut exit = self.flow.clone();
-                if default_group.is_none() {
-                    exit = intersect(exit, &after_selector);
-                }
-                if let Some(b_state) = target.break_state {
-                    exit = intersect(exit, &b_state);
-                }
-                self.flow = exit;
 
                 let dispatch = match selector_kind {
                     SwitchSelector::Integral(_) => SwitchDispatch::Integral {
@@ -2422,283 +1652,5 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 Ok(default_group.is_none() || completes || arrivals.has_break)
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::LazyLock;
-
-    use super::{ActiveIndex, LocalBitSet, MethodAnalyzer};
-    use crate::ast::{ArrayInitArena, Name};
-    use crate::primitive::PrimitiveType;
-    use crate::sema::completion::{Bodies, Sources};
-    use crate::sema::member::Members;
-    use crate::sema::scope::{Scope, UnitScope};
-    use crate::sema::{ClassContext, ClassMembers, ExprFacts, Fields, Finality};
-    use crate::source_type::{ClassType, SourceType};
-    use crate::span::Span;
-    use crate::types::ClassTable;
-    use std::cell::OnceCell;
-
-    fn string_array() -> SourceType {
-        SourceType::with_dims(ClassType::String.into(), 1)
-    }
-
-    fn empty_class_ctx<'a>(
-        classes: &'a ClassTable,
-        members: &'a [OnceCell<ClassMembers>],
-        fields: &'a Fields,
-        array_inits: &'a ArrayInitArena,
-    ) -> ClassContext<'a> {
-        static UNIT: LazyLock<UnitScope> = LazyLock::new(UnitScope::unnamed);
-        let all = Members {
-            classes,
-            declared: members,
-            fields,
-        };
-        ClassContext {
-            scope: Scope::body(classes, &UNIT, members[0].get().unwrap().id, &[]),
-            classes,
-            members: members[0].get().unwrap(),
-            fields,
-            array_inits,
-            sources: Sources {
-                declarations: &[],
-                units: &[],
-                members: all,
-                bodies: Bodies {
-                    start: 0,
-                    lists: &[],
-                },
-            },
-            environment: None,
-        }
-    }
-
-    fn bitset(ids: &[usize]) -> LocalBitSet {
-        let mut set = LocalBitSet::default();
-        for &id in ids {
-            set.insert(ActiveIndex(id));
-        }
-        set
-    }
-
-    #[test]
-    fn local_bitset_tracks_multi_word_trimming_and_truncation() {
-        let mut set = LocalBitSet::default();
-        assert!(!set.contains(ActiveIndex(0)));
-        set.remove(ActiveIndex(500));
-        assert_eq!(set, LocalBitSet::default());
-
-        let ordered = [0usize, 63, 64, 65, 127, 128, 500];
-        for &id in ordered.iter().rev() {
-            set.insert(ActiveIndex(id));
-            assert!(set.contains(ActiveIndex(id)));
-        }
-        assert!(!set.contains(ActiveIndex(1)));
-        assert!(!set.contains(ActiveIndex(62)));
-        assert!(!set.contains(ActiveIndex(499)));
-        assert!(!set.contains(ActiveIndex(501)));
-
-        let mut high = bitset(&[0, 500]);
-        assert_eq!(high.words.len(), 8);
-        high.remove(ActiveIndex(501));
-        assert_eq!(high, bitset(&[0, 500]));
-        high.remove(ActiveIndex(500));
-        assert_eq!(high.words.len(), 1);
-        assert_eq!(high, bitset(&[0]));
-
-        let mut trimmed = bitset(&[0, 500]);
-        trimmed.intersect_with(&bitset(&[0, 499]));
-        assert_eq!(trimmed.words.len(), 1);
-        assert_eq!(trimmed, bitset(&[0]));
-
-        let mut keep_high = bitset(&[0, 500, 501]);
-        keep_high.remove(ActiveIndex(500));
-        assert!(!keep_high.contains(ActiveIndex(500)));
-        assert!(keep_high.contains(ActiveIndex(501)));
-        assert_eq!(keep_high.words.len(), 8);
-
-        let mut single_high = bitset(&[64]);
-        single_high.remove(ActiveIndex(64));
-        assert!(single_high.words.is_empty());
-        assert_eq!(single_high, LocalBitSet::default());
-
-        assert!(LocalBitSet::full(0).words.is_empty());
-        assert_eq!(LocalBitSet::full(1), bitset(&[0]));
-        assert_eq!(LocalBitSet::full(64).words, vec![u64::MAX]);
-        assert_eq!(LocalBitSet::full(65).words, vec![u64::MAX, 1]);
-        let mut trunc = LocalBitSet::full(65);
-        trunc.truncate_above(65);
-        assert_eq!(trunc, LocalBitSet::full(65));
-        for len in [64, 63, 1, 0] {
-            trunc.truncate_above(len);
-            assert_eq!(trunc, LocalBitSet::full(len));
-        }
-
-        let mut upper = bitset(&[0, 64]);
-        upper.truncate_above(1);
-        assert_eq!(upper, bitset(&[0]));
-
-        let mut long_left = bitset(&[0, 500]);
-        long_left.intersect_with(&bitset(&[0]));
-        assert_eq!(long_left.words.len(), 1);
-        assert_eq!(long_left, bitset(&[0]));
-
-        let mut short_left = bitset(&[0]);
-        short_left.intersect_with(&bitset(&[0, 500]));
-        assert_eq!(short_left.words.len(), 1);
-        assert_eq!(short_left, bitset(&[0]));
-
-        let mut multi = bitset(&[0, 64, 128, 500]);
-        multi.intersect_with(&bitset(&[0, 64, 129, 499]));
-        assert_eq!(multi.words.len(), 2);
-        assert_eq!(multi, bitset(&[0, 64]));
-    }
-
-    #[test]
-    fn exit_scope_forgets_the_assignment_of_its_locals() {
-        let array_inits = ArrayInitArena::default();
-        let mut classes = ClassTable::default();
-        let members = [ClassMembers::empty(classes.declare("", "Test", 0).unwrap()).into()];
-        let fields = Fields::default();
-        let ctx = empty_class_ctx(&classes, &members, &fields, &array_inits);
-        let mut expr_facts = ExprFacts::new(0, 0, 0, 1);
-        let mut analyzer = MethodAnalyzer::new_initializer(&ctx, true, &mut expr_facts);
-        let name = |text: &str, start: usize| Name {
-            text: text.into(),
-            span: Span::new(start, start + text.len()),
-        };
-
-        let args_local = analyzer
-            .declare(&name("args", 0), string_array(), Finality::Mutable)
-            .unwrap();
-        analyzer.mark_local_assigned(args_local);
-
-        analyzer.enter_scope();
-        let u = analyzer
-            .declare(
-                &name("u", 5),
-                PrimitiveType::Int.into(),
-                Finality::BlankFinal,
-            )
-            .unwrap();
-        assert_eq!(analyzer.active_vars.len(), 2);
-        assert!(analyzer.flow.du.contains(u.active));
-        assert!(!analyzer.flow.da.contains(u.active));
-        analyzer.exit_scope();
-        assert_eq!(analyzer.active_vars.len(), 1);
-        assert!(!analyzer.flow.da.contains(u.active));
-        assert!(!analyzer.flow.du.contains(u.active));
-
-        analyzer.enter_scope();
-        let v1 = analyzer
-            .declare(&name("v1", 7), PrimitiveType::Int.into(), Finality::Mutable)
-            .unwrap();
-        let v2 = analyzer
-            .declare(
-                &name("v2", 10),
-                PrimitiveType::Int.into(),
-                Finality::Mutable,
-            )
-            .unwrap();
-        let v3 = analyzer
-            .declare(
-                &name("v3", 13),
-                PrimitiveType::Int.into(),
-                Finality::BlankFinal,
-            )
-            .unwrap();
-        analyzer.mark_local_assigned(v1);
-        analyzer.mark_local_assigned(v3);
-        analyzer.exit_scope();
-        assert_eq!(analyzer.active_vars.len(), 1);
-        for local in [v1, v2, v3] {
-            assert!(!analyzer.flow.da.contains(local.active));
-            assert!(!analyzer.flow.du.contains(local.active));
-        }
-        assert!(analyzer.flow.da.contains(args_local.active));
-
-        analyzer.enter_scope();
-        for i in 0..63usize {
-            let text = format!("u{i}");
-            let start = 100 + i * 4;
-            let _ = analyzer
-                .declare(
-                    &Name {
-                        span: Span::new(start, start + text.len()),
-                        text,
-                    },
-                    PrimitiveType::Int.into(),
-                    Finality::Mutable,
-                )
-                .unwrap();
-        }
-        let high = analyzer
-            .declare(
-                &name("hi", 400),
-                PrimitiveType::Int.into(),
-                Finality::Mutable,
-            )
-            .unwrap();
-        assert_eq!(high.active, ActiveIndex(64));
-        analyzer.mark_local_assigned(high);
-        analyzer.exit_scope();
-        assert_eq!(analyzer.active_vars.len(), 1);
-        assert!(!analyzer.flow.da.contains(high.active));
-    }
-
-    #[test]
-    fn sequential_sibling_scopes_keep_local_bitsets_bounded_to_active_depth() {
-        let array_inits = ArrayInitArena::default();
-        let mut classes = ClassTable::default();
-        let members = [ClassMembers::empty(classes.declare("", "Test", 0).unwrap()).into()];
-        let fields = Fields::default();
-        let ctx = empty_class_ctx(&classes, &members, &fields, &array_inits);
-        let mut expr_facts = ExprFacts::new(0, 0, 0, 1);
-        let mut analyzer = MethodAnalyzer::new_initializer(&ctx, true, &mut expr_facts);
-        let args = analyzer
-            .declare(
-                &Name {
-                    text: "args".into(),
-                    span: Span::new(0, 4),
-                },
-                string_array(),
-                Finality::Mutable,
-            )
-            .unwrap();
-        analyzer.mark_local_assigned(args);
-
-        for i in 0..1_000usize {
-            analyzer.enter_scope();
-            let start = 10 + i * 2;
-            let local = analyzer
-                .declare(
-                    &Name {
-                        text: "x".into(),
-                        span: Span::new(start, start + 1),
-                    },
-                    PrimitiveType::Int.into(),
-                    Finality::Mutable,
-                )
-                .unwrap();
-            assert_eq!(local.active, ActiveIndex(1));
-            assert_eq!(analyzer.active_vars.len(), 2);
-            assert!(analyzer.flow.da.words.len() <= 1);
-            assert!(analyzer.flow.du.words.len() <= 1);
-            if i % 2 == 0 {
-                analyzer.mark_local_assigned(local);
-                assert!(analyzer.flow.da.words.len() <= 1);
-            }
-            let vac = analyzer.vacuous();
-            assert_eq!(vac.da.words.len(), 1);
-            assert_eq!(vac.du.words.len(), 1);
-            analyzer.exit_scope();
-            assert_eq!(analyzer.active_vars.len(), 1);
-            assert!(analyzer.flow.da.words.len() <= 1);
-            assert!(analyzer.flow.du.words.len() <= 1);
-        }
-        assert_eq!(analyzer.locals.len(), 1_001);
     }
 }

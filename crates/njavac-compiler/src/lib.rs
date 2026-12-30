@@ -2653,8 +2653,8 @@ public class LoopLines {
 
     #[test]
     fn blank_final_loop_du_matches_jls_25() {
-        // Accepted blank-final loop DU cases (including vacuous back-edges, nested for-init
-        // locals excluded from parent-loop propagation, and vacuous pre-loop break closure).
+        // Accepted blank-final loop DU cases (including loops that never repeat, locals in the
+        // header of an inner loop, and jumps before the loop to a statement around it).
         for body in [
             "boolean c1 = true, c2 = false; while (c1) { for (final int x; c2; ) { x = 1; break; } }",
             "boolean c1 = true, c2 = false; L: while (c1) { for (final int x; c2; ) { x = 1; break L; } }",
@@ -2700,8 +2700,8 @@ public class LoopLines {
 
         // Rejected blank-final loop DU and multi-transfer cases, checking exact semantic
         // messages (including JLS-first rejection of if (false) inside while (c) / for (; c; )
-        // followed by x = 2, vacuous CompoundAssign/Update, merging multiple transfers to
-        // the same outer label, and forwarding transfers through nested loops).
+        // followed by x = 2, vacuous CompoundAssign/Update, several jumps to the same
+        // outer label, and jumps out of nested loops).
         for (body, needle) in [
             (
                 "boolean c = true; final int x; while (c) { x = 1; }",

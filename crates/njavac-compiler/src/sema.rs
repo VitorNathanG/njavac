@@ -1,5 +1,5 @@
-//! Semantic analysis: validation, name resolution, DA/DU, constant
-//! pre-resolution, overload selection, and expression typing.
+//! Semantic analysis: validation, name resolution, constant pre-resolution, overload
+//! selection, expression typing, and definite assignment.
 //!
 //! Declares the classes in the order of the program (JLS 25 §7.6), resolves the package
 //! and the imports of each unit (JLS 25 §7.4, §7.5), then the superclasses and
@@ -7,10 +7,10 @@
 //! method headers of all classes in that order (validating duplicate members and
 //! the JVMS 25 §4.3.3 255 parameter-slot limit), checks them
 //! against the inherited members (JLS 25 §8.4.8), pre-resolves acyclic `final`
-//! `ConstantValue` expressions, validates field initialization (JLS 25 §8.3.3 forward
-//! references and §16.8 and §16.9 blank `final` DA/DU), analyzes the instance field
-//! initializers and initializer blocks once for all constructors, and analyzes each
-//! constructor and method body.
+//! `ConstantValue` expressions, and analyzes the static initializers, the instance field
+//! initializers and initializer blocks once for all constructors, and each constructor and
+//! method body. Definite assignment (JLS 25 §16) is checked in a walk of its own, after the
+//! analysis of each top-level class with all classes inside it.
 //!
 //! The constants and bodies of a local or anonymous class are analyzed where the code around
 //! declares it, because they can use its variables (JLS 25 §6.3). This analysis also gives the
@@ -26,6 +26,7 @@
 
 mod accessor;
 mod analyzer;
+mod assignment;
 mod capture;
 mod completion;
 mod constants;
@@ -52,6 +53,7 @@ pub(crate) use constants::{
 pub(crate) use overriding::Bridge;
 pub(crate) use throws::exception_name;
 
+use assignment::AnalyzedProgram;
 use constants::{
     ConcatFact, ConstantFact, fold_binary, fold_cast, fold_compare, fold_conditional, fold_logical,
     fold_paren, fold_reference_cast, fold_unary,
@@ -994,6 +996,18 @@ pub struct MethodInfo {
     /// The first `assert` statement that can have code: its condition is not `true`, and no
     /// `if` statement excludes it.
     live_assertion: Option<Span>,
+    /// The jumps of the `break` and `continue` statements.
+    jumps: FxHashMap<Span, Jump>,
+    /// The `try` statements whose `finally` block cannot complete normally.
+    abrupt_finally: FxHashSet<Span>,
+}
+
+/// A `break` or `continue`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Jump {
+    /// The number of statements around the target that can be the target of jumps, too.
+    target: usize,
+    is_continue: bool,
 }
 
 /// The synthetic field that is true if the assertions of its class are disabled.
@@ -1476,7 +1490,27 @@ fn analyze_classes(program: &Program, classes: &ClassTable<'_>) -> Result<Analyz
     }
     for context in &contexts {
         let analyzed = context.analyze_bodies(&program.exprs, &mut facts);
-        analyzed.map_err(|error| error.in_unit(context.source_class().unit))?;
+        let checked = analyzed.and_then(|()| {
+            let analyzed = AnalyzedProgram {
+                declarations: &program.classes,
+                exprs: &program.exprs,
+                array_inits: &program.array_inits,
+                members,
+                facts: &facts,
+            };
+            analyzed.check_assignments(context.this_class())
+        });
+        checked.map_err(|error| error.in_unit(context.source_class().unit))?;
+    }
+    // Last, so that an invalid program is not refused as unsupported.
+    for (position, class) in program.classes.iter().enumerate() {
+        if class.is_interface() {
+            let bodies = facts.class_bodies[position].as_ref();
+            let bodies = bodies.expect("the analysis reaches each class");
+            let checked =
+                check_interface_assertions(members.of(classes.at(position)), &fields, bodies);
+            checked.map_err(|error| error.in_unit(class.unit))?;
+        }
     }
 
     for (members, bodies) in all_members.iter_mut().zip(&mut facts.class_bodies) {
@@ -1548,7 +1582,7 @@ fn analyze_classes(program: &Program, classes: &ClassTable<'_>) -> Result<Analyz
                         .zip(bodies.constructors)
                         .map(|(header, analyzed)| analyzed.into_info(header))
                         .collect(),
-                    instance_init: bodies.instance_init.into_body(),
+                    instance_init: bodies.instance_init,
                     method_headers,
                     methods: bodies.methods,
                     bridges,
@@ -1888,7 +1922,7 @@ fn declare_class(
 
 struct ClassBodies {
     clinit: Option<MethodInfo>,
-    instance_init: analyzer::InstanceInit,
+    instance_init: MethodInfo,
     /// The header of the constructor of an anonymous class, which depends on the expression
     /// that declares the class.
     anonymous_header: Option<MethodHeader>,
@@ -1902,15 +1936,19 @@ struct ClassBodies {
 /// run before the interface is initialized, and to read the assertion status initializes it,
 /// which JLS 25 §12.4.1 does not permit there.
 fn check_interface_assertions(
-    context: &ClassContext<'_>,
-    methods: &[MethodInfo],
+    members: &ClassMembers,
+    fields: &Fields,
+    bodies: &ClassBodies,
 ) -> SemaResult<()> {
     let has_initializer = |it: &FieldInfo| it.init.is_some() && it.constant_value().is_none();
-    if !context.own_fields().any(has_initializer) {
+    if !fields.at(members.fields.clone()).any(has_initializer) {
         return Ok(());
     }
-    let headers = context.members.headers.methods();
-    let instance_methods = headers.iter().zip(methods).filter(|(it, _)| !it.is_static);
+    let headers = members.headers.methods();
+    let instance_methods = headers
+        .iter()
+        .zip(&bodies.methods)
+        .filter(|(it, _)| !it.is_static);
     match instance_methods
         .filter_map(|(_, it)| it.live_assertion)
         .next()
@@ -1958,7 +1996,6 @@ fn analyze_class_bodies(
                     constructor.name_span,
                     header,
                     context,
-                    &instance_init,
                     exprs,
                     expr_facts,
                 )?);
@@ -1974,10 +2011,7 @@ fn analyze_class_bodies(
     }
     if let Some(creation) = context.anonymous_creation() {
         constructors.push(analyzer::analyze_anonymous_constructor(
-            creation,
-            context,
-            &instance_init,
-            expr_facts,
+            creation, context, expr_facts,
         )?);
     } else if constructors.is_empty() && !class.is_interface() {
         constructors.push(analyzer::analyze_constructor(
@@ -1985,16 +2019,12 @@ fn analyze_class_bodies(
             class.name_span,
             &constructor_headers[0],
             context,
-            &instance_init,
             exprs,
             expr_facts,
         )?);
     }
     analyzer::check_constructor_cycles(&constructors)?;
-    if class.is_interface() {
-        check_interface_assertions(context, &methods)?;
-    }
-    let initializers = clinit.iter().chain([instance_init.body()]);
+    let initializers = clinit.iter().chain([&instance_init]);
     let has_assertions = initializers
         .chain(constructors.iter().map(AnalyzedConstructor::body))
         .chain(&methods)
@@ -2910,7 +2940,7 @@ fn resolve_constant_values(
                     let field = match self.named_variable(name, user_field.owner)?? {
                         NamedVariable::Field(it) => it.field,
                         NamedVariable::Outer(_, variable) => {
-                            let outer = self.captures.variable(variable.id);
+                            let outer = self.captures.variable(variable);
                             let OuterVariable { ty, constant, .. } = outer;
                             let fact = constant.clone();
                             return Some((*ty, fact.map_or(NonConstant, Value)));

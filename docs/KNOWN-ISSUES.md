@@ -10,22 +10,23 @@ Evidence: static inspection across `crates/njavac-compiler/src/{ast.rs,parser/,s
 
 | Shape | Release | Debug |
 | --- | --- | --- |
-| Concatenation in nested call arguments `q(q("s" + 1) + 1)` | 1,620 | 180 |
-| Plain nested calls `q(q(s))` | 1,930 | 280 |
-| Chain `e.new In() { }.self().new In() { }` | 1,510 | 210 |
-| Nested anonymous classes `new X(new X(null) { }) { }` | 2,050 | 310 |
-| Nested object creations `new X(new X(null))` | 2,650 | 440 |
-| Nested `try` statements with `catch` and `finally` | 2,800 | 160 |
-| Flat `a.clone().clone()` chain | 3,750 | 510 |
-| `else if` chain, nested blocks | 3,830 | 390 |
-| Nested `try` statements with `catch`, `finally`, or a resource; each resource of a list counts | 3,980 | 320 |
-| Nested `synchronized` statements | 3,980 | 380 |
-| Nested array creations `new int[]{new int[]{1}[0]}[0]` | 4,050 | 290 |
-| Chained assignments to a field `i = i = 1` | 5,670 | 570 |
-| Chained `?:` | 5,860 | 510 |
-| Flat `&&` chain | 5,920 | 570 |
-| Nested parenthesized `(a - (a - ...))` | 6,700 | 870 |
-| Nested indexing `a[a[0]]` | 9,160 | 510 |
+| Chain `e.new In() { }.self().new In() { }` | 1,690 | 280 |
+| Concatenation in nested call arguments `q(q("s" + 1) + 1)` | 1,820 | 240 |
+| Plain nested calls `q(q(s))` | 2,180 | 340 |
+| Nested anonymous classes `new X(new X(null) { }) { }` | 2,180 | 370 |
+| Nested `try` statements with `catch` and `finally` | 2,460 | 240 |
+| Nested object creations `new X(new X(null))` | 2,880 | 590 |
+| Nested `try` statements with `catch`, `finally`, or a resource; each resource of a list counts | 3,870 | 420 |
+| Nested blocks | 3,980 | 540 |
+| Nested `synchronized` statements | 3,980 | 540 |
+| Flat `a.clone().clone()` chain | 4,420 | 650 |
+| Nested array creations `new int[]{new int[]{1}[0]}[0]` | 4,740 | 430 |
+| `else if` chain | 5,600 | 520 |
+| Nested parenthesized `(a - (a - ...))` | 6,700 | 880 |
+| Flat `&&` chain | 8,150 | 1,210 |
+| Chained assignments to a field `i = i = 1` | 8,280 | 1,040 |
+| Nested indexing `a[a[0]]` | 9,160 | 680 |
+| Chained `?:` | 9,840 | 1,110 |
 | Flat chain of field selections `n.n.n` | 13,760 | 3,420 |
 | Flat `a + a + ...` | 20,100 | 4,040 |
 | Nested array initializer braces `{{...}}` | 37,300 | 4,860 |
@@ -54,13 +55,13 @@ Evidence: executed measurement of one method with 6,500 conditionals evaluated o
 
 Mitigation: identical stacks are stored once, so branches over an unchanged stack add no entries. Revisit after language completeness when refactoring verifier-frame representation. Remove when stack entries share their names and prefixes, verified by a scaled entry-count test.
 
-## Cubic target scanning for deeply nested multi-label outer transfers
+## Repeated visits of nested loops that assign outer variables
 
-Affected scope and observable limit: `merge_jump` in `sema/analyzer.rs` merges the jumps out of a loop or of a block with a `finally` clause by linear scan over their targets at the end of each enclosing loop or block, and label resolution scans `control_stack` linearly. A method with `T` distinct chained outer labels wrapping `D` nested loops or `finally` clauses whose innermost body transfers to all `T` labels performs `O(D * T^2)` target comparisons.
+Affected scope and observable limit: the check of definite assignment visits the body of a loop twice if the loop can assign again a variable that is definitely unassigned before it, and once more for each such loop around it, so that `D` such loops take `D + 1` visits of the innermost body.
 
-Evidence: static trace of `merge_jump` and `finalize_loop` in `crates/njavac-compiler/src/sema/analyzer.rs`. Impact 7: superlinear semantic-analysis time on deeply nested multi-label fan-out shapes. Frequency 1 (estimate over supported compilations): requires large simultaneous label count and loop nesting depth.
+Evidence: executed measurement of a method with 1,200 such loops, which compiles in 147 ms; 300 of them take 9 ms. Impact 2: longer compile time only. Frequency 1 (estimate over supported compilations): requires hundreds of nested loops.
 
-Mitigation: normal methods have small loop nesting and few distinct outer jump targets. Revisit after language completeness when optimizing flow tables. Remove when `merge_jump` uses target-indexed lookup or deferred closure verified with a bounded work-counter test.
+Mitigation: what a loop assigns is kept after its first visits, so the number of visits does not double with each loop. Remove when the number of visits does not depend on the nesting depth.
 
 ## Simultaneous branch widening rejecting methods fitting below 65,535 bytes across switch padding
 
@@ -113,7 +114,7 @@ Mitigation: `ClassName.y += 1` and `this.y += 1` compile. `njavac` deliberately 
 
 Affected scope and observable limit: JLS 25 §8.3.1.2 requires a blank `final` instance field to be definitely assigned and not definitely unassigned at the end of every constructor, and chapter 16 counts every variable as both assigned and unassigned after a `return`. Read literally, `final int x; C(boolean b) { if (b) return; x = 1; }` is legal and `C() { x = 1; return; }` is not. `njavac` and the reference compiler require the assignment before each `return`, or in a `finally` block that runs after it, so they refuse the first with `NJS0001` and accept the second. They do not check that the field is not definitely unassigned. They therefore also accept a constructor whose end is unreachable, such as `C() { while (true) {} }`, and one that follows a loop whose condition is never false, as in `static boolean f() { return true; } { while (f() || true) {} } C() {}`.
 
-Evidence: executed differential reproducers; `require_blank_fields_assigned` in `crates/njavac-compiler/src/sema/analyzer.rs` runs for each `return` and at the end of the constructor. Impact 4: both compilers refuse a program that a literal reading permits. Frequency 1 (estimate over supported compilations): the refusal requires a constructor that returns early and leaves a blank `final` field unassigned, which is usually a mistake.
+Evidence: executed differential reproducers; `visit_return` in `crates/njavac-compiler/src/sema/assignment/statements.rs` runs for each `return`, and `require_fields_assigned` at the end of the constructor. Impact 4: both compilers refuse a program that a literal reading permits. Frequency 1 (estimate over supported compilations): the refusal requires a constructor that returns early and leaves a blank `final` field unassigned, which is usually a mistake.
 
 Mitigation: assigning the field before the `return` or in such a `finally` block compiles. `njavac` deliberately follows the reference compiler, so a constructor that returns has assigned the field. Remove when both compilers follow the literal rule for all four forms, or when JLS adopts the rule of the reference compiler.
 
@@ -278,14 +279,6 @@ Affected scope and observable limit: the erasure of each type parameter of a cla
 Evidence: measured with class files of the reference compiler, which takes about 0.15 s for each length. The frequency is an estimate over supported compilations.
 
 Mitigation: the work always ends, and a chain of 250 takes 4 ms. Revisit if a library has such a class, or when the names in bounds are resolved only once.
-
-## Field scan at every `return`
-
-Affected scope and observable limit: `sema` visits every field of the class at each `return`, even in a method, where no blank `final` field is tracked. The work is the number of `return` statements times the number of fields.
-
-Evidence: static complexity trace of `require_blank_fields_assigned` in `crates/njavac-compiler/src/sema/analyzer.rs`; the cost was not measured. Impact 2: longer compile time only. Frequency 1 (estimate over supported compilations): noticeable only in classes with tens of thousands of fields and `return` statements.
-
-Mitigation: each visit is one table lookup. Remove when the check visits only the tracked blank `final` fields.
 
 ## Member classes named like a method or an inaccessible field
 
@@ -730,9 +723,25 @@ Evidence: two programs printed the same with pinned GraalVM CE `25.0.2`. The fre
 
 Mitigation: both compilers agree, except for such code in a `static` class, for which the reference compiler writes wrong class files. Remove when the specification settles the case.
 
+## Assignment in constructor call arguments not counted for the instance initializers
+
+Affected scope and observable limit: `final int x; int y = x; C() { super(x = 1); }` returns `NJS0001` for the read of `x`, because the initializers are checked once for all constructors, before any of them. JLS 25 §16.9 takes the state after the constructor call, so the program is valid, and the reference compiler accepts it (Impact 4, Frequency 1).
+
+Evidence: executed with both compilers. The frequency is an estimate over supported programs.
+
+Mitigation: an assignment in the arguments of `super(...)` is refused in any case, then as unsupported. Remove when each constructor is checked up to its call before the initializers.
+
+## Local variables declared in code that never runs
+
+Affected scope and observable limit: `if (false) { int v; System.out.println(v); }` is refused, because a declaration without an initializer leaves its variable unassigned. JLS 25 §16.2.4 carries the state before the declaration through it, and before a statement that never runs every variable is assigned. A name in a `case` label is likewise checked against the state after the selector, so `case 1: final int K = 2; break; case K:` is refused, where §16.2.9 has no rule for the label. The reference compiler refuses both programs too (Impact 2, Frequency 1).
+
+Evidence: executed with both compilers. The frequency is an estimate over supported programs.
+
+Mitigation: an initializer, or a declaration before the statement, avoids the refusal. Remove when the specification settles both cases.
+
 ## Blank `final` field read in a local or anonymous class before its assignment
 
-Affected scope and observable limit: a local or anonymous class in a constructor or initializer can read a blank `final` field of the enclosing class by its simple name before the field is assigned: `class A { final int x; A() { class L { int g() { return x; } } x = 1; } }`. JLS 25 §16.9 asks for a definite assignment before the class only for the fields of the class itself, but the general text of §16 can be read as a refusal. `njavac` accepts the program like the reference compiler, and `g()` returns `0` if it runs before the assignment (Impact 2, Frequency 1).
+Affected scope and observable limit: a local or anonymous class in a constructor or initializer can read a blank `final` field of the enclosing class by its simple name before the field is assigned: `class A { final int x; A() { class L { int g() { return x; } } x = 1; } }`. JLS 25 §16.9 asks for a definite assignment before the class only for the fields of the class itself, and §16.2.2 calls such a field definitely assigned before each class in its scope, but the general text of §16 can be read as a refusal. `njavac` accepts the program like the reference compiler, and `g()` returns `0` if it runs before the assignment (Impact 2, Frequency 1).
 
 Evidence: executed with both compilers. The frequency is an estimate over supported programs.
 

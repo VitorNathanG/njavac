@@ -2,12 +2,7 @@
 
 use std::collections::BTreeSet;
 
-/// A `break` or `continue` to an entry of the control stack.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct Jump {
-    pub(super) target: usize,
-    pub(super) is_continue: bool,
-}
+use super::super::Jump;
 
 /// Reachable jumps whose target statements have not ended yet.
 #[derive(Default)]

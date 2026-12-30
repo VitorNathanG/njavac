@@ -9,7 +9,7 @@ use super::super::conversion::{Context, Holder, conversion, has_paths, is_below_
 use super::super::relation::permits_other_classes;
 use super::super::subtyping::{is_erased_subtype, is_of_interface, is_reference_subtype};
 use super::super::{Finality, UseConversion, resolve_declared_type};
-use super::{DaDuState, LoopClose, MethodAnalyzer, merge_with_opt};
+use super::{ControlTarget, MethodAnalyzer};
 use crate::source_type::{SourceType, UpperType};
 use crate::types::Type;
 
@@ -23,7 +23,6 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         exprs: &ExprArena,
     ) -> SemaResult<()> {
         let component = self.validate_iterated(statement.array, exprs)?;
-        let break_active_base = self.active_vars.len();
         self.enter_scope();
         let ty = resolve_declared_type(&statement.ty, 0, self.scope)?;
         let finality = if statement.is_final {
@@ -32,26 +31,17 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
             Finality::Mutable
         };
         let local = self.declare(&statement.name, ty, finality)?;
-        self.expr_facts.record_local(statement.id, local.id);
+        self.expr_facts.record_local(statement.id, local);
         let declared = self.declared_element(statement.array, exprs);
         let span = exprs.span(statement.array);
         self.convert_element(statement.id, declared, component, ty, span)?;
-        self.initialize_local(local);
 
-        let continue_active_base = self.active_vars.len();
-        self.push_loop(immediate_label, break_active_base, continue_active_base);
-        // The condition only compares the index with the length, so it assigns nothing, and the
-        // state after it is the same whether it is true or false.
-        let cond_when_false = self.flow.clone();
+        self.control_stack.push(ControlTarget::Loop {
+            label: immediate_label,
+        });
         self.validate_stmt(&statement.body, exprs)?;
-        let after_body = std::mem::replace(&mut self.flow, DaDuState::entry());
-        let mut back_edge = merge_with_opt(after_body, self.take_top_loop_continue());
-        back_edge.truncate_above(continue_active_base);
-        self.finalize_loop(LoopClose {
-            cond_when_false,
-            du_back_edge: back_edge.du,
-            has_for_scope: true,
-        })?;
+        self.end_target();
+        self.exit_scope();
         Ok(())
     }
 

@@ -1,4 +1,4 @@
-//! Resources of `try` statements (JLS 25 §14.20.3) and effectively final variables (§4.12.4).
+//! Resources of `try` statements (JLS 25 §14.20.3).
 
 use crate::ast::{ExprArena, ExprId, Name, Resource, TryResource};
 use crate::diagnostic::{Diagnostic, SemaResult};
@@ -7,10 +7,10 @@ use crate::span::Span;
 
 use super::super::conversion::is_below_by_path;
 use super::super::subtyping::is_reference_subtype;
-use super::super::{ClosedResource, Finality, ResolvedVar};
+use super::super::{ClosedResource, ResolvedVar};
+use super::MethodAnalyzer;
 use super::attribution::{MethodQualifier, ResultUse};
 use super::type_variables::MemberKind;
-use super::{Assignments, MethodAnalyzer};
 use crate::source_type::{SourceType, UpperType};
 
 impl<'m> MethodAnalyzer<'_, '_, 'm> {
@@ -40,7 +40,6 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         if let Resource::Variable(expr) = statement.resource {
             self.require_final_resource(expr, span)?;
         }
-        // Closing assigns nothing, so each way out of the block keeps its state.
         let completes = self.validate_block(&statement.block, exprs)?;
         self.exit_scope();
         Ok(completes)
@@ -90,17 +89,11 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         Ok(())
     }
 
-    /// Require that the variable `expr`, which is a resource, is `final` or effectively final.
-    fn require_final_resource(&mut self, expr: ExprId, span: Span) -> SemaResult<()> {
+    /// Require that the variable `expr`, which is a resource, is `final` if it is a field.
+    fn require_final_resource(&self, expr: ExprId, span: Span) -> SemaResult<()> {
         let is_final_field = match self.expr_facts.denoted_variable(expr) {
-            Some(ResolvedVar::Local(id)) => {
-                if self.locals[id.0].finality == Finality::Mutable {
-                    self.effectively_final_uses.push((id, span));
-                }
-                return Ok(());
-            }
-            // Each use in a class in the scope is checked.
-            Some(ResolvedVar::Outer(_)) => return Ok(()),
+            // Whether a local is effectively final depends on all of its assignments.
+            Some(ResolvedVar::Local(_) | ResolvedVar::Outer(_)) => return Ok(()),
             Some(ResolvedVar::Field { field, .. }) => self.field_facts(field).is_final,
             Some(ResolvedVar::Accessed(_)) | None => unreachable!("the resource is a variable"),
         };
@@ -109,20 +102,5 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         }
         let message = "a field that is a resource must be `final`";
         Err(Diagnostic::semantic(span, message).into())
-    }
-
-    /// Check that the locals used as resources are effectively final, once each
-    /// assignment is known.
-    pub(super) fn require_effectively_final(&self) -> SemaResult<()> {
-        for &(id, span) in &self.effectively_final_uses {
-            if self.assignments[id.0] == Assignments::Repeated {
-                let message = format!(
-                    "the resource `{}` is neither `final` nor effectively final",
-                    self.locals[id.0].name
-                );
-                return Err(Diagnostic::semantic(span, message).into());
-            }
-        }
-        Ok(())
     }
 }

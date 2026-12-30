@@ -1,9 +1,7 @@
 //! Local classes, and the variables around local and anonymous classes (JLS 25 §14.3,
 //! §8.1.3).
 
-use super::{
-    AnonymousCreation, Assignments, Environment, MethodAnalyzer, OuterVariable, VisibleVariable,
-};
+use super::{AnonymousCreation, Environment, MethodAnalyzer, OuterVariable, VariableId};
 use crate::ast::{ExprArena, ExprId, Name};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::sema::ResolvedVar;
@@ -53,12 +51,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             creation,
         };
         for scope in &self.scopes {
-            for (name, local) in &scope.symbols {
-                let known = ids.binary_search_by_key(&local.id, |it| it.1);
-                let variable = VisibleVariable {
-                    id: ids[known.expect("a local in scope is known")].0,
-                    is_assigned: self.flow.da.contains(local.active),
-                };
+            for (name, local) in scope {
+                let known = ids.binary_search_by_key(local, |it| it.1);
+                let variable = ids[known.expect("a local in scope is known")].0;
                 environment.variables.insert(name.clone(), variable);
             }
         }
@@ -68,8 +63,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     /// Give each local in scope an identity that code of local classes can use.
     fn add_outer_variables(&mut self) {
         let last = self.outer_variables.last().map(|it| it.1);
-        let locals = self.scopes.iter().flat_map(|it| it.symbols.values());
-        let locals = locals.map(|it| it.id);
+        let locals = self.scopes.iter().flat_map(|it| it.values().copied());
         let mut added: Vec<_> = locals.filter(|&it| Some(it) > last).collect();
         added.sort_unstable();
         for id in added {
@@ -87,13 +81,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
     }
 
-    /// Read `variable`, which is around the local or anonymous class `around`, as the name `expr`.
+    /// Read the variable `id`, which is around the local or anonymous class `around`, as the name
+    /// `expr`.
     pub(super) fn read_outer_variable(
         &mut self,
         expr: ExprId,
         name: &Name,
         around: &SurroundingClass,
-        variable: VisibleVariable,
+        id: VariableId,
     ) -> SemaResult<SourceType> {
         let refuse = |problem: &str| {
             let message = format!("local `{}` {problem}", name.text);
@@ -106,39 +101,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         if is_static || around.context == CodeContext::Static {
             return refuse("cannot be referenced from a static context");
         }
-        if !variable.is_assigned {
-            return refuse("might not have been initialized before the class");
-        }
-        let id = variable.id;
         let user = self.class.this_class();
-        self.expr_facts.captures.add_use(id, user, name.span);
+        self.expr_facts.captures.add_use(id, user);
         self.expr_facts
             .record_variable(expr, ResolvedVar::Outer(id));
         Ok(self.expr_facts.captures.variable(id).ty)
-    }
-
-    /// Check that the locals which code of local classes uses are effectively final, once each
-    /// assignment is known.
-    pub(super) fn require_final_outer_variables(&self) -> SemaResult<()> {
-        if self.outer_variables.is_empty() {
-            return Ok(());
-        }
-        let captures = &self.expr_facts.captures;
-        for (id, span) in captures.uses_after(self.first_outer_use) {
-            let known = self.outer_variables.binary_search_by_key(&id, |it| it.0);
-            let Ok(position) = known else {
-                continue;
-            };
-            let local = self.outer_variables[position].1;
-            if self.assignments[local.0] == Assignments::Repeated {
-                let message = format!(
-                    "the local `{}`, which a class in its scope uses, is neither `final` nor effectively final",
-                    self.locals[local.0].name
-                );
-                return Err(Diagnostic::semantic(span, message).into());
-            }
-        }
-        Ok(())
     }
 
     /// Whether code here can call a constructor of `class`, a local class of a static context:

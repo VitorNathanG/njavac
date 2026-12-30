@@ -1277,6 +1277,11 @@ impl ExprArena {
         }
         expr
     }
+
+    /// Whether `expr` is `this` without a class name, parenthesized or not.
+    pub(crate) fn is_this(&self, expr: ExprId) -> bool {
+        matches!(self[self.unwrap_parens(expr)], ExprKind::This(None))
+    }
 }
 
 impl std::ops::Index<ExprId> for ExprArena {
