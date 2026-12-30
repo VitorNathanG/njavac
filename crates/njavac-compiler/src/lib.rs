@@ -200,6 +200,7 @@ mod tests {
     mod classes;
     mod concat;
     mod declared_arguments;
+    mod definite_assignment;
     mod desugar;
     mod enhanced_for;
     mod evident_arguments;
