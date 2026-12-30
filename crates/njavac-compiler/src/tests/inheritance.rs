@@ -222,6 +222,7 @@ fn a_class_header_is_checked() {
                     "class X extends ¦Y {} class Y extends Z {} class Z extends X {}",
                     "class X extends ¦X.In {}",
                     "class W extends Y {} class X extends ¦Y {} class Y extends X {}",
+                    "class V extends Y.In {} | class X extends ¦Y.In {} | class Y extends X.In {}",
                 ],
             ),
             (
@@ -1088,6 +1089,15 @@ fn an_import_through_a_subclass_gives_the_class_to_extend() {
             ),
             (
                 SemanticError,
+                "cannot find symbol `Zed`",
+                // The class `A` is needed after an import whose class is not certain, so its error
+                // is not the first one.
+                &[
+                    "package b; import static b.A.In; public class B extends In.M {} | package b; public class Z extends ¦Zed {} | package b; public class A extends None { public static class In extends Thread { public static class M {} } }",
+                ],
+            ),
+            (
+                SemanticError,
                 "cannot find symbol `None`",
                 &[
                     "package b; import static b.Util.*; public class B extends Thread {} | package b; public class Util extends ¦None {}",
@@ -1130,14 +1140,32 @@ fn superclasses_do_not_depend_on_the_order_of_the_files() {
         let program = format!("{} | {second}", first.replace("extends ", "extends ¦"));
         refuse(&library, &[(UnsupportedSemantic, &message, &[&program])]);
     }
+    // The clause of `C` waits longer than those of `A` and `B`, which are still checked at the end.
+    let program = "package b; import static b.B.*; public class A extends ¦p.K { public interface J {} } | package b; import static b.A.*; public class B extends r.K {} | package b; import static b.D.*; public class C extends p.K implements A.J {} | package b; public class D extends C {}";
+    let message = "the supertypes of `b.A` depend on imports between classes whose supertypes need each other, which is unsupported";
+    refuse(&library, &[(UnsupportedSemantic, message, &[program])]);
+    // At the end, `p` in the clause of `A` is the class `t.P`, whose member `K` has no member `r`.
+    let program = [source("A", "B", "p.K.¦r"), source("B", "A", "r.K")].join(" | ");
+    let message = "cannot find symbol `r`";
+    refuse(&library, &[(SemanticError, message, &[&program])]);
+    // Another name in the clauses, whose class is certain, does not make `r` certain.
+    let files = [
+        source("B", "A", "r.K implements I"),
+        source("A", "C", "p.K"),
+        "package b; public class C extends Thread {}".to_owned(),
+        "package b; public interface I {}".to_owned(),
+    ];
+    let classes = accept(&library, &files.join(" | "));
+    let found = classes.iter().find(|it| it.this_class == "b/B").unwrap();
+    assert_eq!(found.super_class, "t/R$K");
 
-    // `r.R` gives the clause of `B` another meaning than the class file `K$In`, whose
-    // superclass is missing.
+    // `r.R` gives the clause of `B` another meaning than the class `In` of the package
+    // `K`, whose superclass is missing.
     let root = Root::with(
         &[
             nested("r/R", "K", "t/R").to_vec(),
             nested("t/R", "In", object).to_vec(),
-            nested("K", "In", "m/Missing").to_vec(),
+            vec![class("K/In").extends("m/Missing")],
         ]
         .concat(),
     );
@@ -1150,6 +1178,16 @@ fn superclasses_do_not_depend_on_the_order_of_the_files() {
         let class = classes.iter().find(|it| it.this_class == "b/B").unwrap();
         assert_eq!(class.super_class, "t/R$In", "{program}");
     }
+    // The import needs the missing class, whose failure does not wait for the class `Z`.
+    let files = [
+        "package b; import static b.U.In; public class B extends In {}",
+        "package b; public class Z extends Zed {}",
+        "package b; public class U extends K.In {}",
+    ];
+    let CompileError::Library(error) = compile(&library, &files).unwrap_err() else {
+        panic!("{files:?}");
+    };
+    assert_eq!(error.reason, "m/Missing: the class is missing");
 }
 
 #[test]
