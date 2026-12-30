@@ -115,6 +115,15 @@ fn a_cast_to_a_type_above_a_lower_bound_checks_only_what_a_use_needs() {
         ("o = (Number) (b ? (Number) u.num() : n);", vec![]),
         ("synchronized ((Number) u.num()) { }", vec![]),
         ("assert b : (Number) u.num();", vec![]),
+        // The other operand has the class of its type, and keeps its cast.
+        (
+            "Number[] a = { b ? (Number) u.num() : u.keep().kept };",
+            vec![number],
+        ),
+        (
+            "b = (b ? (Number) u.num() : u.keep().kept) == n;",
+            vec![number],
+        ),
         // This conditional expression is a numeric one.
         (
             "Integer i = 1; b = (b ? (Integer) u.of() : i) == i;",

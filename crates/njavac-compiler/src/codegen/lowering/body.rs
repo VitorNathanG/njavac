@@ -1069,7 +1069,6 @@ impl<'a, 'm> Gen<'a, 'm> {
         else_expr: ExprId,
     ) -> Result<(), CodegenError> {
         let is_ref = self.analysis.is_ref_conditional(expr);
-        let result_ty = self.analysis.expr_type(expr);
         match self.analysis.boolean_flow(cond) {
             BooleanFlow::CodeFree(true) => self.gen_value(then_expr),
             BooleanFlow::CodeFree(false) => self.gen_value(else_expr),
@@ -1089,7 +1088,7 @@ impl<'a, 'm> Gen<'a, 'm> {
                 let base_stack = self.emitter.stack_snapshot();
                 let else_label = self.new_label();
                 let merge_label = self.new_label();
-                let merged_top = is_ref.then(|| stack_value(result_ty));
+                let merged_top = is_ref.then(|| stack_value(self.analysis.merged_type(expr)));
                 self.mark_line(self.operand_line(cond));
                 self.gen_branch(cond, Some(else_label), false)?;
                 self.mark_line(self.operand_line(then_expr));

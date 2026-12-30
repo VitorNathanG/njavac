@@ -625,14 +625,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 let is_reference = matches!(op, CmpOp::Eq | CmpOp::Ne)
                     && left_ty.is_reference_or_null()
                     && right_ty.is_reference_or_null();
+                let operands = [(*left, left_ty), (*right, right_ty)];
                 let attribution = if is_reference {
-                    for operand in [*left, *right] {
-                        self.leave_unchecked(operand, exprs)?;
-                        self.accept_wider(operand, Type::object(), exprs)?;
-                    }
-                    self.validate_reference_equality(left_ty, right_ty, exprs.span(expr))?
+                    self.validate_reference_equality(operands, exprs.span(expr), exprs)?
                 } else {
-                    let operands = [(*left, left_ty), (*right, right_ty)];
                     self.validate_compare(*op, operands, exprs.span(expr))?
                 };
                 let ty: SourceType = PrimitiveType::Boolean.into();
@@ -707,28 +703,41 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     ) -> SemaResult<SourceType> {
         let target = resolve_type(&ty.base, ty.dims, ty.span, self.scope)?;
         let source = self.validate_cast_operand(inner, target, exprs)?;
-        self.convert_cast(source, target, inner, exprs)?;
+        self.convert_reference_cast(expr, source, target, inner, exprs)?;
         self.record_expr_facts(expr, exprs, target, DirectAttribution::Leaf);
-        let is_converted = self.expr_facts.use_conversions.contains_key(&inner);
-        if is_converted {
-            return Ok(target);
-        }
-        let can_lack_class = self.leave_unchecked(inner, exprs)?;
-        if can_lack_class || !self.is_below_by_class(source, target)? {
-            // The cast checks nothing. It gives the value of the operand, and a use casts it.
-            self.accept_wider(inner, Type::object(), exprs)?;
-            let operand = exprs.unwrap_parens(inner);
-            let given = match self.expr_facts.member_values.get(&operand) {
-                Some(value) if value.is_unchecked => Type::object(),
-                Some(value) => value.declared,
-                None => self
-                    .expr_facts
-                    .expr_type(operand)
-                    .erasure(self.class.classes),
-            };
-            self.record_member_value(expr, given, target, exprs.span(expr))?;
-        }
         Ok(target)
+    }
+
+    /// Convert `inner`, of the type `source`, the operand of the cast `expr` to the reference type
+    /// `target`, and record the value of a cast that checks nothing.
+    /// Outside `validate_reference_cast`, whose stack frame repeats for nested casts.
+    #[inline(never)]
+    fn convert_reference_cast(
+        &mut self,
+        expr: ExprId,
+        source: SourceType,
+        target: SourceType,
+        inner: ExprId,
+        exprs: &ExprArena,
+    ) -> SemaResult<()> {
+        if self.convert_cast(source, target, inner, exprs)? {
+            return Ok(());
+        }
+        let classes = self.class.classes;
+        let can_lack_class = self.leave_unchecked(inner, exprs)?;
+        if !can_lack_class && self.is_below_by_class(source, target)? {
+            self.take(inner, target.erasure(classes), exprs)?;
+            return Ok(());
+        }
+        // The cast checks nothing. It gives the value of the operand, and a use casts it.
+        self.take(inner, Type::object(), exprs)?;
+        let operand = exprs.unwrap_parens(inner);
+        let given = match self.expr_facts.member_values.get(&operand) {
+            Some(value) if value.is_unchecked => Type::object(),
+            Some(value) => value.declared,
+            None => self.expr_facts.given_type(operand, classes),
+        };
+        self.record_member_value(expr, given, target, exprs.span(expr))
     }
 
     /// Whether the classes alone make `source` a subtype of `target`.
@@ -754,7 +763,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
 
     /// Remove the casts of the operands of `expr` that can lack the class of their type, for a use
     /// that takes each object. Returns whether there is one. A conditional expression around it
-    /// then has the type `Object`.
+    /// then gives an `Object`, but keeps its type.
     pub(super) fn leave_unchecked(
         &mut self,
         expr: ExprId,
@@ -774,23 +783,27 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             let is_left = self.leave_unchecked(then_expr, exprs)?;
             let is_left = self.leave_unchecked(else_expr, exprs)? || is_left;
             if is_left {
-                let ty = self.expr_facts.expr_type(inner);
-                let mut outer = expr;
-                while let ExprKind::Paren(next) = exprs[outer] {
-                    self.expr_facts
-                        .replace_type(outer, ty, SourceType::object());
-                    outer = next;
-                }
-                self.expr_facts
-                    .replace_type(inner, ty, SourceType::object());
+                self.expr_facts.merged_types.insert(inner, Type::object());
             }
             return Ok(is_left);
         }
         let is_left = self.can_lack_class(inner, exprs);
         if is_left {
-            self.accept_wider(inner, Type::object(), exprs)?;
+            self.take(inner, Type::object(), exprs)?;
         }
         Ok(is_left)
+    }
+
+    /// Decide the cast of `expr` for a use that takes each object. Returns whether an operand can
+    /// lack the class of its type.
+    pub(super) fn take_any_object(
+        &mut self,
+        expr: ExprId,
+        exprs: &ExprArena,
+    ) -> Result<bool, LibraryError> {
+        let can_lack_class = self.leave_unchecked(expr, exprs)?;
+        self.take(expr, Type::object(), exprs)?;
+        Ok(can_lack_class)
     }
 
     /// Validate `inner instanceof ty` (JLS 25 §15.20.2).
@@ -812,8 +825,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         if !self.is_converted(found, source, target, span)? {
             return Err(self.incompatible(source, target, span).into());
         }
-        let can_lack_class = self.leave_unchecked(inner, exprs)?;
-        self.accept_wider(inner, Type::object(), exprs)?;
+        let can_lack_class = self.take_any_object(inner, exprs)?;
         // A cast that checks nothing succeeds for each object. Without such a value, the test of
         // the class finds an object that does not have it.
         let tests_class =
@@ -827,21 +839,23 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// Convert the operand `expr`, of the type `source`, of a cast to `target` (JLS 25 §5.5).
+    /// Returns whether that changes the value. If not, the caller decides the cast of the operand.
+    /// Outside `validate_expr`, whose stack frame repeats for nested expressions.
+    #[inline(never)]
     fn convert_cast(
         &mut self,
         source: SourceType,
         target: SourceType,
         expr: ExprId,
         exprs: &ExprArena,
-    ) -> SemaResult<()> {
-        if !self.convert(source, target, Context::Cast, expr, exprs)? {
+    ) -> SemaResult<bool> {
+        let Some(found) = self.convert(source, target, Context::Cast, expr, exprs)? else {
             return Err(self.incompatible(source, target, exprs.span(expr)).into());
+        };
+        if found.step.is_some_and(UseConversion::begins_with_cast) {
+            self.take_any_object(expr, exprs)?;
         }
-        let step = self.expr_facts.use_conversions.get(&expr);
-        if step.is_some_and(|it| it.begins_with_cast()) {
-            self.leave_unchecked(expr, exprs)?;
-        }
-        Ok(())
+        Ok(found.step.is_some())
     }
 
     fn incompatible(&self, source: SourceType, target: SourceType, span: Span) -> Diagnostic {
@@ -926,61 +940,29 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// Validate a value in an assignment context with the type `target` (JLS 25 §5.2), that of a
-    /// variable of `holder`. Returns the type of the converted value.
+    /// variable of `holder` or a field with the type `declared` in its descriptor. Returns the type of
+    /// the converted value.
     pub(super) fn validate_assigned(
         &mut self,
         expr: ExprId,
         target: SourceType,
         holder: Holder,
+        declared: Option<Type>,
         exprs: &ExprArena,
     ) -> SemaResult<SourceType> {
         let expected = Expected::Assignment(target, holder);
         let (source, _) = self.validate_expr(expr, &expected, exprs)?;
         if let Some(source) = source {
-            self.convert_assigned(source, target, holder, expr, exprs)?;
+            return self.convert_assigned(source, target, holder, declared, expr, exprs);
         }
-        let is_left = matches!(holder, Holder::ArrayOf(_))
-            && target.is_reference()
-            && self.leave_check_to_store(expr, target, exprs)?;
-        let given = if is_left {
+        let inner = exprs.unwrap_parens(expr);
+        let given = if self.expr_facts.merged_types.contains_key(&inner) {
             SourceType::object()
         } else {
             target
         };
-        if source.is_none() {
-            self.set_conditional_type(expr, given, exprs);
-        }
+        self.set_conditional_type(expr, target, given, exprs);
         Ok(given)
-    }
-
-    /// Remove the cast of each operand of `value` that only a lower bound makes a subtype of
-    /// `target`, the type of an array element: storing it checks its class. Returns whether there
-    /// is such an operand.
-    fn leave_check_to_store(
-        &mut self,
-        value: ExprId,
-        target: SourceType,
-        exprs: &ExprArena,
-    ) -> SemaResult<bool> {
-        let inner = exprs.unwrap_parens(value);
-        if let ExprKind::Conditional {
-            then_expr,
-            else_expr,
-            ..
-        } = exprs[inner]
-            && self.expr_facts.is_reference_kind(inner)
-        {
-            let is_left = self.leave_check_to_store(then_expr, target, exprs)?;
-            return Ok(self.leave_check_to_store(else_expr, target, exprs)? || is_left);
-        }
-        let step = self.expr_facts.use_conversions.get(&value).copied();
-        let ty = self.expr_facts.expr_type(value);
-        let is_left =
-            self.can_lack_class(value, exprs) || !fits_after(self.class.classes, step, ty, target)?;
-        if is_left {
-            self.accept_wider(value, Type::object(), exprs)?;
-        }
-        Ok(is_left)
     }
 
     /// Validate an argument of a call. A reference conditional expression gets its type later, when
@@ -1297,7 +1279,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     if matches!(attribution, DirectAttribution::StringConcat) {
                         for (operand, ty) in [(left_expr, left_ty), (right_expr, right_ty)] {
                             if !ty.erasure(self.class.classes).is_string() {
-                                self.accept_wider(operand, Type::object(), exprs)?;
+                                self.take(operand, Type::object(), exprs)?;
                             }
                         }
                         if left_val.is_constant_value() && right_val.is_constant_value() {
@@ -1521,8 +1503,17 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         match *expected {
             Expected::Assignment(target, holder) => {
                 for (arm, ty) in arms {
-                    if let Some(ty) = ty {
-                        self.convert_assigned(ty, target, holder, arm, exprs)?;
+                    let is_left = match ty {
+                        Some(ty) => {
+                            self.convert_assigned(ty, target, holder, None, arm, exprs)? != target
+                        }
+                        None => {
+                            let inner = exprs.unwrap_parens(arm);
+                            self.expr_facts.merged_types.contains_key(&inner)
+                        }
+                    };
+                    if is_left {
+                        self.expr_facts.merged_types.insert(expr, Type::object());
                     }
                 }
                 return Ok(None);
@@ -1563,7 +1554,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 self.box_value(arm, primitive)?;
             } else if ty.intersection().is_none() {
                 // The class of an intersection does not have the members of its interfaces.
-                self.accept_wider(arm, ty.ty().erasure(self.class.classes), exprs)?;
+                let inner = exprs.unwrap_parens(arm);
+                self.set_cast(inner, ty.ty().erasure(self.class.classes))?;
             }
         }
         Ok(Some(match arms.map(|(_, ty)| ty) {
@@ -1588,18 +1580,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             let given = self.validate_assigned_to_variable(value, var, exprs)?;
             self.record_member_value(expr, given.erasure(self.class.classes), target_ty, span)?;
         } else {
-            let given = self.validate_assigned(value, target_ty, holder_of(var), exprs)?;
-            // A value that is unboxed keeps its cast to the wrapper class, and one that the
-            // conversion casts needs no other cast.
-            if let Some(declared) = self.declared_field_type(var)
-                && declared.is_reference()
-                && let conversion = self.expr_facts.use_conversions.get(&value)
-                && !conversion.is_some_and(|it| it.begins_with_cast())
-                // The field keeps an object of its type, which a later use relies on.
-                && !self.can_lack_class(value, exprs)
-            {
-                self.accept_wider(value, declared, exprs)?;
-            }
+            let declared = self.declared_field_type(var);
+            let holder = holder_of(var);
+            let given = self.validate_assigned(value, target_ty, holder, declared, exprs)?;
             self.record_field_value(expr, var, span)?;
             if given != target_ty {
                 self.record_member_value(expr, given.erasure(self.class.classes), target_ty, span)?;
@@ -1806,7 +1789,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         };
         let attribution = if is_concat {
             if !source_ty.erasure(self.class.classes).is_string() {
-                self.accept_wider(value, Type::object(), exprs)?;
+                self.take(value, Type::object(), exprs)?;
             }
             self.convert_concatenation(expr, var, span)?;
             DirectAttribution::StringConcat
@@ -2259,14 +2242,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 given = fitted.given;
             }
             if fitted.accepted.is_reference() {
-                self.accept_wider(operand.expr, fitted.accepted.erasure(classes), exprs)?;
+                self.take(operand.expr, fitted.accepted.erasure(classes), exprs)?;
             }
             if let Some(step) = fitted.step {
                 self.expr_facts.record_use_conversion(operand.expr, step);
             }
         }
         if operands.len() > 1 {
-            self.set_conditional_type(value, given, exprs);
+            self.set_conditional_type(value, place.kept, given, exprs);
         }
         Ok(given)
     }
@@ -2309,8 +2292,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// Give a reference conditional expression, the parentheses around it, and those among its
-    /// operands the type `ty`.
-    fn set_conditional_type(&mut self, mut expr: ExprId, ty: SourceType, exprs: &ExprArena) {
+    /// operands the type `ty`. They give a value of the type `given`.
+    fn set_conditional_type(
+        &mut self,
+        mut expr: ExprId,
+        ty: SourceType,
+        given: SourceType,
+        exprs: &ExprArena,
+    ) {
         if !self.expr_facts.is_reference_kind(exprs.unwrap_parens(expr)) {
             return;
         }
@@ -2319,6 +2308,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             expr = inner;
         }
         self.expr_facts.set_type(expr, ty);
+        if given != ty {
+            let given = given.erasure(self.class.classes);
+            self.expr_facts.merged_types.insert(expr, given);
+        }
         let ExprKind::Conditional {
             then_expr,
             else_expr,
@@ -2327,8 +2320,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         else {
             unreachable!("the expression is a conditional one")
         };
-        self.set_conditional_type(then_expr, ty, exprs);
-        self.set_conditional_type(else_expr, ty, exprs);
+        self.set_conditional_type(then_expr, ty, given, exprs);
+        self.set_conditional_type(else_expr, ty, given, exprs);
     }
 
     fn select_overload(
@@ -3174,12 +3167,19 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Ok(result)
     }
 
+    /// Validate `==` or `!=` between references (JLS 25 §15.21.3).
+    /// Outside `validate_expr`, whose stack frame repeats for nested expressions.
+    #[inline(never)]
     fn validate_reference_equality(
-        &self,
-        left: SourceType,
-        right: SourceType,
+        &mut self,
+        operands: [(ExprId, SourceType); 2],
         span: Span,
+        exprs: &ExprArena,
     ) -> SemaResult<DirectAttribution> {
+        for (operand, _) in operands {
+            self.take_any_object(operand, exprs)?;
+        }
+        let [left, right] = operands.map(|(_, ty)| ty);
         let classes = self.class.classes;
         let mut found = reference_comparison(classes, classes.upper(left), classes.upper(right))?;
         if found == Support::Invalid {
@@ -3245,21 +3245,51 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Ok(DirectAttribution::Binary(promoted))
     }
 
-    /// Convert `expr`, of the type `source`, in an assignment context (JLS 25 §5.2).
+    /// Convert `expr`, of the type `source`, in an assignment context (JLS 25 §5.2), and decide its
+    /// cast. Returns the type that the value then has: `target`, or `Object` if the store to an array
+    /// checks its class. `declared` is the type of the field in its descriptor, if one is assigned.
+    /// Outside `validate_assigned`, whose stack frame repeats for nested assignments.
+    #[inline(never)]
     fn convert_assigned(
         &mut self,
         source: SourceType,
         target: SourceType,
         holder: Holder,
+        declared: Option<Type>,
         expr: ExprId,
         exprs: &ExprArena,
-    ) -> SemaResult<()> {
+    ) -> SemaResult<SourceType> {
         let constant = self.expr_facts.expr_primitive_constant(expr);
         let context = Context::Assignment(constant, holder);
-        if self.convert(source, target, context, expr, exprs)? {
-            return Ok(());
+        let Some(Converted { step, .. }) = self.convert(source, target, context, expr, exprs)?
+        else {
+            return Err(self.not_assignable(source, target, exprs.span(expr)).into());
+        };
+        let classes = self.class.classes;
+        // The store to an array checks the class of the object.
+        let is_left = matches!(holder, Holder::ArrayOf(_))
+            && target.is_reference()
+            && (self.can_lack_class(expr, exprs) || !fits_after(classes, step, source, target)?);
+        if is_left || step.is_some_and(UseConversion::begins_with_cast) {
+            self.take(expr, Type::object(), exprs)?;
+        } else if source.is_reference_or_null() && target.is_reference() {
+            let mut taken = target.erasure(classes);
+            // The store to a field needs only the type in the descriptor. A value that can lack its
+            // class is cast to the type of the field, which a later use relies on.
+            if let Some(declared) = declared
+                && !self.can_lack_class(expr, exprs)
+            {
+                // This cast stays if the code cannot access the type in the descriptor.
+                self.set_cast(exprs.unwrap_parens(expr), taken)?;
+                taken = declared;
+            }
+            self.take(expr, taken, exprs)?;
         }
-        Err(self.not_assignable(source, target, exprs.span(expr)).into())
+        Ok(if is_left {
+            SourceType::object()
+        } else {
+            target
+        })
     }
 
     pub(super) fn not_assignable(
@@ -3274,7 +3304,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// Convert `expr`, of the type `source`, to `target` if a context that does not compare type
-    /// arguments permits it. Returns whether it does.
+    /// arguments permits it. The caller decides the cast of the value.
     pub(super) fn convert(
         &mut self,
         source: SourceType,
@@ -3282,20 +3312,15 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         context: Context<'_, '_, '_>,
         expr: ExprId,
         exprs: &ExprArena,
-    ) -> SemaResult<bool> {
+    ) -> SemaResult<Option<Converted>> {
         let found = conversion(self.class.classes, source, target, context)?;
         if !self.is_converted(found, source, target, exprs.span(expr))? {
-            return Ok(false);
-        }
-        if found.step.is_some_and(UseConversion::begins_with_cast) {
-            self.accept_wider(expr, Type::object(), exprs)?;
-        } else if source.is_reference_or_null() && target.is_reference() {
-            self.accept_wider(expr, target.erasure(self.class.classes), exprs)?;
+            return Ok(None);
         }
         if let Some(step) = found.step {
             self.expr_facts.record_use_conversion(expr, step);
         }
-        Ok(true)
+        Ok(Some(found))
     }
 
     /// Whether a value of the type `source` converts to `target` as `found`. It is an error of this
@@ -3393,6 +3418,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             let value = MemberValue {
                 declared,
                 cast: None,
+                taken: None,
                 is_unchecked: true,
             };
             let recorded = self.expr_facts.member_values.entry(expr).or_insert(value);
@@ -3429,24 +3455,32 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let value = MemberValue {
             declared,
             cast,
+            taken: None,
             is_unchecked: false,
         };
         self.expr_facts.member_values.insert(expr, value);
         Ok(())
     }
 
-    /// Adapt the cast of the value of `expr` to a use that accepts all values of the type `target`.
-    /// The last such use decides. A cast to a class that the code cannot access would fail.
-    fn accept_wider(
-        &mut self,
-        expr: ExprId,
-        target: Type,
-        exprs: &ExprArena,
-    ) -> Result<(), LibraryError> {
+    /// Decide the cast of the value of `expr` for a use that takes each object of the type `target`.
+    fn take(&mut self, expr: ExprId, target: Type, exprs: &ExprArena) -> Result<(), LibraryError> {
         if self.expr_facts.member_values.is_empty() {
             return Ok(());
         }
         let expr = exprs.unwrap_parens(expr);
+        if let Some(value) = self.expr_facts.member_values.get_mut(&expr) {
+            let previous = value.taken.replace(target);
+            assert!(
+                previous.is_none_or(|it| it == target),
+                "a use takes two types"
+            );
+        }
+        self.set_cast(expr, target)
+    }
+
+    /// Cast the value of `expr`, which has no parentheses around it, to `target` unless it has that
+    /// type. A cast to a class that the code cannot access would fail, so the value keeps its own.
+    fn set_cast(&mut self, expr: ExprId, target: Type) -> Result<(), LibraryError> {
         let Some(value) = self.expr_facts.member_values.get_mut(&expr) else {
             return Ok(());
         };

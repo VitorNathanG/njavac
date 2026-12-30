@@ -561,13 +561,15 @@ Evidence: executed reproducer with both compilers. The frequency is an estimate 
 
 Mitigation: the program behaves as with the reference compiler. Remove when such a use returns `NJS0001`, or when the text of §6.6.1 is clarified.
 
-## Members with a protected class of the JDK
+## Members with a class that the code cannot access or a protected class of the JDK
 
 Affected scope and observable limit: a field, result or parameter whose type is a `protected` member class of the JDK returns `NJS1001` also in a subclass that can access the class. So `createFilterComboBoxModel().getSize()` is refused in a subclass of `javax.swing.plaf.metal.MetalFileChooserUI`. The support of a type is decided for code outside every class (Impact 4, Frequency 1).
 
-Evidence: executed reproducer with both compilers. The frequency is an estimate over supported compilations.
+The value of a member whose type is a class that the code cannot access returns `NJS1001`, too, if the descriptor has a wider type, also where a use takes each object. So `Object o = hidden.get()` and `hidden.get() == null` are refused if the class of `hidden` extends `Box<Hidden>`. A call that is a statement compiles, but an assignment such as `hidden.v = null;` does not (Impact 4, Frequency 1).
 
-Mitigation: no wrong class file is written. Remove when members with classes of the JDK that the code cannot access are accepted.
+Evidence: an executed reproducer with both compilers for the protected class, and compiler tests for the value. The frequency is an estimate over supported compilations.
+
+Mitigation: no wrong class file is written. Remove when members with classes that the code cannot access are accepted.
 
 ## Order of member classes in reflection
 

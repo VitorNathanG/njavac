@@ -1567,7 +1567,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     ) -> SemaResult<()> {
         match init {
             VarInit::Expr(expr) => {
-                self.validate_assigned(expr, target, holder, exprs)?;
+                self.validate_assigned(expr, target, holder, None, exprs)?;
                 Ok(())
             }
             VarInit::ArrayInit(id) => self.validate_array_init(id, target, exprs),
@@ -1868,7 +1868,13 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                                 .into());
                             }
                             (false, Some(expr_id)) => {
-                                self.validate_assigned(*expr_id, return_type, Holder::None, exprs)?;
+                                self.validate_assigned(
+                                    *expr_id,
+                                    return_type,
+                                    Holder::None,
+                                    None,
+                                    exprs,
+                                )?;
                             }
                         }
                     }

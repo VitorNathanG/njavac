@@ -102,6 +102,16 @@ fn classes() -> Root {
         sub("p/OfMissing", "Lgone/Class;").method(PUBLIC, "<init>", "()V"),
         ClassSpec::new(0, "p/Hidden"),
         class("p/Shown").extends("p/Hidden"),
+        class("p/Lower").extends("p/Shown"),
+        sub("p/OfLower", "Lp/Lower;"),
+        // Its descriptor names a class that other packages cannot access.
+        class("p/Holder")
+            .signed(&format!("<T:Lp/Hidden;>{OBJECT}"))
+            .field(PUBLIC, "v", "Lp/Hidden;")
+            .signed("TT;"),
+        class("p/HoldsShown")
+            .extends("p/Holder")
+            .signed("Lp/Holder<Lp/Shown;>;"),
         class("p/Below")
             .extends("p/Text")
             .signed(&format!("<T:{OBJECT}>Lp/Text;")),
@@ -215,6 +225,11 @@ fn each_use_casts_the_value_of_a_member_to_what_it_needs() {
         ("p.Run r) { Runnable[] o = {r.get(), (r.v)};", &[run, run]),
         ("p.Run r, Runnable[] o) { o[0] = r.get();", &[run]),
         ("p.Run r) { r.v = r.get();", &[]),
+        (
+            "p.HoldsShown h, p.OfLower o) { h.v = o.get();",
+            &["p/Shown"],
+        ),
+        ("p.HoldsShown h, p.HoldsShown o) { h.v = o.v;", &[]),
         ("p.Text t) { String s = (t.v = t.get());", &[text]),
         ("p.Text t) { Object s = t.v = t.get();", &[]),
         // Arguments.
@@ -265,6 +280,10 @@ fn each_use_casts_the_value_of_a_member_to_what_it_needs() {
             &[text],
         ),
         ("boolean c, p.Num n) { int i = c ? n.get() : 1;", &[integer]),
+        (
+            "boolean c, p.Num n) { Object o = c ? n.get() : (n.v);",
+            &[integer, integer],
+        ),
         // Statements.
         ("p.Text t) { synchronized (t.get()) {}", &[text]),
         (

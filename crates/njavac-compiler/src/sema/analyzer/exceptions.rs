@@ -99,13 +99,18 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         let has_class = is_throwable(classes, classes.upper(value))?;
         if !has_class {
             let context = Context::Assignment(None, Holder::None);
-            if !value.is_reference() || !self.convert(value, throwable, context, expr, exprs)? {
+            if !value.is_reference()
+                || self
+                    .convert(value, throwable, context, expr, exprs)?
+                    .is_none()
+            {
                 let message = "the thrown value is not a `Throwable`";
                 return Err(Diagnostic::semantic(exprs.span(expr), message).into());
             }
-        }
-        // An object that can lack the class of its type is checked only as a `Throwable`.
-        if self.leave_unchecked(expr, exprs)? && has_class {
+            // The conversion casts the object.
+            self.take_any_object(expr, exprs)?;
+        } else if self.leave_unchecked(expr, exprs)? {
+            // An object that can lack the class of its type is checked only as a `Throwable`.
             let cast = UseConversion::Cast(throwable.erasure(classes));
             self.expr_facts.record_use_conversion(expr, cast);
         }

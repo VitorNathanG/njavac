@@ -479,9 +479,12 @@ struct MemberValue {
     /// The erased type that it certainly has: that in the descriptor, or of the assigned
     /// value or the operand of the cast.
     declared: Type,
-    /// The type to which it is cast, unless it has that. The type of the expression, or what a use
-    /// needs: less, or another one of several bounds.
+    /// The type to which it is cast, unless it has that: the type of the expression, that of a
+    /// conditional expression around it, or the one that the use takes.
     cast: Option<Type>,
+    /// The type of which the use takes each object, if it stated one. It is kept to find a second,
+    /// different statement.
+    taken: Option<Type>,
     /// Whether the object need not have the class `declared`, an interface or an array of one,
     /// which the virtual machine does not check.
     is_unchecked: bool,
@@ -540,6 +543,9 @@ struct ExprFacts {
     /// without parentheses. Their cast comes before the conversion of the use. The virtual machine
     /// guarantees the class of a value that is not here.
     member_values: FxHashMap<ExprId, MemberValue>,
+    /// The erased type that a reference conditional expression gives, by the expression without
+    /// parentheses, if that is not its type, because an operand need not have the class.
+    merged_types: FxHashMap<ExprId, Type>,
     /// The conversion of each value that does not stay as it is, by the expression.
     use_conversions: FxHashMap<ExprId, UseConversion>,
     /// That of the result which a compound assignment, `++`, or `--` stores, by the assignment.
@@ -575,6 +581,7 @@ impl ExprFacts {
             constants: vec![None; expr_count],
             boolean_flows: vec![None; expr_count],
             member_values: FxHashMap::default(),
+            merged_types: FxHashMap::default(),
             use_conversions: FxHashMap::default(),
             store_conversions: FxHashMap::default(),
             variables: vec![None; expr_count],
@@ -758,11 +765,11 @@ impl ExprFacts {
         assert_eq!(previous, None, "the expression has a type already");
     }
 
-    /// Replace `previous`, the type of a conditional expression, because an operand can lack its
-    /// class.
-    fn replace_type(&mut self, expr: ExprId, previous: SourceType, ty: SourceType) {
-        let found = self.types[expr.index()].replace(ty);
-        assert_eq!(found, Some(previous), "the conditional has another type");
+    /// The type of the reference that `expr` gives, which is no member value and has no parentheses
+    /// around it.
+    fn given_type(&self, expr: ExprId, classes: &ClassTable<'_>) -> Type {
+        let merged = self.merged_types.get(&expr).copied();
+        merged.unwrap_or_else(|| self.expr_type(expr).erasure(classes))
     }
 
     fn expr_type(&self, expr: ExprId) -> SourceType {
@@ -3134,6 +3141,11 @@ impl<'l> Analysis<'l> {
 
     pub fn expr_type(&self, expr: ExprId) -> Type {
         self.expr_facts.expr_type(expr).erasure(self.classes())
+    }
+
+    /// The type of the reference that the conditional expression `expr` gives.
+    pub(crate) fn merged_type(&self, expr: ExprId) -> Type {
+        self.expr_facts.given_type(expr, self.classes())
     }
 
     /// The type to which the reference that the call, field or cast `expr` gives is cast.
