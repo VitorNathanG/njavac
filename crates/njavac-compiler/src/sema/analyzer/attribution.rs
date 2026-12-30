@@ -242,15 +242,15 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             );
         }
         let is_this = is_this(exprs, qualifier);
-        let context = self.context;
+        let context = self.scope.innermost().context;
         // The target of a simple assignment may name `this` before the
         // constructor call returns.
         let is_own = is_this || self.names_own_instance(qualifier, exprs)?;
         if is_own && usage == FieldUse::Assign && self.is_early() {
-            self.context = CodeContext::Instance;
+            self.scope.innermost_mut().context = CodeContext::Instance;
         }
         let receiver = self.validate_expr_value(qualifier, exprs);
-        self.context = context;
+        self.scope.innermost_mut().context = context;
         let receiver = receiver?;
         let upper = self.class.classes.upper(receiver);
         self.require_accessible_type(upper, name)?;
@@ -434,17 +434,17 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         };
         let this_class = ClassType::Source(self.class.this_class());
         if !is_interface(classes, class) {
-            let mut enclosing = self.scope.enclosing_classes();
-            let Some(object) = enclosing.find(|&it| ClassType::Source(it) == class) else {
+            let mut around = self.scope.around();
+            let Some(object) = around.find(|it| ClassType::Source(it.class) == class) else {
                 return refuse("is neither a superinterface nor a class around the code");
             };
-            if let Some(problem) = self.why_unreachable(object) {
+            if let Some(problem) = object.context.problem() {
                 return refuse(&format!("has no instance for `super` {problem}"));
             }
             // Also a static member or a constant makes the class keep the instance, as with
             // `C.this`.
-            self.use_instance(object);
-            return Ok(QualifiedSuper::Class(object));
+            self.use_instance(object.class);
+            return Ok(QualifiedSuper::Class(object.class));
         }
         let types = classes.supertypes(this_class)?;
         let direct = &types[0].parents;
@@ -503,7 +503,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
 
     /// Check that `super` is where `this` is an initialized object.
     fn require_initialized_this(&self, span: Span) -> SemaResult<()> {
-        let Some(problem) = self.context.problem() else {
+        let Some(problem) = self.scope.innermost().context.problem() else {
             return Ok(());
         };
         let message = format!("`super` cannot be referenced {problem}");
@@ -570,7 +570,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 Ok((Some(ty), None))
             }
             ExprKind::This(None) => {
-                if let Some(problem) = self.context.problem() {
+                if let Some(problem) = self.scope.innermost().context.problem() {
                     let message = format!("`this` cannot be referenced {problem}");
                     return Err(Diagnostic::semantic(exprs.span(expr), message).into());
                 }
@@ -2076,7 +2076,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     /// methods are in scope.
     #[inline(never)]
     fn class_with_method(&self, name: &str) -> SemaResult<Option<ClassId>> {
-        for class in self.scope.enclosing_classes() {
+        for class in self.scope.around().map(|it| it.class) {
             if self.has_method(class, name)? {
                 return Ok(Some(class));
             }
@@ -3170,10 +3170,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let class_type = created.class;
         let enclosing = match new_object.qualifier {
             Some(_) => Some(EnclosingInstance::Qualifier),
-            None => {
-                let innermost = Some(self.class.this_class());
-                self.implicit_instance(class_type, innermost, name)?
-            }
+            None => self.implicit_instance(class_type, self.scope.around(), name)?,
         };
         let call = match class_type {
             ClassType::Object if new_object.args.is_empty() => {

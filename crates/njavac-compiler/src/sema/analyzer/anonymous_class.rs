@@ -105,7 +105,8 @@ impl MethodAnalyzer<'_, '_, '_> {
             self.throws_clause(thrown)?,
         );
         let this_class = self.class.this_class();
-        let enclosing = self.implicit_instance(ClassType::Source(class), Some(this_class), name)?;
+        let enclosing =
+            self.implicit_instance(ClassType::Source(class), self.scope.around(), name)?;
         let invocation = ResolvedInvocation::with_outer(
             classes,
             ClassType::Source(class),
@@ -218,7 +219,10 @@ impl MethodAnalyzer<'_, '_, '_> {
         let call = ResolvedCall::new(CallReceiver::This, invocation, arguments);
         let enclosing = match creation.has_qualifier {
             true => Some(EnclosingInstance::Parameter),
-            false => self.implicit_instance(superclass, classes.outer(class), creation.name)?,
+            false => {
+                let around = self.scope.around().skip(1);
+                self.implicit_instance(superclass, around, creation.name)?
+            }
         };
         Ok(call.with_enclosing(enclosing))
     }

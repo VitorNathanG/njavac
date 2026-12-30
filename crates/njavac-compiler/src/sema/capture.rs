@@ -11,7 +11,7 @@ use crate::diagnostic::{CompileError, Diagnostic, SemaError};
 use crate::fxhash::FxHashMap;
 use crate::source_type::{ClassId, SourceType};
 use crate::span::Span;
-use crate::types::{ClassTable, CodeContext, Type};
+use crate::types::{ClassTable, CodeContext, SurroundingClass, Type};
 
 /// Identity of a local variable or parameter that is in scope at a local or anonymous class. The
 /// order is that of the declarations, among the variables whose values one class keeps.
@@ -193,7 +193,7 @@ impl Captures {
         id: VariableId,
     ) -> impl Iterator<Item = ClassId> {
         let declaring = self.variable(id).class;
-        let around = classes.around(user, CodeContext::Instance);
+        let around = classes.around(SurroundingClass::new(user, CodeContext::Instance));
         let keeping = around.take_while(|it| it.context != CodeContext::Static);
         keeping
             .map(|it| it.class)

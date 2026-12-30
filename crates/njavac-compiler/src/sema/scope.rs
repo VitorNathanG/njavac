@@ -11,7 +11,7 @@ use crate::fxhash::FxHashMap;
 use crate::library::{ACC_STATIC, Access, Body, InnerClassRecord, Library, Selection, View};
 use crate::source_type::{ClassId, ClassType, ClassUse, TypeArguments};
 use crate::span::Span;
-use crate::types::{ClassTable, join_package};
+use crate::types::{ClassTable, CodeContext, SurroundingClass, join_package};
 
 const JAVA_LANG: &str = "java/lang";
 
@@ -46,15 +46,15 @@ pub(super) struct Scope<'a> {
     pub(super) unit: &'a UnitScope,
     /// What a member needs so that the place can use it. The selection is `Own`.
     pub(super) access: Access<'a>,
-    /// The innermost class whose body has the place. The member classes of this class and of
-    /// those that enclose it are in scope.
-    class: Option<ClassId>,
-    /// The innermost local class in scope that a member of `class` declares.
-    pub(super) local_class: Option<ClassId>,
+    /// The innermost class whose body has the place. The members of this class and of those
+    /// around it are in scope, and the local classes before the place.
+    innermost: Option<SurroundingClass>,
     /// The `extends` or `implements` clause that is the place, while the supertypes are
     /// resolved.
     header: Option<Header<'a>>,
 }
+
+const IN_BODY: &str = "the place is in the body of a class";
 
 /// The class with a given name in a given package.
 #[derive(Clone, Copy)]
@@ -358,8 +358,7 @@ impl<'a> Scope<'a> {
             classes,
             unit,
             access: Access::outside(&unit.package),
-            class: None,
-            local_class: None,
+            innermost: None,
             header: None,
         }
     }
@@ -375,13 +374,12 @@ impl<'a> Scope<'a> {
     ) -> Self {
         let mut scope = Self::outside(classes, unit);
         scope.header = Some(header);
-        scope.class = classes.outer(class);
-        scope.local_class = own_local_class(classes, class);
+        scope.innermost = classes.next_around(&SurroundingClass::new(class, CodeContext::Instance));
         scope.access.bodies = bodies;
         scope
     }
 
-    /// The body of `class`, which is the last one of `bodies`.
+    /// The body of `class`, which is the last one of `bodies`, outside of any static member.
     pub(super) fn body(
         classes: &'a ClassTable<'a>,
         unit: &'a UnitScope,
@@ -396,20 +394,30 @@ impl<'a> Scope<'a> {
                 bodies,
                 selection: Selection::Own,
             },
-            class: Some(class),
-            local_class: None,
+            innermost: Some(SurroundingClass::new(class, CodeContext::Instance)),
             header: None,
         }
     }
 
-    /// The class whose body is the scope.
-    pub(super) fn this_class(self) -> ClassId {
-        self.class.expect("the scope is a class body")
+    /// The start of a member of the innermost class, where code has the context `context`.
+    pub(super) fn in_member(mut self, context: CodeContext) -> Self {
+        *self.innermost_mut() = SurroundingClass::new(self.innermost().class, context);
+        self
+    }
+
+    /// The innermost class whose body has the place.
+    pub(super) fn innermost(&self) -> &SurroundingClass {
+        self.innermost.as_ref().expect(IN_BODY)
+    }
+
+    /// That class, to change what the place has of it as the code goes on.
+    pub(super) fn innermost_mut(&mut self) -> &mut SurroundingClass {
+        self.innermost.as_mut().expect(IN_BODY)
     }
 
     /// The classes whose bodies contain the place, the innermost one first.
-    pub(super) fn enclosing_classes(self) -> impl Iterator<Item = ClassId> {
-        std::iter::successors(self.class, move |&class| self.classes.outer(class))
+    pub(super) fn around(self) -> impl Iterator<Item = SurroundingClass> {
+        std::iter::successors(self.innermost, move |it| self.classes.next_around(it))
     }
 
     /// The class that an import names (JLS 25 §7.5.1).
@@ -660,13 +668,11 @@ impl<'a> Scope<'a> {
 
     /// The class in scope with the simple name `name` (JLS 25 §6.4.1).
     fn find_simple(self, name: &str, span: Span) -> SemaResult<Option<ClassType>> {
-        let mut local_class = self.local_class;
-        for class in self.enclosing_classes() {
-            if let Some(found) = self.classes.find_local(local_class, name) {
+        for around in self.around() {
+            if let Some(found) = self.classes.find_local(around.local_class, name) {
                 return Ok(Some(ClassType::Source(found)));
             }
-            local_class = own_local_class(self.classes, class);
-            let class = ClassType::Source(class);
+            let class = ClassType::Source(around.class);
             match member_classes(self.classes, class, name, self.access)?[..] {
                 [] => {}
                 [member] => return self.named_member(class, member, name, span).map(Some),
@@ -860,11 +866,6 @@ impl<'a> Scope<'a> {
         }
         Ok((class, parts[len - 1].1))
     }
-}
-
-/// `class` if it is a local class, which is in scope in its own declaration.
-fn own_local_class(classes: &ClassTable<'_>, class: ClassId) -> Option<ClassId> {
-    classes.local_scope(class).map(|_| class)
 }
 
 fn replaced(span: Span, name: &str) -> Diagnostic {

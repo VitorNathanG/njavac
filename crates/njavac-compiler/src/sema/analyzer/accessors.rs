@@ -101,7 +101,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         is_permitted: impl Fn(Access<'c>) -> SemaResult<bool>,
     ) -> SemaResult<Option<ClassId>> {
         let positions = (0..access.bodies.len()).rev();
-        for (class, position) in self.scope.enclosing_classes().zip(positions) {
+        let around = self.scope.around().map(|it| it.class);
+        for (class, position) in around.zip(positions) {
             if is_permitted(access.of_body(position))? {
                 return Ok(Some(class).filter(|&it| it != self.class.this_class()));
             }
@@ -174,7 +175,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         if self.is_early() {
             return Ok(false);
         }
-        for it in self.around() {
+        for it in self.scope.around() {
             if it.class == host {
                 return Ok(it.context == CodeContext::Instance);
             }

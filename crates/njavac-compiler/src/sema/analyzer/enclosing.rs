@@ -14,15 +14,9 @@ use crate::span::Span;
 use crate::types::{CodeContext, SurroundingClass};
 
 impl MethodAnalyzer<'_, '_, '_> {
-    /// The classes around the code, the own one first.
-    pub(super) fn around(&self) -> impl Iterator<Item = SurroundingClass> {
-        let this_class = self.class.this_class();
-        self.class.classes.around(this_class, self.context)
-    }
-
     /// Which instance of `target`, which is around the code, the code has.
     pub(super) fn context_in(&self, target: ClassId) -> CodeContext {
-        let found = self.around().find(|it| it.class == target);
+        let found = self.scope.around().find(|it| it.class == target);
         found.expect("the class is around the code").context
     }
 
@@ -73,17 +67,17 @@ impl MethodAnalyzer<'_, '_, '_> {
         let class = self.scope.resolve_class(name, span)?;
         let refuse = |message: String| Err(Diagnostic::semantic(span, message).into());
         let simple_name = &name.name.text;
-        let mut enclosing = self.scope.enclosing_classes();
-        let Some(target) = enclosing.find(|&it| ClassType::Source(it) == class) else {
+        let mut around = self.scope.around();
+        let Some(target) = around.find(|it| ClassType::Source(it.class) == class) else {
             return refuse(format!("`{simple_name}` does not enclose the code"));
         };
-        if let Some(problem) = self.why_unreachable(target) {
+        if let Some(problem) = target.context.problem() {
             return refuse(format!(
                 "`{simple_name}.this` cannot be referenced {problem}"
             ));
         }
-        self.use_instance(target);
-        Ok(self.class.classes.type_in_body(target).into())
+        self.use_instance(target.class);
+        Ok(self.class.classes.type_in_body(target.class).into())
     }
 
     /// Whether `expr` is `C.this` for the innermost class `C`, parenthesized or not.
@@ -140,13 +134,12 @@ impl MethodAnalyzer<'_, '_, '_> {
     }
 
     /// The enclosing instance for `inner`, called `name`, without a qualifier: that of the
-    /// class around a local class, or of the innermost class from `innermost` outwards of
-    /// which `inner` is a member (JLS 25 §8.8.7.1, §15.9.2). None if `inner` takes no
-    /// enclosing instance.
+    /// class around a local class, or of the first class of `around` of which `inner` is a
+    /// member (JLS 25 §8.8.7.1, §15.9.2). None if `inner` takes no enclosing instance.
     pub(super) fn implicit_instance(
         &mut self,
         inner: ClassType,
-        innermost: Option<ClassId>,
+        around: impl Iterator<Item = SurroundingClass>,
         name: &Name,
     ) -> SemaResult<Option<EnclosingInstance>> {
         let classes = self.class.classes;
@@ -182,7 +175,7 @@ impl MethodAnalyzer<'_, '_, '_> {
                 name.expect("the source names the class")
             }
         };
-        for class in std::iter::successors(innermost, |&it| classes.outer(it)) {
+        for SurroundingClass { class, context, .. } in around {
             let access = self.scope.access;
             let members = member_classes(classes, ClassType::Source(class), simple_name, access)?;
             // Class files can disagree about the class of which `inner` is a member.
@@ -190,7 +183,7 @@ impl MethodAnalyzer<'_, '_, '_> {
                 it.class == binary_name && it.outer.as_deref() == Some(outer)
             };
             if members.iter().any(is_member) {
-                if self.why_unreachable(class).is_some() {
+                if context != CodeContext::Instance {
                     break;
                 }
                 self.use_instance(class);
@@ -212,8 +205,8 @@ impl MethodAnalyzer<'_, '_, '_> {
         let classes = self.class.classes;
         let Some(qualifier) = qualifier else {
             let name = self.class_name_at(superclass, span);
-            let innermost = classes.outer(self.class.this_class());
-            let enclosing = self.implicit_instance(superclass, innermost, &name)?;
+            let around = self.scope.around().skip(1);
+            let enclosing = self.implicit_instance(superclass, around, &name)?;
             return Ok((enclosing, None));
         };
         let span = exprs.span(qualifier);

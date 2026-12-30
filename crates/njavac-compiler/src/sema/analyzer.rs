@@ -585,16 +585,11 @@ pub(super) fn analyze_method(
         expr_facts,
     );
     analyzer.declare_params(&method.params, &header.source_params)?;
-    let mut jls_reachable = true;
-    match &method.body {
-        MethodBody::Block { stmts, .. } => {
-            for stmt in stmts {
-                jls_reachable = analyzer.validate_stmt(stmt, exprs, jls_reachable)?;
-            }
-        }
+    let completes = match &method.body {
+        MethodBody::Block { stmts, .. } => analyzer.validate_stmts(stmts, exprs)?,
         MethodBody::Native | MethodBody::Abstract => return analyzer.finish(),
-    }
-    if !header.return_type.is_void() && jls_reachable {
+    };
+    if !header.return_type.is_void() && completes {
         return Err(Diagnostic::semantic(method.span, "missing return statement").into());
     }
     analyzer.finish()
@@ -603,8 +598,6 @@ pub(super) fn analyze_method(
 struct Scope {
     symbols: FxHashMap<String, ResolvedLocal>,
     active_base: usize,
-    /// The innermost local class in scope before the scope.
-    local_class: Option<ClassId>,
 }
 
 /// How the code assigns a local. One that is not `final` is effectively final unless it has
@@ -627,12 +620,10 @@ enum OuterTarget {
 
 struct MethodAnalyzer<'a, 'c, 'm> {
     class: &'c ClassContext<'c>,
-    /// Where names of classes occur, with the local classes in scope there.
+    /// The current position in the code.
     scope: scope::Scope<'c>,
     mode: AnalyzerMode,
     permitted: Permitted<'c>,
-    /// Which instance of the class the analyzed code has.
-    context: CodeContext,
     /// The number of the first capture in a statement. The body of a class that is inside an
     /// expression has other numbers than the captures before it in that expression.
     first_capture: u32,
@@ -682,10 +673,9 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     ) -> Self {
         Self {
             class,
-            scope: class.scope,
+            scope: class.scope.in_member(context),
             mode: AnalyzerMode::Method { return_type },
             permitted,
-            context,
             first_capture: class.classes.types().next_capture(),
             has_outer_parameter: false,
             is_omitted: false,
@@ -698,7 +688,6 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             scopes: vec![Scope {
                 symbols: FxHashMap::default(),
                 active_base: 0,
-                local_class: None,
             }],
             active_vars: Vec::new(),
             blank_final_count: 0,
@@ -842,13 +831,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                         continue;
                     }
                     self.mode = AnalyzerMode::Initializer { current_order };
-                    self.enter_scope();
-                    let mut jls_reachable = true;
-                    for stmt in &block.body {
-                        jls_reachable = self.validate_stmt(stmt, exprs, jls_reachable)?;
-                    }
-                    self.exit_scope();
-                    if !jls_reachable {
+                    if !self.validate_block(&block.body, exprs)? {
                         return Err(Diagnostic::semantic(
                             block.span,
                             "initializer must be able to complete normally",
@@ -1004,17 +987,17 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
 
     /// Whether the code runs before the constructor call returns, when `this` is uninitialized.
     fn is_early(&self) -> bool {
-        self.context == CodeContext::EarlyConstruction
+        self.scope.innermost().context == CodeContext::EarlyConstruction
     }
 
     /// Whether the code is in a static member.
     fn is_static(&self) -> bool {
-        self.context == CodeContext::Static
+        self.scope.innermost().context == CodeContext::Static
     }
 
     /// From here on, `this` is initialized.
     fn finish_early_construction(&mut self) {
-        self.context = CodeContext::Instance;
+        self.scope.innermost_mut().context = CodeContext::Instance;
     }
 
     fn vacuous(&self) -> DaDuState {
@@ -1030,7 +1013,6 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         self.scopes.push(Scope {
             symbols: FxHashMap::default(),
             active_base: self.active_vars.len(),
-            local_class: self.scope.local_class,
         });
     }
 
@@ -1038,7 +1020,6 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         let scope = self.scopes.pop().expect("scope stack underflow");
         assert!(!self.scopes.is_empty(), "cannot exit the root scope");
         debug_assert!(scope.active_base >= self.blank_final_count);
-        self.scope.local_class = scope.local_class;
         self.active_vars.truncate(scope.active_base);
         self.flow.truncate_above(scope.active_base);
     }
@@ -1799,11 +1780,21 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     /// Validate the statements of a scope. Return whether the last one can complete normally.
     fn validate_block(&mut self, stmts: &'m [Stmt], exprs: &ExprArena) -> SemaResult<bool> {
         self.enter_scope();
-        let mut reachable = true;
-        for inner in stmts {
-            reachable = self.validate_stmt(inner, exprs, reachable)?;
-        }
+        let completes = self.validate_stmts(stmts, exprs)?;
         self.exit_scope();
+        Ok(completes)
+    }
+
+    /// Validate the statements of a block, or of a group of a `switch` block. Return whether the
+    /// last one can complete normally. The scope of a local class ends with them (JLS 25 §6.3),
+    /// that of a local variable with the block.
+    fn validate_stmts(&mut self, stmts: &'m [Stmt], exprs: &ExprArena) -> SemaResult<bool> {
+        let local_class = self.scope.innermost().local_class;
+        let mut reachable = true;
+        for stmt in stmts {
+            reachable = self.validate_stmt(stmt, exprs, reachable)?;
+        }
+        self.scope.innermost_mut().local_class = local_class;
         Ok(reachable)
     }
 
@@ -2369,13 +2360,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                         SwitchForm::Rules => direct_entry.clone(),
                     };
 
-                    let mut group_jls_reachable = true;
-                    let local_class = self.scope.local_class;
-                    for inner in &group.stmts {
-                        group_jls_reachable =
-                            self.validate_stmt(inner, exprs, group_jls_reachable)?;
-                    }
-                    self.scope.local_class = local_class;
+                    let group_jls_reachable = self.validate_stmts(&group.stmts, exprs)?;
                     match form {
                         SwitchForm::Groups => {
                             exit = self.flow.clone();
@@ -2463,7 +2448,7 @@ mod tests {
             fields,
         };
         ClassContext {
-            scope: Scope::outside(classes, &UNIT),
+            scope: Scope::body(classes, &UNIT, members[0].get().unwrap().id, &[]),
             classes,
             members: members[0].get().unwrap(),
             fields,

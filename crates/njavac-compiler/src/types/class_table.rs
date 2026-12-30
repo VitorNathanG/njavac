@@ -121,8 +121,23 @@ pub(crate) struct SurroundingClass {
     /// Which instance of the class the code has. It is `Static` for each class around a `static`
     /// member, a `static` class or an interface that contains the code.
     pub(crate) context: CodeContext,
-    /// Whether the member of the class that contains the code is `static`.
+    /// Whether a `static` method or initializer of the class contains the code. A `static` member
+    /// class is none.
     pub(crate) is_in_static_member: bool,
+    /// The innermost local class that this member declares and that is in scope in the code.
+    pub(crate) local_class: Option<ClassId>,
+}
+
+impl SurroundingClass {
+    /// The class `class` for code in its body, before any local class in the same member.
+    pub(crate) fn new(class: ClassId, context: CodeContext) -> Self {
+        Self {
+            class,
+            context,
+            is_in_static_member: context == CodeContext::Static,
+            local_class: None,
+        }
+    }
 }
 
 /// The direct supertypes of a source class.
@@ -810,36 +825,38 @@ impl<'l> ClassTable<'l> {
     /// The class of the immediately enclosing instance of `class`, if `class` is an inner
     /// class (JLS 25 §8.1.3).
     pub(crate) fn instance_outer(&self, class: ClassId) -> Option<ClassId> {
-        let mut around = self.around(class, CodeContext::Instance).skip(1);
-        let outer = around.find(|it| it.context == CodeContext::Instance);
+        let own = SurroundingClass::new(class, CodeContext::Instance);
+        let outer = self
+            .around(own)
+            .skip(1)
+            .find(|it| it.context == CodeContext::Instance);
         outer.map(|it| it.class)
     }
 
-    /// The classes whose bodies contain some code, from `innermost` outwards. In its body, the
-    /// code has the context `context`.
+    /// The classes whose bodies contain some code, from `innermost` outwards.
     pub(crate) fn around(
         &self,
-        innermost: ClassId,
-        context: CodeContext,
+        innermost: SurroundingClass,
     ) -> impl Iterator<Item = SurroundingClass> {
-        let of = |class, context| SurroundingClass {
-            class,
-            context,
-            is_in_static_member: context == CodeContext::Static,
+        std::iter::successors(Some(innermost), |inner| self.next_around(inner))
+    }
+
+    /// The next class outwards from `inner`, for the same code.
+    pub(crate) fn next_around(&self, inner: &SurroundingClass) -> Option<SurroundingClass> {
+        let entry = &self.entries[inner.class.index()];
+        let mut outer = match entry.place {
+            DeclarationPlace::TopLevel => return None,
+            DeclarationPlace::Member(outer) => SurroundingClass::new(outer, CodeContext::Instance),
+            DeclarationPlace::Local(outer, scope) => SurroundingClass {
+                // A local class is in scope in its own declaration (JLS 25 §6.3).
+                local_class: Some(inner.class),
+                ..SurroundingClass::new(outer, scope.context)
+            },
         };
-        std::iter::successors(Some(of(innermost, context)), move |inner| {
-            let entry = &self.entries[inner.class.index()];
-            let (outer, context) = match entry.place {
-                DeclarationPlace::TopLevel => return None,
-                DeclarationPlace::Member(outer) => (outer, CodeContext::Instance),
-                DeclarationPlace::Local(outer, scope) => (outer, scope.context),
-            };
-            let mut outer = of(outer, context);
-            if entry.is_static || inner.context == CodeContext::Static {
-                outer.context = CodeContext::Static;
-            }
-            Some(outer)
-        })
+        if entry.is_static || inner.context == CodeContext::Static {
+            outer.context = CodeContext::Static;
+        }
+        Some(outer)
     }
 
     /// The class of the immediately enclosing instance of an inner class of the source or of a

@@ -81,8 +81,8 @@ use crate::source_type::{
 };
 use crate::span::Span;
 use crate::types::{
-    ArrayType, ClassTable, ClassTableError, CodeContext, InducedClass, LocalScope, Type,
-    erased_type, join_package,
+    ArrayType, ClassTable, ClassTableError, CodeContext, InducedClass, LocalScope,
+    SurroundingClass, Type, erased_type, join_package,
 };
 use accessor::{Accessors, NAME_PREFIX};
 use analyzer::AnalyzedConstructor;
@@ -1591,7 +1591,7 @@ fn outer_field<'f>(
     if !is_read && !supertypes.iter().any(|it| it.record.name == SERIALIZABLE) {
         return Ok(None);
     }
-    let around = classes.around(outer, CodeContext::Instance);
+    let around = classes.around(SurroundingClass::new(outer, CodeContext::Instance));
     let around = around.take_while(|it| it.context != CodeContext::Static);
     let mut name = format!("this${}", around.count() - 1);
     let ty = Type::Class(ClassType::Source(outer));
@@ -2425,7 +2425,7 @@ fn collect_class_headers(
     fields: &Fields,
 ) -> SemaResult<ClassMembers> {
     let classes = scope.classes;
-    let class_id = scope.this_class();
+    let class_id = scope.innermost().class;
     let outer = classes.instance_outer(class_id);
     let first_field = fields.start(class_id);
     let mut next_field = first_field;
@@ -4057,7 +4057,7 @@ mod tests {
             fields: &fields,
         };
         let class_ctx = super::ClassContext {
-            scope: super::Scope::outside(&classes, &unit),
+            scope: super::Scope::body(&classes, &unit, this_class, &[]),
             classes: &classes,
             members: members[0].get().unwrap(),
             fields: &fields,

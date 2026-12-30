@@ -440,7 +440,7 @@ impl<'a> Members<'a> {
         mut environment: Option<&Environment<'_>>,
         name: &Name,
     ) -> SemaResult<Option<NamedVariable<'a>>> {
-        for class in scope.enclosing_classes() {
+        for class in scope.around().map(|it| it.class) {
             let found = self.find_field(self.classes.type_in_body(class), name, scope.access)?;
             if let Some(field) = found {
                 return Ok(Some(NamedVariable::Field(class, field)));

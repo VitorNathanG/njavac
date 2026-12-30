@@ -25,7 +25,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             return Err(Diagnostic::unsupported_semantic(span, message).into());
         }
         let class = self.class.classes.at(position);
-        self.scope.local_class = Some(class);
+        self.scope.innermost_mut().local_class = Some(class);
         let environment = self.environment(class, None);
         self.class.analyze_local_class(
             &environment,
@@ -145,7 +145,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     /// if no other static context is between (JLS 25 §8.8.7.1, §15.9.2).
     pub(super) fn shares_static_context(&self, class: ClassId) -> bool {
         let declaring = self.class.classes.outer(class);
-        let mut inside = self.around().take_while(|it| Some(it.class) != declaring);
+        let mut inside = self
+            .scope
+            .around()
+            .take_while(|it| Some(it.class) != declaring);
         inside.all(|it| !it.is_in_static_member)
     }
 }
