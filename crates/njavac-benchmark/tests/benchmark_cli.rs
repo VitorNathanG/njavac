@@ -285,6 +285,90 @@ fn the_speed_counts_the_lines_of_all_fixtures_and_compares_them_with_a_minimum()
     std::fs::remove_dir_all(directory).unwrap();
 }
 
+#[test]
+fn a_comparison_names_each_program_with_another_result() {
+    let directory = test_directory("compare");
+    let programs = directory.join("programs");
+    write_tree(
+        &programs,
+        &[
+            ("fixtures/Bytes.java", ""),
+            ("fixtures/Linked/Linked.java", ""),
+            ("fixtures/Linked/class-path/Lib.java", ""),
+            ("fixtures/Name.java", ""),
+            ("fixtures/Pair/Pair.java", ""),
+            ("fixtures/Pair/Part.java", ""),
+            ("corpus/Printed.java", ""),
+            ("corpus/Refused.java", ""),
+            ("corpus/Same.java", ""),
+            ("corpus/Status.java", ""),
+        ],
+    );
+    // Each version writes classes or a message for the source files after `-d DIRECTORY`.
+    let compiler = |name: &str, bytes: &str, class: &str, message: &str, status: &str| {
+        let body = format!(
+            "cd \"$2\" && shift 2; case \"$*\" in \
+             */Bytes.java) printf {bytes} >Bytes.class;; \
+             -cp*/Linked.java) touch Linked.class;; \
+             */Name.java) touch {class}.class;; \
+             */Printed.java) echo {message};; \
+             */Pair.java*/Part.java) touch Pair.class Part.class;; \
+             */Refused.java) printf 'same line\\n{message}\\n' >&2; exit 1;; \
+             */Same.java) printf same >Same.class;; \
+             */Status.java) echo 'status {status}' >&2; exit {status};; \
+             *) exit 9;; esac"
+        );
+        script(&directory, name, &body)
+    };
+    let base = compiler("base", "abcd", "Name", "old", "1");
+    let current = compiler("current", "abxd", "Other", "new", "0");
+    let observer = directory.join("Observe.java");
+    std::fs::write(&observer, "").unwrap();
+    let replies = Replies::new(&directory, "java").compiled("Lib", &[("Lib", b"library")]);
+    let java = replies.java(&directory, "java", &source_worker(&observer), None);
+    let compare = |current: &Path, path: Option<&Path>| {
+        Command::new(env!("CARGO_BIN_EXE_benchmark"))
+            .arg("--compare")
+            .arg(&base)
+            .arg("--njavac")
+            .arg(current)
+            .arg("--javac")
+            .arg(&java)
+            .arg("--java")
+            .arg(&java)
+            .arg("--observer")
+            .arg(&observer)
+            .args(path)
+            .current_dir(&programs)
+            .output()
+            .unwrap()
+    };
+
+    let output = compare(&base, None);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "8 programs, of which the base compiles 6\nall results are equal\n"
+    );
+
+    let output = compare(&current, None);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "  DIFFERENT  fixtures/Bytes.java  (class Bytes from byte 2)\n\
+         \x20 DIFFERENT  fixtures/Name.java  (missing class Name)\n\
+         \x20 DIFFERENT  corpus/Printed.java  (`old` -> `new`)\n\
+         \x20 DIFFERENT  corpus/Refused.java  (`old` -> `new`)\n\
+         \x20 DIFFERENT  corpus/Status.java  (exit status: 1: status 1 -> exit status: 0: status 0)\n\
+         8 programs, of which the base compiles 6\n"
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("5/8 programs"));
+
+    let same = Path::new("corpus/Same.java");
+    assert!(compare(&current, Some(same)).status.success());
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 fn quote(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', "'\"'\"'"))
 }

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
 use njavac_observe::{ClassSet, Observation, Refusal, SourcePosition, Termination};
 
@@ -13,7 +13,7 @@ use super::correctness::{
 };
 use super::fixture::{Fixture, discover};
 
-const ROOT: &str = "corpus";
+pub(super) const ROOT: &str = "corpus";
 const CODES: [&str; 7] = [
     "NJL0001", "NJP0001", "NJS0001", "NJC0001", "NJP1001", "NJS1001", "NJC1001",
 ];
@@ -347,17 +347,7 @@ fn run_candidate(
     class_path: Option<&ClassPath>,
 ) -> Result<Candidate, String> {
     let classes = directory.join("probe");
-    std::fs::create_dir_all(&classes)
-        .map_err(|error| format!("cannot create {}: {error}", classes.display()))?;
-    let mut command = Command::new(njavac);
-    command.arg("-d").arg(&classes);
-    if let Some(class_path) = class_path {
-        command.arg("-cp").arg(&class_path.directory);
-    }
-    let output = command
-        .args(&fixture.files)
-        .output()
-        .map_err(|error| format!("njavac could not start: {error}"))?;
+    let output = run_njavac(njavac, &classes, fixture, class_path)?;
     if output.status.success() {
         let classes = compile_candidate(njavac, directory, fixture, class_path)?;
         return with_library(&classes, class_path).map(Ok);
@@ -378,6 +368,26 @@ fn run_candidate(
     parse_refusal(&text)
         .map(Err)
         .ok_or_else(|| format!("njavac gave no single diagnostic: {}", text.trim()))
+}
+
+/// Run `njavac` for `fixture` with the new directory `classes` for its output.
+pub(super) fn run_njavac(
+    njavac: &str,
+    classes: &Path,
+    fixture: &Fixture,
+    class_path: Option<&ClassPath>,
+) -> Result<Output, String> {
+    std::fs::create_dir_all(classes)
+        .map_err(|error| format!("cannot create {}: {error}", classes.display()))?;
+    let mut command = Command::new(njavac);
+    command.arg("-d").arg(classes);
+    if let Some(class_path) = class_path {
+        command.arg("-cp").arg(&class_path.directory);
+    }
+    command
+        .args(&fixture.files)
+        .output()
+        .map_err(|error| format!("{njavac} could not start: {error}"))
 }
 
 /// The only diagnostic in the messages of `njavac`: `njavac: FILE:LINE:COLUMN: error[CODE]: ...`.

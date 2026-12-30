@@ -6,6 +6,7 @@
 #   make corpus [FILE=corpus/x]                    # programs that the compilers refuse or treat differently
 #   make fmt                                       # format all Rust with the pinned toolchain
 #   make gate                                      # everything before a commit: make ci, then make speed
+#   make compare BASE=commit [FILE=path]           # messages and class files of njavac against those of a commit
 #   make ci                                        # hermetic release CI build and full verification
 #   make probe       FILE=Probe.java               # disassemble a source, or a directory of sources, with reference javac via javap
 #   make inspect     FILE=Probe.java               # compile a source, or a directory of sources, with njavac and inspect via javap
@@ -50,11 +51,15 @@ FILE      ?=
 # A compiler that hangs must fail the gate.
 HARNESS_SECONDS = 300
 TEST      ?=
+BASE      ?=
 
 EFFECTIVE_GOALS := $(if $(MAKECMDGOALS),$(MAKECMDGOALS),help)
 
+ifneq ($(strip $(BASE)),)
+$(foreach t,$(filter-out compare,$(EFFECTIVE_GOALS)),$(error $(t) does not accept BASE; use make compare BASE=$(BASE)))
+endif
 ifneq ($(strip $(FILE)),)
-$(foreach t,$(filter-out test corpus probe inspect,$(EFFECTIVE_GOALS)),$(error $(t) does not accept FILE; use make test FILE=$(FILE)))
+$(foreach t,$(filter-out test corpus compare probe inspect,$(EFFECTIVE_GOALS)),$(error $(t) does not accept FILE; use make test FILE=$(FILE)))
 ifneq ($(filter -%,$(FILE)),)
 $(error FILE must be a file or directory path, not an option: $(FILE))
 endif
@@ -69,7 +74,12 @@ $(error TEST must be a test filter pattern, not an option: $(TEST))
 endif
 endif
 
-DEV_RUN_RO = docker run --rm \
+comma := ,
+FILE_ARGUMENT = $(if $(strip $(FILE)),'$(subst ','\'',$(FILE))')
+
+# A target can add options for docker in DEV_OPTIONS.
+DEV_OPTIONS =
+DEV_RUN_RO = docker run --rm $(DEV_OPTIONS) \
 	--env CARGO_HOME=/cargo-home \
 	--mount type=bind,source="$(CURDIR)",target=/work,readonly \
 	--mount type=volume,source="$(DEV_TARGET_VOL)",target=/target \
@@ -108,7 +118,7 @@ SELECT_SOURCES_SH = mkdir "$$d/classes" "$$d/class-path"; \
 	  fi; \
 	fi
 
-# Build the harness and run it in the mode $(1), for FILE if there is one.
+# Build the harness and run it with the arguments $(1).
 define RUN_HARNESS
 	@$(DEV_RUN_RO) sh -eu -c ' \
 	  logs=$$(mktemp -d); trap "rm -rf \"$$logs\"" EXIT; \
@@ -127,11 +137,11 @@ define RUN_HARNESS
 	  timeout $(HARNESS_SECONDS) "$$logs/bin/benchmark" \
 	    --njavac "$$logs/bin/njavac" \
 	    --observer "$$obs_dir" \
-	    "$$1" $${2:+"$$2"} \
-	' _ $(1) '$(subst ','\'',$(FILE))'
+	    "$$@" \
+	' _ $(1)
 endef
 
-.PHONY: help dev-image image test corpus fmt gate ci probe inspect speed benchmark benchmark-help clean-cache
+.PHONY: help dev-image image test corpus compare-base compare fmt gate ci probe inspect speed benchmark benchmark-help clean-cache
 
 help:  ## show this help
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | sed -E 's/:.*## /\t/' | sort
@@ -147,7 +157,7 @@ image:
 
 test: dev-image  ## run full compiler validation in Docker (supports FILE= or TEST= for focused runs)
 ifneq ($(strip $(FILE)),)
-	$(call RUN_HARNESS,--no-performance)
+	$(call RUN_HARNESS,--no-performance $(FILE_ARGUMENT))
 else ifneq ($(strip $(TEST)),)
 	@$(DEV_RUN_RO) sh -eu -c ' \
 	  exec 9>/target/.dev.lock; flock 9; \
@@ -188,7 +198,49 @@ else
 endif
 
 corpus: dev-image  ## run the programs that the compilers refuse or treat differently (supports FILE=)
-	$(call RUN_HARNESS,--corpus)
+	$(call RUN_HARNESS,--corpus $(FILE_ARGUMENT))
+
+# The compiler of BASE is kept in COMPARE_DIR; a new development image builds it again. FILE can be
+# outside the checkout. A directory keeps its name, because one with a source file of its name is one
+# program. For a file, its directory shows whether it belongs to such a program.
+ifneq ($(filter compare compare-base,$(EFFECTIVE_GOALS)),)
+COMPARE_COMMIT := $(shell git rev-parse --verify --quiet --end-of-options '$(subst ','\'',$(BASE))^{commit}')
+ifeq ($(COMPARE_COMMIT),)
+$(error BASE must name a commit: make compare BASE=<commit> [FILE=<directory or .java>])
+endif
+COMPARE_DIR := /target/compare/$(COMPARE_COMMIT)-$(DEV_IMAGE_TAG)
+ifneq ($(strip $(FILE)),)
+COMPARE_SOURCE := $(shell test -e $(FILE_ARGUMENT) && realpath $(FILE_ARGUMENT))
+ifeq ($(COMPARE_SOURCE),)
+$(error FILE does not exist: $(FILE))
+endif
+COMPARE_SOURCE := '$(subst ','\'',$(COMPARE_SOURCE))'
+COMPARE_NAME   := $(shell test -d $(COMPARE_SOURCE) || basename $(COMPARE_SOURCE))
+ifneq ($(COMPARE_NAME),)
+COMPARE_SOURCE := $(shell dirname $(COMPARE_SOURCE))
+COMPARE_SOURCE := '$(subst ','\'',$(COMPARE_SOURCE))'
+endif
+COMPARE_TARGET := '/given-programs/$(subst ','\'',$(shell basename $(COMPARE_SOURCE)))'
+endif
+endif
+
+# The lock comes before the sources: they get the current time, and cargo builds only sources that
+# are newer than its last build, which can be one of another commit.
+compare-base: DEV_OPTIONS = --interactive
+compare-base: dev-image
+	@git archive --format=tar "$(COMPARE_COMMIT)" | $(DEV_RUN_RO) sh -eu -c ' \
+	  exec 9>/target/.dev.lock; flock 9; \
+	  if [ -x "$$1/njavac" ]; then exit; fi; \
+	  mkdir /tmp/base; tar -xmf - -C /tmp/base; cd /tmp/base; \
+	  cargo build --quiet --locked --bin njavac --target-dir /target/compare/build; \
+	  mkdir -p "$$1"; \
+	  cp /target/compare/build/debug/njavac "$$1/njavac.new"; \
+	  mv "$$1/njavac.new" "$$1/njavac" \
+	' _ "$(COMPARE_DIR)"
+
+compare: DEV_OPTIONS = $(if $(COMPARE_SOURCE),--mount type=bind$(comma)source=$(COMPARE_SOURCE)$(comma)target=$(COMPARE_TARGET)$(comma)readonly)
+compare: compare-base  ## compare njavac with that of a commit: make compare BASE=HEAD (supports FILE=)
+	$(call RUN_HARNESS,--compare "$(COMPARE_DIR)/njavac" $(COMPARE_TARGET)$(if $(COMPARE_NAME),/'$(subst ','\'',$(COMPARE_NAME))'))
 
 fmt: dev-image  ## format all Rust with the pinned Docker toolchain
 	docker run --rm \
