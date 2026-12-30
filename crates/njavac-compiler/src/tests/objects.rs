@@ -194,6 +194,7 @@ fn constructor_declarations_and_calls_are_checked() {
                 &[
                     "Negative() { return; int x; }",
                     "Negative() { while (true) {} super(); }",
+                    "Negative() { super(); return; super(); }",
                 ],
             ),
             (

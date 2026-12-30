@@ -41,7 +41,7 @@ fn exceptions_leave_if_the_finally_block_completes() {
 }
 
 #[test]
-fn a_statement_completes_if_its_finally_block_does_too() {
+fn a_statement_completes_if_its_finally_block_does_too_or_a_jump_reaches_its_end() {
     let library = jdk();
     accept_members(
         &library,
@@ -51,8 +51,15 @@ fn a_statement_completes_if_its_finally_block_does_too() {
             "int m() { while (true) { try { return 1; } finally { break; } } return 2; }",
             "int m(boolean b) { while (true) { try { if (b) continue; break; } finally { n(); } } return 1; }",
             "int m() { do { try { continue; } finally { return 1; } } while (false); }",
+            "int m(boolean b) { while (b) continue; do { return 1; } while (false); }",
+            "void m() { L: do { while (true) { continue L; } } while (false); n(); }",
+            // The jumps stay if the `finally` block completes, and those of that block count, too.
+            "int m(boolean b) { L: { if (b) break L; try { n(); } finally { n(); } return 1; } return 2; }",
+            "int m(boolean b) { L: { try { n(); } finally { if (b) break L; } return 1; } return 2; }",
             "int m() { while (true) { try { try { break; } finally { n(); } } finally { n(); } } return 1; }",
             "void m() { L: try { return; } finally { break L; } n(); }",
+            // The jump before the inner statement still leaves the outer one.
+            "int m(boolean b) { L: { if (b) break L; try { break L; } finally { return 1; } } return 2; }",
             "void m(int a) { switch (a) { case 1: try { break; } finally { n(); } default: return; } n(); }",
         ],
     );
@@ -67,6 +74,11 @@ fn a_statement_completes_if_its_finally_block_does_too() {
             "void m() { L: { try { break L; } finally { while (true) n(); } } ¦n(); }",
             "void m() { L: { try { try { break L; } finally { n(); } } finally { return; } } ¦n(); }",
             "void m() { try { } finally { return; ¦n(); } }",
+            // Only the statement before the endless loop can be left.
+            "void m(boolean b) { while (true) { if (b) break; } while (true) { n(); } ¦n(); }",
+            "void m(boolean b) { L: { if (b) break L; } while (true) { n(); } ¦n(); }",
+            "void m(int a) { switch (a) { case 1: break; } while (true) { n(); } ¦n(); }",
+            "void m(boolean b) { do { if (b) continue; return; } while (true); ¦n(); }",
         ],
     );
     refuse_members(
