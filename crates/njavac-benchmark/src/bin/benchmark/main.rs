@@ -18,8 +18,13 @@ use std::process::Command;
 
 use correctness::correctness;
 use fixture::Fixture;
+use mimalloc::MiMalloc;
 use model::ReportDocument;
 use njavac::Library;
+
+/// That of the command, so that a compilation in this process takes the same time.
+#[global_allocator]
+static ALLOCATOR: MiMalloc = MiMalloc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {

@@ -30,7 +30,6 @@ Several rules of the language are written more than once, each time with its own
 
 `make speed` must show at least 250 thousand lines per second with files on the reference machine. Compare it before and after each entry here, with the same fixtures.
 
-- Get memory from the system in larger parts and keep it until the process ends. A compilation in a new process now asks for each page when it first uses it, and again after memory was given back. Compare settings of the system allocator with another allocator, by time and by the largest memory use, also for one small file. The library crates keep the allocator of the program that uses them.
 - Allocate less in the analysis and the lexer. Count the allocations of each stage with `make benchmark`, and begin with those that copy names, descriptors and variable states. Nesting depth must not fall.
 
 ### Types and conversions

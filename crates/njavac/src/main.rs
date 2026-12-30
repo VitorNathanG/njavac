@@ -19,7 +19,13 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use mimalloc::MiMalloc;
 use njavac::{Library, SourceUnit};
+
+/// A process that compiles once takes less time with it than with the allocator of the system. The
+/// library leaves the choice to its user.
+#[global_allocator]
+static ALLOCATOR: MiMalloc = MiMalloc;
 
 const USAGE: &str =
     "usage: njavac [--system <jdk>] [-cp <path>] [-d <dir>] <file.java> [<file.java> ...]";
