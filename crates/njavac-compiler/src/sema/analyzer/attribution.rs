@@ -102,8 +102,27 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     ) -> ConstantFact {
         let (constant, flow) = self.eval_expr_facts(exprs, expr, ty);
         self.expr_facts
-            .record_expr(expr, ty, attribution, constant.clone(), flow);
+            .record_expr(expr, Some(ty), attribution, constant.clone(), flow);
         constant
+    }
+
+    /// Record an expression that gets its type from its context, which `expected` describes.
+    fn record_without_type(
+        &mut self,
+        expr: ExprId,
+        expected: &Expected,
+        exprs: &ExprArena,
+        attribution: DirectAttribution,
+    ) {
+        let (constant, flow) = match *expected {
+            Expected::Assignment(target, _) => self.eval_expr_facts(exprs, expr, target),
+            Expected::Argument => (ConstantFact::NonConstant, BooleanFlow::Dynamic),
+            Expected::Standalone | Expected::Cast(_) => {
+                unreachable!("the context gives no type")
+            }
+        };
+        self.expr_facts
+            .record_expr(expr, None, attribution, constant, flow);
     }
 
     fn const_bool_flow(&self, value: bool, after: super::DaDuState) -> BoolFlowState {
@@ -125,8 +144,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         expr: ExprId,
         exprs: &ExprArena,
     ) -> SemaResult<SourceType> {
-        let (ty, _) = self.validate_expr(expr, exprs)?;
-        Ok(ty)
+        let (ty, _) = self.validate_expr(expr, &Expected::Standalone, exprs)?;
+        Ok(own_type(ty))
     }
 
     /// Record a call whose expression has type `ty`.
@@ -484,11 +503,12 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Ok(self.class.classes.superclass(class))
     }
 
-    pub(super) fn validate_expr(
+    fn validate_expr(
         &mut self,
         expr: ExprId,
+        expected: &Expected,
         exprs: &ExprArena,
-    ) -> SemaResult<(SourceType, Option<BoolFlowState>)> {
+    ) -> SemaResult<Validated> {
         match &exprs[expr] {
             ExprKind::IntLit(_)
             | ExprKind::LongLit(_)
@@ -508,17 +528,17 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     _ => unreachable!(),
                 };
                 self.record_expr_facts(expr, exprs, ty, DirectAttribution::Leaf);
-                Ok((ty, None))
+                Ok((Some(ty), None))
             }
             ExprKind::BoolLit(value) => {
                 let ty: SourceType = PrimitiveType::Boolean.into();
                 self.record_expr_facts(expr, exprs, ty, DirectAttribution::Leaf);
                 let bool_state = self.const_bool_flow(*value, self.flow.clone());
-                Ok((ty, Some(bool_state)))
+                Ok((Some(ty), Some(bool_state)))
             }
             ExprKind::ClassLiteral(ty) => {
                 let ty = self.validate_class_literal(expr, ty, exprs)?;
-                Ok((ty, None))
+                Ok((Some(ty), None))
             }
             ExprKind::Name(name) => {
                 let ty = self.read_name(expr, name)?;
@@ -528,7 +548,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             ExprKind::This(Some(name)) => {
                 let ty = self.validate_qualified_this(name)?;
                 self.record_expr_facts(expr, exprs, ty, DirectAttribution::Leaf);
-                Ok((ty, None))
+                Ok((Some(ty), None))
             }
             ExprKind::This(None) => {
                 if !self.has_this {
@@ -547,7 +567,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 }
                 let ty = self.this_type();
                 self.record_expr_facts(expr, exprs, ty, DirectAttribution::Leaf);
-                Ok((ty, None))
+                Ok((Some(ty), None))
             }
             ExprKind::Super(_) => unreachable!("`super` is only a qualifier"),
             ExprKind::Select { .. } | ExprKind::Index { .. } => {
@@ -555,11 +575,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             }
             ExprKind::NewObject(new_object) => {
                 let ty = self.validate_new_object(expr, new_object, exprs)?;
-                Ok((ty, None))
+                Ok((Some(ty), None))
             }
             ExprKind::NewArray(new_array) => {
                 let ty = self.validate_new_array(expr, new_array, exprs)?;
-                Ok((ty, None))
+                Ok((Some(ty), None))
             }
             ExprKind::Unary {
                 op: UnaryOp::Not,
@@ -569,12 +589,16 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 self.validate_unary_non_not(expr, *op, *inner, exprs)
             }
             ExprKind::Paren(inner) => {
-                let (ty, inner_bool) = self.validate_expr(*inner, exprs)?;
+                let (ty, inner_bool) = self.validate_expr(*inner, expected, exprs)?;
+                let Some(ty) = ty else {
+                    self.record_without_type(expr, expected, exprs, DirectAttribution::Leaf);
+                    return Ok((None, None));
+                };
                 self.record_expr_facts(expr, exprs, ty, DirectAttribution::Leaf);
                 if !ty.is_boolean() {
-                    return Ok((ty, None));
+                    return Ok((Some(ty), None));
                 }
-                Ok((ty, inner_bool))
+                Ok((Some(ty), inner_bool))
             }
             ExprKind::Cast { ty, expr: inner } => {
                 let target = (*ty).into();
@@ -586,7 +610,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             }
             ExprKind::ReferenceCast { ty, expr: inner } => {
                 let ty = self.validate_reference_cast(expr, ty, *inner, exprs)?;
-                Ok((ty, None))
+                Ok((Some(ty), None))
             }
             ExprKind::InstanceOf { expr: inner, ty } => {
                 let attribution = self.validate_instance_of(ty, *inner, exprs)?;
@@ -616,13 +640,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 Ok(self.finish_leaf_expr(ty, constant))
             }
             ExprKind::Logical { .. } => self.validate_logical(expr, exprs),
-            ExprKind::Conditional { .. } => self.validate_conditional(expr, exprs),
+            ExprKind::Conditional { .. } => self.validate_conditional(expr, expected, exprs),
             ExprKind::Assign { .. } => self.validate_assign(expr, exprs),
             ExprKind::CompoundAssign { .. } => self.validate_compound_assign(expr, exprs),
             ExprKind::Update { target, .. } => self.validate_update(expr, *target, exprs),
             ExprKind::Call { target, args } => {
-                let result = match self.cast_operand {
-                    Some((operand, target)) if operand == expr => ResultUse::Cast(target),
+                let result = match *expected {
+                    Expected::Cast(target) => ResultUse::Cast(target),
                     _ => ResultUse::Value,
                 };
                 let return_type = self.validate_call(expr, *target, args, exprs, result)?;
@@ -668,8 +692,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         target: SourceType,
         exprs: &ExprArena,
     ) -> SemaResult<SourceType> {
-        self.cast_operand = Some((exprs.unwrap_parens(operand), target));
-        self.validate_expr_value(operand, exprs)
+        let (ty, _) = self.validate_expr(operand, &Expected::Cast(target), exprs)?;
+        Ok(own_type(ty))
     }
 
     /// Validate a cast to a class, interface, or array type (JLS 25 §15.16).
@@ -890,8 +914,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         exprs: &ExprArena,
         context: &str,
     ) -> SemaResult<BoolFlowState> {
-        let (ty, state) = self.validate_expr(expr, exprs)?;
-        if !self.unboxed(expr, ty).is_boolean() {
+        let (ty, state) = self.validate_expr(expr, &Expected::Standalone, exprs)?;
+        if !self.unboxed(expr, own_type(ty)).is_boolean() {
             let message = format!("{context} requires boolean operands");
             return Err(Diagnostic::semantic(exprs.span(expr), message).into());
         }
@@ -910,18 +934,23 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         holder: Holder,
         exprs: &ExprArena,
     ) -> SemaResult<SourceType> {
-        let context = PolyContext::Assignment(target, holder);
-        self.poly_expr = Some((exprs.unwrap_parens(expr), context));
-        let source = self.validate_expr_value(expr, exprs)?;
-        self.convert_assigned(source, target, holder, expr, exprs)?;
-        if matches!(holder, Holder::ArrayOf(_))
-            && target.is_reference()
-            && self.leave_check_to_store(expr, target, exprs)?
-        {
-            self.set_conditional_type(expr, target, SourceType::object(), exprs);
-            return Ok(SourceType::object());
+        let expected = Expected::Assignment(target, holder);
+        let (source, _) = self.validate_expr(expr, &expected, exprs)?;
+        if let Some(source) = source {
+            self.convert_assigned(source, target, holder, expr, exprs)?;
         }
-        Ok(target)
+        let is_left = matches!(holder, Holder::ArrayOf(_))
+            && target.is_reference()
+            && self.leave_check_to_store(expr, target, exprs)?;
+        let given = if is_left {
+            SourceType::object()
+        } else {
+            target
+        };
+        if source.is_none() {
+            self.set_conditional_type(expr, given, exprs);
+        }
+        Ok(given)
     }
 
     /// Remove the cast of each operand of `value` that only a lower bound makes a subtype of
@@ -954,23 +983,16 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Ok(is_left)
     }
 
-    /// Validate an argument of a call.
-    pub(super) fn validate_argument(
-        &mut self,
-        expr: ExprId,
-        exprs: &ExprArena,
-    ) -> SemaResult<SourceType> {
-        self.poly_expr = Some((exprs.unwrap_parens(expr), PolyContext::Argument));
-        self.validate_expr_value(expr, exprs)
+    /// Validate an argument of a call. A reference conditional expression gets its type later, when
+    /// its operands are converted.
+    pub(super) fn validate_argument(&mut self, expr: ExprId, exprs: &ExprArena) -> SemaResult<()> {
+        self.validate_expr(expr, &Expected::Argument, exprs)?;
+        Ok(())
     }
 
     /// Validate consecutive member selections and array accesses iteratively, so
     /// chain length never adds native recursion.
-    fn validate_postfix_chain(
-        &mut self,
-        root: ExprId,
-        exprs: &ExprArena,
-    ) -> SemaResult<(SourceType, Option<BoolFlowState>)> {
+    fn validate_postfix_chain(&mut self, root: ExprId, exprs: &ExprArena) -> SemaResult<Validated> {
         let mut steps = Vec::new();
         let mut base = root;
         while let ExprKind::Select {
@@ -1123,7 +1145,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         expr: ExprId,
         inner: ExprId,
         exprs: &ExprArena,
-    ) -> SemaResult<(SourceType, Option<BoolFlowState>)> {
+    ) -> SemaResult<Validated> {
         let inner_bool = self.validate_condition(inner, exprs, "unary `!`")?;
         let ty: SourceType = PrimitiveType::Boolean.into();
         self.record_expr_facts(expr, exprs, ty, DirectAttribution::Leaf);
@@ -1131,7 +1153,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             when_true: inner_bool.when_false,
             when_false: inner_bool.when_true,
         };
-        Ok((ty, Some(bool_state)))
+        Ok((Some(ty), Some(bool_state)))
     }
 
     fn validate_unary_non_not(
@@ -1140,7 +1162,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         op: UnaryOp,
         inner: ExprId,
         exprs: &ExprArena,
-    ) -> SemaResult<(SourceType, Option<BoolFlowState>)> {
+    ) -> SemaResult<Validated> {
         let operand_ty = self.validate_expr_value(inner, exprs)?;
         let inner_ty = self.value_type(operand_ty);
         let span = exprs.span(expr);
@@ -1153,18 +1175,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let promoted = unary_promote(inner_ty.primitive());
         self.convert_operand(inner, operand_ty, promoted);
         self.record_expr_facts(expr, exprs, promoted.into(), DirectAttribution::Leaf);
-        Ok((promoted.into(), None))
+        Ok((Some(promoted.into()), None))
     }
 
     /// Validate any binary/parenthesized expression tree iteratively so deep
     /// left- or right-associated `+` chains stay O(1) in Rust call-stack depth
     /// and O(total UTF-16 units) in time and memory while preserving strict
     /// left-to-right attribution order.
-    fn validate_binary_chain(
-        &mut self,
-        root: ExprId,
-        exprs: &ExprArena,
-    ) -> SemaResult<(SourceType, Option<BoolFlowState>)> {
+    fn validate_binary_chain(&mut self, root: ExprId, exprs: &ExprArena) -> SemaResult<Validated> {
         enum Work {
             Eval(ExprId),
             FinishParen(ExprId),
@@ -1187,7 +1205,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             if let Some(attr) = pending_attr {
                 expr_facts.record_expr(
                     expr,
-                    SourceType::string(),
+                    Some(SourceType::string()),
                     attr,
                     ConstantFact::NonConstant,
                     BooleanFlow::Dynamic,
@@ -1205,7 +1223,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             if let Some(attr) = pending_attr {
                 expr_facts.record_expr(
                     expr,
-                    SourceType::string(),
+                    Some(SourceType::string()),
                     attr,
                     fact.clone(),
                     BooleanFlow::Dynamic,
@@ -1300,7 +1318,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                                     .into_fact();
                             self.expr_facts.record_expr(
                                 expr,
-                                ty,
+                                Some(ty),
                                 DirectAttribution::StringConcat,
                                 fact.clone(),
                                 BooleanFlow::Dynamic,
@@ -1323,11 +1341,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Ok(self.finish_leaf_expr(ty, constant))
     }
 
-    fn validate_logical(
-        &mut self,
-        expr: ExprId,
-        exprs: &ExprArena,
-    ) -> SemaResult<(SourceType, Option<BoolFlowState>)> {
+    fn validate_logical(&mut self, expr: ExprId, exprs: &ExprArena) -> SemaResult<Validated> {
         let ExprKind::Logical { op, left, right } = exprs[expr] else {
             unreachable!()
         };
@@ -1369,14 +1383,15 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 when_false,
             },
         );
-        Ok((ty, Some(bool_state)))
+        Ok((Some(ty), Some(bool_state)))
     }
 
     fn validate_conditional(
         &mut self,
         expr: ExprId,
+        expected: &Expected,
         exprs: &ExprArena,
-    ) -> SemaResult<(SourceType, Option<BoolFlowState>)> {
+    ) -> SemaResult<Validated> {
         let ExprKind::Conditional {
             cond,
             then_expr,
@@ -1385,8 +1400,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         else {
             unreachable!()
         };
-        let context = self.poly_expr.take().filter(|&(it, _)| it == expr);
-        let context = context.map(|(_, context)| context);
+        // A cast gives a conditional expression no type (JLS 25 §15.25.3).
+        let expected = match expected {
+            Expected::Cast(_) => &Expected::Standalone,
+            _ => expected,
+        };
         let cond_bool = self.validate_condition(cond, exprs, "conditional condition")?;
         let post_cond = self.flow.clone();
 
@@ -1394,29 +1412,32 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let taken = self.expr_facts.boolean_flow(cond).code_free();
         self.flow = cond_bool.when_true;
         self.is_omitted = is_omitted || taken == Some(false);
-        let arm = |arm: ExprId| context.map(|context| (exprs.unwrap_parens(arm), context));
-        self.poly_expr = arm(then_expr);
-        let (then_ty, then_bool) = self.validate_expr(then_expr, exprs)?;
+        let (then_ty, then_bool) = self.validate_expr(then_expr, expected, exprs)?;
         let then_after = std::mem::replace(&mut self.flow, cond_bool.when_false);
 
         self.is_omitted = is_omitted || taken == Some(true);
-        self.poly_expr = arm(else_expr);
-        let (else_ty, else_bool) = self.validate_expr(else_expr, exprs)?;
+        let (else_ty, else_bool) = self.validate_expr(else_expr, expected, exprs)?;
         self.is_omitted = is_omitted;
         let else_after = std::mem::replace(&mut self.flow, DaDuState::entry());
 
-        let values = (
-            self.primitive_value(then_expr, then_ty, exprs),
-            self.primitive_value(else_expr, else_ty, exprs),
-        );
-        let (then_prim, else_prim) = match values {
-            (Some(t), Some(e)) if t.is_numeric() == e.is_numeric() => (t, e),
+        let value = |arm: ExprId, ty: Option<SourceType>| {
+            let ty = ty?;
+            Some((ty, self.primitive_value(arm, ty, exprs)?))
+        };
+        let values = (value(then_expr, then_ty), value(else_expr, else_ty));
+        let ((then_ty, then_prim), (else_ty, else_prim)) = match values {
+            (Some(t), Some(e)) if t.1.is_numeric() == e.1.is_numeric() => (t, e),
             _ => {
                 self.flow = intersect(then_after, &else_after);
                 let arms = [(then_expr, then_ty), (else_expr, else_ty)];
-                let ty = self.reference_conditional_type(expr, arms, context, exprs)?;
-                let kind = ConditionalKind::Reference;
-                self.record_expr_facts(expr, exprs, ty, DirectAttribution::RefConditional(kind));
+                let ty = self.reference_conditional_type(expr, arms, expected, exprs)?;
+                let attribution = DirectAttribution::RefConditional(ConditionalKind::Reference);
+                match ty {
+                    Some(ty) => {
+                        self.record_expr_facts(expr, exprs, ty, attribution);
+                    }
+                    None => self.record_without_type(expr, expected, exprs, attribution),
+                }
                 return Ok((ty, None));
             }
         };
@@ -1424,7 +1445,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             self.flow = intersect(then_after, &else_after);
             let attribution = DirectAttribution::RefConditional(ConditionalKind::Unboxable);
             self.record_expr_facts(expr, exprs, then_ty, attribution);
-            return Ok((then_ty, None));
+            return Ok((Some(then_ty), None));
         }
         if !then_prim.is_numeric() {
             self.unboxed(then_expr, then_ty);
@@ -1449,7 +1470,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     when_false,
                 },
             );
-            return Ok((ty, Some(bool_state)));
+            return Ok((Some(ty), Some(bool_state)));
         }
 
         let result_prim = conditional_numeric_type(
@@ -1463,7 +1484,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.convert_operand(else_expr, else_ty, result_prim);
         self.flow = intersect(then_after, &else_after);
         self.record_expr_facts(expr, exprs, ty, DirectAttribution::Leaf);
-        Ok((ty, None))
+        Ok((Some(ty), None))
     }
 
     /// The type of the primitive value of a boolean or numeric expression, which can have a
@@ -1479,33 +1500,39 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             Some(primitive) => primitive,
             None => unboxed_type(self.class.classes, ty.own_class()?.into())?,
         };
-        // A reference conditional can have a primitive target.
+        // A standalone one, such as one with `null`, can have a wrapper class as its type.
         let is_reference = self.expr_facts.is_reference_kind(exprs.unwrap_parens(expr));
         (!is_reference).then_some(value)
     }
 
     /// The type of a reference conditional expression with these operands (JLS 25 §15.25.3).
-    /// Converts the operands to it, except in an argument, whose type is not known yet.
+    /// Converts the operands to it, or in an assignment to the type of the target. Returns nothing
+    /// if the context gives the type. The operands of an argument are converted when the method is
+    /// known.
     /// Outside `validate_conditional`, whose stack frame repeats for nested conditionals.
     #[inline(never)]
     fn reference_conditional_type(
         &mut self,
         expr: ExprId,
-        arms: [(ExprId, SourceType); 2],
-        context: Option<PolyContext>,
+        arms: [(ExprId, Option<SourceType>); 2],
+        expected: &Expected,
         exprs: &ExprArena,
-    ) -> SemaResult<SourceType> {
-        match context {
-            Some(PolyContext::Assignment(target, holder)) => {
+    ) -> SemaResult<Option<SourceType>> {
+        match *expected {
+            Expected::Assignment(target, holder) => {
                 for (arm, ty) in arms {
-                    self.convert_assigned(ty, target, holder, arm, exprs)?;
+                    if let Some(ty) = ty {
+                        self.convert_assigned(ty, target, holder, arm, exprs)?;
+                    }
                 }
-                return Ok(target);
+                return Ok(None);
             }
             // The parameter gives the type when the method is known.
-            Some(PolyContext::Argument) => return Ok(SourceType::object()),
-            None => self.require_no_wrapper_variable(arms, exprs)?,
+            Expected::Argument => return Ok(None),
+            Expected::Standalone | Expected::Cast(_) => {}
         }
+        let arms = arms.map(|(arm, ty)| (arm, own_type(ty)));
+        self.require_no_wrapper_variable(arms, exprs)?;
         let mut operands = arms.map(|(_, ty)| ty);
         for ty in &mut operands {
             if let SourceType::Primitive(primitive) = *ty {
@@ -1539,21 +1566,17 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 self.accept_wider(arm, ty.ty().erasure(self.class.classes), exprs)?;
             }
         }
-        Ok(match arms.map(|(_, ty)| ty) {
+        Ok(Some(match arms.map(|(_, ty)| ty) {
             [variable, SourceType::Null] | [SourceType::Null, variable]
                 if variable.is_of_type_variable() =>
             {
                 variable
             }
             _ => ty.ty(),
-        })
+        }))
     }
 
-    fn validate_assign(
-        &mut self,
-        expr: ExprId,
-        exprs: &ExprArena,
-    ) -> SemaResult<(SourceType, Option<BoolFlowState>)> {
+    fn validate_assign(&mut self, expr: ExprId, exprs: &ExprArena) -> SemaResult<Validated> {
         let ExprKind::Assign { target, value } = exprs[expr] else {
             unreachable!()
         };
@@ -1749,7 +1772,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         &mut self,
         expr: ExprId,
         exprs: &ExprArena,
-    ) -> SemaResult<(SourceType, Option<BoolFlowState>)> {
+    ) -> SemaResult<Validated> {
         let ExprKind::CompoundAssign { op, target, value } = exprs[expr] else {
             unreachable!()
         };
@@ -1818,7 +1841,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         expr: ExprId,
         target: ExprId,
         exprs: &ExprArena,
-    ) -> SemaResult<(SourceType, Option<BoolFlowState>)> {
+    ) -> SemaResult<Validated> {
         let span = exprs.span(exprs.unwrap_parens(target));
         let var = &self.resolve_target(target, exprs, FieldUse::Update)?;
         self.require_target_writable(var, span)?;
@@ -1839,7 +1862,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             target_ty,
             DirectAttribution::Compound(promoted),
         );
-        Ok((target_ty, None))
+        Ok((Some(target_ty), None))
     }
 
     /// Convert the variable `target` of type `ty` to `promoted`, in which `assignment` computes,
@@ -1881,13 +1904,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
     }
 
-    fn finish_leaf_expr(
-        &self,
-        ty: SourceType,
-        constant: ConstantFact,
-    ) -> (SourceType, Option<BoolFlowState>) {
+    fn finish_leaf_expr(&self, ty: SourceType, constant: ConstantFact) -> Validated {
         if !ty.is_boolean() {
-            return (ty, None);
+            return (Some(ty), None);
         }
         let after = self.flow.clone();
         let state = if let ConstantFact::Value(CompileConstant::Primitive(
@@ -1901,7 +1920,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 when_false: after,
             }
         };
-        (ty, Some(state))
+        (Some(ty), Some(state))
     }
 
     /// The methods named `name` that a call with `argument_count` arguments on
@@ -2064,21 +2083,20 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         receiver: Option<SourceType>,
         args: &[ExprId],
         exprs: &ExprArena,
-    ) -> SemaResult<(Chosen<'c>, ArgumentTypes)> {
+    ) -> SemaResult<(Chosen<'c>, Arguments)> {
         let candidates = usable_candidates(candidates, callee, args.len())?;
-        let mut arg_types = Vec::with_capacity(args.len());
         for &arg in args {
-            arg_types.push(self.validate_argument(arg, exprs)?);
+            self.validate_argument(arg, exprs)?;
         }
-        let chosen = self.select_for(candidates, callee, receiver, args, &mut arg_types, exprs)?;
-        let arg_types = ArgumentTypes {
-            types: arg_types,
+        let chosen = self.select_for(candidates, callee, receiver, args, exprs)?;
+        let arguments = Arguments {
+            count: args.len(),
             array: chosen.created_array(self.class.classes),
         };
-        Ok((chosen, arg_types))
+        Ok((chosen, arguments))
     }
 
-    /// Select the candidate for arguments with these `types`, and convert them for it.
+    /// Select the candidate for the validated arguments `args`, and convert them for it.
     /// Outside `select_candidate`, whose stack frame repeats for nested calls.
     #[inline(never)]
     fn select_for(
@@ -2087,7 +2105,6 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         callee: Callee<'_>,
         receiver: Option<SourceType>,
         args: &[ExprId],
-        types: &mut [SourceType],
         exprs: &ExprArena,
     ) -> SemaResult<Chosen<'c>> {
         if let Some(reason) = candidates.iter().find_map(MethodCandidate::missing_type) {
@@ -2105,7 +2122,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let classes = self.class.classes;
         let call = CallTypes::new(classes, receiver, of_receiver, types_of_operands);
         let chosen = self.select_overload(candidates, callee, &call, &operands)?;
-        self.convert_arguments(&chosen, &call, args, &operands, types, exprs)?;
+        self.convert_arguments(&chosen, &call, args, &operands, exprs)?;
         Ok(chosen)
     }
 
@@ -2135,14 +2152,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// Convert the arguments for the chosen method. Reference conditional expressions among them
-    /// get their type, also in `types`.
+    /// get their type.
     fn convert_arguments(
         &mut self,
         chosen: &Chosen<'_>,
         call: &CallTypes<'_, '_>,
         args: &[ExprId],
         operands: &[Operand],
-        types: &mut [SourceType],
         exprs: &ExprArena,
     ) -> SemaResult<()> {
         let classes = self.class.classes;
@@ -2206,10 +2222,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 chosen.phase
             };
             let context = Context::Invocation(call, phase);
-            let given = self.convert_to_place(arg, operands, param.ty, context, place, exprs)?;
-            if is_conditional {
-                types[position] = given;
-            }
+            self.convert_to_place(arg, operands, param.ty, context, place, exprs)?;
         }
         Ok(())
     }
@@ -2247,7 +2260,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             }
         }
         if operands.len() > 1 {
-            self.set_conditional_type(value, SourceType::object(), given, exprs);
+            self.set_conditional_type(value, given, exprs);
         }
         Ok(given)
     }
@@ -2290,22 +2303,16 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// Give a reference conditional expression, the parentheses around it, and those among its
-    /// operands the type `ty` instead of `previous`.
-    fn set_conditional_type(
-        &mut self,
-        mut expr: ExprId,
-        previous: SourceType,
-        ty: SourceType,
-        exprs: &ExprArena,
-    ) {
+    /// operands the type `ty`.
+    fn set_conditional_type(&mut self, mut expr: ExprId, ty: SourceType, exprs: &ExprArena) {
         if !self.expr_facts.is_reference_kind(exprs.unwrap_parens(expr)) {
             return;
         }
         while let ExprKind::Paren(inner) = exprs[expr] {
-            self.expr_facts.replace_type(expr, previous, ty);
+            self.expr_facts.set_type(expr, ty);
             expr = inner;
         }
-        self.expr_facts.replace_type(expr, previous, ty);
+        self.expr_facts.set_type(expr, ty);
         let ExprKind::Conditional {
             then_expr,
             else_expr,
@@ -2314,8 +2321,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         else {
             unreachable!("the expression is a conditional one")
         };
-        self.set_conditional_type(then_expr, previous, ty, exprs);
-        self.set_conditional_type(else_expr, previous, ty, exprs);
+        self.set_conditional_type(then_expr, ty, exprs);
+        self.set_conditional_type(else_expr, ty, exprs);
     }
 
     fn select_overload(
@@ -2655,7 +2662,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             kind: CalleeKind::Method,
             name,
         };
-        let (chosen, arg_types) =
+        let (chosen, arguments) =
             self.select_candidate(candidates, callee, receiver, args, exprs)?;
         let part = match self.intersection_qualifier(qualifier) {
             Some(id) => {
@@ -2786,10 +2793,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let invocation = if is_polymorphic {
             // The descriptor has the erasure of the type variable, which is that of its first bound
             // and can differ from the type of the value (JLS 25 §15.12.3).
-            for (&arg, &ty) in args.iter().zip(&arg_types.types) {
+            for &arg in args {
+                let ty = self.expr_facts.expr_type(arg);
                 require_no_type_variable(ty, exprs.span(arg), "this call with")?;
             }
-            let params = self.polymorphic_parameters(callee, &arg_types.types)?;
+            let params = self.polymorphic_parameters(callee, args)?;
             result = result_use.of_polymorphic(result);
             ResolvedInvocation::new(
                 classes,
@@ -2801,7 +2809,6 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         } else {
             chosen.method.found.invocation(classes, owner)?
         };
-        let arguments = arg_types.arguments();
         let call = ResolvedCall::new(receiver, invocation, arguments);
         let call = self.through_accessor(host, call, is_static, is_super)?;
         Ok((call, result))
@@ -2814,12 +2821,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     fn polymorphic_parameters(
         &self,
         callee: Callee<'_>,
-        arg_types: &[SourceType],
+        args: &[ExprId],
     ) -> SemaResult<Vec<SourceType>> {
         let classes = self.class.classes;
         let mut slots = 1;
-        let mut params = Vec::with_capacity(arg_types.len());
-        for &ty in arg_types {
+        let mut params = Vec::with_capacity(args.len());
+        for &arg in args {
+            let ty = self.expr_facts.expr_type(arg);
             let param = if ty == SourceType::Null {
                 SourceType::erased(classes.class_type("java/lang/Void")?)
             } else {
@@ -2908,10 +2916,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             kind: CalleeKind::Constructor,
             name,
         };
-        let (chosen, arg_types) =
+        let (chosen, arguments) =
             self.select_candidate(candidates, callee, qualifier, args, exprs)?;
         self.check_exceptions(&chosen, ty, callee)?;
-        let call = self.constructor_call(&chosen.method, callee, caller, arg_types.arguments())?;
+        let call = self.constructor_call(&chosen.method, callee, caller, arguments)?;
         Ok((chosen.method, call))
     }
 
@@ -3610,12 +3618,27 @@ enum QualifiedSuper {
     Interface(ClassType),
 }
 
-/// The context of an expression that takes its type from it if it is a reference conditional
-/// expression (JLS 25 §15.25.3).
+/// The type of an expression, unless its context gives it, and the states of the variables after a
+/// boolean one.
+type Validated = (Option<SourceType>, Option<BoolFlowState>);
+
+/// The type `ty` of an expression whose context does not give it.
+fn own_type(ty: Option<SourceType>) -> SourceType {
+    ty.expect("only an assignment or a parameter gives an expression its type")
+}
+
+/// What the place of an expression expects of it. An assignment and a parameter give a reference
+/// conditional expression its type (JLS 25 §15.25.3).
 #[derive(Clone, Copy)]
-pub(super) enum PolyContext {
-    /// An assignment context with this type, that of a variable of the holder.
+enum Expected {
+    /// Nothing that changes the type of the expression.
+    Standalone,
+    /// The operand of a cast to this type.
+    Cast(SourceType),
+    /// A value for a variable of the holder, which has this type.
     Assignment(SourceType, Holder),
+    /// An argument, whose parameter is known when the method is selected, or a value for a variable
+    /// whose type is a type variable or an array of one.
     Argument,
 }
 
@@ -4035,21 +4058,6 @@ struct Chosen<'c> {
     result: Option<SourceType>,
     /// Whether an argument needs an unchecked conversion, or can need one.
     conversion: Relation,
-}
-
-/// The types of the arguments of a call.
-struct ArgumentTypes {
-    types: Vec<SourceType>,
-    array: Option<ArrayType>,
-}
-
-impl ArgumentTypes {
-    fn arguments(&self) -> Arguments {
-        Arguments {
-            count: self.types.len(),
-            array: self.array,
-        }
-    }
 }
 
 /// The type of the right operand of `op`, which computes in the type `promoted`.

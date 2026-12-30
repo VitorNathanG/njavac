@@ -531,6 +531,7 @@ enum DirectAttribution {
 /// declared locals and exception parameters indexed by `LocalDeclId`, and what the analysis
 /// of the bodies tells about fields and classes.
 struct ExprFacts {
+    /// Empty for an expression that is not analyzed yet or waits for the type from its context.
     types: Vec<Option<SourceType>>,
     attributions: Vec<ExpressionAttribution>,
     constants: Vec<Option<ConstantFact>>,
@@ -617,13 +618,16 @@ impl ExprFacts {
     fn record_common(
         &mut self,
         index: usize,
-        ty: SourceType,
+        ty: Option<SourceType>,
         constant: ConstantFact,
         boolean_flow: BooleanFlow,
     ) {
-        match &self.types[index] {
-            Some(previous) => assert_eq!(*previous, ty, "expression type changed between visits"),
-            None => self.types[index] = Some(ty),
+        match self.types[index] {
+            Some(_) => assert_eq!(
+                self.types[index], ty,
+                "expression type changed between visits"
+            ),
+            None => self.types[index] = ty,
         }
         match &self.constants[index] {
             None => self.constants[index] = Some(constant),
@@ -644,7 +648,7 @@ impl ExprFacts {
     fn record_expr(
         &mut self,
         expr: ExprId,
-        ty: SourceType,
+        ty: Option<SourceType>,
         attribution: DirectAttribution,
         constant: ConstantFact,
         boolean_flow: BooleanFlow,
@@ -681,7 +685,7 @@ impl ExprFacts {
         boolean_flow: BooleanFlow,
     ) {
         let index = expr.index();
-        self.record_common(index, ty, constant, boolean_flow);
+        self.record_common(index, Some(ty), constant, boolean_flow);
         match self.attributions[index] {
             ExpressionAttribution::Missing => {
                 let id = CallId::new(self.calls.len());
@@ -748,15 +752,17 @@ impl ExprFacts {
         bodies.expect("the class is analyzed").anonymous_header = Some(header);
     }
 
-    /// Replace `previous`, the type that a reference conditional expression has until it is known
-    /// where its value goes, or which of its operands lack their class.
+    /// Give `expr`, which was recorded without a type, the type `ty`.
+    fn set_type(&mut self, expr: ExprId, ty: SourceType) {
+        let previous = self.types[expr.index()].replace(ty);
+        assert_eq!(previous, None, "the expression has a type already");
+    }
+
+    /// Replace `previous`, the type of a conditional expression, because an operand can lack its
+    /// class.
     fn replace_type(&mut self, expr: ExprId, previous: SourceType, ty: SourceType) {
         let found = self.types[expr.index()].replace(ty);
-        assert_eq!(
-            found,
-            Some(previous),
-            "the type of the conditional is set already"
-        );
+        assert_eq!(found, Some(previous), "the conditional has another type");
     }
 
     fn expr_type(&self, expr: ExprId) -> SourceType {
@@ -4144,7 +4150,7 @@ mod tests {
             );
             facts.record_expr(
                 leaf_expr,
-                PrimitiveType::Int.into(),
+                Some(PrimitiveType::Int.into()),
                 super::DirectAttribution::Leaf,
                 super::ConstantFact::Value(super::CompileConstant::Primitive(
                     super::PrimitiveConstant::Int(1),
@@ -4194,7 +4200,7 @@ mod tests {
         );
         facts.record_expr(
             expr,
-            SourceType::Void,
+            Some(SourceType::Void),
             super::DirectAttribution::Leaf,
             super::ConstantFact::NonConstant,
             super::BooleanFlow::Dynamic,
@@ -4207,7 +4213,7 @@ mod tests {
         let (expr, mut facts) = revisit_fixture();
         facts.record_expr(
             expr,
-            SourceType::Void,
+            Some(SourceType::Void),
             super::DirectAttribution::Leaf,
             super::ConstantFact::NonConstant,
             super::BooleanFlow::Dynamic,
@@ -4227,14 +4233,14 @@ mod tests {
         let (expr, mut facts) = revisit_fixture();
         facts.record_expr(
             expr,
-            PrimitiveType::Int.into(),
+            Some(PrimitiveType::Int.into()),
             super::DirectAttribution::Leaf,
             super::ConstantFact::NonConstant,
             super::BooleanFlow::Dynamic,
         );
         facts.record_expr(
             expr,
-            PrimitiveType::Long.into(),
+            Some(PrimitiveType::Long.into()),
             super::DirectAttribution::Leaf,
             super::ConstantFact::NonConstant,
             super::BooleanFlow::Dynamic,
@@ -4247,7 +4253,7 @@ mod tests {
         let (expr, mut facts) = revisit_fixture();
         facts.record_expr(
             expr,
-            PrimitiveType::Int.into(),
+            Some(PrimitiveType::Int.into()),
             super::DirectAttribution::Leaf,
             super::ConstantFact::Value(super::CompileConstant::Primitive(
                 super::PrimitiveConstant::Int(1),
@@ -4256,7 +4262,7 @@ mod tests {
         );
         facts.record_expr(
             expr,
-            PrimitiveType::Int.into(),
+            Some(PrimitiveType::Int.into()),
             super::DirectAttribution::Leaf,
             super::ConstantFact::Value(super::CompileConstant::Primitive(
                 super::PrimitiveConstant::Int(2),
@@ -4271,14 +4277,14 @@ mod tests {
         let (expr, mut facts) = revisit_fixture();
         facts.record_expr(
             expr,
-            PrimitiveType::Boolean.into(),
+            Some(PrimitiveType::Boolean.into()),
             super::DirectAttribution::Leaf,
             super::ConstantFact::NonConstant,
             super::BooleanFlow::Always(true),
         );
         facts.record_expr(
             expr,
-            PrimitiveType::Boolean.into(),
+            Some(PrimitiveType::Boolean.into()),
             super::DirectAttribution::Leaf,
             super::ConstantFact::NonConstant,
             super::BooleanFlow::Always(false),

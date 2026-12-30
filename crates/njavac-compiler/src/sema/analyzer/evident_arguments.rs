@@ -18,7 +18,8 @@ impl MethodAnalyzer<'_, '_, '_> {
                     .as_array()
                     .is_some_and(|it| matches!(it.element(), SourceElement::Primitive(_)))
         };
-        args.iter().all(is_primitive) && self.have_evident_types(args.to_vec(), exprs)
+        // A reference conditional expression has no type yet. Its form excludes it.
+        self.have_evident_types(args.to_vec(), exprs) && args.iter().all(is_primitive)
     }
 
     /// Whether the forms of all expressions of the list show their types.

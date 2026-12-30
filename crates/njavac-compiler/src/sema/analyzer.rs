@@ -11,7 +11,7 @@ mod local_class;
 mod resources;
 mod type_variables;
 
-use attribution::{PolyContext, ResultUse};
+use attribution::ResultUse;
 use exceptions::{Handler, TryBlock, innermost_finally};
 use type_variables::require_no_type_variable;
 
@@ -645,11 +645,6 @@ struct MethodAnalyzer<'a, 'c, 'm> {
     has_outer_parameter: bool,
     /// Whether a constant condition excludes the code, so that the class file does not have it.
     is_omitted: bool,
-    /// The operand of the last cast that was reached, without parentheses, and the type of
-    /// the cast. It stays set, because an expression is the operand of one cast at most.
-    cast_operand: Option<(ExprId, SourceType)>,
-    /// The next expression that has a context for a reference conditional expression.
-    poly_expr: Option<(ExprId, PolyContext)>,
     locals: Vec<LocalInfo>,
     /// The assignments of each local up to the current position.
     assignments: Vec<Assignments>,
@@ -699,8 +694,6 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             first_capture: class.classes.types().next_capture(),
             has_outer_parameter: false,
             is_omitted: false,
-            cast_operand: None,
-            poly_expr: None,
             locals: Vec::new(),
             assignments: Vec::new(),
             effectively_final_uses: Vec::new(),
