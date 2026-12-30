@@ -1188,6 +1188,10 @@ fn superclasses_do_not_depend_on_the_order_of_the_files() {
         panic!("{files:?}");
     };
     assert_eq!(error.reason, "m/Missing: the class is missing");
+    // The import of `B` meets the error of `A` before the missing class, so `B` waits.
+    let program = "package b; import static b.U.*; public class B extends Thread {} | package b; public class U extends A implements I {} | package b; public class A extends ¦None {} | package b; public interface I extends K.In.J {}";
+    let message = "cannot find symbol `None`";
+    refuse(&library, &[(SemanticError, message, &[program])]);
 }
 
 #[test]

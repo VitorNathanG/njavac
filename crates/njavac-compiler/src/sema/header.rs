@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use super::scope::{Scope, UnitScope};
 use crate::ast::{Class, QualifiedName};
-use crate::diagnostic::{CompileError, Diagnostic, SemaError, SemaResult};
+use crate::diagnostic::{CompileError, Diagnostic, HeaderError, SemaError, SemaResult};
 use crate::fxhash::FxHashSet;
 use crate::library::{
     ACC_FINAL, Body, ClassFileRecord, Kind, LibraryError, Origin, SourceClasses, Supertype,
@@ -41,21 +41,26 @@ pub(super) struct Headers<'a> {
     /// The source classes on which each class directly depends (JLS 25 §8.1.4), by the same
     /// position.
     dependencies: Vec<RefCell<Vec<ClassId>>>,
-    /// The first error in a clause that another one needs.
-    error: RefCell<Option<CompileError>>,
-    /// The classes in whose clause an import needed a hierarchy that was not known yet.
-    unsure: RefCell<FxHashSet<ClassId>>,
-    /// Whether the current attempt met such an import.
-    is_undecided: Cell<bool>,
     /// The number of imports whose hierarchy is being resolved, each for the one before.
     import_depth: Cell<u32>,
 }
 
-/// A clause of `class` that is being resolved.
+/// The clauses of a class, resolved with the supertypes that are known now.
+struct Resolution {
+    parents: Parents,
+    /// The source classes on which the class directly depends.
+    dependencies: Vec<ClassId>,
+    /// Whether an import needed supertypes that were not known.
+    is_provisional: bool,
+}
+
+/// A name in a clause of `class` that is being resolved.
 #[derive(Clone, Copy)]
 pub(super) struct Header<'a> {
     headers: &'a Headers<'a>,
     class: ClassId,
+    /// Whether an import needed supertypes that are not known yet.
+    is_provisional: &'a Cell<bool>,
 }
 
 impl Header<'_> {
@@ -69,35 +74,28 @@ impl Header<'_> {
     /// The supertypes of `class`, whose members an import gives, if some of them are not
     /// known yet, which is possible because an import is no dependency. A class whose clauses
     /// are not resolved has no supertypes then.
-    pub(super) fn known_supertypes(
-        self,
-        class: ClassType,
-    ) -> Result<Option<Vec<Supertype>>, LibraryError> {
+    pub(super) fn known_supertypes(self, class: ClassType) -> SemaResult<Option<Vec<Supertype>>> {
         let headers = self.headers;
         let depth = headers.import_depth.get();
         headers.import_depth.set(depth + 1);
         let known = match headers.complete(class) {
             Ok(()) => Ok(None),
-            Err(SemaError::Source(_)) => headers.known_supertypes(class).map(Some),
-            Err(SemaError::Library(error)) => Err(*error),
+            // The error is found again when its own class is resolved.
+            Err(error) if error.library().is_none() => {
+                self.is_provisional.set(true);
+                headers.known_supertypes(class).map(Some)
+            }
+            Err(error) => Err(error),
         };
         headers.import_depth.set(depth);
-        // An error in a clause is found again when its own class is resolved.
-        headers.error.take();
-        let known = known?;
-        if known.is_some() {
-            headers.unsure.borrow_mut().insert(self.class);
-            headers.is_undecided.set(true);
-        }
-        Ok(known)
+        known
     }
 
     /// Check that the lookup of an import by name, which gave no class, did not miss one. A
     /// class that is found in another scope could be the wrong one (JLS 25 §6.4.1).
     pub(super) fn require_known_imports(self) -> SemaResult<()> {
-        let headers = self.headers;
-        if headers.unsure.borrow().contains(&self.class) {
-            Err(headers.undecided(self.class))
+        if self.is_provisional.get() {
+            Err(self.headers.undecided(self.class))
         } else {
             Ok(())
         }
@@ -138,9 +136,6 @@ pub(super) fn resolve_headers(
         completion,
         states: positions.clone().map(|_| Cell::new(State::Open)).collect(),
         dependencies: positions.map(|_| RefCell::default()).collect(),
-        error: RefCell::default(),
-        unsure: RefCell::default(),
-        is_undecided: Cell::new(false),
         import_depth: Cell::new(0),
     };
     headers.resolve_all(completion.classes(classes).collect())
@@ -168,27 +163,32 @@ impl Headers<'_> {
         &self.dependencies[self.position(class)]
     }
 
-    /// Resolve the clauses of `open`. A class that is undecided waits for the others. If all
-    /// of them wait, they are resolved with what is known and checked at the end.
+    /// Resolve the clauses of `open`. A class whose result or error is provisional waits for the
+    /// others. If all of them wait, they are resolved with what is known and checked at the end.
     fn resolve_all(&self, mut open: Vec<ClassId>) -> Result<(), CompileError> {
+        let mut accepted = Vec::new();
         while !open.is_empty() {
             let mut waiting = Vec::new();
             for &class in &open {
-                if !self.attempt(class)? {
-                    waiting.push(class);
+                match self.complete(ClassType::Source(class)) {
+                    Ok(()) => {}
+                    Err(SemaError::Header(error)) if error.is_provisional => waiting.push(class),
+                    Err(error) => return Err(self.error_of(class, error)),
                 }
             }
             if waiting.len() == open.len() {
-                self.accept_unsure(&waiting)?;
+                accepted.extend(self.accept(&waiting)?);
             }
             open = waiting;
         }
-        self.check_unsure()
+        accepted.sort_by_key(|class| class.index());
+        self.check_accepted(&accepted)
     }
 
-    /// Resolve clauses of `waiting` with what is known. None of them sees the result of
-    /// another one, which would depend on the order of the source files.
-    fn accept_unsure(&self, waiting: &[ClassId]) -> Result<(), CompileError> {
+    /// Resolve clauses of `waiting` with what is known and return the classes whose result is
+    /// provisional. None of them sees the result of another one, which would depend on the order of
+    /// the source files.
+    fn accept(&self, waiting: &[ClassId]) -> Result<Vec<ClassId>, CompileError> {
         let mut found = Vec::new();
         let mut first_error = None;
         for &class in waiting {
@@ -196,52 +196,30 @@ impl Headers<'_> {
                 continue;
             }
             match self.find(class) {
-                Ok(parents) => {
-                    let is_unsure = self.unsure.borrow_mut().remove(&class);
-                    let dependencies = self.dependencies(class).take();
-                    found.push((class, parents, dependencies, is_unsure));
-                }
+                Ok(resolution) => found.push((class, resolution)),
                 Err(error) => {
-                    let known = self.error.take();
-                    first_error.get_or_insert(known.unwrap_or_else(|| self.error_of(class, error)));
+                    first_error.get_or_insert_with(|| self.error_of(class, error));
                 }
             }
         }
         if let Some(error) = first_error.filter(|_| found.is_empty()) {
             return Err(error);
         }
-        for (class, parents, dependencies, is_unsure) in found {
-            if is_unsure {
-                self.unsure.borrow_mut().insert(class);
+        let mut provisional = Vec::new();
+        for (class, resolution) in found {
+            if resolution.is_provisional {
+                provisional.push(class);
             }
-            self.dependencies(class).replace(dependencies);
-            self.store(class, parents);
+            self.store(class, resolution);
         }
-        Ok(())
-    }
-
-    /// Resolve the clauses of `class` and those that they need, unless they are undecided. An
-    /// error is not certain then, because a name can have another meaning later.
-    fn attempt(&self, class: ClassId) -> Result<bool, CompileError> {
-        self.is_undecided.set(false);
-        let Err(error) = self.complete(ClassType::Source(class)) else {
-            return Ok(true);
-        };
-        let known = self.error.take();
-        if self.is_undecided.get() {
-            Ok(false)
-        } else {
-            Err(known.unwrap_or_else(|| self.error_of(class, error)))
-        }
+        Ok(provisional)
     }
 
     /// Check the clauses that were resolved with a part of a hierarchy, now that all are
     /// known.
-    fn check_unsure(&self) -> Result<(), CompileError> {
-        let mut unsure: Vec<ClassId> = self.unsure.take().into_iter().collect();
-        unsure.sort_by_key(|class| class.index());
-        for class in unsure {
-            let found = self.find_parents(class);
+    fn check_accepted(&self, accepted: &[ClassId]) -> Result<(), CompileError> {
+        for &class in accepted {
+            let found = self.find_parents(class, &Cell::new(false));
             let found = found.map_err(|error| self.error_of(class, error))?;
             if found != *self.classes.parents(class) {
                 return Err(self.error_of(class, self.undecided(class)));
@@ -271,12 +249,18 @@ impl Headers<'_> {
         error.in_unit(self.source_classes[class.index()].unit)
     }
 
-    /// Keep an error in `class`, which can be in another unit than the clause that needs
-    /// it.
-    fn error_in(&self, class: ClassId, error: SemaError) -> SemaError {
-        let mut first = self.error.borrow_mut();
-        first.get_or_insert_with(|| self.error_of(class, error.clone()));
-        error
+    /// The error of the clauses of `class`. An error in another class that they need stays its own.
+    fn error_in(&self, class: ClassId, error: SemaError, is_provisional: bool) -> SemaError {
+        SemaError::Header(match error {
+            SemaError::Header(mut error) => {
+                error.is_provisional |= is_provisional;
+                error
+            }
+            SemaError::Source(_) | SemaError::Library(_) => Box::new(HeaderError {
+                error: self.error_of(class, error),
+                is_provisional,
+            }),
+        })
     }
 
     /// Resolve the clauses of each source class among `class` and its supertypes, and those
@@ -334,44 +318,51 @@ impl Headers<'_> {
         // later anyway.
         let mut names = clauses(&self.source_classes[class.index()]);
         if names.next().is_some() && self.import_depth.get() > 1 {
-            self.is_undecided.set(true);
-            return Err(self.undecided(class));
+            return Err(self.error_in(class, self.undecided(class), true));
         }
-        let parents = self.find(class)?;
-        if self.unsure.borrow_mut().remove(&class) {
-            self.dependencies(class).take();
-            return Err(self.error_in(class, self.undecided(class)));
+        let resolution = self.find(class)?;
+        if resolution.is_provisional {
+            return Err(self.error_in(class, self.undecided(class), true));
         }
-        self.store(class, parents);
+        self.store(class, resolution);
         Ok(())
     }
 
     /// The types that the clauses of the open class `class` name. The class stays open.
-    fn find(&self, class: ClassId) -> SemaResult<Parents> {
+    fn find(&self, class: ClassId) -> SemaResult<Resolution> {
+        let is_provisional = Cell::new(false);
         self.set_state(class, State::InProgress);
-        let parents = self.find_parents(class).and_then(|parents| {
-            for &parent in std::iter::once(&parents.superclass).chain(&parents.interfaces) {
-                self.add_dependencies(class, parent)?;
-                self.add_enclosing_dependencies(class, parent)?;
-            }
-            Ok(parents)
-        });
+        let parents = self
+            .find_parents(class, &is_provisional)
+            .and_then(|parents| {
+                for &parent in std::iter::once(&parents.superclass).chain(&parents.interfaces) {
+                    self.add_dependencies(class, parent)?;
+                    self.add_enclosing_dependencies(class, parent)?;
+                }
+                Ok(parents)
+            });
         self.set_state(class, State::Open);
-        parents.map_err(|error| {
-            self.unsure.borrow_mut().remove(&class);
-            self.dependencies(class).take();
-            self.error_in(class, error)
-        })
+        let dependencies = self.dependencies(class).take();
+        let is_provisional = is_provisional.get();
+        match parents {
+            Ok(parents) => Ok(Resolution {
+                parents,
+                dependencies,
+                is_provisional,
+            }),
+            Err(error) => Err(self.error_in(class, error, is_provisional)),
+        }
     }
 
-    fn store(&self, class: ClassId, parents: Parents) {
-        if parents != Parents::NONE {
-            self.classes.set_parents(class, parents);
+    fn store(&self, class: ClassId, resolution: Resolution) {
+        if resolution.parents != Parents::NONE {
+            self.classes.set_parents(class, resolution.parents);
         }
+        self.dependencies(class).replace(resolution.dependencies);
         self.set_state(class, State::Resolved);
     }
 
-    fn known_supertypes(&self, class: ClassType) -> Result<Vec<Supertype>, LibraryError> {
+    fn known_supertypes(&self, class: ClassType) -> SemaResult<Vec<Supertype>> {
         let is_open = |class: ClassId| {
             let state = self.state(class);
             matches!(state, State::Open | State::InProgress)
@@ -390,8 +381,8 @@ impl Headers<'_> {
                         open.extend(self.source_supertypes(interface)?);
                     }
                 }
-                Err(SemaError::Source(_)) => {}
-                Err(SemaError::Library(error)) => return Err(*error),
+                Err(error) if error.library().is_none() => {}
+                Err(error) => return Err(error),
             }
         }
         // A cycle is reported when one of its classes is resolved.
@@ -422,7 +413,7 @@ impl Headers<'_> {
             None => library.require(name)?,
         };
         let supertypes = |source: SourceClasses<'_>| library.supertypes(&record, source);
-        self.classes.with_records(&record_of, supertypes)
+        Ok(self.classes.with_records(&record_of, supertypes)?)
     }
 
     fn add_dependencies(&self, class: ClassId, on: ClassType) -> Result<(), LibraryError> {
@@ -520,7 +511,7 @@ impl Headers<'_> {
             self.source_classes[first.index()].noun(),
             self.classes.source_name(first)
         );
-        self.error_in(first, Diagnostic::semantic(span, message).into())
+        self.error_in(first, Diagnostic::semantic(span, message).into(), false)
     }
 
     /// The classes on which `class` depends, as far as they are known.
@@ -540,9 +531,10 @@ impl Headers<'_> {
         reached
     }
 
-    fn find_parents(&self, class: ClassId) -> SemaResult<Parents> {
+    /// The types that the clauses of `class` name. `is_provisional` is set if an import for one of
+    /// them needed supertypes that are not known yet.
+    fn find_parents(&self, class: ClassId, is_provisional: &Cell<bool>) -> SemaResult<Parents> {
         let mut parents = Parents::NONE;
-        let mut is_unsure = false;
         let source = &self.source_classes[class.index()];
         let outer = self.classes.outer(class);
         let mut bodies = Vec::new();
@@ -556,12 +548,10 @@ impl Headers<'_> {
             bodies = self.classes.bodies(outer)?;
         }
         for (expected, name) in clauses(source) {
-            // An import that was undecided for one name does not concern the next one.
-            is_unsure |= self.unsure.borrow_mut().remove(&class);
             let group = self.completion.group.filter(|it| it.class == class);
             let parent = match group {
                 Some(group) => group.superclass,
-                None => self.resolve_parent(class, &bodies, name)?,
+                None => self.resolve_parent(class, &bodies, name, is_provisional)?,
             };
             let kind = self.check_parent(class, parent, expected, name)?;
             match kind {
@@ -573,26 +563,29 @@ impl Headers<'_> {
                 Kind::Interface => parents.interfaces.push(parent),
             }
         }
-        if is_unsure {
-            self.unsure.borrow_mut().insert(class);
-        }
         Ok(parents)
     }
 
-    /// The type that `name` in a clause of `class` names.
+    /// The type that `name` in a clause of `class` names. `is_provisional` is set as in
+    /// `find_parents`.
     fn resolve_parent(
         &self,
         class: ClassId,
         bodies: &[Body<'_>],
         name: &QualifiedName,
+        is_provisional: &Cell<bool>,
     ) -> SemaResult<ClassType> {
         let unit = &self.scopes[self.source_classes[class.index()].unit];
         let header = Header {
             headers: self,
             class,
+            // An import that is provisional for one name does not concern the next one.
+            is_provisional: &Cell::new(false),
         };
         let scope = Scope::in_header(self.classes, unit, header, class, bodies);
-        scope.resolve_class(name, name.span())
+        let parent = scope.resolve_class(name, name.span());
+        is_provisional.set(is_provisional.get() || header.is_provisional.get());
+        parent
     }
 
     /// Check that `class` can extend or implement `parent`, called `name`. Return its kind,

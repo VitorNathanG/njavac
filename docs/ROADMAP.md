@@ -43,10 +43,6 @@ A wildcard in a declared bound counts for a question once a path of that questio
 
 Each entry below that uses these rules updates the evidence and mitigation of the items that it changes in Known Issues, and the status of `LowerBoundInCapture` and `LowerBoundOutsideBound` in Known `javac` Bugs. The text there on a refused `?:` stays until the entry on least upper bounds.
 
-### Names and contexts
-
-- Return from the resolution of a header whether the result is final, provisional or an error, and on which classes it depends. Delete the side states `is_undecided`, `unsure` and `error` in `header.rs`.
-
 ### Definite assignment and exceptions
 
 - Decide whether a statement can complete normally (JLS 14.22) apart from definite assignment. A target records that a reachable jump leaves to it; the tests of `break_state` and `continue_state` for presence go away. `validate_stmts` also walks the statements of a constructor, before and after the constructor call.

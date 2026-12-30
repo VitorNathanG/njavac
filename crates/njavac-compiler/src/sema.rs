@@ -2689,8 +2689,7 @@ fn resolve_constant_values(
         fn found<T>(&mut self, result: SemaResult<T>) -> Option<T> {
             match result {
                 Ok(found) => Some(found),
-                Err(SemaError::Source(_)) => None,
-                Err(SemaError::Library(error)) => self.answer(Err(*error)),
+                Err(error) => self.answer(Err(error.library()?.clone())),
             }
         }
 

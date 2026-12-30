@@ -105,12 +105,23 @@ impl From<LibraryError> for CompileError {
     }
 }
 
-/// Why the analysis of one source unit failed.
+/// Why the analysis of a source unit, or of a clause of a class, failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SemaError {
     Source(Diagnostic),
     /// Boxed to keep the results of recursive functions small.
     Library(Box<LibraryError>),
+    /// An error in a clause of a class. It occurs only while clauses are resolved.
+    Header(Box<HeaderError>),
+}
+
+/// An error in the `extends` or `implements` clause of a class, which can be in another unit than
+/// the clause that is resolved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HeaderError {
+    pub(crate) error: CompileError,
+    /// Whether a name can have another meaning when more classes are resolved.
+    pub(crate) is_provisional: bool,
 }
 
 pub(crate) type SemaResult<T> = Result<T, SemaError>;
@@ -120,6 +131,19 @@ impl SemaError {
         match self {
             Self::Source(diagnostic) => CompileError::Source(diagnostic.in_unit(unit)),
             Self::Library(error) => CompileError::Library(*error),
+            Self::Header(error) => error.error,
+        }
+    }
+
+    /// The failure of the library, if this is one.
+    pub(crate) fn library(&self) -> Option<&LibraryError> {
+        match self {
+            Self::Source(_) => None,
+            Self::Library(error) => Some(error),
+            Self::Header(error) => match &error.error {
+                CompileError::Source(_) => None,
+                CompileError::Library(error) => Some(error),
+            },
         }
     }
 }
