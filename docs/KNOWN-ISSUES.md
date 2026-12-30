@@ -12,8 +12,9 @@ Evidence: static inspection across `crates/njavac-compiler/src/{ast.rs,parser/,s
 | --- | --- | --- |
 | Concatenation in nested call arguments `q(q("s" + 1) + 1)` | 1,620 | 180 |
 | Plain nested calls `q(q(s))` | 1,930 | 280 |
-| Nested anonymous classes `new X(new X(null) { }) { }` | 2,070 | 310 |
-| Nested object creations `new X(new X(null))` | 2,660 | 440 |
+| Chain `e.new In() { }.self().new In() { }` | 1,510 | 210 |
+| Nested anonymous classes `new X(new X(null) { }) { }` | 2,050 | 310 |
+| Nested object creations `new X(new X(null))` | 2,650 | 440 |
 | Nested `try` statements with `catch` and `finally` | 2,800 | 160 |
 | Flat `a.clone().clone()` chain | 3,750 | 510 |
 | `else if` chain, nested blocks | 3,830 | 390 |
@@ -316,7 +317,7 @@ Mitigation: names of ordinary length cost one table lookup per segment. Remove w
 
 ## Damaged or crafted class files
 
-Affected scope and observable limit: the reader in `crates/njavac-compiler/src/library/` detects cut and malformed files, but does not check every rule on the relation between valid parts of an image or class file. It accepts a `Signature` whose supertypes or number of parameters do not match the class file, so a diagnostic can name the source instead of the file (Impact 3, Frequency 1). A `Signature` that breaks the grammar, or that has other types than a descriptor with the same number of parameters, makes the class unusable, although the JVM ignores it (Impact 5, Frequency 1). So does a member class whose own file does not list it in `InnerClasses`, as JVMS 25 §4.7.6 requires (Impact 4, Frequency 1). A method whose exceptions or result type have the binary name of a local or anonymous source class, such as `A$1`, is not refused, and neither is a value with a type argument of that name for an exception. The source class is used instead, so the exception can be reported as unhandled or not, depending on the order of the methods (Impact 4, Frequency 1). A crafted file can also cost much time or memory: many methods with one name are compared in pairs, the time for a class grows with the cube of the length of a chain of type parameters that are the bounds of each other, and long lists of type parameters or type arguments expand to many times their size, up to about a thousand types for each argument (Impact 7, Frequency 1).
+Affected scope and observable limit: the reader in `crates/njavac-compiler/src/library/` detects cut and malformed files, but does not check every rule on the relation between valid parts of an image or class file. It accepts a `Signature` whose supertypes or number of parameters do not match the class file, so a diagnostic can name the source instead of the file (Impact 3, Frequency 1). A `Signature` that breaks the grammar, or that has other types than a descriptor with the same number of parameters, makes the class unusable, although the JVM ignores it (Impact 5, Frequency 1). So does a member class whose own file does not list it in `InnerClasses`, as JVMS 25 §4.7.6 requires (Impact 4, Frequency 1). A method whose exceptions or result type have the binary name of a local or anonymous source class, such as `A$1`, is not refused, and neither is a value with a type argument of that name for an exception. The source class is used instead, so the exception can be reported as unhandled or not, depending on the order of the methods (Impact 4, Frequency 1). If that class is the one in `e.new In() { }` or in its body, the compilation ends with an error of the library when its supertypes are needed before the analysis reaches the expression, except that a type argument for an exception then counts as one that is not known. After it, the program is accepted (Impact 4, Frequency 1). A crafted file can also cost much time or memory: many methods with one name are compared in pairs, the time for a class grows with the cube of the length of a chain of type parameters that are the bounds of each other, and long lists of type parameters or type arguments expand to many times their size, up to about a thousand types for each argument (Impact 7, Frequency 1).
 
 Evidence: static trace; time and memory are estimates. Frequencies are estimates over supported compilations. All classes of `java.base` in the pinned JDK are read correctly, except `jdk/internal/module/SystemModulesMap`, whose class file has another major version and is refused.
 
@@ -690,16 +691,6 @@ Affected scope and observable limit: if a parameter of the superclass constructo
 Evidence: compared the class files of one program with pinned GraalVM CE `25.0.2`. The frequency is an estimate over supported programs.
 
 Mitigation: JLS 25 §15.9.5.1 gives these parameters no modifier. Remove when a program needs the flag.
-
-## Repeated analysis for anonymous classes after a qualified `new`
-
-Affected scope and observable limit: `e.new In() { ... }` finds the superclass while the code around it is analyzed, so the headers and constants of the program, and the bodies of each top-level class with such an expression, are analyzed again. One more analysis is enough for most programs. Another one is needed for each level of such expressions in the bodies or the qualifiers of others, and wherever the code handles a checked exception that only the constructor of `In` or the body throws, or uses at once a member that only the body declares, as in `e.new In() { int x; }.x` (Impact 2, Frequency 2).
-
-If a program has such an expression and an error, the search for the superclasses can stop at the error, and all code is then analyzed without it to report the first one (Impact 1, Frequency 2).
-
-Evidence: static trace of `analyze` in `crates/njavac-compiler/src/sema.rs`. The frequency is an estimate over supported programs: it needs many of these expressions that depend on each other.
-
-Mitigation: a program without an error has at most one analysis per such expression and one more, one with an error at most twice as many, and a program without these expressions has one. Remove when the header of such a class is resolved where its expression is attributed.
 
 ## Parameter for the qualifier not marked as mandated
 

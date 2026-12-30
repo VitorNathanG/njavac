@@ -5,10 +5,11 @@ use std::cell::RefCell;
 use super::{AnonymousCreation, ConstructorCaller, MethodAnalyzer, object_takes_no_arguments};
 use crate::ast::{ExprArena, ExprId, Name, NewObjectExpr, Visibility};
 use crate::diagnostic::{Diagnostic, SemaResult};
+use crate::sema::completion::{Bodies, Group};
 use crate::sema::throws::{is_checked, is_subclass, read_exceptions};
 use crate::sema::{
-    Arguments, CONSTRUCTOR_NAME, CallReceiver, DirectAttribution, EnclosingInstance, ResolvedCall,
-    ResolvedInvocation, constructor_header,
+    Arguments, CONSTRUCTOR_NAME, CallReceiver, EnclosingInstance, ResolvedCall, ResolvedInvocation,
+    constructor_header,
 };
 use crate::source_type::{ClassId, ClassType, SourceType};
 use crate::types::{LocalContext, Type};
@@ -45,30 +46,27 @@ impl MethodAnalyzer<'_, '_, '_> {
             return Err(Diagnostic::unsupported_semantic(name.span, message).into());
         }
         let args = &new_object.args;
+        let lists;
+        let mut sources = self.class.sources;
         let mut qualifier_type = None;
         let mut outer_type = None;
         if let Some(qualifier) = new_object.qualifier {
-            let unknown_before = self.expr_facts.superclasses.unknown_count();
             let (ty, superclass) = self.resolve_inner_class(qualifier, name, exprs)?;
             let superclass = superclass.class;
             qualifier_type = Some(ty);
-            if classes.is_left_out(class) {
-                let found = &mut self.expr_facts.superclasses;
-                found.add(position, superclass.internal_name(classes), unknown_before);
-                for &arg in args {
-                    self.validate_argument(arg, exprs)?;
-                }
-                let ty = SourceType::erased(superclass);
-                self.record_expr_facts(expr, exprs, ty, DirectAttribution::Leaf);
-                return Ok(ty);
-            }
-            assert_eq!(classes.superclass(class), superclass);
+            let group = Group { class, superclass };
+            lists = self.class.complete_group(group, self.expr_facts)?;
+            sources.bodies = Bodies {
+                start: position,
+                lists: &lists,
+            };
             let outer = classes.enclosing_instance(superclass)?;
             let outer = outer.expect("the superclass is an inner class");
             outer_type = Some(SourceType::erased(outer));
         }
+        let caller = ConstructorCaller::AnonymousClass(class, sources.scope(class).access);
         let selected =
-            self.select_anonymous_superclass(class, name, args, qualifier_type, exprs)?;
+            self.select_anonymous_superclass(class, name, args, caller, qualifier_type, exprs)?;
         let SuperclassConstructor {
             params,
             erased_params,
@@ -86,7 +84,7 @@ impl MethodAnalyzer<'_, '_, '_> {
         };
         let environment = self.environment(class, Some(&creation));
         self.class
-            .analyze_local_class(&environment, exprs, self.expr_facts)?;
+            .analyze_local_class(&environment, sources.bodies, exprs, self.expr_facts)?;
         for exception in creation.thrown.into_inner() {
             self.check_exception(exception, name.span, &"an initializer of the class body")?;
             thrown.push(exception.class);
@@ -133,13 +131,13 @@ impl MethodAnalyzer<'_, '_, '_> {
         class: ClassId,
         name: &Name,
         args: &[ExprId],
+        caller: ConstructorCaller<'_>,
         qualifier: Option<SourceType>,
         exprs: &ExprArena,
     ) -> SemaResult<SuperclassConstructor> {
         let classes = self.class.classes;
         let superclass = classes.superclass(class);
         let superclass_type = classes.declared_supertype(class, superclass);
-        let caller = ConstructorCaller::AnonymousClass(class);
         if superclass == ClassType::Object {
             return match args {
                 [] => Ok(SuperclassConstructor {

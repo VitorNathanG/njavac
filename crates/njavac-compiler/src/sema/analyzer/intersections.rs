@@ -112,7 +112,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             return Ok(Part::OBJECT);
         }
         self.part_with(id, |part| {
-            let found = self.class.all;
+            let found = self.class.sources.members;
             let found = found.find_methods(part, &name.text, None, access)?;
             if let Some(reason) = found.undecided {
                 return Err(undecided_methods(&name.text, reason, name.span));
@@ -146,7 +146,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         access: Access<'c>,
     ) -> Result<Part, LibraryError> {
         self.part_with(id, |part| {
-            let found = self.class.all.find_fields(part, &name.text, access)?;
+            let found = self
+                .class
+                .sources
+                .members
+                .find_fields(part, &name.text, access)?;
             Ok(found
                 .usable
                 .into_iter()

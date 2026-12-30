@@ -87,7 +87,7 @@ impl MethodAnalyzer<'_, '_, '_> {
         let Some(class) = class.and_then(|it| it.class.as_source()) else {
             return Ok(());
         };
-        let members = self.class.all.of(class);
+        let members = self.class.sources.members.of(class);
         let is_private = match kind {
             MemberKind::Field => self
                 .class

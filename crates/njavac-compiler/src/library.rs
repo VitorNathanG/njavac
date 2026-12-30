@@ -258,6 +258,14 @@ impl Library {
         self.error_of(class, reason)
     }
 
+    /// The error of a class file that names a class of the source in the body of an anonymous class
+    /// whose superclass is not known yet, or this class itself.
+    pub(crate) fn unknown_local_class(&self, name: &str) -> LibraryError {
+        self.error(format!(
+            "a class file names {name}, a local class of the source whose supertypes are not known yet"
+        ))
+    }
+
     /// The class with the binary name `name`, with slashes, or `None` if the library
     /// has no such class.
     pub(crate) fn find(&self, name: &str) -> Result<Option<Arc<ClassFileRecord>>, LibraryError> {

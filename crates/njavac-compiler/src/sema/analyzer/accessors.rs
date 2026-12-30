@@ -26,7 +26,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         access: FieldAccess,
         permission: Access<'c>,
     ) -> SemaResult<Option<ClassId>> {
-        let members = self.class.all;
+        let members = self.class.sources.members;
         if permission.bodies.len() < 2
             || field.record().flags & ACC_PROTECTED == 0
             || members.is_constant(field)
@@ -79,7 +79,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             None => access,
         };
         let host = self.permitting_class(access, |access| {
-            let members = self.class.all;
+            let members = self.class.sources.members;
             let found =
                 members.find_methods(ClassUse::erased(class), &callee.name.text, None, access)?;
             Ok(found.usable.into_iter().any(|it| method.is_same_method(it)))
@@ -232,9 +232,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     /// Whether the class file has an initializer. Even one that only stores literals is visible
     /// if the initialization of a superclass reads or writes the fields.
     fn has_initializer(&self, class: ClassId) -> bool {
-        let fields = self.class.all.of(class).fields.clone();
+        let fields = self.class.sources.members.of(class).fields.clone();
         let fields = self.class.fields.at(fields);
-        let source = &self.class.source_classes[class.index()];
+        let source = &self.class.sources.declarations[class.index()];
         let mut initialized = fields.filter(|it| it.is_static && it.init.is_some());
         let mut members = source.members.iter();
         source.has_assertion

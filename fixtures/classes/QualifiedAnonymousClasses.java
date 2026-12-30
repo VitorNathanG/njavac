@@ -170,6 +170,97 @@ public class QualifiedAnonymousClasses {
         }
     }
 
+    static String inArgument(QualifiedAnonymousClasses first, QualifiedAnonymousClasses second) {
+        // The constructor of `Item` takes a number that another class of the same kind gives.
+        return first.new Item(second.new Item(3) {
+            int twice = number * 2;
+        }.twice) {
+            String text() {
+                return "argument " + super.text();
+            }
+        }.text();
+    }
+
+    static String declaredLater(QualifiedAnonymousClasses other) {
+        return other.new Item(8) {
+            class First extends Second {
+                String word() {
+                    return "first " + super.word();
+                }
+            }
+
+            class Second extends Third {
+            }
+
+            class Third {
+                String word() {
+                    return "third " + number;
+                }
+            }
+
+            String made = new First().word();
+        }.made;
+    }
+
+    static String declaredInside(QualifiedAnonymousClasses other) {
+        return other.new Item(9) {
+            class Inner {
+                int own = number + 1;
+            }
+
+            String text() {
+                return "inside " + this.new Inner() {
+                    int sum = own + number;
+                }.sum;
+            }
+        }.text();
+    }
+
+    static String bridge(QualifiedAnonymousClasses other) {
+        Copy copy = other.new Copy() {
+            Sub copy() {
+                return new Sub();
+            }
+        };
+        return copy.copy().name;
+    }
+
+    class Copy {
+        QualifiedAnonymousClasses copy() {
+            return QualifiedAnonymousClasses.this;
+        }
+    }
+
+    static int fail(int number) throws IOException {
+        if (number > 0) {
+            throw new IOException("body " + number);
+        }
+        return number;
+    }
+
+    static String bodyThrows(QualifiedAnonymousClasses other, int number) {
+        try {
+            return "value " + other.new Item(1) {
+                int value = fail(number);
+            }.value;
+        } catch (IOException e) {
+            return "caught " + e.getMessage();
+        }
+    }
+
+    static String fields(QualifiedAnonymousClasses other) {
+        return other.new Item(2) {
+            int first = 10;
+            final int second = LaterFields.FOURTH / 2;
+            LaterFields later = new LaterFields();
+
+            String text() {
+                later.third += first;
+                return first + " " + second + " " + later.third + " " + LaterFields.FOURTH;
+            }
+        }.text();
+    }
+
     static int argument() {
         System.out.println("argument");
         return 1;
@@ -195,6 +286,13 @@ public class QualifiedAnonymousClasses {
         System.out.println(checked(-5));
         System.out.println(object.new Hidden() {
         }.hidden());
+        System.out.println(inArgument(of("a"), of("b")));
+        System.out.println(declaredLater(object));
+        System.out.println(declaredInside(object));
+        System.out.println(bridge(object));
+        System.out.println(bodyThrows(object, 0));
+        System.out.println(bodyThrows(object, 2));
+        System.out.println(fields(object));
         try {
             missing().new Item(argument()) {
             };
@@ -202,4 +300,9 @@ public class QualifiedAnonymousClasses {
             System.out.println("no item");
         }
     }
+}
+
+class LaterFields {
+    int third = 30;
+    static final int FOURTH = 40;
 }

@@ -30,7 +30,6 @@ Several rules of the language are written more than once, each time with its own
 
 `make speed` must show at least 250 thousand lines per second with files on the reference machine. Compare it before and after each entry here, with the same fixtures.
 
-- Resolve the header, members and overrides of an anonymous class in `e.new In() { }` where its expression is attributed, together with the classes in its body. Delete `qualified.rs`, `Bodies`, `analyze_passes`, `leave_out` and `is_left_out`, and with them the limit "Repeated analysis for anonymous classes after a qualified `new`" and the description of the repetition in the [architecture](MANIFESTO.md). Preserve output and diagnostics for nested qualified creations. Explicit class arguments, `var` and anonymous diamond need it, because the superclass is passed between the passes as a name without type arguments.
 - Get memory from the system in larger parts and keep it until the process ends. A compilation in a new process now asks for each page when it first uses it, and again after memory was given back. Compare settings of the system allocator with another allocator, by time and by the largest memory use, also for one small file. The library crates keep the allocator of the program that uses them.
 - Allocate less in the analysis and the lexer. Count the allocations of each stage with `make benchmark`, and begin with those that copy names, descriptors and variable states. Nesting depth must not fall.
 

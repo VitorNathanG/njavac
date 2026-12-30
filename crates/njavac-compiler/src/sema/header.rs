@@ -12,7 +12,7 @@ use crate::library::{
     ACC_FINAL, Body, ClassFileRecord, Kind, LibraryError, Origin, SourceClasses, Supertype,
     direct_supertypes,
 };
-use crate::sema::qualified::QualifiedSuperclasses;
+use crate::sema::completion::Completion;
 use crate::source_type::{ClassId, ClassType, JAVA_LANG_OBJECT};
 use crate::span::Span;
 use crate::types::{ClassTable, Parents};
@@ -27,15 +27,19 @@ enum State {
     Complete,
 }
 
-/// The `extends` and `implements` clauses of a program. Those of a class are resolved
-/// together, when the name in another one or an import needs the members of the class.
+/// The `extends` and `implements` clauses of classes that are completed together. Those of one class
+/// are resolved together, when the name in another one or an import needs the members of the class.
 pub(super) struct Headers<'a> {
     classes: &'a ClassTable<'a>,
     source_classes: &'a [Class],
     scopes: &'a [UnitScope],
-    qualified: &'a QualifiedSuperclasses,
+    /// The classes whose clauses are resolved. All others count as complete: theirs are resolved
+    /// already, or no clause here can name them.
+    completion: &'a Completion,
+    /// By the position among those of `completion`.
     states: Vec<Cell<State>>,
-    /// The source classes on which each class directly depends (JLS 25 §8.1.4).
+    /// The source classes on which each class directly depends (JLS 25 §8.1.4), by the same
+    /// position.
     dependencies: Vec<RefCell<Vec<ClassId>>>,
     /// The first error in a clause that another one needs.
     error: RefCell<Option<CompileError>>,
@@ -113,14 +117,15 @@ fn clauses(class: &Class) -> impl Iterator<Item = (Option<Kind>, &QualifiedName)
     superclass.chain(interfaces)
 }
 
-/// Resolve the direct supertypes of each source class that `qualified` does not leave out.
+/// Resolve the direct supertypes of the classes of `completion`.
 pub(super) fn resolve_headers(
     source_classes: &[Class],
     scopes: &[UnitScope],
     classes: &ClassTable<'_>,
-    qualified: &QualifiedSuperclasses,
+    completion: &Completion,
 ) -> Result<(), CompileError> {
-    if source_classes
+    let positions = completion.positions.clone();
+    if source_classes[positions.clone()]
         .iter()
         .all(|class| clauses(class).next().is_none())
     {
@@ -130,25 +135,39 @@ pub(super) fn resolve_headers(
         classes,
         source_classes,
         scopes,
-        qualified,
-        // A class that is left out keeps no supertypes, whatever leads to it.
-        states: (0..source_classes.len())
-            .map(|position| match qualified.leaves_out(position) {
-                true => Cell::new(State::Complete),
-                false => Cell::new(State::Open),
-            })
-            .collect(),
-        dependencies: source_classes.iter().map(|_| RefCell::default()).collect(),
+        completion,
+        states: positions.clone().map(|_| Cell::new(State::Open)).collect(),
+        dependencies: positions.map(|_| RefCell::default()).collect(),
         error: RefCell::default(),
         unsure: RefCell::default(),
         is_undecided: Cell::new(false),
         import_depth: Cell::new(0),
     };
-    let ids = 0..source_classes.len();
-    headers.resolve_all(ids.map(|position| classes.at(position)).collect())
+    headers.resolve_all(completion.classes(classes).collect())
 }
 
 impl Headers<'_> {
+    fn state(&self, class: ClassId) -> State {
+        if self.completion.contains(self.classes, class) {
+            self.states[self.position(class)].get()
+        } else {
+            State::Complete
+        }
+    }
+
+    fn set_state(&self, class: ClassId, state: State) {
+        self.states[self.position(class)].set(state);
+    }
+
+    fn position(&self, class: ClassId) -> usize {
+        class.index() - self.completion.positions.start
+    }
+
+    /// The classes on which `class`, whose clauses are resolved here, directly depends.
+    fn dependencies(&self, class: ClassId) -> &RefCell<Vec<ClassId>> {
+        &self.dependencies[self.position(class)]
+    }
+
     /// Resolve the clauses of `open`. A class that is undecided waits for the others. If all
     /// of them wait, they are resolved with what is known and checked at the end.
     fn resolve_all(&self, mut open: Vec<ClassId>) -> Result<(), CompileError> {
@@ -173,13 +192,13 @@ impl Headers<'_> {
         let mut found = Vec::new();
         let mut first_error = None;
         for &class in waiting {
-            if self.states[class.index()].get() != State::Open {
+            if self.state(class) != State::Open {
                 continue;
             }
             match self.find(class) {
                 Ok(parents) => {
                     let is_unsure = self.unsure.borrow_mut().remove(&class);
-                    let dependencies = self.dependencies[class.index()].take();
+                    let dependencies = self.dependencies(class).take();
                     found.push((class, parents, dependencies, is_unsure));
                 }
                 Err(error) => {
@@ -195,7 +214,7 @@ impl Headers<'_> {
             if is_unsure {
                 self.unsure.borrow_mut().insert(class);
             }
-            self.dependencies[class.index()].replace(dependencies);
+            self.dependencies(class).replace(dependencies);
             self.store(class, parents);
         }
         Ok(())
@@ -281,7 +300,7 @@ impl Headers<'_> {
             if path.members.contains(&class) {
                 return Err(self.cycle(class));
             }
-            if self.states[class.index()].get() != State::Complete {
+            if self.state(class) != State::Complete {
                 self.resolve(class)?;
                 path.members.insert(class);
                 path.open.push((class, 0));
@@ -291,13 +310,13 @@ impl Headers<'_> {
         enter(&mut path, class)?;
         while let Some((class, position)) = path.open.last_mut() {
             let class = *class;
-            let dependencies = &self.dependencies[class.index()];
+            let dependencies = self.dependencies(class);
             let next = dependencies.borrow().get(*position).copied();
             if let Some(next) = next {
                 *position += 1;
                 enter(&mut path, next)?;
             } else {
-                self.states[class.index()].set(State::Complete);
+                self.set_state(class, State::Complete);
                 path.members.remove(&class);
                 path.open.pop();
             }
@@ -306,8 +325,7 @@ impl Headers<'_> {
     }
 
     fn resolve(&self, class: ClassId) -> SemaResult<()> {
-        let state = &self.states[class.index()];
-        match state.get() {
+        match self.state(class) {
             State::Open => {}
             State::InProgress => return Err(self.cycle(class)),
             State::Resolved | State::Complete => return Ok(()),
@@ -321,7 +339,7 @@ impl Headers<'_> {
         }
         let parents = self.find(class)?;
         if self.unsure.borrow_mut().remove(&class) {
-            self.dependencies[class.index()].take();
+            self.dependencies(class).take();
             return Err(self.error_in(class, self.undecided(class)));
         }
         self.store(class, parents);
@@ -330,8 +348,7 @@ impl Headers<'_> {
 
     /// The types that the clauses of the open class `class` name. The class stays open.
     fn find(&self, class: ClassId) -> SemaResult<Parents> {
-        let state = &self.states[class.index()];
-        state.set(State::InProgress);
+        self.set_state(class, State::InProgress);
         let parents = self.find_parents(class).and_then(|parents| {
             for &parent in std::iter::once(&parents.superclass).chain(&parents.interfaces) {
                 self.add_dependencies(class, parent)?;
@@ -339,10 +356,10 @@ impl Headers<'_> {
             }
             Ok(parents)
         });
-        state.set(State::Open);
+        self.set_state(class, State::Open);
         parents.map_err(|error| {
             self.unsure.borrow_mut().remove(&class);
-            self.dependencies[class.index()].take();
+            self.dependencies(class).take();
             self.error_in(class, error)
         })
     }
@@ -351,12 +368,12 @@ impl Headers<'_> {
         if parents != Parents::NONE {
             self.classes.set_parents(class, parents);
         }
-        self.states[class.index()].set(State::Resolved);
+        self.set_state(class, State::Resolved);
     }
 
     fn known_supertypes(&self, class: ClassType) -> Result<Vec<Supertype>, LibraryError> {
         let is_open = |class: ClassId| {
-            let state = self.states[class.index()].get();
+            let state = self.state(class);
             matches!(state, State::Open | State::InProgress)
         };
         let mut open = self.source_supertypes(class)?;
@@ -410,9 +427,7 @@ impl Headers<'_> {
 
     fn add_dependencies(&self, class: ClassId, on: ClassType) -> Result<(), LibraryError> {
         let dependencies = self.source_supertypes(on)?;
-        self.dependencies[class.index()]
-            .borrow_mut()
-            .extend(dependencies);
+        self.dependencies(class).borrow_mut().extend(dependencies);
         Ok(())
     }
 
@@ -513,7 +528,10 @@ impl Headers<'_> {
         let mut reached = FxHashSet::default();
         let mut open = vec![class];
         while let Some(class) = open.pop() {
-            for &next in &*self.dependencies[class.index()].borrow() {
+            if !self.completion.contains(self.classes, class) {
+                continue;
+            }
+            for &next in &*self.dependencies(class).borrow() {
                 if reached.insert(next) {
                     open.push(next);
                 }
@@ -540,8 +558,9 @@ impl Headers<'_> {
         for (expected, name) in clauses(source) {
             // An import that was undecided for one name does not concern the next one.
             is_unsure |= self.unsure.borrow_mut().remove(&class);
-            let parent = match self.qualified.superclass(class.index()) {
-                Some(name) => self.classes.class_type(name)?,
+            let group = self.completion.group.filter(|it| it.class == class);
+            let parent = match group {
+                Some(group) => group.superclass,
                 None => self.resolve_parent(class, &bodies, name)?,
             };
             let kind = self.check_parent(class, parent, expected, name)?;

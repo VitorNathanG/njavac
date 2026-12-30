@@ -27,8 +27,12 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let class = self.class.classes.at(position);
         self.scope.local_class = Some(class);
         let environment = self.environment(class, None);
-        self.class
-            .analyze_local_class(&environment, exprs, self.expr_facts)
+        self.class.analyze_local_class(
+            &environment,
+            self.class.sources.bodies,
+            exprs,
+            self.expr_facts,
+        )
     }
 
     /// The variables that the code of `class`, which is declared here, can name.

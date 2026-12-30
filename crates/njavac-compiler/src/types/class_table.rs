@@ -53,7 +53,11 @@ struct ClassEntry {
     /// The declarations, made when they are first needed.
     record: OnceCell<Arc<ClassFileRecord>>,
     hierarchy: OnceCell<Hierarchy>,
-    is_left_out: Cell<bool>,
+    /// The innermost anonymous class among the class itself and those around it whose superclass
+    /// the qualifier of its creation decides (JLS 25 §15.9.1).
+    group: Option<ClassId>,
+    /// Whether the search for the supertypes of the group that the class names has begun.
+    is_group_begun: Cell<bool>,
 }
 
 /// The place of a local or anonymous class.
@@ -394,6 +398,7 @@ impl<'l> ClassTable<'l> {
                 if let Some(known) = entry.hierarchy.get() {
                     return Ok(known);
                 }
+                self.require_begun(class)?;
                 let library = self.library.library();
                 let record = self.source_record(class);
                 let found = self.with_sources(|it| library.supertypes(record, it))?;
@@ -417,7 +422,10 @@ impl<'l> ClassTable<'l> {
         Ok(match class {
             ClassType::Library(class) => library.record(class),
             ClassType::String => library.record(library.require(&self.types, JAVA_LANG_STRING)?),
-            ClassType::Source(class) => self.source_record(class),
+            ClassType::Source(class) => {
+                self.require_begun(class)?;
+                self.source_record(class)
+            }
             ClassType::Object => library.library().object()?,
         })
     }
@@ -448,6 +456,7 @@ impl<'l> ClassTable<'l> {
     /// The direct supertypes, which are those of a class without clauses until they are set.
     pub(crate) fn parents(&self, class: ClassId) -> &Parents {
         static NONE: Parents = Parents::NONE;
+        assert!(!self.is_ahead(class), "the superclass is not decided yet");
         let parents = self.entries[class.index()].parents.get();
         parents.unwrap_or(&NONE)
     }
@@ -511,19 +520,42 @@ impl<'l> ClassTable<'l> {
         }
     }
 
-    /// Whether the class has a resolved supertype other than `Object`.
+    /// Whether the class has a resolved supertype other than `Object`, or one that is not decided
+    /// yet, so that the question for it fails.
     pub(crate) fn has_supertypes(&self, class: ClassId) -> bool {
-        *self.parents(class) != Parents::NONE
+        self.is_ahead(class) || *self.parents(class) != Parents::NONE
     }
 
-    /// Record that the superclass of the anonymous class, or of one around it, is not known.
-    pub(crate) fn leave_out(&self, class: ClassId) {
-        self.entries[class.index()].is_left_out.set(true);
+    /// Record that the qualifier of its creation decides the superclass of the anonymous class
+    /// `class`, which is the last one that was declared.
+    pub(crate) fn set_group(&mut self, class: ClassId) {
+        self.entries[class.index()].group = Some(class);
     }
 
-    /// Whether the analysis takes place without the class, because its superclass is not known.
-    pub(crate) fn is_left_out(&self, class: ClassId) -> bool {
-        self.entries[class.index()].is_left_out.get()
+    /// The innermost anonymous class among `class` and those around it whose superclass the
+    /// qualifier of its creation decides.
+    pub(crate) fn group(&self, class: ClassId) -> Option<ClassId> {
+        self.entries[class.index()].group
+    }
+
+    /// Begin the search for the supertypes of the classes whose group is `class`.
+    pub(crate) fn begin_group(&self, class: ClassId) {
+        self.entries[class.index()].is_group_begun.set(true);
+    }
+
+    /// Whether the analysis has not reached the expression that decides the supertypes of `class`.
+    /// Only a class file can name such a class.
+    fn is_ahead(&self, class: ClassId) -> bool {
+        let group = self.group(class);
+        group.is_some_and(|it| !self.entries[it.index()].is_group_begun.get())
+    }
+
+    fn require_begun(&self, class: ClassId) -> Result<(), LibraryError> {
+        if self.is_ahead(class) {
+            let name = self.internal_name(class);
+            return Err(self.library.library().unknown_local_class(name));
+        }
+        Ok(())
     }
 
     /// Declare a named package, whose name has slashes. Return the class that has the
@@ -665,10 +697,12 @@ impl<'l> ClassTable<'l> {
             0
         };
         let access_flags = ACC_PUBLIC | ACC_PROTECTED | ACC_PRIVATE | ACC_STATIC;
+        let group = self.group(outer);
         let class = self.add(&entry.class, source_name, flags & !access_flags | access)?;
         inner_classes.push(entry);
         let own = &mut self.entries[class.index()];
         own.outer = Some(outer);
+        own.group = group;
         own.inner_classes = inner_classes;
         Ok(class)
     }
@@ -696,7 +730,8 @@ impl<'l> ClassTable<'l> {
             parents: OnceCell::new(),
             record: OnceCell::new(),
             hierarchy: OnceCell::new(),
-            is_left_out: Cell::new(false),
+            group: None,
+            is_group_begun: Cell::new(false),
         });
         Ok(id)
     }

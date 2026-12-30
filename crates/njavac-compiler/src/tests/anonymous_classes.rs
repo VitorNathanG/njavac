@@ -693,11 +693,7 @@ fn an_anonymous_class_after_a_qualified_new_is_checked() {
             (
                 SemanticError,
                 "duplicate field `x`",
-                &[
-                    "class A { class In {} Object f(A a) { return a.new In() { int x, ¦x; }; } }",
-                    // The error that a class with an unknown superclass causes does not count.
-                    "class A { class In {} int f(A a) { return a.new In() { int y; }.y; } Object g(A a) { return a.new In() { int x, ¦x; }; } }",
-                ],
+                &["class A { class In {} Object f(A a) { return a.new In() { int x, ¦x; }; } }"],
             ),
             (
                 SemanticError,
@@ -706,9 +702,7 @@ fn an_anonymous_class_after_a_qualified_new_is_checked() {
                     "class A { class In {} Object f(A a) { return a.new In() { int g() { return ¦q; } }; } }",
                     "class A { class In { In(int x) {} } Object f(A a) { return a.new In(¦q) {}; } }",
                     "class A { class In {} Object f(A a) { return ¦q.new In() {}; } }",
-                    // The first error counts, although the class that has it needs no superclass.
                     "class B { int g() { return ¦q; } } class A { class In {} Object f(A a) { return a.new In() { int g() { return r; } }; } }",
-                    "class B { int g() { return ¦q; } } class A { class In {} Object f(A a) { return r.new In() {}; } }",
                     "class A { class In {} Object f(A a) { return a.new In() {}; } } class B { int g() { return ¦q; } }",
                     "class A { class In {} class B { Object g(A a) { return a.new In() {}; } int h() { return ¦q; } } }",
                 ],
@@ -721,6 +715,95 @@ fn an_anonymous_class_after_a_qualified_new_is_checked() {
                 ],
             ),
         ],
+    );
+}
+
+/// The analysis reaches the superclass, the clauses, the members, the overriding, the arguments and
+/// the body of such a class in this order, all of it where the expression is.
+#[test]
+fn the_first_error_that_the_analysis_reaches_counts() {
+    let (_root, library) = class_files();
+    let two = |first: &str, second: &str| {
+        format!(
+            "class A {{ class In {{ In() {{}} In(Object o) {{}} }} \
+             Object f(A a) {{ return {first}; }} Object g(A a) {{ return {second}; }} }}"
+        )
+    };
+    let program = |creation: &str| two(creation, "null");
+    let clause = "class C extends ¦Gone {}";
+    refuse(
+        &library,
+        &[
+            (
+                SemanticError,
+                "`In` is final",
+                &[
+                    "class A { final class In {} Object f(A a) { return a.new ¦In() { class C extends Gone {} }; } }",
+                ],
+            ),
+            (
+                SemanticError,
+                "cannot find symbol `Gone`",
+                &[&program(&format!("a.new In() {{ int x, x; {clause} }}"))],
+            ),
+            (
+                SemanticError,
+                "class `<anonymous In>.C` depends on itself through its supertypes",
+                &[&program(
+                    "a.new In() { class C extends ¦D {} class D extends C {} }",
+                )],
+            ),
+            (
+                SemanticError,
+                "method `hashCode` has weaker access than the method of `java.lang.Object`",
+                &[&program("a.new In(q) { int ¦hashCode() { return 0; } }")],
+            ),
+            (
+                SemanticError,
+                "duplicate field `y`",
+                &[
+                    &program("a.new In() { int hashCode() { return 0; } int y, ¦y; }"),
+                    // The class of the argument comes after the one around it.
+                    &program("a.new In(a.new In() { int x, x; }) { int y, ¦y; }"),
+                ],
+            ),
+            (
+                SemanticError,
+                "cannot find symbol `q`",
+                &[
+                    &program("a.new In(¦q) { int g() { return r; } }"),
+                    &two("a.new In() { int x; }.x + ¦q", "a.new In() { int x, x; }"),
+                ],
+            ),
+        ],
+    );
+}
+
+/// Before the analysis reaches the expression, the supertypes of its class are not known.
+#[test]
+fn a_class_file_names_a_class_after_a_qualified_new() {
+    let root = Root::with(&[
+        ClassSpec::new(PUBLIC, "W")
+            .method(PUBLIC | STATIC, "run", "()V")
+            .throws(&["A$1$Own"]),
+        ClassSpec::new(PUBLIC, "R")
+            .method(PUBLIC, "<init>", "()V")
+            .method(PUBLIC, "m", "()LA$1$Own;"),
+    ]);
+    let library = root.library(&["d"]);
+    let class = "class In {} Object f(A a) { return a.new In() { class Own extends RuntimeException {} }; }";
+    let reason = "a class file names A$1$Own, a local class of the source whose supertypes are not known yet";
+    for program in [
+        format!("class A {{ void g() {{ W.run(); }} {class} }}"),
+        format!(
+            "interface I {{ RuntimeException m(); }} class S extends R implements I {{}} class A {{ {class} }}"
+        ),
+    ] {
+        assert_eq!(library_failure(&library, &program).1, reason, "{program}");
+    }
+    accept(
+        &library,
+        &format!("class A {{ {class} void g() {{ W.run(); }} }}"),
     );
 }
 

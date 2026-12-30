@@ -26,6 +26,7 @@ use crate::ast::{
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::java_string::JavaString;
+use crate::library::Access;
 use crate::primitive::PrimitiveType;
 use crate::source_type::{Capture, ClassId, ClassType, SourceType, UpperType};
 use crate::span::Span;
@@ -344,22 +345,22 @@ pub(super) fn analyze_instance_init(
 }
 
 /// The code that calls a constructor.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ConstructorCaller {
+#[derive(Clone, Copy)]
+enum ConstructorCaller<'a> {
     /// An object creation expression without a body.
     Creation,
     /// `this(...)` or `super(...)`.
     Constructor,
     /// The constructor of this anonymous class. The arguments are those of the expression with
-    /// its body (JLS 25 §15.9.5.1).
-    AnonymousClass(ClassId),
+    /// its body (JLS 25 §15.9.5.1), and the access is that of the body.
+    AnonymousClass(ClassId, Access<'a>),
 }
 
-impl ConstructorCaller {
+impl ConstructorCaller<'_> {
     fn receiver(self) -> CallReceiver {
         match self {
             ConstructorCaller::Creation => CallReceiver::NewObject,
-            ConstructorCaller::Constructor | ConstructorCaller::AnonymousClass(_) => {
+            ConstructorCaller::Constructor | ConstructorCaller::AnonymousClass(..) => {
                 CallReceiver::This
             }
         }
@@ -1112,7 +1113,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         is_qualified: bool,
     ) -> SemaResult<ActiveTarget> {
         let classes = self.class.classes;
-        let (id, ty) = match self.class.all.source_field(field) {
+        let (id, ty) = match self.class.sources.members.source_field(field) {
             Some(id) => (DeclaredField::Source(id), self.class.fields[id].source_type),
             None => {
                 let record = field.record();
@@ -1291,7 +1292,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                         None => self.class.imported_field(name)?.map(|it| it.field),
                     };
                     field.is_some_and(|it| {
-                        let is_of_source = self.class.all.source_field(it).is_some();
+                        let is_of_source = self.class.sources.members.source_field(it).is_some();
                         !is_of_source && it.record().constant.is_none()
                     })
                 }
@@ -2430,6 +2431,7 @@ mod tests {
     use super::{ActiveIndex, LocalBitSet, MethodAnalyzer};
     use crate::ast::{ArrayInitArena, Name};
     use crate::primitive::PrimitiveType;
+    use crate::sema::completion::{Bodies, Sources};
     use crate::sema::member::Members;
     use crate::sema::scope::{Scope, UnitScope};
     use crate::sema::{ClassContext, ClassMembers, ExprFacts, Fields, Finality};
@@ -2449,19 +2451,26 @@ mod tests {
         array_inits: &'a ArrayInitArena,
     ) -> ClassContext<'a> {
         static UNIT: LazyLock<UnitScope> = LazyLock::new(UnitScope::unnamed);
+        let all = Members {
+            classes,
+            declared: members,
+            fields,
+        };
         ClassContext {
             scope: Scope::outside(classes, &UNIT),
             classes,
             members: members[0].get().unwrap(),
-            all: Members {
-                classes,
-                declared: members,
-                fields,
-            },
             fields,
             array_inits,
-            source_classes: &[],
-            scopes: &[],
+            sources: Sources {
+                declarations: &[],
+                units: &[],
+                members: all,
+                bodies: Bodies {
+                    start: 0,
+                    lists: &[],
+                },
+            },
             environment: None,
         }
     }

@@ -323,7 +323,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let searched = self.class.searched_class(object)?;
         let searched = searched.expect("a field is selected from a class");
         let permission = self.field_permission(object, access)?;
-        let members = self.class.all;
+        let members = self.class.sources.members;
         let mut found = members.find_fields(searched, &name.text, permission)?;
         if let Some(id) = object.as_intersection() {
             self.retain_accessible_fields(id, &mut found, name, permission)?;
@@ -1933,10 +1933,12 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         access: Access<'_>,
     ) -> SemaResult<Candidates<'c>> {
         let class = searched.class;
-        let found =
-            self.class
-                .all
-                .find_methods(searched, &name.text, Some(argument_count), access)?;
+        let found = self.class.sources.members.find_methods(
+            searched,
+            &name.text,
+            Some(argument_count),
+            access,
+        )?;
         if let Some(reason) = found.undecided {
             return Err(undecided_methods(&name.text, reason, name.span));
         }
@@ -1991,7 +1993,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
         let access = self.scope.access;
         let class = ClassUse::erased(class);
-        let found = self.class.all.find_methods(class, name, None, access)?;
+        let found = self
+            .class
+            .sources
+            .members
+            .find_methods(class, name, None, access)?;
         Ok(found.undecided.is_some() || !found.usable.is_empty())
     }
 
@@ -2063,7 +2069,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     /// The static methods `name` of `owner` that the unit can import.
     fn static_methods(&self, owner: ClassType, name: &Name) -> SemaResult<Vec<FoundMethod<'c>>> {
         let access = Access::outside(self.scope.unit.package());
-        let all = self.class.all;
+        let all = self.class.sources.members;
         let found = all.find_methods(ClassUse::erased(owner), &name.text, None, access)?;
         if let Some(reason) = found.undecided {
             return Err(undecided_methods(&name.text, reason, name.span));
@@ -2889,11 +2895,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
 
     /// A `protected` constructor of another package can be called only with `super(...)`, or
     /// for an anonymous class (JLS 25 §6.6.2.2).
-    fn constructor_access(&self, caller: ConstructorCaller) -> Access<'c> {
+    fn constructor_access<'e>(&self, caller: ConstructorCaller<'e>) -> Access<'e>
+    where
+        'c: 'e,
+    {
         match caller {
             ConstructorCaller::Creation => self.scope.access.with(Selection::New),
             ConstructorCaller::Constructor => self.scope.access,
-            ConstructorCaller::AnonymousClass(class) => self.class.scopes[class.index()].access,
+            ConstructorCaller::AnonymousClass(_, access) => access,
         }
     }
 
@@ -2907,7 +2916,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         ty: ClassUse,
         name: &Name,
         args: &[ExprId],
-        caller: ConstructorCaller,
+        caller: ConstructorCaller<'_>,
         qualifier: Option<SourceType>,
         exprs: &ExprArena,
     ) -> SemaResult<(MethodCandidate<'c>, ResolvedCall)> {
@@ -2931,7 +2940,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         &mut self,
         constructor: &MethodCandidate<'_>,
         callee: Callee<'_>,
-        caller: ConstructorCaller,
+        caller: ConstructorCaller<'_>,
         arguments: Arguments,
     ) -> SemaResult<ResolvedCall> {
         let classes = self.class.classes;
@@ -2943,7 +2952,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let parameters = erased_parameters(classes, record)?;
         if let ClassType::Source(class) = class {
             let user = match caller {
-                ConstructorCaller::AnonymousClass(class) => (class, false),
+                ConstructorCaller::AnonymousClass(class, _) => (class, false),
                 _ => (self.class.this_class(), !self.has_this),
             };
             let captures = &mut self.expr_facts.captures;
@@ -2969,7 +2978,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         ty: ClassUse,
         name: &Name,
         argument_count: usize,
-        caller: ConstructorCaller,
+        caller: ConstructorCaller<'_>,
     ) -> SemaResult<Candidates<'c>> {
         let classes = self.class.classes;
         let record = classes.record(ty.class)?;
@@ -2980,7 +2989,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         for (position, constructor) in record.methods_named(CONSTRUCTOR_NAME) {
             if constructor.is_potentially_applicable(argument_count) {
                 let place = MethodPlace::new(record, position);
-                let method = self.class.all.found_method(ty, capture, 0, place)?;
+                let method = self
+                    .class
+                    .sources
+                    .members
+                    .found_method(ty, capture, 0, place)?;
                 found.add(record, constructor.flags, method, access);
             }
         }
@@ -4396,9 +4409,9 @@ fn is_this(exprs: &ExprArena, expr: ExprId) -> bool {
 fn require_instantiable(
     class: &ClassFileRecord,
     name: &Name,
-    caller: ConstructorCaller,
+    caller: ConstructorCaller<'_>,
 ) -> SemaResult<()> {
-    if caller == ConstructorCaller::Creation && is_abstract(class) {
+    if matches!(caller, ConstructorCaller::Creation) && is_abstract(class) {
         let message = format!("`{}` is abstract and cannot be instantiated", name.text);
         return Err(Diagnostic::semantic(name.span, message).into());
     }

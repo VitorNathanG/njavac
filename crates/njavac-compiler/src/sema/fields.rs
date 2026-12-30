@@ -5,6 +5,7 @@ use std::ops::{Index, Range};
 
 use super::{FieldId, FieldInfo};
 use crate::ast::{Class, ClassMember};
+use crate::source_type::ClassId;
 
 /// The fields of the program by their identifiers. Those of a class are together, and the classes
 /// follow each other as in the program. The place of a field exists before its type is known.
@@ -32,9 +33,9 @@ impl Fields {
         Self { places, starts }
     }
 
-    /// The position of the first field of the class at `position` of the program.
-    pub(super) fn start(&self, position: usize) -> usize {
-        self.starts[position]
+    /// The position of the first field of `class`.
+    pub(super) fn start(&self, class: ClassId) -> usize {
+        self.starts[class.index()]
     }
 
     pub(super) fn set(&self, field: FieldInfo) {

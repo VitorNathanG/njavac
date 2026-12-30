@@ -98,7 +98,7 @@ fn the_first_error_follows_the_order_of_the_steps() {
             SemanticError,
             "duplicate field `x`",
             &[
-                // The member headers of all classes come before any body.
+                // The member headers come before any body, except those after a qualified `new`.
                 "class A { int y = true; } class B { int x; int ¦x; }",
                 "class A { int x; int ¦x; } class B { int y; int y; }",
             ],

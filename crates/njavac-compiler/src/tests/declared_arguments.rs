@@ -40,6 +40,7 @@ const CLASSES: &str = "
       g()LG; = ()LG<{S}>;
       ints()LG; = ()LG<[I>;
       thrown()LThrows; = ()LThrows<LX$1Own;>;
+      inner()LThrows; = ()LThrows<LX$1$Own;>;
       deepFirst()LMap; = ()LMap<LDeep<{S}>;{I}>;
       deepLast()LMap; = ()LMap<{I}LDeep<{S}>;>;
     class Take
@@ -234,6 +235,26 @@ fn a_local_class_with_the_name_from_a_class_file_is_thrown() {
     let (_root, library) = library("");
     let code = "class Own extends Exception { } try { u.thrown().run(); } catch (Own e) { }";
     select(&library, code, "()V");
+}
+
+/// The supertypes of `Own` are known only after the expression around it.
+#[test]
+fn a_class_after_a_qualified_new_with_the_name_from_a_class_file_is_thrown() {
+    let (_root, library) = library("");
+    let own = "Object g() { return this.new In() { class Own extends RuntimeException { } }; }";
+    let class = |members: &str| format!("class X {{ class In {{ }} {members} }}");
+    let call = "void f(Use u) { u.inner().run(); }";
+    let caught = "void f(Use u) { try { u.inner().run(); } catch (Exception e) { } }";
+    let (code, message) = refusal(&library, &class(&format!("{call} {own}")));
+    assert_eq!(code, UnsupportedSemantic, "{message}");
+    assert!(
+        message.contains("an exception of an unknown type"),
+        "{message}"
+    );
+    for members in [format!("{caught} {own}"), format!("{own} {call}")] {
+        let accepted = compile(&library, &[&class(&members)]);
+        assert!(accepted.is_ok(), "{members}: {accepted:?}");
+    }
 }
 
 /// Only the names of equal results are compared, so the local class counts here.
