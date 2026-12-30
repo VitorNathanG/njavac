@@ -217,6 +217,75 @@ fn only_a_report_needs_a_fixture_of_one_file() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
+#[test]
+fn the_speed_counts_the_lines_of_all_fixtures_and_compares_them_with_a_minimum() {
+    let directory = test_directory("speed");
+    // A blank line is a line, too. With files, the slow compiler has less than 101 kLOC/s.
+    let blank_lines = "\n".repeat(20_000);
+    let pair = &format!("class Pair {{\n{blank_lines}}}\n");
+    write_tree(
+        &directory.join("fixtures"),
+        &[
+            ("One.java", "class One {}\n"),
+            ("Pair/Pair.java", pair),
+            ("Pair/Part.java", "class Part {}\n"),
+            ("Linked/Linked.java", "class Linked { Base base; }\n"),
+            ("Linked/class-path/Base.java", "public class Base {}\n"),
+        ],
+    );
+    let slow = |name: &str, classes: &str| {
+        let body = format!("sleep 0.2 && cd \"$2\" && touch {classes}");
+        script(&directory, name, &body)
+    };
+    let complete = slow("complete", "One.class Pair.class Part.class");
+    let partial = slow("partial", "One.class Pair.class");
+    let full_power = "AC power, low power mode off";
+    let run = |njavac: &Path, minimum: &str| {
+        Command::new(env!("CARGO_BIN_EXE_benchmark"))
+            .args([
+                "--speed",
+                "--samples",
+                "2",
+                "--warmup",
+                "1",
+                "--minimum",
+                minimum,
+            ])
+            .arg("--fixtures")
+            .arg(directory.join("fixtures"))
+            .arg("--njavac")
+            .arg(njavac)
+            .arg("--out-dir")
+            .arg(directory.join("out"))
+            .env("NJAVAC_BENCHMARK_ALLOW_HOST", "1")
+            .env("NJAVAC_BENCH_POWER_MODE", full_power)
+            .output()
+            .unwrap()
+    };
+    let output = run(&complete, "101");
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for text in [
+        "3 files, 20004 lines",
+        full_power,
+        "of 2 runs",
+        "minimum 101 kLOC/s: missed by ",
+    ] {
+        assert!(stdout.contains(text), "{stdout}");
+    }
+    let time = |name: &str| -> f64 {
+        let line = stdout.lines().find_map(|line| line.strip_prefix(name));
+        let time = line.unwrap().split_whitespace().next().unwrap();
+        time.parse().unwrap()
+    };
+    assert!(time("with files") >= 200.0, "{stdout}");
+    assert_ne!(time("in memory"), time("with files"), "{stdout}");
+    let output = run(&partial, "1");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Part.class"));
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 fn quote(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', "'\"'\"'"))
 }

@@ -209,7 +209,7 @@ fn is_java(path: &Path) -> bool {
         .is_some_and(|extension| extension == "java")
 }
 
-/// The loaded source files of one fixture.
+/// The loaded source files of one program.
 pub(super) struct Sources(Vec<SourceFile>);
 
 struct SourceFile {
@@ -218,7 +218,7 @@ struct SourceFile {
 }
 
 impl Sources {
-    pub(super) fn load(fixture: &Fixture) -> Result<Self, String> {
+    pub(super) fn load(files: &[PathBuf]) -> Result<Self, String> {
         let load = |path: &PathBuf| {
             let text = std::fs::read_to_string(path)
                 .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
@@ -227,12 +227,7 @@ impl Sources {
                 text,
             })
         };
-        fixture
-            .files
-            .iter()
-            .map(load)
-            .collect::<Result<_, _>>()
-            .map(Self)
+        files.iter().map(load).collect::<Result<_, _>>().map(Self)
     }
 
     pub(super) fn units(&self) -> Vec<SourceUnit<'_>> {

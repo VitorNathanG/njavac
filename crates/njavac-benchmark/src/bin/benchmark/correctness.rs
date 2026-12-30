@@ -360,7 +360,7 @@ pub(super) fn correctness(
 }
 
 /// Refuse a class that hides one of `java.lang` from the other fixtures. One command of the
-/// performance report compiles all fixtures without a library together.
+/// performance measurements compiles all fixtures without a library together.
 pub(crate) fn reject_library_names<'n>(
     library: &Library,
     names: impl IntoIterator<Item = &'n str>,
@@ -378,11 +378,10 @@ pub(crate) fn reject_library_names<'n>(
     Ok(())
 }
 
-/// Record the classes of `fixture` and the first names of their packages. The
-/// performance report compiles all fixtures without a library with one command, where two
-/// classes cannot have the same name, where the classes of a package see each other, where a
-/// class can obscure a package, and where a class with a name of `java.lang` hides it from
-/// every fixture.
+/// Record the classes of `fixture` and the first names of their packages. The performance
+/// measurements compile all fixtures without a library with one command, where two classes
+/// cannot have the same name, where the classes of a package see each other, where a class can
+/// obscure a package, and where a class with a name of `java.lang` hides it from every fixture.
 pub(super) fn claim_class_names<'a>(
     declared: &mut BTreeMap<String, &'a Path>,
     fixture: &'a Path,

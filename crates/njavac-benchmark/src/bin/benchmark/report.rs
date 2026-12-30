@@ -372,7 +372,7 @@ fn temporary_path(path: &Path) -> PathBuf {
     ))
 }
 
-fn metadata(name: &str) -> String {
+pub(super) fn metadata(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| "unknown".to_string())
 }
 

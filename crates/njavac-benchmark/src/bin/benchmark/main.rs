@@ -8,6 +8,7 @@ mod model;
 mod phase;
 mod report;
 mod resource;
+mod speed;
 mod verify;
 
 use std::collections::HashMap;
@@ -23,6 +24,7 @@ use njavac::Library;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     PerformanceReport,
+    Speed,
     Correctness,
     Corpus,
     VerifyAll,
@@ -45,6 +47,8 @@ struct Config {
     fixtures_dir: String,
     out_dir: String,
     json_path: Option<PathBuf>,
+    /// The lowest accepted speed, in thousands of lines per second.
+    minimum_speed: Option<usize>,
     single: Option<PathBuf>,
     mode: Mode,
 }
@@ -80,6 +84,7 @@ impl Config {
             fixtures_dir: "fixtures".into(),
             out_dir: "/tmp/njavac-benchmark".into(),
             json_path: None,
+            minimum_speed: None,
             single: None,
             mode: Mode::PerformanceReport,
         }
@@ -89,6 +94,7 @@ impl Config {
         let mut config = Self::defaults();
         let mut args = args.into_iter();
         let mut explicit_performance_control = false;
+        let mut explicit_report_control = false;
         let mut explicit_mode: Option<Mode> = None;
         while let Some(argument) = args.next() {
             match argument.as_str() {
@@ -102,12 +108,16 @@ impl Config {
                 }
                 "--rounds" => {
                     config.rounds = positive(&next_value(&mut args, &argument)?, "rounds")?;
-                    explicit_performance_control = true;
+                    explicit_report_control = true;
                 }
                 "--allocation-rounds" => {
                     config.allocation_rounds =
                         positive(&next_value(&mut args, &argument)?, "allocation-rounds")?;
-                    explicit_performance_control = true;
+                    explicit_report_control = true;
+                }
+                "--minimum" => {
+                    let minimum = positive(&next_value(&mut args, &argument)?, "minimum")?;
+                    config.minimum_speed = Some(minimum);
                 }
                 "--javac" => config.javac = next_value(&mut args, &argument)?,
                 "--java" => config.java = Some(next_value(&mut args, &argument)?),
@@ -119,6 +129,7 @@ impl Config {
                 "--json" => {
                     config.json_path = Some(PathBuf::from(next_value(&mut args, &argument)?));
                 }
+                "--speed" => select_mode(&mut explicit_mode, Mode::Speed)?,
                 "--no-performance" => select_mode(&mut explicit_mode, Mode::Correctness)?,
                 "--corpus" => select_mode(&mut explicit_mode, Mode::Corpus)?,
                 "--verify-all" => select_mode(&mut explicit_mode, Mode::VerifyAll)?,
@@ -154,7 +165,20 @@ impl Config {
                 "--json is valid only for a complete performance benchmark".to_string(),
             ));
         }
-        if explicit_performance_control && config.mode != Mode::PerformanceReport {
+        if config.minimum_speed.is_some() && config.mode != Mode::Speed {
+            return Err(AppError::Usage(
+                "--minimum is valid only with --speed".to_string(),
+            ));
+        }
+        if explicit_report_control && config.mode != Mode::PerformanceReport {
+            return Err(AppError::Usage(
+                "--rounds and --allocation-rounds are valid only for a complete performance benchmark"
+                    .to_string(),
+            ));
+        }
+        if explicit_performance_control
+            && !matches!(config.mode, Mode::PerformanceReport | Mode::Speed)
+        {
             return Err(AppError::Usage(
                 "performance controls are invalid in correctness-only and verification modes"
                     .to_string(),
@@ -170,6 +194,7 @@ impl Config {
                 self.javac = resource::resolve_executable(&self.javac)?;
                 self.alloc_helper = resource::resolve_executable(&self.alloc_helper)?;
             }
+            Mode::Speed => self.njavac = resource::resolve_executable(&self.njavac)?,
             Mode::Correctness | Mode::Corpus => {
                 self.njavac = resource::resolve_executable(&self.njavac)?;
                 self.javac = resource::resolve_executable(&self.javac)?;
@@ -206,7 +231,7 @@ impl Config {
 fn select_mode(slot: &mut Option<Mode>, mode: Mode) -> Result<(), AppError> {
     if slot.is_some_and(|existing| existing != mode) {
         return Err(AppError::Usage(
-            "--no-performance, --corpus, --verify-all, --verify-instrumentation, --verify-observer, and --verify-boundaries are mutually exclusive"
+            "--speed, --no-performance, --corpus, --verify-all, --verify-instrumentation, --verify-observer, and --verify-boundaries are mutually exclusive"
                 .to_string(),
         ));
     }
@@ -274,6 +299,20 @@ fn main() {
     {
         resource::child(raw_args.into_iter().skip(2).collect());
     }
+    if raw_args
+        .get(1)
+        .is_some_and(|argument| argument == measurement::COMPILE_CHILD)
+    {
+        let files: Vec<PathBuf> = raw_args.into_iter().skip(2).map(PathBuf::from).collect();
+        // The command searches the current directory, too, if it gets no class path.
+        let library = Config::defaults().library;
+        let library = library.with_class_path(vec![PathBuf::from(".")]);
+        if let Err(error) = measurement::compile_child(&files, &library) {
+            eprintln!("benchmark: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let args: Result<Vec<String>, AppError> = raw_args
         .iter()
         .skip(1)
@@ -323,6 +362,7 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<(), AppError> {
             return Ok(());
         }
         Mode::PerformanceReport
+        | Mode::Speed
         | Mode::Correctness
         | Mode::VerifyAll
         | Mode::VerifyInstrumentation => {}
@@ -359,8 +399,11 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<(), AppError> {
     std::fs::create_dir_all(out_dir).map_err(|error| {
         AppError::Runtime(format!("cannot create {}: {error}", out_dir.display()))
     })?;
-    let context = report::collect_context(&config).map_err(AppError::Runtime)?;
     let measured = without_library(&fixtures);
+    if config.mode == Mode::Speed {
+        return speed::run(&config, &measured, out_dir).map_err(AppError::Runtime);
+    }
+    let context = report::collect_context(&config).map_err(AppError::Runtime)?;
     println!("workload: {}", describe_selection(&measured, &fixtures));
     let workload = measurement::load_fixtures(&measured, &config.library)
         .and_then(measurement::Workload::new)
@@ -551,10 +594,10 @@ fn print_help() {
     println!(
         "benchmark - controlled performance report and internal verification harness\n\n\
          USAGE:\n  benchmark [OPTIONS] [FIXTURE]\n\n\
-         MODES:\n  (default)                 controlled performance/resource report; no correctness gate\n  FIXTURE                   focused behavioral correctness only; no report\n  --no-performance          complete live behavioral correctness only; no report\n  --corpus [PATH]           programs that the compilers refuse or treat differently, from the directory corpus\n  --verify-all              run correctness, corpus, observer, boundaries, and instrumentation in parallel\n  --verify-instrumentation  deterministic observer/helper equivalence check\n  --verify-observer         persistent JVM observer self-verification\n  --verify-boundaries       generated boundary-program verification (javac-matched and candidate-only)\n\n\
-         PERFORMANCE CONTROLS (complete report mode only):\n  --samples N             measured samples (default: 5; positive)\n  --warmup N              untimed warm-ups (default: 2; may be zero)\n  --rounds N              hot and phase corpus rounds/sample (default: 100; positive)\n  --allocation-rounds N   allocation corpus rounds (default: 1; positive)\n  --json PATH             atomically publish a no-clobber JSON report\n\n\
-         PATHS:\n  --fixtures DIR          fixture root (default: fixtures)\n  --out-dir DIR           parent of the temporary class output of the performance report (default: /tmp/njavac-benchmark)\n  --javac PATH            reference compiler of the performance report, also compared with --java by --verify-observer\n  --java PATH             reference JVM and compiler for correctness and verification (default: JAVA, or the java beside --javac)\n  --observer PATH         behavior observer source or compiled class directory (default: NJAVAC_OBSERVER or tools/Observe.java)\n  --njavac PATH           candidate compiler\n  --alloc-helper PATH     allocation helper\n\n\
-         INTERACTIONS AND STATUS:\n  --no-performance, --corpus, --verify-all, --verify-instrumentation, --verify-observer, and --verify-boundaries are mutually exclusive.\n  FIXTURE is a .java file, or a directory that contains a .java file with its own name and compiles as one program. A directory class-path in it has the sources of a library, which the reference compiler compiles first. FIXTURE selects one fixture for live behavioral correctness (with or without --no-performance) and cannot be combined with any --verify-* mode.\n  --json and explicit performance controls require performance-report mode.\n  Usage errors exit 2; correctness, verification, measurement, and publication failures exit 1."
+         MODES:\n  (default)                 controlled performance/resource report; no correctness gate\n  --speed                   lines per second of njavac for all fixtures without a library together, with files and in memory; no report\n  FIXTURE                   focused behavioral correctness only; no report\n  --no-performance          complete live behavioral correctness only; no report\n  --corpus [PATH]           programs that the compilers refuse or treat differently, from the directory corpus\n  --verify-all              run correctness, corpus, observer, boundaries, and instrumentation in parallel\n  --verify-instrumentation  deterministic observer/helper equivalence check\n  --verify-observer         persistent JVM observer self-verification\n  --verify-boundaries       generated boundary-program verification (javac-matched and candidate-only)\n\n\
+         PERFORMANCE CONTROLS (report mode; --samples and --warmup also with --speed):\n  --samples N             measured samples (default: 5; positive)\n  --warmup N              untimed warm-ups (default: 2; may be zero)\n  --rounds N              hot and phase corpus rounds/sample (default: 100; positive)\n  --allocation-rounds N   allocation corpus rounds (default: 1; positive)\n  --minimum N             with --speed: compare the speed with files with N thousand lines per second; a lower one does not fail\n  --json PATH             atomically publish a no-clobber JSON report\n\n\
+         PATHS:\n  --fixtures DIR          fixture root (default: fixtures)\n  --out-dir DIR           parent of the temporary class output of the performance report and --speed (default: /tmp/njavac-benchmark)\n  --javac PATH            reference compiler of the performance report, also compared with --java by --verify-observer\n  --java PATH             reference JVM and compiler for correctness and verification (default: JAVA, or the java beside --javac)\n  --observer PATH         behavior observer source or compiled class directory (default: NJAVAC_OBSERVER or tools/Observe.java)\n  --njavac PATH           candidate compiler\n  --alloc-helper PATH     allocation helper\n\n\
+         INTERACTIONS AND STATUS:\n  --speed, --no-performance, --corpus, --verify-all, --verify-instrumentation, --verify-observer, and --verify-boundaries are mutually exclusive.\n  FIXTURE is a .java file, or a directory that contains a .java file with its own name and compiles as one program. A directory class-path in it has the sources of a library, which the reference compiler compiles first. FIXTURE selects one fixture for live behavioral correctness (with or without --no-performance) and cannot be combined with --speed or any --verify-* mode.\n  --json requires performance-report mode.\n  Usage errors exit 2; correctness, verification, measurement, and publication failures exit 1."
     );
 }
 
@@ -607,6 +650,14 @@ mod tests {
             vec!["A.java", "--samples", "1"],
             vec!["--verify-observer", "--samples", "1"],
             vec!["--verify-boundaries", "--warmup", "0"],
+            vec!["--verify-all", "--rounds", "1"],
+            vec!["--speed", "--no-performance"],
+            vec!["--speed", "A.java"],
+            vec!["--speed", "--json", "x.json"],
+            vec!["--speed", "--rounds", "1"],
+            vec!["--speed", "--allocation-rounds", "1"],
+            vec!["--speed", "--minimum", "0"],
+            vec!["--minimum", "1"],
             vec!["--unknown-flag"],
         ] {
             assert!(
@@ -617,6 +668,11 @@ mod tests {
         assert!(matches!(
             parse(&["--warmup", "0"]),
             Ok(ParseOutcome::Run(cfg)) if cfg.mode == Mode::PerformanceReport
+        ));
+        assert!(matches!(
+            parse(&["--speed", "--samples", "3", "--warmup", "0", "--minimum", "250"]),
+            Ok(ParseOutcome::Run(cfg))
+                if cfg.mode == Mode::Speed && cfg.samples == 3 && cfg.warmup == 0 && cfg.minimum_speed == Some(250)
         ));
         assert!(matches!(
             parse(&["--verify-all"]),

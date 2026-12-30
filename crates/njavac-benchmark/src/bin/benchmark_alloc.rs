@@ -360,7 +360,7 @@ fn run() -> Result<(), String> {
 fn load_fixtures(paths: &[PathBuf]) -> Result<Vec<Sources>, String> {
     paths
         .iter()
-        .map(|path| Sources::load(&Fixture::at(path)?))
+        .map(|path| Sources::load(&Fixture::at(path)?.files))
         .collect()
 }
 

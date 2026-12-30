@@ -8,6 +8,7 @@
 #   make ci                                        # hermetic release CI build and full verification
 #   make probe       FILE=Probe.java               # disassemble a source, or a directory of sources, with reference javac via javap
 #   make inspect     FILE=Probe.java               # compile a source, or a directory of sources, with njavac and inspect via javap
+#   make speed                                     # lines per second of njavac, with files and in memory
 #   make benchmark                                 # controlled release performance/resource report
 #   make benchmark-help                            # benchmark modes, controls, and binary help
 #   make clean-cache                               # remove local Docker cargo/target cache volumes
@@ -33,7 +34,14 @@ BENCH_TIMESTAMP := $(shell date -u +%Y%m%dT%H%M%SZ)
 BENCH_RUN_ID := $(shell printf '%s' $$$$)
 RESULT_FILE ?= benchmark-$(BENCH_REVISION)-$(BENCH_TIMESTAMP)-$(BENCH_RUN_ID).json
 BENCH_HOST_CPU := $(shell sysctl -n machdep.cpu.brand_string 2>/dev/null || uname -m)
-BENCH_POWER_MODE ?= unknown
+# The speed is judged only if this is "AC power, low power mode off".
+BENCH_POWER_MODE ?= $(shell command -v pmset >/dev/null || { echo unknown; exit; }; \
+	if pmset -g batt | grep -q "AC Power"; then source=AC; else source=battery; fi; \
+	case "$$(pmset -g | awk '/lowpowermode/ {print $$2}')" in (0) mode=off;; (1) mode=on;; (*) mode=unknown;; esac; \
+	echo "$$source power, low power mode $$mode")
+SPEED_SAMPLES ?= 31
+# The lowest accepted speed of njavac with files, in thousands of lines per second.
+SPEED_MINIMUM ?= 250
 HOST_UID  := $(shell id -u)
 HOST_GID  := $(shell id -g)
 FILE      ?=
@@ -121,7 +129,7 @@ define RUN_HARNESS
 	' _ $(1) '$(subst ','\'',$(FILE))'
 endef
 
-.PHONY: help dev-image image test corpus fmt ci probe inspect benchmark benchmark-help clean-cache
+.PHONY: help dev-image image test corpus fmt ci probe inspect speed benchmark benchmark-help clean-cache
 
 help:  ## show this help
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | sed -E 's/:.*## /\t/' | sort
@@ -214,11 +222,20 @@ inspect: dev-image  ## compile a .java or a directory with njavac and inspect vi
 	  "$$logs/bin/njavac" -d "$$d/classes" "$$@" && find "$$d/classes" -name "*.class" -exec "$$JAVA_HOME/bin/javap" -v -p {} + \
 	' _ '$(subst ','\'',$(FILE))'
 
+speed: image  ## measure the lines per second of njavac, with files and in memory
+	@docker run --rm --cpuset-cpus=$(BENCH_CPU) --cpus=1 \
+	  --memory=$(BENCH_MEM) --memory-swap=$(BENCH_MEM) --pids-limit=256 \
+	  --env NJAVAC_BENCH_POWER_MODE="$(BENCH_POWER_MODE)" \
+	  $(IMAGE) --speed --samples $(SPEED_SAMPLES) --warmup $(WARMUP) --minimum $(SPEED_MINIMUM)
+
 benchmark-help: image  ## show benchmark modes, Make controls, and in-image binary help
 	@printf '%s\n' \
 	  'make benchmark' \
 	  '  controlled performance/resource JSON report only' \
 	  '  use make test or make ci for pass/fail correctness' \
+	  'make speed' \
+	  '  lines per second of njavac, with files and in memory' \
+	  '  SPEED_SAMPLES=$(SPEED_SAMPLES)  WARMUP=$(WARMUP)  SPEED_MINIMUM=$(SPEED_MINIMUM)' \
 	  '' \
 	  'Make controls (effective values):' \
 	  '  BENCH_CPU=$(BENCH_CPU)  BENCH_MEM=$(BENCH_MEM)' \

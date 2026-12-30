@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::hint::black_box;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -44,14 +44,14 @@ pub(super) struct Workload {
 
 /// The size of the sources of some fixtures.
 #[derive(Default)]
-struct SourceSize {
-    files: u64,
+pub(super) struct SourceSize {
+    pub files: u64,
     bytes: u64,
-    physical_lines: u64,
+    pub physical_lines: u64,
 }
 
 impl SourceSize {
-    fn of<'a>(fixtures: impl IntoIterator<Item = &'a LoadedFixture>) -> Self {
+    pub(super) fn of<'a>(fixtures: impl IntoIterator<Item = &'a LoadedFixture>) -> Self {
         let mut size = Self::default();
         for unit in fixtures
             .into_iter()
@@ -70,7 +70,7 @@ pub(super) fn load_fixtures(
     library: &Library,
 ) -> Result<Vec<LoadedFixture>, String> {
     let load = |fixture: &Fixture| {
-        let sources = Sources::load(fixture)?;
+        let sources = Sources::load(&fixture.files)?;
         let units = sources.units();
         let baseline_output =
             njavac::compile_units(&units, library).map_err(|error| error.render(&units))?;
@@ -387,6 +387,79 @@ fn measure_compiler(
         })?;
     }
     Ok(sample)
+}
+
+/// The times in nanoseconds of the compilations of all fixtures together.
+#[derive(Default)]
+pub(super) struct CorpusTimes {
+    /// Those of the command, which starts a process, reads the sources and writes the class files.
+    pub with_files: Vec<u64>,
+    /// Those in a new process that has read the sources and writes nothing. It reads the classes
+    /// of the JDK.
+    pub in_memory: Vec<u64>,
+}
+
+/// Measure both compilations in turn, so that a change of the machine affects both.
+pub(super) fn corpus_times(
+    cfg: &Config,
+    fixtures: &[LoadedFixture],
+    out_dir: &Path,
+) -> Result<CorpusTimes, String> {
+    let measure = |iteration: String| {
+        let context = InvocationContext {
+            compiler: "njavac".into(),
+            scenario: "compile of all fixtures".into(),
+            iteration,
+        };
+        let with_files = measure_compiler(&cfg.njavac, out_dir, fixtures, &context)?.wall_ns;
+        Ok::<_, String>((with_files, time_in_memory(fixtures)?))
+    };
+    for warmup in 0..cfg.warmup {
+        measure(format!("warm-up {}/{}", warmup + 1, cfg.warmup))?;
+    }
+    let mut times = CorpusTimes::default();
+    for sample in 0..cfg.samples {
+        let (with_files, in_memory) = measure(format!("sample {}/{}", sample + 1, cfg.samples))?;
+        times.with_files.push(with_files);
+        times.in_memory.push(in_memory);
+    }
+    Ok(times)
+}
+
+/// The first argument of a process that runs `compile_child`.
+pub(super) const COMPILE_CHILD: &str = "--compile-child";
+
+/// The time of a compilation in a new process, which has to get its memory from the system like
+/// the command.
+fn time_in_memory(fixtures: &[LoadedFixture]) -> Result<u64, String> {
+    let benchmark = std::env::current_exe()
+        .map_err(|error| format!("cannot locate benchmark binary: {error}"))?;
+    let output = Command::new(benchmark)
+        .arg(COMPILE_CHILD)
+        .args(fixtures.iter().flat_map(|loaded| &loaded.fixture.files))
+        .output()
+        .map_err(|error| format!("cannot compile in a new process: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "compile in a new process failed with status {}; stderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim(),
+        ));
+    }
+    let time = String::from_utf8_lossy(&output.stdout);
+    time.trim()
+        .parse()
+        .map_err(|_| format!("a compile in a new process gave the invalid time {time:?}"))
+}
+
+/// Read the source files, compile them together, and print the nanoseconds of the compilation.
+pub(super) fn compile_child(files: &[PathBuf], library: &Library) -> Result<(), String> {
+    let sources = Sources::load(files)?;
+    let program = [sources.units()];
+    let start = Instant::now();
+    compile_round(&program, library)?;
+    println!("{}", duration_ns(start.elapsed()));
+    Ok(())
 }
 
 fn hot_series(cfg: &Config, workload: &Workload) -> Result<ScalarSeries, String> {
