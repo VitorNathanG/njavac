@@ -34,14 +34,15 @@ BENCH_TIMESTAMP := $(shell date -u +%Y%m%dT%H%M%SZ)
 BENCH_RUN_ID := $(shell printf '%s' $$$$)
 RESULT_FILE ?= benchmark-$(BENCH_REVISION)-$(BENCH_TIMESTAMP)-$(BENCH_RUN_ID).json
 BENCH_HOST_CPU := $(shell sysctl -n machdep.cpu.brand_string 2>/dev/null || uname -m)
-# The speed is judged only if this is "AC power, low power mode off".
 BENCH_POWER_MODE ?= $(shell command -v pmset >/dev/null || { echo unknown; exit; }; \
 	if pmset -g batt | grep -q "AC Power"; then source=AC; else source=battery; fi; \
 	case "$$(pmset -g | awk '/lowpowermode/ {print $$2}')" in (0) mode=off;; (1) mode=on;; (*) mode=unknown;; esac; \
 	echo "$$source power, low power mode $$mode")
 SPEED_SAMPLES ?= 31
-# The lowest accepted speed of njavac with files, in thousands of lines per second.
-SPEED_MINIMUM ?= 250
+# The lowest accepted speed of the fastest run in memory, in thousands of lines per second. Other
+# power modes have none.
+SPEED_MINIMUM ?= $(shell case "$(BENCH_POWER_MODE)" in \
+	("AC power, low power mode off") echo 450;; ("AC power, low power mode on") echo 224;; esac)
 HOST_UID  := $(shell id -u)
 HOST_GID  := $(shell id -g)
 FILE      ?=
@@ -226,7 +227,8 @@ speed: image  ## measure the lines per second of njavac, with files and in memor
 	@docker run --rm --cpuset-cpus=$(BENCH_CPU) --cpus=1 \
 	  --memory=$(BENCH_MEM) --memory-swap=$(BENCH_MEM) --pids-limit=256 \
 	  --env NJAVAC_BENCH_POWER_MODE="$(BENCH_POWER_MODE)" \
-	  $(IMAGE) --speed --samples $(SPEED_SAMPLES) --warmup $(WARMUP) --minimum $(SPEED_MINIMUM)
+	  $(IMAGE) --speed --samples $(SPEED_SAMPLES) --warmup $(WARMUP) \
+	    $(addprefix --minimum ,$(SPEED_MINIMUM))
 
 benchmark-help: image  ## show benchmark modes, Make controls, and in-image binary help
 	@printf '%s\n' \

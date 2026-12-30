@@ -12,6 +12,8 @@ For each behavior change, exercise a valid case, the nearest invalid or unsuppor
 
 [JLS 25](https://docs.oracle.com/javase/specs/jls/se25/html/index.html) and [JVMS 25](https://docs.oracle.com/javase/specs/jvms/se25/html/index.html) govern the result. Compare behavior and reflection with Docker-pinned GraalVM CE 25.0.2. Use independent expectations for [known javac bugs](JAVAC-BUGS.md), where names such as `CapUnbox` are defined; resolve any open interpretation in the affected contract before accepting that case. Run `make test` and `make ci`, including repeated compilation, `java.lang.classfile` structural checks and `-Xverify:all` for loadable classes. Never require matching `javac` bytes.
 
+Run `make speed` on the reference machine, on AC power, before each commit that changes the compiler, its dependencies or its toolchain. Use the normal power mode if possible; its result counts more than that of low power mode. If the run misses the [minimum](MANIFESTO.md#verification-model), repeat it once with as little other work on the machine as possible. If it misses again, stop other work and find the cause: measure the parent commit and the change in turn, both with the fixtures of the parent, and compare the fastest runs in memory. If the change does not explain the whole loss, look also at earlier commits, at added fixtures and at the machine. The user decides on the result before the commit. The minimum is not lowered to accept a change.
+
 ## Compiler boundaries
 
 Lower the typed AST directly to symbolic JVM instructions and class bytes, without SSA or a general optimizing IR. The [architecture](MANIFESTO.md) assigns each decision to one stage.
@@ -25,12 +27,6 @@ Lower the typed AST directly to symbolic JVM instructions and class bytes, witho
 ## Shared structures
 
 Several rules of the language are written more than once, each time with its own shortcuts. The entries of this section give each rule one owner and delete the copies, the ones that types and inference need first. Unless an entry names a change, class names, bytes, refusals and diagnostics stay equal. An entry introduces a structure only if this section uses it, or if the entry names the later one that needs it. Any other structure comes with its first user.
-
-### Speed
-
-`make speed` must show at least 250 thousand lines per second with files on the reference machine. Compare it before and after each entry here, with the same fixtures.
-
-- Allocate less in the analysis and the lexer. Count the allocations of each stage with `make benchmark`, and begin with those that copy names, descriptors and variable states. Nesting depth must not fall.
 
 ### Types and conversions
 
@@ -349,6 +345,6 @@ The observable limits are in [Known Issues](KNOWN-ISSUES.md).
 ## Deferred ideas
 
 - Export and restore the CI BuildKit cache if cold Docker builds become a bottleneck.
-- Automate interleaved baseline and candidate benchmarks with per-metric deltas when compiler performance work begins.
+- Automate interleaved baseline and candidate benchmarks with per-metric deltas.
 - Prioritize frequent constants for narrow `ldc` indices only if measured code size or runtime justifies multi-pass interning.
 - Add lightweight grammar or mutation-based differential fuzzing if real projects leave coverage gaps. Use `javac` as the legality oracle subject to documented divergences, without duplicating `sema`.

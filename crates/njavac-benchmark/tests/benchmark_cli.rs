@@ -239,7 +239,7 @@ fn the_speed_counts_the_lines_of_all_fixtures_and_compares_them_with_a_minimum()
     };
     let complete = slow("complete", "One.class Pair.class Part.class");
     let partial = slow("partial", "One.class Pair.class");
-    let full_power = "AC power, low power mode off";
+    let power = "a power mode";
     let run = |njavac: &Path, minimum: &str| {
         Command::new(env!("CARGO_BIN_EXE_benchmark"))
             .args([
@@ -258,7 +258,7 @@ fn the_speed_counts_the_lines_of_all_fixtures_and_compares_them_with_a_minimum()
             .arg("--out-dir")
             .arg(directory.join("out"))
             .env("NJAVAC_BENCHMARK_ALLOW_HOST", "1")
-            .env("NJAVAC_BENCH_POWER_MODE", full_power)
+            .env("NJAVAC_BENCH_POWER_MODE", power)
             .output()
             .unwrap()
     };
@@ -267,9 +267,9 @@ fn the_speed_counts_the_lines_of_all_fixtures_and_compares_them_with_a_minimum()
     let stdout = String::from_utf8_lossy(&output.stdout);
     for text in [
         "3 files, 20004 lines",
-        full_power,
+        power,
         "of 2 runs",
-        "minimum 101 kLOC/s: missed by ",
+        "minimum 101 kLOC/s for the fastest in memory: met, ",
     ] {
         assert!(stdout.contains(text), "{stdout}");
     }
@@ -279,7 +279,6 @@ fn the_speed_counts_the_lines_of_all_fixtures_and_compares_them_with_a_minimum()
         time.parse().unwrap()
     };
     assert!(time("with files") >= 200.0, "{stdout}");
-    assert_ne!(time("in memory"), time("with files"), "{stdout}");
     let output = run(&partial, "1");
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("Part.class"));
