@@ -120,7 +120,7 @@ pub(super) fn check_methods(
     let headers = members.of(id).headers.methods();
     let mut bridges: Vec<Bridge> = Vec::new();
     let mut names: FxHashMap<&str, NamedMethods<'_>> = FxHashMap::default();
-    let methods = headers.iter().zip(&types[0].record.methods).zip(spans);
+    let methods = headers.iter().zip(types[0].record.methods()).zip(spans);
     for (own_position, ((header, own), span)) in methods.enumerate() {
         let own_member = Member {
             owner: 0,
@@ -242,7 +242,7 @@ pub(super) fn check_methods(
         Vec::new()
     };
     for bridge in &bridges[first_access_bridge..] {
-        let mut declared = types.iter().flat_map(|it| &it.record.methods);
+        let mut declared = types.iter().flat_map(|it| it.record.methods());
         let method = declared.find(|it| it.name == bridge.method.member());
         let name = method.map(|it| it.name.as_str());
         checked.extend(name.filter(|it| !checked.contains(it)));
@@ -284,7 +284,7 @@ fn check_final_methods(class: &Class, types: &[Supertype]) -> SemaResult<()> {
     let has_bridges = types[0].record.undeclared_methods().next().is_some();
     let superclasses = types.iter().enumerate().skip(1);
     for (owner, ty) in superclasses.filter(|(_, ty)| !ty.record.is_interface()) {
-        let declared = ty.record.methods.iter().filter(|_| has_bridges);
+        let declared = ty.record.methods().iter().filter(|_| has_bridges);
         let methods = declared
             .chain(ty.record.undeclared_methods())
             .filter(is_instance);
@@ -507,7 +507,7 @@ fn check_abstract_methods<'t>(
     };
     let mut checked: FxHashSet<&str> = FxHashSet::default();
     let mut open: Option<(&MethodRecord, Unknown)> = None;
-    for method in types.iter().flat_map(|ty| &ty.record.methods) {
+    for method in types.iter().flat_map(|ty| ty.record.methods()) {
         if !method.is_abstract() || !checked.insert(&method.name) {
             continue;
         }
@@ -567,7 +567,7 @@ fn add_access_bridges(
     let superclasses = superclasses.filter(|(_, ty)| !ty.record.is_interface());
     let is_public = |ty: &Supertype| ty.record.declared_flags() & ACC_PUBLIC != 0;
     for (owner, ty) in superclasses.take_while(|(_, ty)| !is_public(ty)) {
-        for (position, method) in ty.record.methods.iter().enumerate() {
+        for (position, method) in ty.record.methods().iter().enumerate() {
             let is_new = known.insert((&method.name, &method.descriptor));
             let flags = method.flags & (ACC_PUBLIC | ACC_STATIC | ACC_FINAL | ACC_ABSTRACT);
             if !is_new || flags != ACC_PUBLIC || method.name == CONSTRUCTOR_NAME {

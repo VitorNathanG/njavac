@@ -235,9 +235,9 @@ fn access_name(flags: u16) -> &'static str {
 /// `types`, and those of the fields in them. A field of a class hides those of its
 /// supertypes, also if it is not usable (JLS 25 §8.3).
 fn recorded_fields(types: &[Supertype], name: &str) -> impl Iterator<Item = (usize, usize)> {
-    let owners = Supertype::declaring(types, |it| it.fields.iter().any(|it| it.name == name));
+    let owners = Supertype::declaring(types, |it| it.fields().iter().any(|it| it.name == name));
     owners.into_iter().flat_map(move |owner| {
-        let fields = types[owner].record.fields.iter().enumerate();
+        let fields = types[owner].record.fields().iter().enumerate();
         let fields = fields.filter(move |(_, it)| it.name == name);
         fields.map(move |(position, _)| (owner, position))
     })
@@ -260,7 +260,7 @@ pub(super) fn has_recorded_field(
     };
     Ok(recorded_fields(types, name).any(|(owner, position)| {
         let class = &types[owner].record;
-        let flags = class.fields[position].flags;
+        let flags = class.fields()[position].flags;
         is_inherited(types, owner, flags) && access.permits(class, flags)
     }))
 }
@@ -396,8 +396,8 @@ impl<'a> Members<'a> {
             }
         }
         let record = self.classes.record(class)?;
-        if record.fields.iter().any(|it| it.name == name) {
-            let own_fields = record.fields.iter().enumerate();
+        if record.fields().iter().any(|it| it.name == name) {
+            let own_fields = record.fields().iter().enumerate();
             for (position, field) in own_fields.filter(|(_, it)| it.name == name) {
                 let place = FieldPlace::new(record, position);
                 let member = self.found_field(searched, capture, 0, place)?;
@@ -479,7 +479,7 @@ impl<'a> Members<'a> {
         found.usable.reserve_exact(members.len());
         for member in members.iter() {
             let class = &hierarchy.types[member.owner].record;
-            let record = &class.methods[member.position];
+            let record = &class.methods()[member.position];
             let place = MethodPlace::new(class, member.position);
             let method = self.found_method(searched, capture, member.owner, place)?;
             if accepts(record) {

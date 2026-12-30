@@ -250,11 +250,6 @@ impl<T> Blocks<T> {
         let is_new = values[position].set(value).is_ok();
         assert!(is_new, "each index is used once");
     }
-
-    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
-        let blocks = self.0.iter_mut().filter_map(OnceCell::get_mut);
-        blocks.flatten().filter_map(OnceCell::get_mut)
-    }
 }
 
 /// Issues the identifiers of classes, intersection types, type variables and lists of type

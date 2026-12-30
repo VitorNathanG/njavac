@@ -12,7 +12,7 @@ use crate::source_type::{
 };
 
 pub use class_table::{ClassTable, ClassTableError, join_package};
-pub(crate) use class_table::{LocalContext, LocalScope, Parents, SourceMembers};
+pub(crate) use class_table::{LocalContext, LocalScope, Parents};
 
 /// The class or interface that an intersection type induces.
 #[derive(Debug)]

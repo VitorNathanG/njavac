@@ -7,9 +7,9 @@ use super::{ArrayElement, InducedClass, Type, erased_type};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::library::{
     ACC_FINAL, ACC_INTERFACE, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, Access, Body,
-    ClassFileRecord, FieldRecord, GenericType, Hierarchy, InducedPart, InducedTypes,
-    InnerClassRecord, Library, LibraryError, MemberClass, MethodNames, MethodRecord, NestedClass,
-    Nesting, Origin, SeenSupertype, SourceClasses, Supertype, TypeParameter, UsedClasses, View,
+    ClassFileRecord, GenericType, Hierarchy, InducedPart, InducedTypes, InnerClassRecord, Library,
+    LibraryError, MemberClass, NestedClass, Nesting, Origin, SeenSupertype, SourceClasses,
+    Supertype, TypeParameter, UsedClasses, View,
 };
 use crate::source_type::{
     CaptureId, ClassId, ClassType, ClassUse, Intersection, IntersectionId, JAVA_LANG_STRING,
@@ -89,15 +89,6 @@ impl Parents {
         superclass: ClassType::Object,
         interfaces: Vec::new(),
     };
-}
-
-/// The fields that a source class declares, and its methods and then its constructors, each in
-/// textual order.
-#[derive(Debug)]
-pub(crate) struct SourceMembers {
-    pub(crate) class: ClassId,
-    pub(crate) fields: Vec<FieldRecord>,
-    pub(crate) methods: Vec<MethodRecord>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -215,6 +206,7 @@ impl<'l> ClassTable<'l> {
                 inner_classes: Vec::new(),
             },
         );
+        record.set_members(Vec::new(), Vec::new());
         let record = Arc::new(record.with_parameters(parameters.collect()));
         let library = self.library.library();
         let types = self.with_sources(|it| library.supertypes_of_induced(&record, it, &induced))?;
@@ -532,33 +524,6 @@ impl<'l> ClassTable<'l> {
     /// Whether the analysis takes place without the class, because its superclass is not known.
     pub(crate) fn is_left_out(&self, class: ClassId) -> bool {
         self.entries[class.index()].is_left_out.get()
-    }
-
-    /// Add the members to the declarations of source classes. The supertypes that were
-    /// found before are forgotten, because they lack them.
-    pub(crate) fn set_members(&mut self, members: Vec<SourceMembers>) {
-        assert!(
-            self.induced.get_mut().is_empty(),
-            "the hierarchy of an induced type cannot be found again"
-        );
-        self.library.clear_hierarchies();
-        for entry in &mut self.entries {
-            entry.hierarchy.take();
-        }
-        for SourceMembers {
-            class,
-            fields,
-            methods,
-        } in members
-        {
-            self.source_record(class);
-            let record = self.entries[class.index()].record.get_mut();
-            let record = record.and_then(Arc::get_mut);
-            let record = record.expect("the table alone has the record");
-            record.fields = fields;
-            record.methods = methods;
-            record.method_names = MethodNames::default();
-        }
     }
 
     /// Declare a named package, whose name has slashes. Return the class that has the

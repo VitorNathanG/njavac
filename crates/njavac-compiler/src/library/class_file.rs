@@ -58,9 +58,9 @@ pub(crate) enum Origin {
     Induced,
 }
 
-/// The declarations of one class. Synthetic fields are left out. The record of a source class
-/// lacks the values of its constants, the constructor of an anonymous class, and the parameters of
-/// constructors for captured variables.
+/// The declarations of one class. The record of a source class lacks the values of its constants,
+/// the constructor of an anonymous class, and the parameters of constructors for captured
+/// variables.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ClassFileRecord {
     pub(crate) origin: Origin,
@@ -69,10 +69,8 @@ pub(crate) struct ClassFileRecord {
     pub(crate) superclass: Option<String>,
     pub(crate) interfaces: Vec<String>,
     pub(crate) signature: Option<ClassSignature>,
-    pub(crate) fields: Vec<FieldRecord>,
-    /// The methods and the constructors.
-    pub(crate) methods: Vec<MethodRecord>,
-    pub(crate) method_names: MethodNames,
+    /// Those of a source class are not known before its supertypes.
+    members: OnceLock<DeclaredMembers>,
     /// The synthetic methods, which source code cannot name but the JVM finds.
     pub(crate) synthetic: Vec<MethodRecord>,
     /// The bridges of a source class, once they are known.
@@ -86,10 +84,30 @@ pub(crate) struct ClassFileRecord {
     pub(crate) preview: bool,
 }
 
+/// The members that a class declares.
+#[derive(Debug, PartialEq, Eq)]
+struct DeclaredMembers {
+    /// Those that are not synthetic.
+    fields: Vec<FieldRecord>,
+    /// The methods and the constructors that are not synthetic.
+    methods: Vec<MethodRecord>,
+    method_names: MethodNames,
+}
+
+impl DeclaredMembers {
+    fn new(fields: Vec<FieldRecord>, methods: Vec<MethodRecord>) -> Self {
+        Self {
+            fields,
+            methods,
+            method_names: MethodNames::default(),
+        }
+    }
+}
+
 /// The positions of the methods of a class, sorted by the names of the methods and then by
 /// declaration. They are found when the class is first searched for a method.
 #[derive(Debug, Default)]
-pub(crate) struct MethodNames(OnceLock<Vec<usize>>);
+struct MethodNames(OnceLock<Vec<usize>>);
 
 impl PartialEq for MethodNames {
     /// The methods decide the positions.
@@ -305,7 +323,7 @@ impl ClassFileRecord {
     /// this is the class `Object` (JLS 25 §9.2).
     pub(super) fn members_of_interfaces(&self) -> Self {
         let methods = self
-            .methods
+            .methods()
             .iter()
             .filter(|it| it.flags & ACC_PUBLIC != 0 && !it.is_static() && it.name != "<init>");
         let methods = methods.map(|it| MethodRecord {
@@ -319,9 +337,7 @@ impl ClassFileRecord {
             superclass: None,
             interfaces: Vec::new(),
             signature: None,
-            fields: Vec::new(),
-            methods: methods.collect(),
-            method_names: MethodNames::default(),
+            members: DeclaredMembers::new(Vec::new(), methods.collect()).into(),
             synthetic: Vec::new(),
             source_bridges: OnceLock::new(),
             inner_classes: Vec::new(),
@@ -331,22 +347,47 @@ impl ClassFileRecord {
         }
     }
 
+    fn members(&self) -> &DeclaredMembers {
+        let members = self.members.get();
+        members.expect("the members of the class are known")
+    }
+
+    pub(crate) fn fields(&self) -> &[FieldRecord] {
+        &self.members().fields
+    }
+
+    /// The methods and the constructors.
+    pub(crate) fn methods(&self) -> &[MethodRecord] {
+        &self.members().methods
+    }
+
+    /// Set the members, once.
+    pub(crate) fn set_members(&self, fields: Vec<FieldRecord>, methods: Vec<MethodRecord>) {
+        let set = self.members.set(DeclaredMembers::new(fields, methods));
+        set.expect("the members are set once");
+    }
+
     /// The methods named `name` and their positions, in the order of the declarations.
     pub(crate) fn methods_named(
         &self,
         name: &str,
     ) -> impl Iterator<Item = (usize, &MethodRecord)> + Clone + use<'_> {
-        let positions = self.method_names.0.get_or_init(|| {
-            let mut positions: Vec<usize> = (0..self.methods.len()).collect();
-            positions.sort_by_key(|&it| &self.methods[it].name);
+        let DeclaredMembers {
+            methods,
+            method_names,
+            ..
+        } = self.members();
+        let positions = method_names.0.get_or_init(|| {
+            let mut positions: Vec<usize> = (0..methods.len()).collect();
+            positions.sort_by_key(|&it| &methods[it].name);
             positions
         });
-        let name_of = |it: usize| self.methods[it].name.as_str();
+        let name_of = |it: usize| methods[it].name.as_str();
         let start = positions.partition_point(|&it| name_of(it) < name);
         let from_start = &positions[start..];
         let count = from_start.partition_point(|&it| name_of(it) == name);
         let positions = from_start[..count].iter();
-        positions.map(|&it| (it, &self.methods[it]))
+        positions.map(|&it| (it, &methods[it]))
     }
 
     /// Whether this is the record of the same class: each class has one.
@@ -373,7 +414,7 @@ impl ClassFileRecord {
 
     /// Every method that the JVM can find in the class.
     pub(crate) fn jvm_methods(&self) -> impl Iterator<Item = &MethodRecord> {
-        self.methods.iter().chain(self.undeclared_methods())
+        self.methods().iter().chain(self.undeclared_methods())
     }
 
     /// The synthetic methods and the bridges of a source class.
@@ -382,7 +423,7 @@ impl ClassFileRecord {
         self.synthetic.iter().chain(source_bridges)
     }
 
-    /// A source class whose members are not known yet, or an induced class.
+    /// A source class or an induced one, whose members are not set yet.
     pub(crate) fn declared(
         origin: Origin,
         name: String,
@@ -398,9 +439,7 @@ impl ClassFileRecord {
             superclass: Some(superclass),
             interfaces,
             signature: None,
-            fields: Vec::new(),
-            methods: Vec::new(),
-            method_names: MethodNames::default(),
+            members: OnceLock::new(),
             synthetic: Vec::new(),
             source_bridges: OnceLock::new(),
             inner_classes: nesting.inner_classes,
@@ -802,7 +841,7 @@ pub(super) fn read_class(file: &[u8], origin: Origin) -> Decoded<ClassFileRecord
         return Err("the class file repeats a method".into());
     }
     fields.retain(|it| it.flags & ACC_SYNTHETIC == 0);
-    let (synthetic, methods): (Vec<_>, Vec<_>) = methods
+    let (synthetic, mut methods): (Vec<_>, Vec<_>) = methods
         .into_iter()
         .partition(|it| it.flags & ACC_SYNTHETIC != 0);
     let mut class = ClassFileRecord {
@@ -812,9 +851,7 @@ pub(super) fn read_class(file: &[u8], origin: Origin) -> Decoded<ClassFileRecord
         superclass,
         interfaces,
         signature: None,
-        fields,
-        methods,
-        method_names: MethodNames::default(),
+        members: OnceLock::new(),
         synthetic,
         source_bridges: OnceLock::new(),
         inner_classes: Vec::new(),
@@ -845,7 +882,7 @@ pub(super) fn read_class(file: &[u8], origin: Origin) -> Decoded<ClassFileRecord
     })?;
     reader.end("end")?;
     if let Some(outer) = class.enclosing_instance().map(str::to_owned) {
-        let constructors = class.methods.iter_mut().filter(|it| it.name == "<init>");
+        let constructors = methods.iter_mut().filter(|it| it.name == "<init>");
         for constructor in constructors {
             let parameters = &mut constructor.signature.parameters;
             // JLS 25 §13.1. The parameters have the erasures of the descriptor.
@@ -861,6 +898,7 @@ pub(super) fn read_class(file: &[u8], origin: Origin) -> Decoded<ClassFileRecord
             }
         }
     }
+    class.set_members(fields, methods);
     Ok(class)
 }
 

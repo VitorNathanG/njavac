@@ -78,7 +78,7 @@ fn a_class_file_keeps_its_declarations() {
     );
 
     let fields: Vec<_> = class
-        .fields
+        .fields()
         .iter()
         .map(|it| {
             let marks = (it.ty.generic.is_some(), it.preview);
@@ -100,7 +100,11 @@ fn a_class_file_keeps_its_declarations() {
             (PUBLIC, "all", "[[Ljava/lang/Throwable;", (true, true)),
         ]
     );
-    let constants: Vec<_> = class.fields.iter().map(|it| it.constant.clone()).collect();
+    let constants: Vec<_> = class
+        .fields()
+        .iter()
+        .map(|it| it.constant.clone())
+        .collect();
     assert_eq!(
         constants,
         [
@@ -113,7 +117,7 @@ fn a_class_file_keeps_its_declarations() {
         ]
     );
 
-    let [method] = class.methods.as_slice() else {
+    let [method] = class.methods() else {
         panic!("expected one method");
     };
     let exceptions: Vec<_> = method.exceptions.iter().map(|it| &*it.class).collect();
@@ -178,7 +182,7 @@ fn the_method_that_a_bridge_calls_is_recognized() {
         let root = Root::with(&[class]);
         let record = root.library(&["d"]).find("p/Sample");
         let record = record.unwrap().unwrap();
-        let mut methods = record.synthetic.iter().chain(&record.methods);
+        let mut methods = record.synthetic.iter().chain(record.methods());
         let call = methods.next().unwrap().call.clone();
         call.map(|it| (it.start, it.descriptor))
     };
@@ -281,7 +285,7 @@ fn a_compiled_class_can_be_read_back() {
     let class = library.find("p/C").unwrap().unwrap();
     assert_eq!(class.flags & (PUBLIC | FINAL), PUBLIC);
     let fields: Vec<_> = class
-        .fields
+        .fields()
         .iter()
         .map(|it| (it.flags, it.name.as_str(), it.descriptor.as_str()))
         .collect();
@@ -290,11 +294,11 @@ fn a_compiled_class_can_be_read_back() {
         [(PUBLIC | STATIC | FINAL, "D", "D"), (0, "f", "[J")]
     );
     assert_eq!(
-        class.fields[0].constant,
+        class.fields()[0].constant,
         Some(ConstantRecord::Double(1.5_f64.to_bits()))
     );
     let methods: Vec<_> = class
-        .methods
+        .methods()
         .iter()
         .map(|it| (it.flags, it.name.as_str(), it.descriptor.as_str()))
         .collect();

@@ -92,7 +92,7 @@ pub(super) fn names_of_interfaces(types: &[Supertype]) -> Vec<&str> {
     let interfaces = types.iter().map(|it| &it.record);
     let interfaces = interfaces.filter(|it| it.is_interface() && it.name != JAVA_LANG_OBJECT);
     interfaces
-        .flat_map(|it| &it.methods)
+        .flat_map(|it| it.methods())
         .filter(|it| it.flags & (ACC_STATIC | ACC_PRIVATE) == 0)
         .map(|it| it.name.as_str())
         .filter(|it| known.insert(it))
@@ -391,7 +391,7 @@ impl<'a> Inheritance<'a> {
     /// The method that an object of the class runs for a call of `method`.
     fn selected(&self, method: &Member<'_>) -> Option<JvmMethod<'_>> {
         let member = Member {
-            method: &self.types[method.owner].record.methods[method.position],
+            method: &self.types[method.owner].record.methods()[method.position],
             ..*method
         };
         JvmMethod::from(member).selected(self.types)

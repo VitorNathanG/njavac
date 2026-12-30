@@ -1351,7 +1351,7 @@ mod tests {
         let (_root, library): (_, Library) = class_path(&text);
         let classes = ClassTable::new(&library);
         let class = classes.class_type("Use").unwrap();
-        let methods = &classes.record(class).unwrap().methods;
+        let methods = classes.record(class).unwrap().methods();
         let methods = methods.iter().filter(|it| it.name != "<init>");
         let types = methods.map(|method| {
             let types = parameter_types(&classes, method, MemberView::DECLARED).unwrap();

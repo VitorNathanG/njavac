@@ -225,7 +225,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         has_code
             && match record.source_class() {
                 Some(class) => self.has_initializer(class),
-                None => record.methods.iter().any(|it| it.name == "<clinit>"),
+                None => record.methods().iter().any(|it| it.name == "<clinit>"),
             }
     }
 

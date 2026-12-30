@@ -115,13 +115,6 @@ impl<'l> UsedClasses<'l> {
         Ok(class.hierarchy.get_or_init(|| Hierarchy::new(found)))
     }
 
-    /// Forget the hierarchies that were found, which hold records of source classes.
-    pub(crate) fn clear_hierarchies(&mut self) {
-        for class in self.classes.iter_mut() {
-            class.hierarchy.take();
-        }
-    }
-
     /// A class that a class file names, so that its absence is a failure.
     pub(crate) fn require(
         &self,

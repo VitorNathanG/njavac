@@ -79,8 +79,8 @@ use crate::source_type::{
 };
 use crate::span::Span;
 use crate::types::{
-    ArrayType, ClassTable, ClassTableError, InducedClass, LocalContext, LocalScope, SourceMembers,
-    Type, erased_type, join_package,
+    ArrayType, ClassTable, ClassTableError, InducedClass, LocalContext, LocalScope, Type,
+    erased_type, join_package,
 };
 use accessor::{Accessors, NAME_PREFIX};
 use analyzer::AnalyzedConstructor;
@@ -1290,7 +1290,7 @@ fn name_accessors(
     if !accessors.is_empty() {
         for class in members.declared {
             for ty in classes.supertypes(ClassType::Source(class.id))? {
-                let methods = ty.record.methods.iter().chain(&ty.record.synthetic);
+                let methods = ty.record.methods().iter().chain(&ty.record.synthetic);
                 let names = methods.map(|it| &it.name);
                 taken.extend(names.filter(|it| it.starts_with(NAME_PREFIX)).cloned());
             }
@@ -1395,11 +1395,11 @@ struct Analyzed {
 /// Analyze the program whose classes `classes` has.
 fn analyze_declared<'l>(
     program: &Program,
-    mut classes: ClassTable<'l>,
+    classes: ClassTable<'l>,
     superclasses: &QualifiedSuperclasses,
     scope_of_pass: Bodies,
 ) -> Result<(ClassTable<'l>, Pass), CompileError> {
-    let pass = analyze_classes(program, &mut classes, superclasses, scope_of_pass);
+    let pass = analyze_classes(program, &classes, superclasses, scope_of_pass);
     // An error of the analysis can follow from this.
     let library = classes.library().library();
     if classes.types().lacks_place() {
@@ -1413,7 +1413,7 @@ fn analyze_declared<'l>(
 
 fn analyze_classes(
     program: &Program,
-    classes: &mut ClassTable<'_>,
+    classes: &ClassTable<'_>,
     superclasses: &QualifiedSuperclasses,
     scope_of_pass: Bodies,
 ) -> Result<Pass, CompileError> {
@@ -1432,7 +1432,7 @@ fn analyze_classes(
     let mut all_members = Vec::with_capacity(program.classes.len());
     let bodies = class_bodies(classes, program.classes.len())?;
     let class_scopes = scopes_of_bodies(program, classes, &scopes, &bodies);
-    for (position, (class, scope)) in program.classes.iter().zip(class_scopes).enumerate() {
+    for (position, (class, &scope)) in program.classes.iter().zip(&class_scopes).enumerate() {
         if superclasses.leaves_out(position) {
             classes.leave_out(classes.at(position));
             all_members.push(ClassMembers::empty(classes.at(position)));
@@ -1441,9 +1441,7 @@ fn analyze_classes(
         let members = collect_class_headers(class, scope, &mut fields);
         all_members.push(members.map_err(|error| error.in_unit(class.unit))?);
     }
-    let recorded = recorded_members(classes, &all_members, &fields);
-    classes.set_members(recorded);
-    let classes = &*classes;
+    record_members(classes, &all_members, &fields);
     let members = Members {
         classes,
         declared: &all_members,
@@ -1473,8 +1471,6 @@ fn analyze_classes(
     }
     let bridges: Vec<_> = bridges.into_iter().map(Option::unwrap_or_default).collect();
 
-    let bodies = class_bodies(classes, program.classes.len())?;
-    let class_scopes = scopes_of_bodies(program, classes, &scopes, &bodies);
     let mut facts = ExprFacts::new(
         program.exprs.len(),
         program.array_inits.len(),
@@ -1643,7 +1639,7 @@ fn has_field(
     name: &str,
     ty: Type,
 ) -> bool {
-    let mut inherited = supertypes.iter().flat_map(|it| &it.record.fields);
+    let mut inherited = supertypes.iter().flat_map(|it| it.record.fields());
     own_fields.iter().any(|it| it.name == name)
         || inherited.any(|it| {
             let mut descriptor = String::new();
@@ -1751,49 +1747,36 @@ fn scopes_of_bodies<'a>(
     scopes.collect()
 }
 
-/// The fields, methods and constructors of each source class for the search of members by class
-/// record.
-fn recorded_members(
+/// Give the record of each source class its fields, methods and constructors.
+fn record_members(
     classes: &ClassTable<'_>,
     all_members: &[ClassMembers<'_>],
     fields: &[FieldInfo],
-) -> Vec<SourceMembers> {
-    all_members
-        .iter()
-        .map(|members| {
-            let fields = fields[members.fields.clone()].iter().map(|field| {
-                let mut descriptor = String::new();
-                field.ty.write_descriptor(classes, &mut descriptor);
-                let ty = erased_type(classes, field.ty);
-                FieldRecord::declared(field.flags(), field.name.clone(), descriptor, ty)
-            });
-            let methods = members.headers.all().iter().map(|header| {
-                let (name, descriptor) = (header.name.clone(), header.descriptor.clone());
-                let signature = erased_signature(classes, &header.params, header.return_type);
-                let names = header
-                    .exceptions
-                    .iter()
-                    .map(|&it| exception_name(classes, it));
-                let exceptions = names.map(|it| DeclaredException::of_class(it.to_owned()));
-                let exceptions = exceptions.collect();
-                MethodRecord {
-                    takes_enclosing: header.outer.is_some(),
-                    ..MethodRecord::declared(
-                        header.flags(),
-                        name,
-                        descriptor,
-                        signature,
-                        exceptions,
-                    )
-                }
-            });
-            SourceMembers {
-                class: members.id,
-                fields: fields.collect(),
-                methods: methods.collect(),
+) {
+    for members in all_members {
+        let fields = fields[members.fields.clone()].iter().map(|field| {
+            let mut descriptor = String::new();
+            field.ty.write_descriptor(classes, &mut descriptor);
+            let ty = erased_type(classes, field.ty);
+            FieldRecord::declared(field.flags(), field.name.clone(), descriptor, ty)
+        });
+        let methods = members.headers.all().iter().map(|header| {
+            let (name, descriptor) = (header.name.clone(), header.descriptor.clone());
+            let signature = erased_signature(classes, &header.params, header.return_type);
+            let names = header
+                .exceptions
+                .iter()
+                .map(|&it| exception_name(classes, it));
+            let exceptions = names.map(|it| DeclaredException::of_class(it.to_owned()));
+            let exceptions = exceptions.collect();
+            MethodRecord {
+                takes_enclosing: header.outer.is_some(),
+                ..MethodRecord::declared(header.flags(), name, descriptor, signature, exceptions)
             }
-        })
-        .collect()
+        });
+        let record = classes.source_record(members.id);
+        record.set_members(fields.collect(), methods.collect());
+    }
 }
 
 /// Declare the packages and classes of source units with the names `source_files`.

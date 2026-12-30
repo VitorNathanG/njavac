@@ -52,7 +52,7 @@ impl<'c> MethodPlace<'c> {
 
     /// The record of the method.
     pub(crate) fn method(self) -> &'c MethodRecord {
-        &self.declaring.methods[self.position]
+        &self.declaring.methods()[self.position]
     }
 
     /// The method in a hierarchy that has its class.
@@ -61,7 +61,7 @@ impl<'c> MethodPlace<'c> {
         Member {
             owner,
             position: self.position,
-            method: &types[owner].record.methods[self.position],
+            method: &types[owner].record.methods()[self.position],
         }
     }
 }
@@ -99,7 +99,7 @@ impl<'c> FieldPlace<'c> {
 
     /// The record of the field.
     pub(crate) fn field(self) -> &'c FieldRecord {
-        &self.declaring.fields[self.position]
+        &self.declaring.fields()[self.position]
     }
 }
 
