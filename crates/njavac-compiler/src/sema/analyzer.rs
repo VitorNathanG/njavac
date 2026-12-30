@@ -30,7 +30,7 @@ use crate::library::Access;
 use crate::primitive::PrimitiveType;
 use crate::source_type::{Capture, ClassId, ClassType, SourceType, UpperType};
 use crate::span::Span;
-use crate::types::Type;
+use crate::types::{CodeContext, Type};
 
 use super::accessor::FieldUse;
 use super::capture::{AnonymousCreation, Environment, OuterVariable, VariableId, VisibleVariable};
@@ -422,10 +422,8 @@ pub(super) fn analyze_constructor(
     let mut analyzer = MethodAnalyzer::new_constructor(class, &header.exceptions, expr_facts);
     analyzer.declare_params(params, &header.source_params)?;
 
-    let call_index = stmts
-        .iter()
-        .position(|stmt| matches!(stmt.kind, StmtKind::ConstructorCall { .. }));
-    let (prologue, stmts) = stmts.split_at(call_index.unwrap_or(0));
+    let call = decl.and_then(|decl| decl.call);
+    let (prologue, stmts) = stmts.split_at(call.unwrap_or(0));
     let (explicit_call, stmts) = match stmts.split_first() {
         Some((
             Stmt {
@@ -583,7 +581,7 @@ pub(super) fn analyze_method(
         class,
         header.source_return_type,
         Permitted::Clause(&header.exceptions),
-        !header.is_static,
+        CodeContext::of_member(header.is_static),
         expr_facts,
     );
     analyzer.declare_params(&method.params, &header.source_params)?;
@@ -633,11 +631,8 @@ struct MethodAnalyzer<'a, 'c, 'm> {
     scope: scope::Scope<'c>,
     mode: AnalyzerMode,
     permitted: Permitted<'c>,
-    /// Whether the body runs on an object.
-    has_this: bool,
-    /// Whether the analyzed code runs before the constructor call returns, when
-    /// `this` is uninitialized.
-    early_construction: bool,
+    /// Which instance of the class the analyzed code has.
+    context: CodeContext,
     /// The number of the first capture in a statement. The body of a class that is inside an
     /// expression has other numbers than the captures before it in that expression.
     first_capture: u32,
@@ -682,7 +677,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         class: &'c ClassContext<'c>,
         return_type: SourceType,
         permitted: Permitted<'c>,
-        has_this: bool,
+        context: CodeContext,
         expr_facts: &'a mut ExprFacts,
     ) -> Self {
         Self {
@@ -690,8 +685,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             scope: class.scope,
             mode: AnalyzerMode::Method { return_type },
             permitted,
-            has_this,
-            early_construction: false,
+            context,
             first_capture: class.classes.types().next_capture(),
             has_outer_parameter: false,
             is_omitted: false,
@@ -769,9 +763,10 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         expr_facts: &'a mut ExprFacts,
     ) -> Self {
         let permitted = Permitted::Clause(clause);
-        let mut analyzer = Self::new_method(class, SourceType::Void, permitted, true, expr_facts);
+        let context = CodeContext::EarlyConstruction;
+        let mut analyzer =
+            Self::new_method(class, SourceType::Void, permitted, context, expr_facts);
         analyzer.track_blank_finals(false);
-        analyzer.early_construction = true;
         analyzer.has_outer_parameter = true;
         analyzer
     }
@@ -787,8 +782,9 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             None if is_static => Permitted::Clause(&[]),
             None => Permitted::Constructors(class.members.headers.constructors()),
         };
+        let context = CodeContext::of_member(is_static);
         let mut analyzer =
-            Self::new_method(class, SourceType::Void, permitted, !is_static, expr_facts);
+            Self::new_method(class, SourceType::Void, permitted, context, expr_facts);
         analyzer.track_blank_finals(is_static);
         analyzer
     }
@@ -819,7 +815,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             "expression fact table length does not match expression arena"
         );
 
-        let is_static = !self.has_this;
+        let is_static = self.is_static();
         let mut fields = self.class.own_fields();
         let mut block_orders = self.class.members.initializer_block_orders.iter();
         for member in &class.members {
@@ -1006,9 +1002,19 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         }
     }
 
+    /// Whether the code runs before the constructor call returns, when `this` is uninitialized.
+    fn is_early(&self) -> bool {
+        self.context == CodeContext::EarlyConstruction
+    }
+
+    /// Whether the code is in a static member.
+    fn is_static(&self) -> bool {
+        self.context == CodeContext::Static
+    }
+
     /// From here on, `this` is initialized.
     fn finish_early_construction(&mut self) {
-        self.early_construction = false;
+        self.context = CodeContext::Instance;
     }
 
     fn vacuous(&self) -> DaDuState {
@@ -1201,25 +1207,19 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         if field.is_static() {
             return Ok(());
         }
-        if !self.reaches_instance(class) {
-            return Err(Diagnostic::semantic(
-                name.span,
-                format!(
-                    "non-static field `{}` cannot be referenced {}",
-                    name.text,
-                    self.why_unreachable(class)
-                ),
-            )
-            .into());
-        }
-        if class != self.class.this_class() {
-            return Ok(());
-        }
-        if is_simple_assign {
+        let is_early = class == self.class.this_class() && self.is_early();
+        if is_early && is_simple_assign {
             return self.check_early_assignment(field, name);
         }
-        if self.early_construction {
+        if is_early {
             return Err(early_field_reference(name).into());
+        }
+        if let Some(problem) = self.why_unreachable(class) {
+            let message = format!(
+                "non-static field `{}` cannot be referenced {problem}",
+                name.text
+            );
+            return Err(Diagnostic::semantic(name.span, message).into());
         }
         Ok(())
     }
@@ -1228,7 +1228,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     /// `this`. Before the constructor call returns, it cannot assign an instance field
     /// that is inherited or has an initializer.
     fn check_early_assignment(&self, field: FoundField<'_>, name: &Name) -> SemaResult<()> {
-        if !self.early_construction || field.is_static() {
+        if !self.is_early() || field.is_static() {
             return Ok(());
         }
         let Some(id) = self.class.own_field(field) else {
@@ -1249,7 +1249,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
 
     fn check_unqualified_field_order(&self, id: FieldId, span: Span) -> SemaResult<()> {
         let field = &self.class.fields[id];
-        let is_static = !self.has_this;
+        let is_static = self.is_static();
         if let AnalyzerMode::Initializer { current_order } = self.mode
             && field.is_static == is_static
             && field.member_order >= current_order
@@ -1842,7 +1842,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     AnalyzerMode::Initializer { .. } => {
                         return Err(Diagnostic::semantic(stmt.span, "return outside method").into());
                     }
-                    AnalyzerMode::Method { .. } if self.early_construction => {
+                    AnalyzerMode::Method { .. } if self.is_early() => {
                         return Err(Diagnostic::semantic(
                             stmt.span,
                             "return before the constructor call",

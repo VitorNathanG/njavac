@@ -11,44 +11,24 @@ use crate::sema::library_member::member_classes;
 use crate::sema::subtyping::is_reference_subtype;
 use crate::source_type::{ClassId, ClassType, ClassUse, SourceType, UpperType};
 use crate::span::Span;
+use crate::types::{CodeContext, SurroundingClass};
 
 impl MethodAnalyzer<'_, '_, '_> {
-    /// Whether the code has an instance of the class `target`, which encloses it. The instance
-    /// of the own class can be uninitialized.
-    pub(super) fn reaches_instance(&self, target: ClassId) -> bool {
-        self.reached_classes().any(|it| it == target)
+    /// The classes around the code, the own one first.
+    pub(super) fn around(&self) -> impl Iterator<Item = SurroundingClass> {
+        let this_class = self.class.this_class();
+        self.class.classes.around(this_class, self.context)
     }
 
-    /// Whether no static context is between the code and the body of `target`, which is around
-    /// it. The code can still lack an instance of `target`, in a constructor call of it.
-    pub(super) fn shares_context(&self, target: ClassId) -> bool {
-        let classes = self.class.classes;
-        let this_class = Some(self.class.this_class()).filter(|_| self.has_this);
-        let mut around = std::iter::successors(this_class, |&it| {
-            classes.outer(it).filter(|_| classes.continues_context(it))
-        });
-        around.any(|it| it == target)
+    /// Which instance of `target`, which is around the code, the code has.
+    pub(super) fn context_in(&self, target: ClassId) -> CodeContext {
+        let found = self.around().find(|it| it.class == target);
+        found.expect("the class is around the code").context
     }
 
-    /// Why the code does not reach an instance of `target`, which is around it.
-    pub(super) fn why_unreachable(&self, target: ClassId) -> &'static str {
-        if self.shares_context(target) {
-            "before the constructor call returns"
-        } else {
-            "from a static context"
-        }
-    }
-
-    /// The classes of which the code has an instance, the own one first.
-    pub(super) fn reached_classes(&self) -> impl Iterator<Item = ClassId> {
-        let this_class = Some(self.class.this_class()).filter(|_| self.has_this);
-        std::iter::successors(this_class, |&it| self.class.classes.instance_outer(it))
-    }
-
-    /// Whether the code has an initialized instance of `target`.
-    pub(super) fn has_instance(&self, target: ClassId) -> bool {
-        let is_uninitialized = self.early_construction && target == self.class.this_class();
-        !is_uninitialized && self.reaches_instance(target)
+    /// Why the code cannot use an instance of `target`, which is around it, or `None` if it can.
+    pub(super) fn why_unreachable(&self, target: ClassId) -> Option<&'static str> {
+        self.context_in(target).problem()
     }
 
     /// Record that the code loads the instance of `target`, which it reaches. A constructor
@@ -97,8 +77,7 @@ impl MethodAnalyzer<'_, '_, '_> {
         let Some(target) = enclosing.find(|&it| ClassType::Source(it) == class) else {
             return refuse(format!("`{simple_name}` does not enclose the code"));
         };
-        if !self.has_instance(target) {
-            let problem = self.why_unreachable(target);
+        if let Some(problem) = self.why_unreachable(target) {
             return refuse(format!(
                 "`{simple_name}.this` cannot be referenced {problem}"
             ));
@@ -175,7 +154,7 @@ impl MethodAnalyzer<'_, '_, '_> {
             && classes.local_scope(inner).is_some()
         {
             return match classes.instance_outer(inner) {
-                Some(outer) if self.has_instance(outer) => {
+                Some(outer) if self.why_unreachable(outer).is_none() => {
                     self.use_instance(outer);
                     Ok(Some(EnclosingInstance::Current(outer)))
                 }
@@ -211,7 +190,7 @@ impl MethodAnalyzer<'_, '_, '_> {
                 it.class == binary_name && it.outer.as_deref() == Some(outer)
             };
             if members.iter().any(is_member) {
-                if !self.has_instance(class) {
+                if self.why_unreachable(class).is_some() {
                     break;
                 }
                 self.use_instance(class);

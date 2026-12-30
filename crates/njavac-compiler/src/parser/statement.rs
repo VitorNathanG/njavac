@@ -1,8 +1,8 @@
 use super::{Parser, is_primitive_type, is_valid_type_ident, member_modifier_kind};
 use crate::ast::{
     CatchClause, ClassPlace, ConstructorCallee, EnhancedFor, ExprId, ExprKind, ForCond, ForExpr,
-    ForInit, ForStmt, LocalDecl, LocalDeclId, LocalDeclarator, LocalKind, Name, Resource, Stmt,
-    StmtKind, SwitchForm, SwitchGroup, SwitchLabel, Synchronized, TryResource,
+    ForInit, ForStmt, LocalDecl, LocalDeclId, LocalDeclarator, Name, Resource, Stmt, StmtKind,
+    SwitchForm, SwitchGroup, SwitchLabel, Synchronized, TryResource,
 };
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::lexer::{Token, TokenKind};
@@ -117,12 +117,12 @@ impl Parser {
                 let paren_line = self.line();
                 let args = self.arguments()?;
                 self.expect(&TokenKind::Semicolon)?;
-                self.enter_constructor_call(first_class);
                 StmtKind::ConstructorCall {
                     callee,
                     qualifier: None,
                     args,
                     paren_line,
+                    classes: first_class..self.classes.len(),
                 }
             }
             _ if self.starts_local_class() => {
@@ -202,26 +202,13 @@ impl Parser {
         self.bump();
         let paren_line = self.line();
         let args = self.arguments()?;
-        self.enter_constructor_call(first_class);
         Ok(StmtKind::ConstructorCall {
             callee: ConstructorCallee::Super,
             qualifier: Some(qualifier),
             args,
             paren_line,
+            classes: first_class..self.classes.len(),
         })
-    }
-
-    /// Record that the anonymous classes from `first` on are in a constructor call. Those in
-    /// the bodies of others have their objects around them.
-    fn enter_constructor_call(&mut self, first: usize) {
-        let member = self.member.expect("a statement is in a member");
-        for class in &mut self.classes[first..] {
-            if class.outer == Some(member.class)
-                && let Some(place) = &mut class.local
-            {
-                place.kind = LocalKind::InConstructorCall;
-            }
-        }
     }
 
     fn block(&mut self) -> CompileResult<StmtKind> {

@@ -38,13 +38,9 @@ struct ClassEntry {
     source_name: String,
     /// Those of the class file.
     flags: u16,
-    /// The class whose body declares it.
-    outer: Option<ClassId>,
-    /// The class of the immediately enclosing instance, if it is an inner class with one (JLS 25
-    /// §8.1.3).
-    instance_outer: Option<ClassId>,
-    /// Present for a local or anonymous class.
-    local: Option<LocalScope>,
+    place: DeclarationPlace,
+    /// Whether the declaration is static, explicitly or implicitly.
+    is_static: bool,
     /// The nested classes among those that enclose it, each after its own enclosing one, the
     /// class itself if it is nested, and its member classes.
     inner_classes: Vec<InnerClassRecord>,
@@ -60,23 +56,73 @@ struct ClassEntry {
     is_group_begun: Cell<bool>,
 }
 
-/// The place of a local or anonymous class.
+/// Where a class is declared.
+#[derive(Clone, Copy, Debug)]
+enum DeclarationPlace {
+    TopLevel,
+    /// Directly in the body of the class.
+    Member(ClassId),
+    /// In a member of the class, for a local or anonymous class.
+    Local(ClassId, LocalScope),
+}
+
+/// The place of a local or anonymous class in a member of a class.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LocalScope {
     /// The next local class outwards that is in scope there in the same member.
     pub(crate) previous: Option<ClassId>,
-    pub(crate) context: LocalContext,
+    pub(crate) context: CodeContext,
 }
 
-/// Which objects the code around a local or anonymous class has.
+impl DeclarationPlace {
+    /// The class whose body declares the class.
+    fn outer(self) -> Option<ClassId> {
+        match self {
+            Self::TopLevel => None,
+            Self::Member(outer) | Self::Local(outer, _) => Some(outer),
+        }
+    }
+}
+
+/// Which instance of a class code in its body has.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum LocalContext {
-    /// One of the class that contains the declaration.
+pub(crate) enum CodeContext {
     Instance,
-    /// None of that class, but those of the classes around it: in a constructor call, which is
-    /// no static context (JLS 25 §8.1.3, §8.8.7).
-    ConstructorCall,
+    /// One whose constructor call has not returned (JLS 25 §8.8.7).
+    EarlyConstruction,
+    /// None (JLS 25 §8.1.3).
     Static,
+}
+
+impl CodeContext {
+    /// The context of code in a member that is no constructor.
+    pub(crate) fn of_member(is_static: bool) -> Self {
+        if is_static {
+            Self::Static
+        } else {
+            Self::Instance
+        }
+    }
+
+    /// Where the code is, if it cannot use the instance.
+    pub(crate) fn problem(self) -> Option<&'static str> {
+        match self {
+            Self::Instance => None,
+            Self::EarlyConstruction => Some("before the constructor call returns"),
+            Self::Static => Some("from a static context"),
+        }
+    }
+}
+
+/// A class whose body contains some code.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SurroundingClass {
+    pub(crate) class: ClassId,
+    /// Which instance of the class the code has. It is `Static` for each class around a `static`
+    /// member, a `static` class or an interface that contains the code.
+    pub(crate) context: CodeContext,
+    /// Whether the member of the class that contains the code is `static`.
+    pub(crate) is_in_static_member: bool,
 }
 
 /// The direct supertypes of a source class.
@@ -622,11 +668,8 @@ impl<'l> ClassTable<'l> {
             name: Some(simple_name.to_owned()),
             flags,
         };
-        let class = self.add_nested(outer, source_name, entry.clone())?;
+        let class = self.add_nested(DeclarationPlace::Member(outer), source_name, entry.clone())?;
         self.entries[outer.index()].inner_classes.push(entry);
-        if flags & ACC_STATIC == 0 {
-            self.entries[class.index()].instance_outer = Some(outer);
-        }
         Ok(class)
     }
 
@@ -658,17 +701,8 @@ impl<'l> ClassTable<'l> {
             name: simple_name.map(str::to_owned),
             flags,
         };
-        let class = self.add_nested(outer, source_name.to_owned(), entry)?;
-        let instance_outer = match scope.context {
-            _ if flags & ACC_STATIC != 0 => None,
-            LocalContext::Instance => Some(outer),
-            LocalContext::ConstructorCall => self.instance_outer(outer),
-            LocalContext::Static => None,
-        };
-        let own = &mut self.entries[class.index()];
-        own.local = Some(scope);
-        own.instance_outer = instance_outer;
-        Ok(class)
+        let place = DeclarationPlace::Local(outer, scope);
+        self.add_nested(place, source_name.to_owned(), entry)
     }
 
     /// Whether `outer` or a class that encloses it has the name `simple_name` (JLS 25 §8.1).
@@ -680,15 +714,19 @@ impl<'l> ClassTable<'l> {
     /// Add the class of `entry`, whose flags are those of the declaration.
     fn add_nested(
         &mut self,
-        outer: ClassId,
+        place: DeclarationPlace,
         source_name: String,
         entry: InnerClassRecord,
     ) -> Result<ClassId, ClassTableError> {
         let flags = entry.flags;
         let mut inner_classes = Vec::new();
-        if let Some((position, _)) = self.own_inner_class(outer) {
-            let outer_classes = &self.entries[outer.index()].inner_classes;
-            inner_classes.extend_from_slice(&outer_classes[..=position]);
+        let mut group = None;
+        if let Some(outer) = place.outer() {
+            group = self.group(outer);
+            if let Some((position, _)) = self.own_inner_class(outer) {
+                let outer_classes = &self.entries[outer.index()].inner_classes;
+                inner_classes.extend_from_slice(&outer_classes[..=position]);
+            }
         }
         // The class file has no other access, and no flag for a static class (JVMS 25 §4.1).
         let access = if flags & (ACC_PUBLIC | ACC_PROTECTED) != 0 {
@@ -697,11 +735,11 @@ impl<'l> ClassTable<'l> {
             0
         };
         let access_flags = ACC_PUBLIC | ACC_PROTECTED | ACC_PRIVATE | ACC_STATIC;
-        let group = self.group(outer);
         let class = self.add(&entry.class, source_name, flags & !access_flags | access)?;
         inner_classes.push(entry);
         let own = &mut self.entries[class.index()];
-        own.outer = Some(outer);
+        own.place = place;
+        own.is_static = flags & ACC_STATIC != 0;
         own.group = group;
         own.inner_classes = inner_classes;
         Ok(class)
@@ -723,9 +761,8 @@ impl<'l> ClassTable<'l> {
         self.entries.push(ClassEntry {
             source_name,
             flags,
-            outer: None,
-            instance_outer: None,
-            local: None,
+            place: DeclarationPlace::TopLevel,
+            is_static: false,
             inner_classes: Vec::new(),
             parents: OnceCell::new(),
             record: OnceCell::new(),
@@ -762,13 +799,47 @@ impl<'l> ClassTable<'l> {
 
     /// The class whose body declares `class`, if it is a nested class.
     pub(crate) fn outer(&self, class: ClassId) -> Option<ClassId> {
-        self.entries[class.index()].outer
+        self.entries[class.index()].place.outer()
+    }
+
+    /// Whether the declaration of `class` is static, explicitly or implicitly.
+    pub(crate) fn is_static(&self, class: ClassId) -> bool {
+        self.entries[class.index()].is_static
     }
 
     /// The class of the immediately enclosing instance of `class`, if `class` is an inner
     /// class (JLS 25 §8.1.3).
     pub(crate) fn instance_outer(&self, class: ClassId) -> Option<ClassId> {
-        self.entries[class.index()].instance_outer
+        let mut around = self.around(class, CodeContext::Instance).skip(1);
+        let outer = around.find(|it| it.context == CodeContext::Instance);
+        outer.map(|it| it.class)
+    }
+
+    /// The classes whose bodies contain some code, from `innermost` outwards. In its body, the
+    /// code has the context `context`.
+    pub(crate) fn around(
+        &self,
+        innermost: ClassId,
+        context: CodeContext,
+    ) -> impl Iterator<Item = SurroundingClass> {
+        let of = |class, context| SurroundingClass {
+            class,
+            context,
+            is_in_static_member: context == CodeContext::Static,
+        };
+        std::iter::successors(Some(of(innermost, context)), move |inner| {
+            let entry = &self.entries[inner.class.index()];
+            let (outer, context) = match entry.place {
+                DeclarationPlace::TopLevel => return None,
+                DeclarationPlace::Member(outer) => (outer, CodeContext::Instance),
+                DeclarationPlace::Local(outer, scope) => (outer, scope.context),
+            };
+            let mut outer = of(outer, context);
+            if entry.is_static || inner.context == CodeContext::Static {
+                outer.context = CodeContext::Static;
+            }
+            Some(outer)
+        })
     }
 
     /// The class of the immediately enclosing instance of an inner class of the source or of a
@@ -791,16 +862,10 @@ impl<'l> ClassTable<'l> {
 
     /// The place of `class`, if it is a local or anonymous class.
     pub(crate) fn local_scope(&self, class: ClassId) -> Option<LocalScope> {
-        self.entries[class.index()].local
-    }
-
-    /// Whether the objects of `class` can use what the code around the class can: no static
-    /// context begins at the class (JLS 25 §8.1.3).
-    pub(crate) fn continues_context(&self, class: ClassId) -> bool {
-        self.instance_outer(class).is_some()
-            || self
-                .local_scope(class)
-                .is_some_and(|it| it.context == LocalContext::ConstructorCall)
+        match self.entries[class.index()].place {
+            DeclarationPlace::TopLevel | DeclarationPlace::Member(_) => None,
+            DeclarationPlace::Local(_, scope) => Some(scope),
+        }
     }
 
     /// The class `name` among `innermost` and the local classes that are in scope before it in
@@ -877,7 +942,7 @@ impl<'l> ClassTable<'l> {
         let nested = entries.filter_map(|(position, entry)| {
             let class = self.at(position);
             let (_, own) = self.own_inner_class(class)?;
-            Some((self.outermost(class), (own, entry.outer?)))
+            Some((self.outermost(class), (own, entry.place.outer()?)))
         });
         let mut nested: Vec<_> = nested.collect();
         nested.sort_by_key(|(outermost, _)| self.internal_name(*outermost));
@@ -1014,7 +1079,7 @@ mod tests {
         // Its objects have an enclosing instance, but it is no member.
         let scope = LocalScope {
             previous: None,
-            context: LocalContext::Instance,
+            context: CodeContext::Instance,
         };
         let taken = FxHashSet::default();
         let local = classes.declare_local(outer, Some("Local"), "Local", 0, scope, &taken);

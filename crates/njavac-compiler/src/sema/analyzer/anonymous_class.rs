@@ -12,7 +12,7 @@ use crate::sema::{
     constructor_header,
 };
 use crate::source_type::{ClassId, ClassType, SourceType};
-use crate::types::{LocalContext, Type};
+use crate::types::{CodeContext, Type};
 
 /// The constructor that the one of an anonymous class calls.
 struct SuperclassConstructor {
@@ -41,7 +41,8 @@ impl MethodAnalyzer<'_, '_, '_> {
         let name = &new_object.class.name;
         let place = classes.local_scope(class);
         let place = place.expect("an anonymous class has a place");
-        if self.early_construction && place.context != LocalContext::ConstructorCall {
+        // Only the classes in the constructor call itself are recorded as early.
+        if self.is_early() && place.context != CodeContext::EarlyConstruction {
             let message = "an anonymous class before the constructor call is unsupported";
             return Err(Diagnostic::unsupported_semantic(name.span, message).into());
         }
@@ -116,7 +117,7 @@ impl MethodAnalyzer<'_, '_, '_> {
         let call = ResolvedCall::new(CallReceiver::NewObject, invocation, arguments);
         let call = call.with_enclosing(enclosing);
         self.expr_facts.set_anonymous_constructor(class, header);
-        let user = (this_class, !self.has_this);
+        let user = (this_class, self.is_static());
         let captures = &mut self.expr_facts.captures;
         captures.add_creation(classes, user, class, name.span);
         let ty = classes.type_in_body(class).into();

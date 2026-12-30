@@ -7,7 +7,7 @@ use crate::source_type::{
     Capture, Certain, ClassId, ClassType, ClassUse, Hidden, IntersectionId, JAVA_LANG_OBJECT,
     SourceArray, SourceType, TypeArguments, Unknown, UpperType, all_hold, any_holds,
 };
-use crate::types::{ClassTable, Type};
+use crate::types::{ClassTable, CodeContext, Type};
 use std::borrow::Cow;
 use std::fmt;
 use std::iter;
@@ -242,13 +242,15 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             );
         }
         let is_this = is_this(exprs, qualifier);
-        let early_construction = self.early_construction;
+        let context = self.context;
         // The target of a simple assignment may name `this` before the
         // constructor call returns.
         let is_own = is_this || self.names_own_instance(qualifier, exprs)?;
-        self.early_construction &= !(is_own && usage == FieldUse::Assign);
+        if is_own && usage == FieldUse::Assign && self.is_early() {
+            self.context = CodeContext::Instance;
+        }
         let receiver = self.validate_expr_value(qualifier, exprs);
-        self.early_construction = early_construction;
+        self.context = context;
         let receiver = receiver?;
         let upper = self.class.classes.upper(receiver);
         self.require_accessible_type(upper, name)?;
@@ -262,7 +264,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             }
             self.convert_object(qualifier, receiver, &target, exprs)?;
             if is_own
-                && self.early_construction
+                && self.is_early()
                 && let Some(NamedVariable::Field(_, field)) = self.class.variable_in_scope(name)?
             {
                 self.check_early_assignment(field, name)?;
@@ -436,8 +438,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             let Some(object) = enclosing.find(|&it| ClassType::Source(it) == class) else {
                 return refuse("is neither a superinterface nor a class around the code");
             };
-            if !self.has_instance(object) {
-                let problem = self.why_unreachable(object);
+            if let Some(problem) = self.why_unreachable(object) {
                 return refuse(&format!("has no instance for `super` {problem}"));
             }
             // Also a static member or a constant makes the class keep the instance, as with
@@ -502,11 +503,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
 
     /// Check that `super` is where `this` is an initialized object.
     fn require_initialized_this(&self, span: Span) -> SemaResult<()> {
-        let problem = if !self.has_this {
-            "from a static context"
-        } else if self.early_construction {
-            "before the constructor call returns"
-        } else {
+        let Some(problem) = self.context.problem() else {
             return Ok(());
         };
         let message = format!("`super` cannot be referenced {problem}");
@@ -573,19 +570,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 Ok((Some(ty), None))
             }
             ExprKind::This(None) => {
-                if !self.has_this {
-                    return Err(Diagnostic::semantic(
-                        exprs.span(expr),
-                        "`this` cannot be referenced from a static context",
-                    )
-                    .into());
-                }
-                if self.early_construction {
-                    return Err(Diagnostic::semantic(
-                        exprs.span(expr),
-                        "`this` cannot be referenced before the constructor call returns",
-                    )
-                    .into());
+                if let Some(problem) = self.context.problem() {
+                    let message = format!("`this` cannot be referenced {problem}");
+                    return Err(Diagnostic::semantic(exprs.span(expr), message).into());
                 }
                 let ty = self.this_type();
                 self.record_expr_facts(expr, exprs, ty, DirectAttribution::Leaf);
@@ -2830,8 +2817,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             _ => None,
         };
         if let (MethodQualifier::None, Some(class)) = (qualifier, enclosing) {
-            if !self.reaches_instance(class) {
-                let problem = self.why_unreachable(class);
+            if let Some(problem) = self.why_unreachable(class) {
                 return Err(missing_instance(callee, problem).into());
             }
             self.use_instance(class);
@@ -2900,14 +2886,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             (MethodQualifier::EnclosingSuper(_), false) => {
                 unreachable!("the object is the enclosing instance")
             }
-            (MethodQualifier::None, false) if self.early_construction => {
+            (MethodQualifier::None, false) if self.is_early() => {
                 return Err(Diagnostic::semantic(
                     name.span,
                     format!("{callee} cannot be called before the constructor call returns"),
                 )
                 .into());
             }
-            (MethodQualifier::None, false) if self.has_this => CallReceiver::This,
+            (MethodQualifier::None, false) if !self.is_static() => CallReceiver::This,
             (MethodQualifier::None | MethodQualifier::ClassName(_), false) => {
                 return Err(missing_instance(callee, "from a static context").into());
             }
@@ -3101,7 +3087,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         if let ClassType::Source(class) = class {
             let user = match caller {
                 ConstructorCaller::AnonymousClass(class, _) => (class, false),
-                _ => (self.class.this_class(), !self.has_this),
+                _ => (self.class.this_class(), self.is_static()),
             };
             let captures = &mut self.expr_facts.captures;
             captures.add_creation(classes, user, class, callee.name.span);

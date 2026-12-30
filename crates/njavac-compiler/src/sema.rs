@@ -64,7 +64,7 @@ use std::sync::Arc;
 
 use crate::ast::{
     Annotation, ArrayInitArena, ArrayInitId, BinOp, Class, ClassMember, CmpOp, ExprArena, ExprId,
-    ExprKind, LocalDeclId, LocalKind, MethodBody, Name, Param, Program, ReturnTypeSyntax, TypeBase,
+    ExprKind, LocalDeclId, MethodBody, Name, Param, Program, ReturnTypeSyntax, TypeBase,
     TypeSyntax, UnaryOp, Unit, VarInit, Visibility,
 };
 use crate::diagnostic::{CompileError, Diagnostic, SemaError, SemaResult};
@@ -81,7 +81,7 @@ use crate::source_type::{
 };
 use crate::span::Span;
 use crate::types::{
-    ArrayType, ClassTable, ClassTableError, InducedClass, LocalContext, LocalScope, Type,
+    ArrayType, ClassTable, ClassTableError, CodeContext, InducedClass, LocalScope, Type,
     erased_type, join_package,
 };
 use accessor::{Accessors, NAME_PREFIX};
@@ -1591,9 +1591,8 @@ fn outer_field<'f>(
     if !is_read && !supertypes.iter().any(|it| it.record.name == SERIALIZABLE) {
         return Ok(None);
     }
-    let around = std::iter::successors(Some(outer), |&it| {
-        classes.outer(it).filter(|_| classes.continues_context(it))
-    });
+    let around = classes.around(outer, CodeContext::Instance);
+    let around = around.take_while(|it| it.context != CodeContext::Static);
     let mut name = format!("this${}", around.count() - 1);
     let ty = Type::Class(ClassType::Source(outer));
     while has_field(classes, own_fields.clone(), supertypes, &name, ty) {
@@ -1775,9 +1774,9 @@ fn declare_unit(
             )
         })?;
     }
-    for class in unit_classes {
+    for position in unit.classes.clone() {
         declare_class(
-            class,
+            position,
             program_classes,
             &package,
             expected_name,
@@ -1817,24 +1816,27 @@ fn fixed_binary_names(program: &Program) -> FxHashSet<String> {
     taken
 }
 
+/// Declare the class at `position` of `program_classes`.
 fn declare_class(
-    class: &Class,
+    position: usize,
     program_classes: &[Class],
     package: &str,
     expected_name: &str,
     taken: &FxHashSet<String>,
     classes: &mut ClassTable<'_>,
 ) -> SemaResult<()> {
+    let class = &program_classes[position];
     let outer = class.outer.map(|position| classes.at(position));
     let flags = class.declared_flags();
     let declared = match (outer, class.local) {
         (Some(outer), Some(place)) => {
-            let context = match place.kind {
-                LocalKind::InConstructorCall => LocalContext::ConstructorCall,
-                _ if program_classes[outer.index()].is_static_member(place.member) => {
-                    LocalContext::Static
-                }
-                _ => LocalContext::Instance,
+            let declaring = &program_classes[outer.index()];
+            let context = if declaring.is_static_member(place.member) {
+                CodeContext::Static
+            } else if declaring.is_in_constructor_call(place.member, position) {
+                CodeContext::EarlyConstruction
+            } else {
+                CodeContext::Instance
             };
             let scope = LocalScope {
                 previous: place.previous.map(|position| classes.at(position)),

@@ -13,6 +13,7 @@ use crate::sema::accessor::FieldUse;
 use crate::sema::member::FoundField;
 use crate::sema::{FieldAccess, ResolvedCall, ResolvedVar};
 use crate::source_type::{ClassId, ClassType, ClassUse, UpperType};
+use crate::types::CodeContext;
 
 impl<'c> MethodAnalyzer<'_, 'c, '_> {
     /// The class whose accessor uses `field` as a member of `class`, or nothing if the JVM
@@ -170,15 +171,18 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     /// instance then. The arguments of a constructor call can be evaluated before the constructor
     /// checks the instance. Reflection can run other code of a local class at any time.
     fn runs_with_instance(&self, host: ClassId) -> SemaResult<bool> {
-        if !self.reaches_instance(host) || self.early_construction {
+        if self.is_early() {
             return Ok(false);
         }
-        for class in self.reached_classes().take_while(|&it| it != host) {
-            if self.is_serializable(class)? {
+        for it in self.around() {
+            if it.class == host {
+                return Ok(it.context == CodeContext::Instance);
+            }
+            if it.context == CodeContext::Instance && self.is_serializable(it.class)? {
                 return Ok(false);
             }
         }
-        Ok(true)
+        Ok(false)
     }
 
     fn is_serializable(&self, class: ClassId) -> Result<bool, LibraryError> {

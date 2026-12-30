@@ -703,9 +703,6 @@ pub enum LocalKind {
     Named,
     /// The body of an object creation expression (JLS 25 §15.9.5).
     Anonymous,
-    /// An anonymous class in the arguments or the qualifier of a constructor call, where the
-    /// object of the class around it is not constructed (JLS 25 §8.8.7).
-    InConstructorCall,
 }
 
 /// `modifiers class Name [extends Superclass] [implements Interfaces] { ... }` or
@@ -751,7 +748,7 @@ pub struct Class {
 
 impl Class {
     pub fn is_anonymous(&self) -> bool {
-        self.local.is_some_and(|it| it.kind != LocalKind::Named)
+        self.local.is_some_and(|it| it.kind == LocalKind::Anonymous)
     }
 
     /// Whether the member at `position` runs without an instance of the class.
@@ -762,6 +759,19 @@ impl Class {
             ClassMember::StaticInit(_) => true,
             ClassMember::Constructor(_) | ClassMember::InstanceInit(_) => false,
         }
+    }
+
+    /// Whether the class at `position` of the program, which the member at `member` declares, is
+    /// in the arguments or the qualifier of a constructor call.
+    pub fn is_in_constructor_call(&self, member: usize, position: usize) -> bool {
+        let ClassMember::Constructor(constructor) = &self.members[member] else {
+            return false;
+        };
+        let call = constructor.call.map(|it| &constructor.body[it].kind);
+        let Some(StmtKind::ConstructorCall { classes, .. }) = call else {
+            return false;
+        };
+        classes.contains(&position)
     }
 
     /// The flags of the declaration, with those that it has without the words.
@@ -870,6 +880,8 @@ pub struct ConstructorDecl {
     /// Source line of the body's opening brace, used by an implicit `super()`.
     pub open_line: u32,
     pub body: Vec<Stmt>,
+    /// The position in `body` of the first constructor call.
+    pub call: Option<usize>,
     /// Source line of the body's closing brace (target of trailing `return`).
     pub close_line: u32,
 }
@@ -1120,6 +1132,8 @@ pub enum StmtKind {
         qualifier: Option<ExprId>,
         args: Vec<ExprId>,
         paren_line: u32,
+        /// The positions in the program of the classes in the qualifier and the arguments.
+        classes: Range<usize>,
     },
     /// A statement expression (`Call`, `NewObject`, `Assign`, `CompoundAssign`, or
     /// `Update`).

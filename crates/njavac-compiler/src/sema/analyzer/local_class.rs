@@ -9,7 +9,7 @@ use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::sema::ResolvedVar;
 use crate::source_type::{ClassId, SourceType};
 use crate::span::Span;
-use crate::types::LocalContext;
+use crate::types::CodeContext;
 
 impl<'c> MethodAnalyzer<'_, 'c, '_> {
     /// Analyze the local class at `position` of the program, which is in scope from here on.
@@ -20,7 +20,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         span: Span,
         exprs: &ExprArena,
     ) -> SemaResult<()> {
-        if self.early_construction {
+        if self.is_early() {
             let message = "a local class before the constructor call is unsupported";
             return Err(Diagnostic::unsupported_semantic(span, message).into());
         }
@@ -99,8 +99,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             let message = format!("local `{}` {problem}", name.text);
             Err(Diagnostic::semantic(name.span, message).into())
         };
-        // The members of an interface are in a static context (JLS 25 §8.1.3).
-        if !self.shares_context(class) || self.class.classes.is_interface(class) {
+        // The code cannot use the variable if it is in a static member, a static class or an
+        // interface inside the scope of the variable (JLS 25 §6.5.6.1). `class` itself can be the
+        // interface.
+        let is_static = self.class.classes.is_static(class);
+        if is_static || self.context_in(class) == CodeContext::Static {
             return refuse("cannot be referenced from a static context");
         }
         if !variable.is_assigned {
@@ -141,19 +144,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     /// Whether code here can call a constructor of `class`, a local class of a static context:
     /// if no other static context is between (JLS 25 §8.8.7.1, §15.9.2).
     pub(super) fn shares_static_context(&self, class: ClassId) -> bool {
-        let classes = self.class.classes;
-        let declaring = classes.outer(class);
-        let mut current = self.class.this_class();
-        let mut is_static = !self.has_this;
-        while Some(current) != declaring {
-            if is_static {
-                return false;
-            }
-            let scope = classes.local_scope(current);
-            is_static = scope.is_some_and(|it| it.context == LocalContext::Static);
-            let outer = classes.outer(current);
-            current = outer.expect("the class of the code encloses it");
-        }
-        true
+        let declaring = self.class.classes.outer(class);
+        let mut inside = self.around().take_while(|it| Some(it.class) != declaring);
+        inside.all(|it| !it.is_in_static_member)
     }
 }

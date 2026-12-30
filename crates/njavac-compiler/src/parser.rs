@@ -26,8 +26,8 @@ use crate::ast::{
     ClassModifiers, ClassPlace, ConstructorDecl, ExprArena, ExprId, ExprKind, FieldDecl,
     FieldDeclarator, FieldModifiers, Import, InitializerBlock, LocalKind, LocalPlace, MethodBody,
     MethodDecl, MethodKind, MethodModifiers, Modifier, ModifierKind, Name, Param, Program,
-    QualifiedName, ReturnTypeSyntax, TypeBase, TypeSyntax, Unit, VarInit, Visibility,
-    validate_constructor_modifiers, validate_no_duplicate_or_conflicting_access,
+    QualifiedName, ReturnTypeSyntax, Stmt, StmtKind, TypeBase, TypeSyntax, Unit, VarInit,
+    Visibility, validate_constructor_modifiers, validate_no_duplicate_or_conflicting_access,
 };
 use crate::diagnostic::{CompileResult, Diagnostic, DiagnosticCode, UnitDiagnostic};
 use crate::lexer::{Token, TokenKind};
@@ -755,7 +755,9 @@ impl Parser {
         let throws = self.throws_clause()?;
         let open_line = self.line();
         let (body, close_line) = self.parse_braced_body()?;
+        let is_call = |it: &Stmt| matches!(it.kind, StmtKind::ConstructorCall { .. });
         Ok(ConstructorDecl {
+            call: body.iter().position(is_call),
             visibility,
             name_span,
             params,
