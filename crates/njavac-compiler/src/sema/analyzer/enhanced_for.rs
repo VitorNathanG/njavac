@@ -43,7 +43,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         // The condition only compares the index with the length, so it assigns nothing, and the
         // state after it is the same whether it is true or false.
         let cond_when_false = self.flow.clone();
-        self.validate_stmt(&statement.body, exprs, true)?;
+        self.validate_stmt(&statement.body, exprs)?;
         let after_body = std::mem::replace(&mut self.flow, DaDuState::entry());
         let mut back_edge = merge_with_opt(after_body, self.take_top_loop_continue());
         back_edge.truncate_above(continue_active_base);

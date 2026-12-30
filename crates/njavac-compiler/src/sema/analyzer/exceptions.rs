@@ -281,8 +281,10 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
             returns: Vec::new(),
             exceptions: Vec::new(),
         });
+        let jumps_around = std::mem::take(&mut self.jumps);
         let (block_completes, before_finally, left) =
             self.validate_try_block(block, entered, exprs)?;
+        let jumps_of_block = std::mem::replace(&mut self.jumps, jumps_around);
         let Clauses::Finally(left) = left else {
             unreachable!("the block has a `finally` clause");
         };
@@ -291,6 +293,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
             return Ok(false);
         }
 
+        self.jumps.add_all(jumps_of_block);
         let after_finally = self.flow.clone();
         for (exception, span, thrower) in left.exceptions {
             self.check_exception(exception, span, &thrower)?;

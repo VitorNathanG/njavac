@@ -7,12 +7,14 @@ mod enhanced_for;
 mod evident_arguments;
 mod exceptions;
 mod intersections;
+mod jumps;
 mod local_class;
 mod resources;
 mod type_variables;
 
 use attribution::ResultUse;
 use exceptions::{Handler, TryBlock, innermost_finally};
+use jumps::{Arrivals, Jump, Jumps};
 use type_variables::require_no_type_variable;
 
 use std::cell::RefCell;
@@ -234,13 +236,6 @@ fn merge_with_opt(base: DaDuState, opt: Option<DaDuState>) -> DaDuState {
     }
 }
 
-/// A `break` or `continue` to an entry of the control stack.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Jump {
-    target: usize,
-    is_continue: bool,
-}
-
 /// Add a jump that leaves a statement with `state`.
 fn merge_jump(jumps: &mut Vec<(Jump, DaDuState)>, jump: Jump, state: DaDuState) {
     if let Some((_, existing)) = jumps.iter_mut().find(|(it, _)| *it == jump) {
@@ -441,13 +436,12 @@ pub(super) fn analyze_constructor(
         _ => (None, stmts),
     };
 
-    let mut jls_reachable = true;
-    for stmt in prologue {
-        jls_reachable = analyzer.validate_stmt(stmt, exprs, jls_reachable)?;
-    }
+    let is_call_reachable = analyzer.validate_stmts(prologue, exprs)?;
     let mut assigns_in_arguments = false;
     let (call, alternate) = match explicit_call {
-        Some((_, _, _, span)) if !jls_reachable => return Err(unreachable_statement(span).into()),
+        Some((_, _, _, span)) if !is_call_reachable => {
+            return Err(unreachable_statement(span).into());
+        }
         Some((ConstructorCallee::This, _, args, span)) => {
             let around = analyzer.start_captures();
             let (target, call) = analyzer.validate_alternate_call(args, span, exprs)?;
@@ -468,15 +462,18 @@ pub(super) fn analyze_constructor(
             (ConstructorCall::Super(call), None)
         }
     };
-    for stmt in stmts {
-        if jls_reachable && matches!(stmt.kind, StmtKind::ConstructorCall { .. }) {
-            return Err(Diagnostic::semantic(
-                stmt.span,
-                "constructor body has more than one constructor call",
-            )
-            .into());
-        }
-        jls_reachable = analyzer.validate_stmt(stmt, exprs, jls_reachable)?;
+    let is_call = |stmt: &Stmt| matches!(stmt.kind, StmtKind::ConstructorCall { .. });
+    let other_call = stmts.iter().position(is_call);
+    let is_reachable =
+        analyzer.validate_stmts(&stmts[..other_call.unwrap_or(stmts.len())], exprs)?;
+    if let Some(other_call) = other_call {
+        let span = stmts[other_call].span;
+        let error = if is_reachable {
+            Diagnostic::semantic(span, "constructor body has more than one constructor call")
+        } else {
+            unreachable_statement(span)
+        };
+        return Err(error.into());
     }
     analyzer.require_blank_fields_assigned(decl.map(|decl| decl.name_span))?;
     let body = analyzer.finish()?;
@@ -647,6 +644,9 @@ struct MethodAnalyzer<'a, 'c, 'm> {
     /// The active index of each field of the analyzed class that is tracked.
     blank_final_active: Vec<Option<ActiveIndex>>,
     control_stack: Vec<ControlTarget<'m>>,
+    /// Those of the code before this point. The block of a `try` statement with a `finally` clause
+    /// has its own.
+    jumps: Jumps,
     active_loops: Vec<usize>,
     /// The `try` blocks around the current position, from the outermost on.
     try_blocks: Vec<TryBlock>,
@@ -692,6 +692,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             blank_final_count: 0,
             blank_final_active: vec![None; class.members.fields.len()],
             control_stack: Vec::new(),
+            jumps: Jumps::default(),
             active_loops: Vec::new(),
             try_blocks: Vec::new(),
             handlers: Vec::new(),
@@ -1620,6 +1621,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
 
     /// Validate a `break` or `continue`.
     fn validate_jump(&mut self, jump: Jump) {
+        self.jumps.add(jump);
         let after = self.vacuous();
         let state = std::mem::replace(&mut self.flow, after);
         self.forward_jump(jump, state);
@@ -1672,10 +1674,18 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         self.require_blank_fields_assigned(Some(span))
     }
 
-    fn finalize_loop(&mut self, mut close: LoopClose) -> SemaResult<bool> {
+    /// End the innermost statement that is the target of jumps. Return which of them reach it.
+    fn end_target(&mut self) -> (ControlTarget<'m>, Arrivals) {
+        let target = self.control_stack.pop().expect("control_stack underflow");
+        let arrivals = self.jumps.arrive_at(self.control_stack.len());
+        (target, arrivals)
+    }
+
+    /// End the innermost loop. Return which jumps reach it.
+    fn finalize_loop(&mut self, mut close: LoopClose) -> SemaResult<Arrivals> {
         let d = self.active_loops.len();
         let popped_loop_idx = self.active_loops.pop().expect("active_loops underflow");
-        let target = self.control_stack.pop().expect("control_stack underflow");
+        let (target, arrivals) = self.end_target();
         debug_assert_eq!(popped_loop_idx, self.control_stack.len());
         let ControlTargetKind::Loop(loop_state) = target.kind else {
             unreachable!()
@@ -1714,7 +1724,6 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 .truncate_above(target.break_active_base);
         }
 
-        let has_jls_break = target.break_state.is_some();
         let mut exit_state = merge_with_opt(close.cond_when_false, target.break_state);
         if exit_state.dep_from <= d {
             exit_state.du.intersect_with(&close.du_back_edge);
@@ -1733,7 +1742,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             self.forward_jump(jump, state);
         }
 
-        Ok(has_jls_break)
+        Ok(arrivals)
     }
 
     fn const_bool_value(&self, expr: ExprId) -> Option<bool> {
@@ -1743,14 +1752,10 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         }
     }
 
-    fn validate_stmt(
-        &mut self,
-        stmt: &'m Stmt,
-        exprs: &ExprArena,
-        jls_reachable: bool,
-    ) -> SemaResult<bool> {
+    /// Validate a reachable statement. Return whether it can complete normally.
+    fn validate_stmt(&mut self, stmt: &'m Stmt, exprs: &ExprArena) -> SemaResult<bool> {
         let around = self.start_captures();
-        let result = self.validate_stmt_with_label(stmt, exprs, jls_reachable, None);
+        let result = self.validate_stmt_with_label(stmt, exprs, None);
         self.class.classes.types().replace_next_capture(around);
         result
     }
@@ -1769,7 +1774,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     /// Validate the statements of a scope. Return whether the last one can complete normally.
     fn validate_block(&mut self, stmts: &'m [Stmt], exprs: &ExprArena) -> SemaResult<bool> {
         self.enter_scope();
-        let completes = self.validate_stmts(stmts, exprs)?;
+        let completes = self.validate_group(stmts, exprs)?;
         self.exit_scope();
         Ok(completes)
     }
@@ -1777,26 +1782,46 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     /// Validate the statements of a block, or of a group of a `switch` block. Return whether the
     /// last one can complete normally. The scope of a local class ends with them (JLS 25 §6.3),
     /// that of a local variable with the block.
-    fn validate_stmts(&mut self, stmts: &'m [Stmt], exprs: &ExprArena) -> SemaResult<bool> {
+    fn validate_group(&mut self, stmts: &'m [Stmt], exprs: &ExprArena) -> SemaResult<bool> {
         let local_class = self.scope.innermost().local_class;
-        let mut reachable = true;
-        for stmt in stmts {
-            reachable = self.validate_stmt(stmt, exprs, reachable)?;
-        }
+        let completes = self.validate_stmts(stmts, exprs)?;
         self.scope.innermost_mut().local_class = local_class;
-        Ok(reachable)
+        Ok(completes)
+    }
+
+    /// Validate statements that follow each other, of which the first one is reachable. Return
+    /// whether the last one can complete normally.
+    fn validate_stmts(&mut self, stmts: &'m [Stmt], exprs: &ExprArena) -> SemaResult<bool> {
+        let mut completes = true;
+        for stmt in stmts {
+            if !completes {
+                return Err(unreachable_statement(stmt.span).into());
+            }
+            completes = self.validate_stmt(stmt, exprs)?;
+        }
+        Ok(completes)
+    }
+
+    /// Validate the body of a loop, which is not reachable if the condition is always false.
+    fn validate_loop_body(
+        &mut self,
+        body: &'m Stmt,
+        condition: Option<bool>,
+        exprs: &ExprArena,
+    ) -> SemaResult<()> {
+        if condition == Some(false) {
+            return Err(unreachable_statement(body.span).into());
+        }
+        self.validate_stmt(body, exprs)?;
+        Ok(())
     }
 
     fn validate_stmt_with_label(
         &mut self,
         stmt: &'m Stmt,
         exprs: &ExprArena,
-        jls_reachable: bool,
         immediate_label: Option<&'m str>,
     ) -> SemaResult<bool> {
-        if !jls_reachable {
-            return Err(unreachable_statement(stmt.span).into());
-        }
         match &stmt.kind {
             StmtKind::Empty => Ok(true),
             StmtKind::Block(stmts) => self.validate_block(stmts, exprs),
@@ -1888,12 +1913,12 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
 
                 self.flow = cond_bool.when_true;
                 self.is_omitted = is_omitted || taken == Some(false);
-                let then_completes = self.validate_stmt(then_branch, exprs, true)?;
+                let then_completes = self.validate_stmt(then_branch, exprs)?;
                 let then_after = std::mem::replace(&mut self.flow, cond_bool.when_false);
 
                 self.is_omitted = is_omitted || taken == Some(true);
                 let else_completes = if let Some(else_branch) = else_branch {
-                    self.validate_stmt(else_branch, exprs, true)?
+                    self.validate_stmt(else_branch, exprs)?
                 } else {
                     true
                 };
@@ -1921,13 +1946,11 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     break_state: None,
                 });
                 let child_label = body.kind.is_loop().then_some(label.text.as_str());
-                let body_completes =
-                    self.validate_stmt_with_label(body, exprs, true, child_label)?;
-                let target = self.control_stack.pop().expect("control_stack underflow");
-                let has_jls_break = target.break_state.is_some();
+                let body_completes = self.validate_stmt_with_label(body, exprs, child_label)?;
+                let (target, arrivals) = self.end_target();
                 let body_after = std::mem::replace(&mut self.flow, DaDuState::entry());
                 self.flow = merge_with_opt(body_after, target.break_state);
-                Ok(body_completes || has_jls_break)
+                Ok(body_completes || arrivals.has_break)
             }
             StmtKind::Break { label } => {
                 let target = match label {
@@ -2028,7 +2051,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 let const_bool = self.const_bool_value(*cond);
 
                 self.flow = cond_bool.when_true;
-                let _ = self.validate_stmt(body, exprs, const_bool != Some(false))?;
+                self.validate_loop_body(body, const_bool, exprs)?;
                 let after_body = std::mem::replace(&mut self.flow, DaDuState::entry());
 
                 let cont_state = self.take_top_loop_continue();
@@ -2036,12 +2059,12 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 back_state.truncate_above(active_base);
                 let du_back_edge = back_state.du;
 
-                let has_jls_break = self.finalize_loop(LoopClose {
+                let arrivals = self.finalize_loop(LoopClose {
                     cond_when_false: cond_bool.when_false,
                     du_back_edge,
                     has_for_scope: false,
                 })?;
-                Ok(const_bool != Some(true) || has_jls_break)
+                Ok(const_bool != Some(true) || arrivals.has_break)
             }
             StmtKind::For(for_stmt) => {
                 let break_active_base = self.active_vars.len();
@@ -2069,7 +2092,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 };
 
                 self.flow = cond_when_true;
-                let _ = self.validate_stmt(&for_stmt.body, exprs, const_bool != Some(false))?;
+                self.validate_loop_body(&for_stmt.body, const_bool, exprs)?;
                 let after_body = std::mem::replace(&mut self.flow, DaDuState::entry());
 
                 let cont_state = self.take_top_loop_continue();
@@ -2083,12 +2106,12 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 self.flow.truncate_above(continue_active_base);
                 let du_back_edge = self.flow.du.clone();
 
-                let has_jls_break = self.finalize_loop(LoopClose {
+                let arrivals = self.finalize_loop(LoopClose {
                     cond_when_false,
                     du_back_edge,
                     has_for_scope: true,
                 })?;
-                Ok(const_bool != Some(true) || has_jls_break)
+                Ok(const_bool != Some(true) || arrivals.has_break)
             }
             StmtKind::EnhancedFor(statement) => {
                 self.validate_enhanced_for(statement, immediate_label, exprs)?;
@@ -2098,11 +2121,10 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 let active_base = self.active_vars.len();
                 self.push_loop(immediate_label, active_base, active_base);
 
-                let body_completes = self.validate_stmt(body, exprs, true)?;
+                let body_completes = self.validate_stmt(body, exprs)?;
                 let after_body = std::mem::replace(&mut self.flow, DaDuState::entry());
 
                 let cont_state = self.take_top_loop_continue();
-                let has_jls_continue = cont_state.is_some();
                 let mut before_cond = merge_with_opt(after_body, cont_state);
                 before_cond.truncate_above(active_base);
 
@@ -2111,14 +2133,14 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 let const_bool = self.const_bool_value(*cond);
                 let du_back_edge = cond_bool.when_true.du;
 
-                let has_jls_break = self.finalize_loop(LoopClose {
+                let arrivals = self.finalize_loop(LoopClose {
                     cond_when_false: cond_bool.when_false,
                     du_back_edge,
                     has_for_scope: false,
                 })?;
                 Ok(
-                    ((body_completes || has_jls_continue) && const_bool != Some(true))
-                        || has_jls_break,
+                    ((body_completes || arrivals.has_continue) && const_bool != Some(true))
+                        || arrivals.has_break,
                 )
             }
             StmtKind::Switch {
@@ -2349,21 +2371,20 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                         SwitchForm::Rules => direct_entry.clone(),
                     };
 
-                    let group_jls_reachable = self.validate_stmts(&group.stmts, exprs)?;
+                    let group_completes = self.validate_group(&group.stmts, exprs)?;
                     match form {
                         SwitchForm::Groups => {
                             exit = self.flow.clone();
-                            completes = group_jls_reachable;
+                            completes = group_completes;
                         }
                         SwitchForm::Rules => {
                             exit = intersect(exit, &self.flow);
-                            completes |= group_jls_reachable;
+                            completes |= group_completes;
                         }
                     }
                 }
 
-                let target = self.control_stack.pop().expect("control_stack underflow");
-                let has_jls_break = target.break_state.is_some();
+                let (target, arrivals) = self.end_target();
                 self.flow = exit;
                 self.exit_scope();
 
@@ -2398,7 +2419,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     stmt.span
                 );
 
-                Ok(default_group.is_none() || completes || has_jls_break)
+                Ok(default_group.is_none() || completes || arrivals.has_break)
             }
         }
     }
