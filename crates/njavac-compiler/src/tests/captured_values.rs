@@ -115,6 +115,8 @@ const CLASSES: &str = "
       set(LLeft;)V = (TT;)V
       array()[LLeft; = ()[TT;
       grid()[[LLeft; = ()[[TT;
+    class OfSecret = <T::Lp/Secret;>{O}
+      field arr [Lp/Secret; = [TT;
     class OfHidden = <T:Lp/Hidden;>{O}
       field v Lp/Hidden; = TT;
       array()[Lp/Hidden; = ()[TT;
@@ -257,6 +259,8 @@ const CLASSES: &str = "
       numSup()LNum; = ()LNum<-{I}>;
       numAboveText()LNum; = ()LNum<-{S}>;
       numBoxAboveText()LNumBox; = ()LNumBox<-{S}>;
+      numBoxAboveGone()LNumBox; = ()LNumBox<-LGone;>;
+      wholeBoxAboveObject()LWholeBox; = ()LWholeBox<-{O}>;
       textBoxAboveInteger()LTextBox; = ()LTextBox<-{I}>;
       leftBoxAboveText()LLeftBox; = ()LLeftBox<-{S}>;
       ownBoxAboveText()LOwnBox; = ()LOwnBox<-{S}>;
@@ -279,6 +283,7 @@ const CLASSES: &str = "
       secretThings()[LSecretThing;
       otherSecretThing()LOtherSecretThing;
       hiddenAboveText()LOfHidden; = ()LOfHidden<-{S}>;
+      secretAboveText()LOfSecret; = ()LOfSecret<-{S}>;
       numTop()LNum; = ()LNum<-Ljava/lang/Number;>;
       numCmp()LNum; = ()LNum<+LCmp<{I}>;>;
       numText()LNum; = ()LNum<+{S}>;
@@ -829,6 +834,35 @@ fn a_value_is_cast_to_its_type() {
             "String s = \"a\" + (String) u.textBoxAboveInteger().get();",
             &[],
         ),
+        // Each array of references has a length and elements, whose uses need a class or not.
+        ("int i = u.numBoxAboveText().arr.length;", &[]),
+        ("int i = (c ? u.numBoxAboveText().arr : null).length;", &[]),
+        ("int i = u.numBoxAboveGone().arr.length;", &[]),
+        (
+            "String s = \"a\" + u.textBoxAboveInteger().array()[0];",
+            &[],
+        ),
+        ("Number n = u.numBoxAboveText().arr[0];", &[number]),
+        (
+            "Number n = (c ? u.numBoxAboveText().arr : null)[0];",
+            &[number],
+        ),
+        ("u.numBoxAboveText().arr[0] = \"a\";", &[]),
+        ("u.numBoxAboveText().arr[0] += \"a\";", &[]),
+        ("u.textBoxAboveInteger().arr[0] += \"a\";", &[]),
+        ("u.wholeBoxAboveObject().arr[0]++;", &[integer]),
+        ("u.wholeBoxAboveObject().arr[0] += 1;", &[integer]),
+        ("for (Object o : u.numBoxAboveText().arr) { }", &[]),
+        ("for (Number n : u.numBoxAboveText().arr) { }", &[number]),
+        ("for (int i : u.wholeBoxAboveObject().arr) { }", &[integer]),
+        // The lower bound is within the bound.
+        ("int i = u.numBox().arr.length;", &["[Ljava/lang/Number;"]),
+        ("for (int i : u.wholeBox().arr) { }", &[integers]),
+        // The call names the class of the array.
+        (
+            "int i = u.numBoxAboveText().arr.clone().length;",
+            &["[Ljava/lang/Number;", "[Ljava/lang/Number;"],
+        ),
         // `Object` declares the method, so the call needs no `Number`.
         ("int i = u.numBoxAboveText().get().hashCode();", &[]),
         (
@@ -1113,6 +1147,13 @@ fn a_field_takes_the_values_within_the_lower_bound() {
         "a value of the inaccessible type `p.Hidden` is unsupported",
         &["u.hiddenAboveText().array()[0] = \"a\";"],
     );
+    // The conditional expression gives an `Object[]`, so that its element would be cast.
+    unsupported(
+        &library,
+        "a value of the inaccessible type `p.Secret` is unsupported",
+        &["Object o = (c ? u.secretAboveText().arr : null)[0];"],
+    );
+    accepted(&library, &["Object o = u.secretAboveText().arr[0];"]);
     // The lower bound is another type variable, or the value can have a raw type.
     unsupported(
         &library,

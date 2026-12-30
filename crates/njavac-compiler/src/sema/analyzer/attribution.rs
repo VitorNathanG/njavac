@@ -5,7 +5,7 @@ use crate::ast::{
 use crate::primitive::PrimitiveType;
 use crate::source_type::{
     Capture, Certain, ClassId, ClassType, ClassUse, Hidden, IntersectionId, JAVA_LANG_OBJECT,
-    SourceType, TypeArguments, Unknown, UpperType, all_hold, any_holds,
+    SourceArray, SourceType, TypeArguments, Unknown, UpperType, all_hold, any_holds,
 };
 use crate::types::{ClassTable, Type};
 use std::borrow::Cow;
@@ -207,7 +207,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             }
             ExprKind::Index { array, index } => {
                 let array_ty = self.validate_expr_value(*array, exprs)?;
-                let element = self.apply_index(inner, array_ty, *index, exprs)?;
+                let element = self.apply_index(inner, *array, array_ty, *index, exprs)?;
                 self.find_lower_bound(element, usage)?;
                 Ok(ActiveTarget::ArrayElement(element))
             }
@@ -753,7 +753,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.take(inner, Type::object(), exprs)?;
         let operand = exprs.unwrap_parens(inner);
         let given = self.expr_facts.given_type(operand, classes);
-        self.record_member_value(expr, given, target, exprs.span(expr))
+        self.record_member_value(expr, given, target, exprs.span(expr))?;
+        self.expr_facts.mark_without_class(expr);
+        Ok(())
     }
 
     /// Whether the classes alone make `source` a subtype of `target`.
@@ -767,22 +769,49 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// Whether the value of `expr`, which is no conditional expression, need not have the class of
-    /// its type: a cast that checked nothing, or a type variable that permits other classes. Such a
-    /// value is always among the values of members. For one of another type, a test finds an object
-    /// without the class.
+    /// its type: that of a cast that checked nothing, of an element of an array without the class, or
+    /// of a type variable that permits other classes. Such a value is always among the values of
+    /// members. For one of another type, a test finds an object without the class.
     fn can_lack_class(&self, expr: ExprId, exprs: &ExprArena) -> bool {
         let inner = exprs.unwrap_parens(expr);
-        self.expr_facts.member_values.contains_key(&inner)
-            && (matches!(exprs[inner], ExprKind::ReferenceCast { .. })
-                || permits_other_classes(self.class.classes, self.expr_facts.expr_type(inner)))
+        let value = self.expr_facts.member_values.get(&inner);
+        value.is_some_and(|it| {
+            it.can_lack_class
+                || permits_other_classes(self.class.classes, self.expr_facts.expr_type(inner))
+        })
     }
 
     /// Remove the casts of the operands of `expr` that can lack the class of their type, for a use
-    /// that takes each object. Returns whether there is one. A conditional expression around it
-    /// then gives an `Object`, but keeps its type.
+    /// that takes each object. Returns whether there is one.
     pub(super) fn leave_unchecked(
         &mut self,
         expr: ExprId,
+        exprs: &ExprArena,
+    ) -> Result<bool, LibraryError> {
+        self.take_unchecked(expr, Type::object(), exprs)
+    }
+
+    /// Decide the cast of `array`, of the type `ty`, for a use that needs no class of its elements. A
+    /// value that can lack the class of its type is then used as any array of references.
+    pub(super) fn take_array(
+        &mut self,
+        array: ExprId,
+        ty: SourceArray,
+        exprs: &ExprArena,
+    ) -> Result<(), LibraryError> {
+        if ty.component_type().is_reference() {
+            self.take_unchecked(array, Type::array_of_objects(), exprs)?;
+        }
+        Ok(())
+    }
+
+    /// Decide the casts of the operands of `expr` that can lack the class of their type, for a use
+    /// that takes each object of the type `target`, a supertype of that type. Returns whether there
+    /// is one. A conditional expression around it then gives a `target`, but keeps its type.
+    fn take_unchecked(
+        &mut self,
+        expr: ExprId,
+        target: Type,
         exprs: &ExprArena,
     ) -> Result<bool, LibraryError> {
         if self.expr_facts.member_values.is_empty() {
@@ -796,16 +825,16 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         } = exprs[inner]
             && self.expr_facts.is_ref_conditional(inner)
         {
-            let is_left = self.leave_unchecked(then_expr, exprs)?;
-            let is_left = self.leave_unchecked(else_expr, exprs)? || is_left;
+            let is_left = self.take_unchecked(then_expr, target, exprs)?;
+            let is_left = self.take_unchecked(else_expr, target, exprs)? || is_left;
             if is_left {
-                self.expr_facts.merged_types.insert(inner, Type::object());
+                self.expr_facts.merged_types.insert(inner, target);
             }
             return Ok(is_left);
         }
         let is_left = self.can_lack_class(inner, exprs);
         if is_left {
-            self.take(inner, Type::object(), exprs)?;
+            self.take(inner, target, exprs)?;
         }
         Ok(is_left)
     }
@@ -1082,20 +1111,21 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     self.record_expr_facts(step, exprs, field_ty, DirectAttribution::Leaf);
                     field_ty
                 }
-                ExprKind::Select { name, .. } => {
-                    if !ty.is_array() || name.text != "length" {
+                ExprKind::Select { qualifier, name } => {
+                    let Some(array) = ty.as_array().filter(|_| name.text == "length") else {
                         return Err(Diagnostic::semantic(
                             name.span,
                             format!("cannot access member `{}`", name.text),
                         )
                         .into());
-                    }
+                    };
+                    self.take_array(*qualifier, array, exprs)?;
                     let length = PrimitiveType::Int.into();
                     self.record_expr_facts(step, exprs, length, DirectAttribution::ArrayLength);
                     length
                 }
                 ExprKind::Index { array, index } => {
-                    let element = self.apply_index(step, ty, *index, exprs)?;
+                    let element = self.apply_index(step, *array, ty, *index, exprs)?;
                     self.record_element_value(step, *array, element, exprs)?;
                     element
                 }
@@ -1107,11 +1137,12 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Ok(self.finish_leaf_expr(ty, constant))
     }
 
-    /// Validate `index` against an already attributed array and record the type
-    /// of the array access `expr`.
+    /// Validate `index` against the already attributed `array_expr`, and record the type of the array
+    /// access `expr`.
     fn apply_index(
         &mut self,
         expr: ExprId,
+        array_expr: ExprId,
         array_ty: SourceType,
         index: ExprId,
         exprs: &ExprArena,
@@ -1123,6 +1154,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         };
         let index_ty = self.validate_operand(index, exprs)?;
         self.require_int_promotable(index_ty, exprs.span(index), "array index")?;
+        self.take_array(array_expr, array, exprs)?;
         let component = array.component_type();
         self.record_expr_facts(expr, exprs, component, DirectAttribution::Leaf);
         Ok(component)
@@ -1848,7 +1880,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             if op == BinOp::Add {
                 self.require_no_string_variable([(target, target_ty), (value, source_ty)], exprs)?;
             }
-            self.record_field_value(exprs.unwrap_parens(target), var, span)?;
+            self.record_old_value(target, var, exprs)?;
             let variable = self.value_type(target_ty);
             let source = self.value_type(source_ty);
             let promoted = self.compound_type(op, variable, source, exprs.span(expr))?;
@@ -1886,7 +1918,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.require_storable_result(var, span)?;
         self.require_target_blank_final_unassigned(var, span)?;
         let promoted = unary_promote(value_ty.primitive());
-        self.record_field_value(exprs.unwrap_parens(target), var, span)?;
+        self.record_old_value(target, var, exprs)?;
         self.convert_updated(expr, exprs.unwrap_parens(target), target_ty, promoted);
         self.record_assignment(var, span);
         self.mark_target_assigned(var);
@@ -3447,8 +3479,23 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
     }
 
-    /// Record the value of the element `expr` of `array`, if its type `ty` has several bounds or is
-    /// a type variable of a capture.
+    /// Record the value that the variable `target` of an assignment has before it, which `var`
+    /// describes.
+    fn record_old_value(
+        &mut self,
+        target: ExprId,
+        var: &ActiveTarget,
+        exprs: &ExprArena,
+    ) -> SemaResult<()> {
+        let expr = exprs.unwrap_parens(target);
+        if let ExprKind::Index { array, .. } = exprs[expr] {
+            return self.record_element_value(expr, array, self.target_type(var), exprs);
+        }
+        self.record_field_value(expr, var, exprs.span(expr))
+    }
+
+    /// Record the value of the element `expr` of `array`, unless the array gives each element the
+    /// class of its type `ty`.
     fn record_element_value(
         &mut self,
         expr: ExprId,
@@ -3457,29 +3504,31 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         exprs: &ExprArena,
     ) -> SemaResult<()> {
         let classes = self.class.classes;
-        if classes.upper(ty).intersection().is_none()
+        if !ty.is_reference() {
+            return Ok(());
+        }
+        let declared = self.declared_element(array, exprs);
+        let own = ty.erasure(classes);
+        let can_lack_class = declared != own && !is_erased_subtype(classes, declared, own)?;
+        if !can_lack_class
+            && classes.upper(ty).intersection().is_none()
             && classes.types().captured_variable(ty).is_none()
         {
             return Ok(());
         }
-        let declared = self.declared_element(array, ty, exprs);
-        self.record_read_value(expr, declared, ty, exprs.span(expr))
+        self.record_read_value(expr, declared, ty, exprs.span(expr))?;
+        if can_lack_class {
+            self.expr_facts.mark_without_class(expr);
+        }
+        Ok(())
     }
 
-    /// The erased type that the elements of `array` have by the class of the array, where `ty` is
-    /// their type. The virtual machine does not check it if it is an interface.
-    pub(super) fn declared_element(
-        &self,
-        array: ExprId,
-        ty: SourceType,
-        exprs: &ExprArena,
-    ) -> Type {
-        let value = self
-            .expr_facts
-            .member_values
-            .get(&exprs.unwrap_parens(array));
-        let array = value.and_then(|it| it.cast.unwrap_or(it.declared).as_array());
-        array.map_or_else(|| ty.erasure(self.class.classes), ArrayType::component_type)
+    /// The erased type that the elements of `array` have by the class of the array. The virtual
+    /// machine does not check it if it is an interface.
+    pub(super) fn declared_element(&self, array: ExprId, exprs: &ExprArena) -> Type {
+        let array = exprs.unwrap_parens(array);
+        let array = self.expr_facts.given_array(array, self.class.classes);
+        array.component_type()
     }
 
     /// Record the value that `expr`, of the type `ty`, reads from a member with the erased type
@@ -3500,6 +3549,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 cast: None,
                 taken: None,
                 is_unchecked: true,
+                can_lack_class: false,
             };
             let recorded = self.expr_facts.member_values.entry(expr).or_insert(value);
             recorded.is_unchecked = true;
@@ -3537,6 +3587,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             cast,
             taken: None,
             is_unchecked: false,
+            can_lack_class: false,
         };
         self.expr_facts.member_values.insert(expr, value);
         Ok(())
@@ -3571,7 +3622,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// Cast the value of `expr`, which has no parentheses around it, to `target` unless it has that
-    /// type. A cast to a class that the code cannot access would fail, so the value keeps its own.
+    /// type, or if that is an interface that the declaration only names. A cast to a class that the
+    /// code cannot access would fail, so the value keeps its own.
     /// Returns whether the declared type of the value or its cast gives that type then, which holds
     /// for an expression that is no member value.
     fn set_cast(&mut self, expr: ExprId, target: Type) -> Result<bool, LibraryError> {
@@ -3580,7 +3632,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         };
         let classes = self.class.classes;
         let has_class = is_erased_subtype(classes, value.declared, target)?;
-        if has_class && !(value.is_unchecked && target != Type::object()) {
+        if has_class && !(value.is_unchecked && is_of_interface(classes, target)) {
             value.cast = None;
         } else if self.class.is_accessible_erasure(target)? {
             value.cast = Some(target);

@@ -23,7 +23,8 @@ impl<'m> Gen<'_, 'm> {
         let at_name = |err: CodegenError| err.into_diagnostic(statement.name.span);
         let at_statement = |err: CodegenError| err.into_diagnostic(span);
         let line = self.exprs.first_line(statement.array);
-        let array_type = self.analysis.expr_type(statement.array);
+        let given = self.given_array(statement.array);
+        let array_type = Type::Array(given);
         let int = Type::from(PrimitiveType::Int);
         let first_free = self.emitter.first_free_local();
         let array = self.emitter.take_local(array_type).map_err(at_name)?;
@@ -55,10 +56,7 @@ impl<'m> Gen<'_, 'm> {
         self.slots[variable.index()] = Some(slot);
         self.emit_load(array, array_type).map_err(at_statement)?;
         self.emit_load(index, int).map_err(at_statement)?;
-        let Type::Array(array_type) = array_type else {
-            unreachable!("the analysis has found an array")
-        };
-        self.emit_op(array_load_op(array_type.component_type()))
+        self.emit_op(array_load_op(given.component_type()))
             .map_err(at_statement)?;
         if let Some(conversion) = self.info.element_conversion(statement.id) {
             self.emit_use_conversion(conversion, line)

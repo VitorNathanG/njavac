@@ -80,9 +80,7 @@ impl Gen<'_, '_> {
         match target {
             VariableTarget::Local(id) => self.info.local_by_id(id).ty,
             VariableTarget::Field { field, .. } => self.field_reference(field).ty,
-            VariableTarget::ArrayElement { array, .. } => {
-                self.expr_array_type(array).component_type()
-            }
+            VariableTarget::ArrayElement { array, .. } => self.given_array(array).component_type(),
         }
     }
 

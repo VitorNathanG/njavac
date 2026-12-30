@@ -20,6 +20,9 @@ const CLASSES: &str = "
     class Task = <T::LRuns;>{O}
     class Both = <T:{N}:LRuns;>{O}
       field values [{N} = [TT;
+    class Items = <T:{N}>{O}
+      field all [{O} = [TT;
+      field rows [[{O} = [[TT;
     class Keep = <E:{O}>{O}
       field kept {O} = TE;
     class Value = <T::LRuns;>{O}
@@ -52,6 +55,8 @@ const CLASSES: &str = "
       both()LBoth; = ()LBoth<-{I}>;
       keep()LKeep; = ()LKeep<{N}>;
       deep()LDeep; = ()LDeep<[{N}-{S}-{N}>;
+      deepText()LDeep; = ()LDeep<{O}*-{S}>;
+      ints()LDeep; = ()LDeep<[I-{O}-{N}>;
       texted()LNext; = ()LNext<-{S}>;
       within()LNext; = ()LNext<-{I}>;
       gone()LValue; = ()LValue<-LGone;>;
@@ -62,6 +67,7 @@ const CLASSES: &str = "
       static varargs many([{N})V
       static one({N})V
       num()LNum; = ()LNum<-{O}>;
+      items()LItems; = ()LItems<-{S}>;
       textNum()LNum; = ()LNum<-{S}>;
       of()LOf; = ()LOf<-{O}>;
       task()LTask; = ()LTask<-{O}>;
@@ -136,6 +142,22 @@ fn a_cast_to_a_type_above_a_lower_bound_checks_only_what_a_use_needs() {
         ("Runs[] a = u.runs().values;", vec!["checkcast [LRuns;"]),
         ("int i = ((Number) u.num()).intValue();", vec![number]),
         ("int i = ((Number) u.num()).hashCode();", vec![]),
+        ("int i = ((Number[]) u.items().all).length;", vec![]),
+        ("o = \"a\" + ((Number[]) u.items().all)[0];", vec![]),
+        ("int i = ((Number[]) u.items().all)[0].hashCode();", vec![]),
+        ("n = ((Number[]) u.items().all)[0];", vec![number]),
+        ("for (Object e : (Number[]) u.items().all) { }", vec![]),
+        (
+            "for (Number e : (Number[]) u.items().all) { }",
+            vec![number],
+        ),
+        ("int i = ((Number[][]) u.items().rows)[0].length;", vec![]),
+        // The virtual machine requires an array.
+        (
+            "int i = u.deepText().v.length;",
+            vec!["checkcast [Ljava/lang/Object;"],
+        ),
+        ("int i = ((int[]) u.ints()).length;", vec!["checkcast [I"]),
         // The other operand has the class of its type, and keeps its cast.
         (
             "int i = (b ? (Number) u.num() : u.keep().kept).hashCode();",

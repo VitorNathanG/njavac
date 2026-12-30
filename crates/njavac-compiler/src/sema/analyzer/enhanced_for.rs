@@ -33,7 +33,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         };
         let local = self.declare(&statement.name, ty, finality)?;
         self.expr_facts.record_local(statement.id, local.id);
-        let declared = self.declared_element(statement.array, component, exprs);
+        let declared = self.declared_element(statement.array, exprs);
         let span = exprs.span(statement.array);
         self.convert_element(statement.id, declared, component, ty, span)?;
         self.initialize_local(local);
@@ -73,6 +73,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
             }
         }
         if let Some(array) = ty.as_array() {
+            self.take_array(expr, array, exprs)?;
             return Ok(array.component_type());
         }
         let ty = ty.source_name(classes);
@@ -96,18 +97,28 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
             return Err(self.not_assignable(source, target, span).into());
         }
         // Nothing checks that the elements of an array have an interface. The class of an array
-        // whose elements have several bounds tells one of them, or none.
+        // whose elements have several bounds tells one of them, or none, and that of an array whose
+        // type has a lower bound outside its bound can be any.
         let classes = self.class.classes;
         let erased = target.erasure(classes);
-        let needs_cast = found.step.is_none()
-            && source.is_reference()
-            && is_of_interface(classes, erased)
-            && (!is_erased_subtype(classes, declared, erased)?
-                || permits_other_classes(classes, source));
-        let step = if needs_cast {
-            Some(UseConversion::Cast(erased))
-        } else {
-            found.step
+        let step = match found.step {
+            None if source.is_reference()
+                && (!is_erased_subtype(classes, declared, erased)?
+                    || is_of_interface(classes, erased)
+                        && permits_other_classes(classes, source)) =>
+            {
+                Some(UseConversion::Cast(erased))
+            }
+            Some(UseConversion::Unboxing { wrapper, value, .. })
+                if declared != Type::Class(wrapper) =>
+            {
+                Some(UseConversion::Unboxing {
+                    wrapper,
+                    value,
+                    is_checked: true,
+                })
+            }
+            step => step,
         };
         if let Some(step) = step.filter(|it| !it.is_identity()) {
             self.element_conversions.insert(variable, step);

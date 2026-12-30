@@ -488,6 +488,10 @@ struct MemberValue {
     /// Whether the object need not have the class `declared`, an interface or an array of one,
     /// which the virtual machine does not check.
     is_unchecked: bool,
+    /// Whether the object need not have the class of the type of the expression because of the
+    /// expression that gives it: a cast that checks nothing, or an access to an element of an array
+    /// without that class.
+    can_lack_class: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -779,6 +783,24 @@ impl ExprFacts {
         }
         let merged = self.merged_types.get(&expr).copied();
         merged.unwrap_or_else(|| self.expr_type(expr).erasure(classes))
+    }
+
+    /// Record that the object that `expr` gives need not have the class of its type, if it is among
+    /// the values of members. Each other expression gives an object with that class.
+    fn mark_without_class(&mut self, expr: ExprId) {
+        if let Some(value) = self.member_values.get_mut(&expr) {
+            value.can_lack_class = true;
+        }
+    }
+
+    /// The type of the array that `expr`, which has no parentheses around it, gives to its use. The
+    /// virtual machine does not check it for an array of an interface.
+    fn given_array(&self, expr: ExprId, classes: &ClassTable<'_>) -> ArrayType {
+        let given = match self.member_values.get(&expr) {
+            Some(value) => value.cast.unwrap_or(value.declared),
+            None => self.given_type(expr, classes),
+        };
+        given.as_array().expect("the use takes an array")
     }
 
     fn expr_type(&self, expr: ExprId) -> SourceType {
@@ -3159,6 +3181,11 @@ impl<'l> Analysis<'l> {
     /// conversion of its use. An object need not have the class of the type of `expr`.
     pub(crate) fn given_type(&self, expr: ExprId) -> Type {
         self.expr_facts.given_type(expr, self.classes())
+    }
+
+    /// The type of the array that `expr`, which has no parentheses around it, gives to its use.
+    pub(crate) fn given_array(&self, expr: ExprId) -> ArrayType {
+        self.expr_facts.given_array(expr, self.classes())
     }
 
     /// The type to which the reference that the call, field or cast `expr` gives is cast.

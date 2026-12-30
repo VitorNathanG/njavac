@@ -142,6 +142,12 @@ impl Type {
         Type::Class(ClassType::Object)
     }
 
+    /// The type `Object[]`, of which each array of references is a subtype.
+    pub fn array_of_objects() -> Self {
+        let element = ArrayElement::Class(ClassType::Object);
+        Type::Array(ArrayType::new(element, NonZeroU8::MIN))
+    }
+
     pub fn string() -> Self {
         Type::Class(ClassType::String)
     }

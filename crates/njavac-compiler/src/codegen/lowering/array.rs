@@ -147,6 +147,11 @@ impl Gen<'_, '_> {
         Ok(())
     }
 
+    /// The type of the array that `expr` gives, whose elements can lack the class of their type.
+    pub(super) fn given_array(&self, expr: ExprId) -> ArrayType {
+        self.analysis.given_array(self.exprs.unwrap_parens(expr))
+    }
+
     pub(super) fn expr_array_type(&self, expr: ExprId) -> ArrayType {
         self.analysis
             .expr_type(expr)
