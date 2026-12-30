@@ -1279,7 +1279,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     if matches!(attribution, DirectAttribution::StringConcat) {
                         for (operand, ty) in [(left_expr, left_ty), (right_expr, right_ty)] {
                             if !ty.erasure(self.class.classes).is_string() {
-                                self.take(operand, Type::object(), exprs)?;
+                                self.take_any_object(operand, exprs)?;
                             }
                         }
                         if left_val.is_constant_value() && right_val.is_constant_value() {
@@ -1789,7 +1789,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         };
         let attribution = if is_concat {
             if !source_ty.erasure(self.class.classes).is_string() {
-                self.take(value, Type::object(), exprs)?;
+                self.take_any_object(value, exprs)?;
             }
             self.convert_concatenation(expr, var, span)?;
             DirectAttribution::StringConcat

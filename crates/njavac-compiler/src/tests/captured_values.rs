@@ -713,6 +713,10 @@ fn a_value_is_cast_to_its_type() {
         ("Left l = u.both().get();", &[]),
         ("Right r = u.both().get();", &["Right"]),
         ("Object o = (Right) u.both().get();", &["Right"]),
+        (
+            "String s = \"a\"; s += (c ? u.numBoxAboveText().get() : null);",
+            &[],
+        ),
         ("int i = u.both().get().left();", &[]),
         ("int i = u.both().get().right();", &["Right"]),
         ("int i = (u.bothBox().get()).right();", &["Thing", "Right"]),
