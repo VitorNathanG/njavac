@@ -67,6 +67,7 @@ fn static_contexts_have_no_current_object() {
                 "`this` cannot be referenced from a static context",
                 &[
                     "int x; static int f() { return this.x; }",
+                    "int x; static void f() { this.x = 1; }",
                     "static Negative c = this;",
                     "static { this.toString(); }",
                 ],

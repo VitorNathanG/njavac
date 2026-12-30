@@ -220,6 +220,18 @@ fn a_constructor_call_gives_the_instance_around_its_class() {
             "A$B$1",
             "this$0 (LA;)V",
         ),
+        // The arguments after a qualifier.
+        (
+            "class A { class In { In(Object o) {} } class B extends In { B(A a) { a.super(new Object() { A g() { return A.this; } }); } } }",
+            "A$B$1",
+            "this$0 (LA;)V",
+        ),
+        // After the call, there is an object of the class.
+        (
+            "class A { A(Object o) {} A() { this(null); new Object() { A g() { return A.this; } }; } }",
+            "A$1",
+            "this$0 (LA;)V",
+        ),
         // The body of an argument has its own objects.
         (
             "class A { int x; class B { B(Object o) {} B() { this(new Object() { int y; Object g() { return new Object() { int h() { return x + y; } }; } }); } } }",
@@ -249,6 +261,13 @@ fn a_constructor_call_gives_the_instance_around_its_class() {
                 "non-static field `q` cannot be referenced before the constructor call returns",
                 &[
                     "class A { int q; A(Object o) {} A() { this(new Object() { int g() { return ¦q; } }); } }",
+                ],
+            ),
+            (
+                SemanticError,
+                "non-static field `q` cannot be referenced from a static context",
+                &[
+                    "class A { int q; class B { B(Object o) {} B() { this(new Object() { static int g() { return ¦q; } }); } } }",
                 ],
             ),
             (

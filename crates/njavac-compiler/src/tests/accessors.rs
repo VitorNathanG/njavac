@@ -392,6 +392,7 @@ fn a_static_accessor_is_refused_where_it_can_run_an_initializer() {
         "class X extends l.Base { static { } void g() { class L { static int h() { return ¦s; } } } }".to_owned(),
         // The argument is evaluated before the check of the enclosing instance.
         "class X extends l.Base { static { } class N { N(int a) {} N() { this(¦s); } } }".to_owned(),
+        "class X extends l.Base { static { } X(Object o) {} X() { this(new Object() { int h() { return ¦s; } }); } }".to_owned(),
         // An object that is read from a stream can run the code.
         "class X extends l.Base { static { } class N implements java.io.Serializable { int f() { return ¦s; } } }".to_owned(),
         "class X extends l.Base { static { } class M implements java.io.Serializable { class N { int f() { return ¦s; } } } }".to_owned(),
@@ -431,6 +432,8 @@ fn a_static_accessor_is_refused_where_it_can_run_an_initializer() {
         ),
         // The initialization has begun.
         "class X extends l.Base { static { } class N { int f() { return ¦s; } } }".to_owned(),
+        "class X extends l.Base { static { } class N { N(Object o) {} N() { this(new Object() { int h() { return ¦s; } }); } } }"
+            .to_owned(),
         "class X extends l.Base { static { } void g() { class L { int h() { return ¦s; } } } }"
             .to_owned(),
         // The use of an instance member initializes nothing.
