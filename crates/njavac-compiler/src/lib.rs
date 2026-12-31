@@ -199,6 +199,7 @@ mod tests {
     mod class_path;
     mod classes;
     mod concat;
+    mod constant_fields;
     mod declared_arguments;
     mod definite_assignment;
     mod desugar;
