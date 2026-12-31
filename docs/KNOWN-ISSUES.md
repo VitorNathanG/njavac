@@ -807,9 +807,9 @@ Mitigation: results match the reference compiler. Remove when one class holds th
 
 ## Unix systems only
 
-Affected scope and observable limit: `njavac` does not build on Windows. It reads the image of the JDK and archives with positional reads of Unix systems, and takes the bytes of file names from them. The separator `;` of a class path and drive letters are not supported either.
+Affected scope and observable limit: `njavac` does not build on Windows. It reads the image of the JDK and archives with positional reads of Unix systems, and takes the bytes of file names from them.
 
-Evidence: `std::os::unix` in `image.rs`, `archive.rs` and `class_path.rs` below `crates/njavac-compiler/src/library`. Impact 7: no use at all on that system. Frequency 3 (estimate over the developers who could use a Java compiler).
+Evidence: `std::os::unix` in `image.rs`, `archive.rs` and `class_path.rs` below `crates/njavac-compiler/src/library`, and in `crates/njavac/src/main.rs`. Impact 7: no use at all on that system. Frequency 3 (estimate over the developers who could use a Java compiler).
 
 Mitigation: use a Linux container or the Windows Subsystem for Linux; neither was tried on Windows. The limit is accepted for now. Revisit when Windows is to be supported.
 
