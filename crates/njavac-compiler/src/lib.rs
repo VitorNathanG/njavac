@@ -190,6 +190,7 @@ mod tests {
     mod annotations;
     mod anonymous_classes;
     mod archives;
+    mod array_bounds;
     mod arrays;
     mod assertions;
     mod captured_parameters;

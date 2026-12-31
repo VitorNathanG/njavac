@@ -180,8 +180,8 @@ pub(super) fn converts_unchecked(
 
 /// The bounds that give a value the type of a captured type variable (JLS 25 §4.4, §4.9): one that
 /// has the members of all, or several that an intersection type has. No intersection type can have
-/// two classes, or bounds that give one supertype different type arguments. If one of several is a
-/// wrapper class, the value would be unboxed, which is unsupported.
+/// two classes, or bounds that give one supertype different type arguments. One with an array is
+/// unsupported, and so is one with a wrapper class, because the value would be unboxed.
 pub(super) fn bounds_of_value(
     classes: &ClassTable<'_>,
     capture: &Capture,
@@ -220,17 +220,14 @@ pub(super) fn bounds_of_value(
 
 /// The erasures of the bounds of a captured type variable as they are written, with those of
 /// another type variable in its place. The first one is its own erasure (JLS 25 §4.6).
-pub(super) fn written_classes(
+pub(super) fn written_erasures(
     classes: &ClassTable<'_>,
     capture: &Capture,
     position: usize,
-) -> Result<Vec<ClassUse>, TypeError> {
+) -> Result<Vec<UpperType>, TypeError> {
     let bounds = Question::new(classes).written_bounds(capture, position)?;
-    let class_of_bound = |bound| {
-        let class = erased(classes, bound)??.as_class();
-        class.ok_or_else(|| NoType::Unsupported.into())
-    };
-    bounds.into_iter().map(class_of_bound).collect()
+    let erasure = |bound| Ok(erased(classes, bound)??);
+    bounds.into_iter().map(erasure).collect()
 }
 
 /// The erasure of a captured type variable, or of an array of it with `dims` dimensions, for a
@@ -244,13 +241,13 @@ pub(super) fn erasure_of_variable(
     capture: &Capture,
     position: usize,
 ) -> Result<SourceType, TypeError> {
-    let bounds = written_classes(classes, capture, position)?;
+    let bounds = written_erasures(classes, capture, position)?;
     // Each reference passes for one of an interface (JVMS 25 §4.10.1.2).
     let takes_all = class_of(declared).is_some_and(|it| {
         is_interface(classes, it) && UpperType::erased(it).array(dims) == Ok(declared)
     });
-    for class in bounds {
-        let erasure = UpperType::from(class).array(dims)?;
+    for bound in bounds {
+        let erasure = bound.array(dims)?;
         if takes_all || is_reference_subtype(classes, erasure, declared)? {
             return Ok(erasure.ty());
         }

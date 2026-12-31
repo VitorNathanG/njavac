@@ -8,9 +8,9 @@ use crate::diagnostic::SemaResult;
 use crate::library::{Access, LibraryError};
 use crate::sema::library_member::type_or_reason;
 use crate::sema::member::{Denied, Found, FoundField, undecided_methods};
-use crate::sema::relation::written_classes;
+use crate::sema::relation::written_erasures;
 use crate::sema::subtyping::{is_erased_subtype, is_interface};
-use crate::source_type::{ClassType, ClassUse, IntersectionId, SourceType};
+use crate::source_type::{ClassType, ClassUse, IntersectionId, SourceType, UpperType};
 use crate::types::Type;
 
 /// The part of an intersection type, or the bound of a type variable, that has a member.
@@ -98,9 +98,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         };
         let upper = self.class.classes.upper(ty);
         let intersection = upper.as_intersection();
-        let part = match (self.written_bounds(ty)?, intersection) {
+        // Each method of an array, apart from `clone`, is one of `Object`.
+        let bounds = self.written_bounds(ty)?;
+        let class_of_each = |it: Vec<UpperType>| it.into_iter().map(UpperType::as_class).collect();
+        let bounds: Option<Vec<ClassUse>> = bounds.and_then(class_of_each);
+        let part = match (bounds, intersection) {
             (Some(bounds), _)
-                if intersection.is_some() || self.leftmost_of(&bounds, ty)?.is_some() =>
+                if intersection.is_some() || self.leftmost_of(bounds[0].into(), ty)?.is_some() =>
             {
                 let access = self.method_access(qualifier)?;
                 self.part_with_method(bounds, method, name, access)?
@@ -129,9 +133,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// The erasures of the bounds of the type variable that `ty` is or has as array element, as they
-    /// are written, if they are known and only `Object` or interfaces. A class among the bounds is
-    /// the leftmost one in each declaration (JLS 25 §4.4), and gives a value its type.
-    fn written_bounds(&self, ty: SourceType) -> Result<Option<Vec<ClassUse>>, LibraryError> {
+    /// are written, if they are known and only `Object`, interfaces, or arrays. A class among the
+    /// bounds is the leftmost one in each declaration (JLS 25 §4.4), and gives a value its type.
+    fn written_bounds(&self, ty: SourceType) -> Result<Option<Vec<UpperType>>, LibraryError> {
         if !ty.is_of_type_variable() {
             return Ok(None);
         }
@@ -139,30 +143,36 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let Some((capture, position)) = classes.types().captured_variable(ty) else {
             return Ok(None);
         };
-        let bounds = type_or_reason(written_classes(classes, &capture, position))?.ok();
-        let is_any_type =
-            |it: &ClassUse| it.class == ClassType::Object || is_interface(classes, it.class);
-        Ok(bounds.filter(|it| it.iter().all(is_any_type)))
+        let bounds = type_or_reason(written_erasures(classes, &capture, position))?.ok();
+        let is_class = |it: &UpperType| {
+            let class = it.as_class().map(|it| it.class);
+            class.is_some_and(|it| it != ClassType::Object && !is_interface(classes, it))
+        };
+        Ok(bounds.filter(|it| !it.iter().any(is_class)))
     }
 
     /// The erasure of `ty`, a type variable or an array of one (JLS 25 §4.6), if not only the
-    /// leftmost bound gives a value its type, and the code can access that bound.
+    /// leftmost bound gives a value its type, and the code can access that bound. A value of a type
+    /// variable with an array as a bound is that array. An array of such values from a call with
+    /// variable arity has only the class of the leftmost bound (§15.12.4.2).
     pub(super) fn leftmost_erasure(&self, ty: SourceType) -> Result<Option<Type>, LibraryError> {
-        match self.written_bounds(ty)? {
-            Some(bounds) => self.leftmost_of(&bounds, ty),
-            None => Ok(None),
+        match self.written_bounds(ty)?.as_deref() {
+            Some(bounds) if ty.is_array() || !bounds.iter().any(|it| it.is_array()) => {
+                self.leftmost_of(bounds[0], ty)
+            }
+            _ => Ok(None),
         }
     }
 
-    /// The function `leftmost_erasure` for a type with the written `bounds`.
+    /// The function `leftmost_erasure` for a type with the bound `leftmost`.
     fn leftmost_of(
         &self,
-        bounds: &[ClassUse],
+        leftmost: UpperType,
         ty: SourceType,
     ) -> Result<Option<Type>, LibraryError> {
-        let leftmost = bounds.first().expect("a type variable has a bound");
-        let erasure = SourceType::erased(leftmost.class).array(ty.dims());
         let classes = self.class.classes;
+        let erasure = leftmost.ty().erasure(classes);
+        let erasure = SourceType::from(erasure).array(ty.dims());
         let erasure = erasure
             .expect("a type has as many dimensions")
             .erasure(classes);

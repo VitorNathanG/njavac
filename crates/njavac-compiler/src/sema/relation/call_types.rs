@@ -1172,8 +1172,9 @@ pub(in crate::sema) fn permits_other_classes(classes: &ClassTable<'_>, ty: Sourc
         let (Pair::Known { lower, .. }, Some(erasure)) = (*pair, pair.lower(classes)) else {
             return true;
         };
-        // A path can lead from the lower bound or, between the components, from an array of it.
-        (0..=ty.dims()).any(|dims| {
+        // A path can lead from the lower bound or, between the components, from an array of it. The
+        // bound of a type variable can be an array, too.
+        (0..=upper.dims()).any(|dims| {
             let (Ok(lower), Ok(erasure)) = (lower.array(dims), erasure.array(dims)) else {
                 return true;
             };

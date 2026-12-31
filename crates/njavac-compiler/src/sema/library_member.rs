@@ -376,14 +376,13 @@ fn bounds_of_variable(
     dims: u8,
     capture: &Capture,
     position: usize,
-) -> Result<Vec<ClassUse>, TypeError> {
+) -> Result<Vec<UpperType>, TypeError> {
     let bounds = bounds_of_value(classes, capture, position)?;
     let mut is_in_bound = false;
     let mut parts = Vec::with_capacity(bounds.len());
     for bound in bounds {
         let part = bound_type(classes, bound)?;
-        let erased = UpperType::erased(part.class).array(dims)?;
-        is_in_bound |= is_reference_subtype(classes, erased, declared)?;
+        is_in_bound |= is_reference_subtype(classes, part.array(dims)?, declared)?;
         parts.push(part);
     }
     if is_in_bound {
@@ -396,33 +395,31 @@ fn bounds_of_variable(
 /// The type of a value that has all types `bounds`: the only one, or an intersection type.
 fn type_of_bounds(
     classes: &ClassTable<'_>,
-    bounds: Vec<ClassUse>,
+    bounds: Vec<UpperType>,
 ) -> Result<UpperType, LibraryError> {
     if let [bound] = bounds[..] {
-        return Ok(bound.into());
+        return Ok(bound);
     }
+    let class = |it: UpperType| it.as_class().expect("an array is the only bound");
+    let bounds = bounds.into_iter().map(class).collect();
     let id = classes.add_intersection(intersection_of(classes, bounds))?;
     Ok(id.into())
 }
 
-/// The class type of a bound.
-fn bound_type(classes: &ClassTable<'_>, bound: SourceType) -> Result<ClassUse, TypeError> {
+/// The type of a bound, which is a class, an interface, or an array.
+fn bound_type(classes: &ClassTable<'_>, bound: SourceType) -> Result<UpperType, TypeError> {
     let erased = classes
         .types()
         .erasure(bound, &[])
         .and_then(UpperType::of)
         .ok_or(Unknown::TypeArguments)?;
-    if erased.is_array() {
-        return Err(NoType::Unsupported.into());
+    let arguments = bound.arguments();
+    // The elements of an array of a type variable have that as their type, not its erasure.
+    if bound.is_of_type_variable() || matches!(arguments, TypeArguments::Given(_)) {
+        return Err(Unknown::TypeArguments.into());
     }
-    let arguments = match bound {
-        SourceType::Class(_, arguments) if !matches!(arguments, TypeArguments::Given(_)) => {
-            arguments
-        }
-        _ => return Err(Unknown::TypeArguments.into()),
-    };
-    let ty = supported_type(classes, erased.ty(), arguments)?.own_class();
-    Ok(ty.expect("a bound is a class or interface"))
+    let ty = supported_type(classes, erased.ty(), arguments)?;
+    Ok(UpperType::of(ty).expect("a bound has an erasure"))
 }
 
 /// A field of a class file that an expression selects.

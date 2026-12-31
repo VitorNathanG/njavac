@@ -247,7 +247,6 @@ const CLASSES: &str = "
       chars()LChars; = ()LChars<*>;
       sortedRight()LSortedRight; = ()LSortedRight<**>;
       own()LBox; = ()LBox<+LX;>;
-      arrays()LBox; = ()LBox<+[{I}>;
       grid()LGrid; = ()LGrid<+{S}>;
       hidden()LBox; = ()LBox<+Lp/Hidden;>;
       lists()LBox; = ()LBox<+LList<{S}>;>;
@@ -612,10 +611,9 @@ fn a_value_without_one_type_is_refused() {
         &library,
         "a type without support in the result of method",
         &[
-            // The bounds are two classes, one interface with different type arguments, or an array.
+            // The bounds are two classes, or one interface with different type arguments.
             "u.numText().get();",
             "u.recInt().get();",
-            "u.arrays().get();",
             // One of several bounds is a wrapper class.
             "u.wrapped().get();",
         ],

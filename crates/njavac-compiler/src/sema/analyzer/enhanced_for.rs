@@ -62,7 +62,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
                 return Err(Diagnostic::unsupported_semantic(span, message).into());
             }
         }
-        if let Some(array) = ty.as_array() {
+        if let Some(array) = self.array_with_members(ty) {
             self.take_array(expr, array, exprs)?;
             return Ok(array.component_type());
         }

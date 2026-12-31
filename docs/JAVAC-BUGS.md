@@ -1237,8 +1237,8 @@ public class ArrayOfLeftmostBound {
 }
 ```
 
-- Observed pinned GraalVM CE `25.0.2` behavior: `javac` creates a `Comparable[]`, and the program prints `java.lang.Comparable`. The observed arrays for interfaces fit an order by their depth in the hierarchy and then by their names: `? extends AutoCloseable` gives an `AutoCloseable[]`. The bound of the wildcard is left out if a declared one is a subtype of it, so `? extends Collection<String>` for `T extends List<String>` gives a `List[]`. For `?` and `T extends Runnable & Comparable<T>`, and for `? extends AutoCloseable` and a type parameter whose bound is another one with several bounds, `javac` creates an `Object[]`.
-- Required `njavac` behavior: create a `Runnable[]` in each case with `Runnable` as the leftmost bound, unless the descriptor has a class such as `Number`, a `Collection[]` for `? extends Collection<String>`, and an `AutoCloseable[]` in the last case. A cast of the array to the erased type of the parameter in the called method, as after `items.clone()`, can then throw a `ClassCastException`, as it does with `javac` for `? extends AutoCloseable` and `T extends Comparable<T>`.
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` creates a `Comparable[]`, and the program prints `java.lang.Comparable`. The observed arrays for interfaces fit an order by their depth in the hierarchy and then by their names: `? extends AutoCloseable` gives an `AutoCloseable[]`. The bound of the wildcard is left out if a declared one is a subtype of it, so `? extends Collection<String>` for `T extends List<String>` gives a `List[]`. For the same reason a `Near<int[], ? extends Cloneable>` with `class Near<A, T extends A>` gives an `int[][]`. For `?` and `T extends Runnable & Comparable<T>`, and for `? extends AutoCloseable` and a type parameter whose bound is another one with several bounds, `javac` creates an `Object[]`.
+- Required `njavac` behavior: create a `Runnable[]` in each case with `Runnable` as the leftmost bound, unless the descriptor has a class such as `Number`, a `Collection[]` for `? extends Collection<String>`, a `Cloneable[]` for the `Near`, and an `AutoCloseable[]` in the last case. A cast of the array to the erased type of the parameter in the called method, as after `items.clone()`, can then throw a `ClassCastException`, as it does with `javac` for `? extends AutoCloseable` and `T extends Comparable<T>`.
 - The bound that counts must be accessible (§15.12.3). For `? extends Runnable` and `T extends Hidden` with an inaccessible interface `Hidden`, `javac` therefore refuses a call that `njavac` accepts.
 - Current `njavac` status: implemented for classes on the class path (`corpus/divergences/ArrayOfLeftmostBound`).
 
@@ -1427,6 +1427,30 @@ public class ArrayDims256 {
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, emits a `Signature` attribute containing 256 `[` characters (which `javap -v -p` prints while exiting `1` with `Error: illegal array depth value`), and `java -Xverify:all ArrayDims256` throws `java.lang.UnsupportedOperationException: java.lang.IllegalArgumentException` inside `Class.arrayType` / `Array.newArray`. Controls using a 256-dimension `int` array type argument in `implements Comparable` and `var e = f.get(0);` reject with `error: array type has too many dimensions`.
 - Required `njavac` behavior: reject array types exceeding 255 dimensions uniformly in generic type arguments (`NJS0001` or classfile limit diagnostic).
 - Current `njavac` status: affects Parameterized types in source in [Roadmap](ROADMAP.md).
+
+#### `clone()` of a Value Whose Type Is a Type Variable With an Array as Its Bound Gives an `Object` (JLS 25 §4.4, §5.1.10, §10.7)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: a type variable has the members of its bound (JLS 25 §4.4). The bound of the type variable of the capture of `Items<? extends int[]>` is `int[]` (§5.1.10), and an array type `T[]` has a method `clone` with the result `T[]` (§10.7).
+- Minimal reproducer (`CloneOfCapturedArray.java`):
+
+```java
+public class CloneOfCapturedArray {
+    static class Items<T> { T value; }
+    static int[] copy(Items<? extends int[]> items) {
+        return items.value.clone();
+    }
+    public static void main(String[] args) {
+        Items<int[]> items = new Items<>();
+        items.value = new int[2];
+        System.out.println(copy(items).length);
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `1` with `error: incompatible types: Object cannot be converted to int[]`. It accepts `items.value.length`, and `int[] array = items.value; return array.clone();`. For `over(items.value.clone())` with the methods `over(Object)` and `over(int[])` it selects `over(Object)`.
+- Required `njavac` behavior: `items.value.clone()` has the type `int[]`, the reproducer prints `2`, and the call selects `over(int[])`.
+- Current `njavac` status: implemented for classes from class files, verified by compiler tests and a corpus program.
 
 #### Array Access Expressions Omit Capture Conversion in Standalone `?:` and `switch` Operands (JLS 25 §15.10.3, §15.11.1, §15.12.3, §15.25.3, §15.28.1, §4.10.4)
 

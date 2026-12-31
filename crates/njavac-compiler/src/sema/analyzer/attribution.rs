@@ -258,7 +258,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             }
             return Ok(target);
         }
-        let message = if receiver.is_array() && *name.text == *"length" {
+        let message = if upper.is_array() && *name.text == *"length" {
             "cannot assign a value to final variable `length`".to_owned()
         } else {
             format!("cannot assign to member `{}`", name.text)
@@ -1092,7 +1092,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     field_ty
                 }
                 ExprKind::Select { qualifier, name } => {
-                    let Some(array) = ty.as_array().filter(|_| *name.text == *"length") else {
+                    let array = self.array_with_members(ty);
+                    let Some(array) = array.filter(|_| *name.text == *"length") else {
                         return Err(Diagnostic::semantic(
                             name.span,
                             format!("cannot access member `{}`", name.text),
@@ -2655,7 +2656,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             }
             MethodQualifier::ClassName(class) => ClassUse::erased(class),
             // The members of an array are those of `Object`, apart from its own.
-            MethodQualifier::Expression(SourceType::Array(_)) => {
+            MethodQualifier::Expression(ty) if classes.upper(ty).is_array() => {
                 ClassUse::erased(ClassType::Object)
             }
             MethodQualifier::Expression(ty) => {
@@ -3126,8 +3127,12 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let receiver = self.validate_expr_value(qualifier, exprs)?;
         self.require_accessible_type(self.class.classes.upper(receiver), method_name)?;
         self.require_no_private_member(receiver, method_name, MemberKind::Method)?;
-        if receiver.is_array() && *method_name.text == *"clone" && args.is_empty() {
-            return self.clone_array(expr, qualifier, receiver, method_name.span, result, exprs);
+        if *method_name.text == *"clone"
+            && args.is_empty()
+            && let Some(array) = self.array_with_members(receiver)
+        {
+            let clone = (receiver, SourceType::Array(array));
+            return self.clone_array(expr, qualifier, clone, method_name.span, result, exprs);
         }
         if !receiver.is_reference() {
             return Err(Diagnostic::semantic(
@@ -3164,14 +3169,22 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.record_method_call(expr, value, call, method_name.span, result, exprs)
     }
 
-    /// Record that `expr` calls `clone()` on the array `qualifier` of the type `ty` (JLS 25 §10.7).
+    /// The array type whose members a value of the type `ty` has: that type, or the bound of a type
+    /// variable (JLS 25 §4.4, §10.7).
+    pub(super) fn array_with_members(&self, ty: SourceType) -> Option<SourceArray> {
+        let bound = || self.class.classes.upper(ty).ty().as_array();
+        ty.as_array().or_else(bound)
+    }
+
+    /// Record that `expr` calls `clone()` on the array `qualifier` of the type `ty`, which gives a
+    /// value of the type `clone` (JLS 25 §10.7).
     /// Outside `validate_call`, whose stack frame repeats for nested calls.
     #[inline(never)]
     fn clone_array(
         &mut self,
         expr: ExprId,
         qualifier: ExprId,
-        ty: SourceType,
+        (ty, clone): (SourceType, SourceType),
         span: Span,
         result: ResultUse,
         exprs: &ExprArena,
@@ -3188,11 +3201,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let array = owner.as_array().expect("the value is an array");
         let invocation = ResolvedInvocation::array_clone(classes, array);
         let call = ResolvedCall::new(CallReceiver::Qualifier, invocation, Arguments::fixed(0));
-        self.record_method_call(expr, ty, call, span, result, exprs)?;
+        self.record_method_call(expr, clone, call, span, result, exprs)?;
         if self.can_lack_class(qualifier, exprs) {
             self.expr_facts.mark_without_class(expr);
         }
-        Ok(ty)
+        Ok(clone)
     }
 
     /// Validate an operator other than string concatenation, and convert its operands. Returns
