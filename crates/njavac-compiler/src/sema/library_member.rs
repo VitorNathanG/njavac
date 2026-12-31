@@ -13,6 +13,7 @@ use crate::library::{
     MethodSignature, Origin, Supertype, TypeUse, View, is_inherited, types_of_parameters,
     unknown_types,
 };
+use crate::primitive::PrimitiveType;
 use crate::source_type::{
     Capture, CaptureId, ClassType, ClassUse, Hidden, SourceType, Substitution, TypeArguments,
     Unknown, UpperType,
@@ -436,19 +437,14 @@ pub(crate) struct LibraryField {
 }
 
 impl LibraryField {
-    /// The field `field`, whose value has the type `value`.
-    pub(super) fn new(
-        classes: &ClassTable<'_>,
-        field: &FieldRecord,
-        value: SourceType,
-    ) -> Result<Self, LibraryError> {
-        let constant_value = field.constant.as_ref();
+    pub(super) fn new(classes: &ClassTable<'_>, field: &FieldRecord) -> Result<Self, LibraryError> {
+        let ty = to_type(classes, &field.ty.erased)?;
         Ok(Self {
             name: field.name.clone(),
-            ty: to_type(classes, &field.ty.erased)?,
+            ty,
             is_static: field.is_static(),
             is_final: field.flags & ACC_FINAL != 0,
-            constant: constant_value.and_then(|it| constant(value, it)),
+            constant: field.constant.as_ref().map(|it| constant(ty, it)),
         })
     }
 }
@@ -517,14 +513,13 @@ pub(super) fn member_classes_among<'t>(
     found
 }
 
-/// The value of a `ConstantValue` as a constant of type `ty`.
-fn constant(ty: SourceType, value: &ConstantRecord) -> Option<CompileConstant> {
+/// The value of a `ConstantValue` as a constant of type `ty`, which is that of the field.
+fn constant(ty: Type, value: &ConstantRecord) -> CompileConstant {
     let primitive = match value {
         ConstantRecord::String(units) => {
-            return (ty == SourceType::string())
-                .then(|| CompileConstant::String(JavaString::from_units(units.clone())));
+            return CompileConstant::String(JavaString::from_units(units.clone()));
         }
-        ConstantRecord::Integer(value) if ty.is_boolean() => {
+        ConstantRecord::Integer(value) if ty == PrimitiveType::Boolean.into() => {
             PrimitiveConstant::Boolean(*value != 0)
         }
         ConstantRecord::Integer(value) => PrimitiveConstant::Int(*value),
@@ -532,9 +527,10 @@ fn constant(ty: SourceType, value: &ConstantRecord) -> Option<CompileConstant> {
         ConstantRecord::Float(bits) => PrimitiveConstant::Float(*bits),
         ConstantRecord::Double(bits) => PrimitiveConstant::Double(*bits),
     };
-    Some(CompileConstant::Primitive(
-        primitive.convert(ty.as_primitive()?),
-    ))
+    let ty = ty
+        .as_primitive()
+        .expect("the value of a reference is a string");
+    CompileConstant::Primitive(primitive.convert(ty))
 }
 
 impl MethodRecord {

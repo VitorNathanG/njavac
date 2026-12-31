@@ -1,10 +1,12 @@
 use std::sync::LazyLock;
 
+use super::inheritance::{accept, method};
 use super::{DecodedFullClass, DecodedMethod, decode_full_class, source_error};
 use crate::classfile::DecodedEntry;
 use crate::codegen::decode_instructions_with_pc;
 use crate::diagnostic::DiagnosticCode::{self, SemanticError, UnsupportedSemantic};
 use crate::library::Library;
+use crate::test_library::class_files::Root;
 use crate::test_library::{
     ABSTRACT, ClassSpec, FINAL, INTERFACE, PRIVATE, PROTECTED, PUBLIC, STATIC, SYNTHETIC, VARARGS,
     Value, library_of, library_of_file, standard_classes,
@@ -1216,6 +1218,21 @@ fn reference_conversions_follow_the_class_files() {
             ],
         ),
     ]);
+}
+
+#[test]
+fn a_field_with_a_type_variable_as_type_is_not_constant() {
+    let root = Root::with(&[ClassSpec::new(PUBLIC, "l/Box")
+        .signed("<T:Ljava/lang/String;>Ljava/lang/Object;")
+        .field(PUBLIC | FINAL, "text", "Ljava/lang/String;")
+        .signed("TT;")
+        .constant(Value::Text("k".encode_utf16().collect()))]);
+    let library = root.library(&["d"]);
+    let source = "class X { Object f(l.Box box) { return box.text; } }";
+    let classes = accept(&library, source);
+    let method = method(&classes[0], "f", "(Ll/Box;)Ljava/lang/Object;");
+    let read = "getfield l/Box.text:Ljava/lang/String;";
+    assert_eq!(method_references(&classes[0], method), [read]);
 }
 
 #[test]

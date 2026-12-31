@@ -728,7 +728,6 @@ impl ExprFacts {
         classes: &ClassTable<'_>,
         owner: ClassType,
         field: &FieldRecord,
-        value: SourceType,
     ) -> Result<LibraryFieldId, LibraryError> {
         let ids = self.library_field_ids.entry(owner).or_default();
         if let Some(&id) = ids.get(&field.name) {
@@ -736,7 +735,7 @@ impl ExprFacts {
         }
         let index = u32::try_from(self.library_fields.len());
         let id = LibraryFieldId(index.expect("a program has fewer selections"));
-        let selected = LibraryField::new(classes, field, value)?;
+        let selected = LibraryField::new(classes, field)?;
         self.library_fields.push(selected);
         ids.insert(field.name.clone(), id);
         Ok(id)

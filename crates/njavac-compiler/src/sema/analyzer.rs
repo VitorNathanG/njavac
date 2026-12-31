@@ -700,7 +700,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 let record = field.record();
                 let ty = field_type(classes, record, field.view(), name.span)?;
                 let facts = &mut self.expr_facts;
-                let id = facts.library_field_id(classes, owner, record, ty)?;
+                let id = facts.library_field_id(classes, owner, record)?;
                 (DeclaredField::Library(id), ty)
             }
         };

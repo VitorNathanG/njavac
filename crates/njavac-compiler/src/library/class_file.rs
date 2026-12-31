@@ -124,8 +124,8 @@ pub(crate) struct FieldRecord {
     pub(crate) name: String,
     pub(crate) descriptor: String,
     pub(crate) ty: TypeUse,
-    /// Present for a constant variable. A class file can also give a field that is not `final`
-    /// an initial value so (JVMS 25 §4.7.2).
+    /// Present for a constant variable. The attribute of a class file can also belong to a field
+    /// that is none.
     pub(crate) constant: Option<ConstantRecord>,
     pub(crate) preview: bool,
 }
@@ -924,12 +924,15 @@ fn read_field<'a>(reader: &mut Reader<'a>, pool: &Pool<'a>) -> Decoded<FieldReco
         }
         content.end("attribute")
     })?;
+    let ty = parse_field(&descriptor, signature.as_deref())?;
+    // JLS 25 §4.12.4. A type variable with the bound `String` has the same descriptor.
+    let can_be_constant = flags & ACC_FINAL != 0 && ty.generic.is_none();
     Ok(FieldRecord {
         flags,
         name,
-        ty: parse_field(&descriptor, signature.as_deref())?,
+        ty,
         descriptor,
-        constant: constant.filter(|_| flags & ACC_FINAL != 0),
+        constant: constant.filter(|_| can_be_constant),
         preview,
     })
 }
