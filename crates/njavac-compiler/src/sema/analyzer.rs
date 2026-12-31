@@ -366,7 +366,8 @@ struct MethodAnalyzer<'a, 'c, 'm> {
     /// Whether the code is in a constructor and not in an initializer, so that it has the
     /// enclosing instance of an inner class as a parameter.
     has_outer_parameter: bool,
-    /// Whether a constant condition excludes the code, so that the class file does not have it.
+    /// Whether the class file does not have the code, because a condition that is decided without
+    /// code or an empty `try` block excludes it. Its uses need no synthetic field.
     is_omitted: bool,
     /// The parameters and locals of the body so far.
     locals: Vec<LocalId>,
@@ -613,6 +614,15 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     /// From here on, `this` is initialized.
     fn finish_early_construction(&mut self) {
         self.scope.innermost_mut().context = CodeContext::Instance;
+    }
+
+    /// Validate code that the class file does not have if `is_left_out` is true.
+    fn omit_if<T>(&mut self, is_left_out: bool, validate: impl FnOnce(&mut Self) -> T) -> T {
+        let around = self.is_omitted;
+        self.is_omitted |= is_left_out;
+        let result = validate(self);
+        self.is_omitted = around;
+        result
     }
 
     fn enter_scope(&mut self) {
@@ -1212,18 +1222,15 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 self.validate_condition(*cond, exprs, "if condition")?;
 
                 let taken = self.expr_facts.decided_condition(*cond);
-                let is_omitted = self.is_omitted;
-
-                self.is_omitted = is_omitted || taken == Some(false);
-                let then_completes = self.validate_stmt(then_branch, exprs)?;
-
-                self.is_omitted = is_omitted || taken == Some(true);
-                let else_completes = if let Some(else_branch) = else_branch {
-                    self.validate_stmt(else_branch, exprs)?
-                } else {
-                    true
+                let then_completes = self.omit_if(taken == Some(false), |analyzer| {
+                    analyzer.validate_stmt(then_branch, exprs)
+                })?;
+                let else_completes = match else_branch {
+                    Some(else_branch) => self.omit_if(taken == Some(true), |analyzer| {
+                        analyzer.validate_stmt(else_branch, exprs)
+                    })?,
+                    None => true,
                 };
-                self.is_omitted = is_omitted;
                 Ok(then_completes || else_completes)
             }
             StmtKind::Labeled { label, body } => {

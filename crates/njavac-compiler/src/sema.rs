@@ -998,8 +998,8 @@ pub(super) fn java_string_hash(value: &JavaString) -> i32 {
 pub struct MethodInfo {
     /// Parameters followed by locals in declaration order.
     pub(crate) locals: Vec<LocalId>,
-    /// The first `assert` statement that can have code: its condition is not `true`, and no
-    /// `if` statement excludes it.
+    /// The first `assert` statement that has code in the class file: it is not in code that is
+    /// left out, and its condition is not decided as true without code.
     live_assertion: Option<Span>,
 }
 

@@ -619,21 +619,13 @@ Evidence: the default value depends on the names of the fields, except those tha
 
 Mitigation: declare a `serialVersionUID`. The difference is permanent, because the name of the reference compiler hides the declared field.
 
-## Synthetic assertion field without code that reads it
+## Assertions that never run in interfaces
 
-Affected scope and observable limit: an assertion counts as one with code unless its condition needs no code and is true, or an `if` statement excludes it. So a class gets the field `$assertionsDisabled` also if its only assertion is in a `catch` clause of a `try` statement without resources and with an empty block, as in `try { } catch (RuntimeException e) { assert false; }`. The reference compiler omits the field there, so reflection and the default `serialVersionUID` differ (Impact 2, Frequency 1). In an instance method of an interface with a field whose value is not constant, such an assertion, or one behind `if (true) return;`, returns `NJS1001` (Impact 5, Frequency 1).
+Affected scope and observable limit: an assertion that never runs but that the class file has, as behind `if (true) return;` or in `if (f() && false) { }`, in an instance method of an interface with a field whose value is not constant returns `NJS1001`, as one that runs does (Impact 5, Frequency 1).
 
-Evidence: static trace of `live_assertion` in `crates/njavac-compiler/src/sema/analyzer.rs`, which follows only `if` statements. The frequency is an estimate over supported programs.
+Evidence: static trace of `live_assertion` in `crates/njavac-compiler/src/sema/analyzer.rs`, which counts each assertion that the class file can have. The frequency is an estimate over supported programs.
 
-Mitigation: accepted programs behave the same otherwise. Remove the part on the field when an assertion in a `catch` clause of a `try` statement without resources and with an empty block does not count, and the refusal when an interface reads the status without a field of its own.
-
-## Synthetic field of an inner class without code that reads it
-
-Affected scope and observable limit: an inner class has a field `this$n` if a method or an initializer uses the enclosing instance. The message of `assert true : x;` and a `catch` clause of a `try` statement without resources and with an empty block count too. The reference compiler omits the field there, so reflection differs (Impact 2, Frequency 1).
-
-Evidence: compared the fields of 36 programs with pinned GraalVM CE `25.0.2`. The frequency is an estimate over supported programs.
-
-Mitigation: the programs behave the same otherwise. Remove when neither the message of `assert true` nor a `catch` clause of a `try` statement without resources and with an empty block counts.
+Mitigation: the refusal is deterministic. Remove when an interface reads the status without a field of its own.
 
 ## Hidden parameters of local and anonymous classes
 
@@ -662,7 +654,7 @@ Mitigation: JLS 25 §13.1 leaves synthetic methods open, and the other frames an
 
 Affected scope and observable limit: code of a nested class that uses a `protected static` member of another package through its enclosing class `C` calls a `static` method of `C`. JLS 25 §12.4.1 does not involve `C` there. If another thread initializes `C`, the call waits for it, which is a deadlock if that initialization waits for the thread of the call. This holds for a `C` without an initializer too, if its superclass has one (Impact 9, Frequency 1). After an initialization of `C` that failed, the call throws `NoClassDefFoundError` (Impact 8, Frequency 1).
 
-Some uses that are safe return `NJS1001`: in the arguments of `super(...)`, in code that never runs, in a local class without an instance of `C`, with an empty `static { }` or an `assert` that a constant excludes in `C`, and with a supertype of `C` from the class path that is no supertype of the declaring class, because it can get an initializer later (JLS 25 §13.4.25; Impact 4, Frequency 1).
+Some uses that are safe return `NJS1001`: in the arguments of `super(...)`, in code that never runs, in a local class without an instance of `C`, with an empty `static { }` or an `assert` in `C` that the class file does not have, such as one below `if (false)` or in a `catch` clause of a `try` statement with an empty block, and with a supertype of `C` from the class path that is no supertype of the declaring class, because it can get an initializer later (JLS 25 §13.4.25; Impact 4, Frequency 1).
 
 The check sees the classes of the compilation. If only some of them are replaced later, the call can run an initializer early: a superclass of `C` from another source file gets one and only that file is compiled again, the member moves to a superclass of the class that declared it, or a superclass of the nested class from the class path becomes `Serializable` and an object of the nested class is read from a stream (Impact 5, Frequency 1).
 
@@ -686,13 +678,13 @@ Evidence: compared eight programs with pinned GraalVM CE `25.0.2`. The frequency
 
 Mitigation: the numbers are deterministic, and JLS 25 §13.1 leaves them open. Remove when a program needs the numbers of the reference compiler.
 
-## Class file of an anonymous class in an operand that never runs
+## Class files of classes in code that is left out
 
-Affected scope and observable limit: `njavac` writes the class file of an anonymous class in the right operand of `false && ...` or `true || ...`. The reference compiler writes none, but keeps the number, so the files and `Class.getNestMembers()` differ (Impact 2, Frequency 1). Both write the class in an excluded operand of `?:` and in `if (false)`.
+Affected scope and observable limit: `njavac` writes the class file of an anonymous or local class in the right operand of `false && ...` or `true || ...`, in the message of `assert true`, and in a `catch` clause of a `try` statement without resources and with an empty block. The reference compiler writes none, but keeps the number, so the files and `Class.getNestMembers()` differ. A field `this$n` of a class around that only such a class reads differs too (Impact 2, Frequency 1). Both write the class in an excluded operand of `?:` and in `if (false)`. If such an operand or arm declares a class, the reference compiler also keeps the fields `this$n` and `$assertionsDisabled` for uses beside the class, as for `x` in `if (false) { class L { } s = x; }`. `njavac` omits them, so reflection and the default `serialVersionUID` of a `Serializable` class differ (Impact 3, Frequency 1).
 
-Evidence: compared the class files of seven programs with pinned GraalVM CE `25.0.2`. The frequency is an estimate over supported programs.
+Evidence: compared the class files and synthetic fields of 228 programs with pinned GraalVM CE `25.0.2`, for uses in and beside classes in code that does not run or does not always run. The frequency is an estimate over supported programs.
 
-Mitigation: no code loads the class. Remove when `sema` leaves out the classes in these operands.
+Mitigation: no code loads the class. Remove when `sema` leaves out the classes in this code.
 
 ## Harness checks for anonymous classes
 

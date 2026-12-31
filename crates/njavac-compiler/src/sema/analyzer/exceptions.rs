@@ -120,7 +120,10 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         self.expr_facts.exceptions.end_try();
 
         for ((clause, caught), handler) in catches.iter().zip(caught).zip(handlers) {
-            completes |= self.validate_catch(clause, caught, handler, exprs)?;
+            // An empty block throws nothing, so no code leads to the clause.
+            completes |= self.omit_if(block.is_empty(), |analyzer| {
+                analyzer.validate_catch(clause, caught, handler, exprs)
+            })?;
         }
         Ok(completes)
     }

@@ -190,6 +190,14 @@ fn only_an_assertion_with_code_needs_the_field() {
             None,
             "class A { void m() { if (true) { } else { assert false; } } }",
         ),
+        (
+            in_class,
+            "class A { void m() { if (true) return; assert false; } }",
+        ),
+        (
+            None,
+            "class A { void m() { try { } catch (RuntimeException e) { if (e != null) { assert false; } } } }",
+        ),
     ] {
         assert_eq!(flags(member), expected, "{member}");
     }
@@ -257,7 +265,8 @@ fn an_assertion_does_not_initialize_an_interface() {
     accept(
         &library,
         "interface A { int A = 1; default void m() { assert false; } } | \
-         interface B { int B = g(); static int g() { assert false; return 1; } default void m() { assert true; } }",
+         interface B { int B = g(); static int g() { assert false; return 1; } default void m() { assert true; } } | \
+         interface C { int C = B.g(); default void m() { try { } catch (RuntimeException e) { assert false; } } }",
     );
     refuse(
         &library,

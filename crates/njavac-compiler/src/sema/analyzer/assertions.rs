@@ -16,11 +16,14 @@ impl MethodAnalyzer<'_, '_, '_> {
         exprs: &ExprArena,
     ) -> SemaResult<()> {
         self.validate_condition(condition, exprs, "assertion")?;
+        let has_code = self.expr_facts.assertion_has_code(condition);
         if let Some(message) = message {
-            self.validate_expr_value(message, exprs)?;
+            self.omit_if(!has_code, |analyzer| {
+                analyzer.validate_expr_value(message, exprs)
+            })?;
             self.leave_unchecked(message, exprs)?;
         }
-        if !self.is_omitted && self.expr_facts.assertion_has_code(condition) {
+        if has_code && !self.is_omitted {
             self.live_assertion.get_or_insert(span);
         }
         Ok(())

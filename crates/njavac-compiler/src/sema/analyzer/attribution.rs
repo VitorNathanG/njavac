@@ -1365,11 +1365,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         };
         self.validate_condition(left, exprs, "logical operator")?;
 
-        let is_omitted = self.is_omitted;
         let decided = self.expr_facts.decided_condition(left);
-        self.is_omitted = is_omitted || decided == Some(op == LogOp::Or);
-        self.validate_condition(right, exprs, "logical operator")?;
-        self.is_omitted = is_omitted;
+        self.omit_if(decided == Some(op == LogOp::Or), |analyzer| {
+            analyzer.validate_condition(right, exprs, "logical operator")
+        })?;
 
         let ty: SourceType = PrimitiveType::Boolean.into();
         self.record_expr_facts(expr, exprs, ty, DirectAttribution::Leaf);
@@ -1397,14 +1396,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         };
         self.validate_condition(cond, exprs, "conditional condition")?;
 
-        let is_omitted = self.is_omitted;
         let taken = self.expr_facts.decided_condition(cond);
-        self.is_omitted = is_omitted || taken == Some(false);
-        let then_ty = self.validate_expr(then_expr, expected, exprs)?;
-
-        self.is_omitted = is_omitted || taken == Some(true);
-        let else_ty = self.validate_expr(else_expr, expected, exprs)?;
-        self.is_omitted = is_omitted;
+        let then_ty = self.omit_if(taken == Some(false), |analyzer| {
+            analyzer.validate_expr(then_expr, expected, exprs)
+        })?;
+        let else_ty = self.omit_if(taken == Some(true), |analyzer| {
+            analyzer.validate_expr(else_expr, expected, exprs)
+        })?;
 
         let value = |arm: ExprId, ty: Option<SourceType>| {
             let ty = ty?;

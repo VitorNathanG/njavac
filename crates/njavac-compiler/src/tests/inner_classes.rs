@@ -32,10 +32,12 @@ fn class<'c>(classes: &'c [DecodedFullClass], name: &str) -> &'c DecodedFullClas
     classes.find(|it| it.this_class == name).expect(name)
 }
 
-/// The synthetic fields of a class, which are all `final` with package access.
+/// The synthetic fields of a class, which are all `final` with package access, except for the one
+/// with the assertion status.
 fn outer_fields(class: &DecodedFullClass) -> String {
     let fields = class.fields.iter();
-    let synthetic = fields.filter(|it| it.access_flags & SYNTHETIC != 0);
+    let synthetic =
+        fields.filter(|it| it.access_flags & SYNTHETIC != 0 && it.name != "$assertionsDisabled");
     let fields: Vec<String> = synthetic
         .map(|it| {
             assert_eq!(it.access_flags, FINAL | SYNTHETIC, "{}", it.name);
@@ -133,7 +135,7 @@ fn a_class_keeps_its_enclosing_instance_only_if_something_reads_it_later() {
         ("byte f() { s = A.s; return K; }", ""),
         ("int f() { return A.this.K; }", a),
         ("static int f(A a) { return a.x; }", ""),
-        // Code that never runs reads nothing.
+        // Code that the class file does not have reads nothing.
         ("int f() { if (false) return x; return 0; }", ""),
         ("int f() { return true ? 0 : x; }", ""),
         ("int f() { if (true) return 0; else return x; }", ""),
@@ -161,6 +163,26 @@ fn a_class_keeps_its_enclosing_instance_only_if_something_reads_it_later() {
         (
             "int f(int p) { for (; !(true || x > 0) || p > 0; p--) ; return p; }",
             "",
+        ),
+        ("void f() { assert true : x; }", ""),
+        ("void f(boolean b) { assert b : x; }", a),
+        (
+            "void f() { try { } catch (RuntimeException e) { x = 1; } }",
+            "",
+        ),
+        (
+            "void f() { try { } catch (RuntimeException e) { } finally { x = 1; } }",
+            a,
+        ),
+        (
+            "void f() { try { ; } catch (RuntimeException e) { x = 1; } }",
+            a,
+        ),
+        ("void f() { while (false && x > 0) x = 1; }", a),
+        // The class file of `D` exists.
+        (
+            "void f() { try { } catch (RuntimeException e) { class D { int g() { return x; } } } }",
+            a,
         ),
         // An inner class goes through this one, also from its constructor.
         ("class D { D() { x = 1; } }", a),
