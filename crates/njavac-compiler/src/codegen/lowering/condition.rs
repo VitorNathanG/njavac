@@ -1,5 +1,5 @@
-use crate::ast::{CmpOp, ExprId, ExprKind, ForInit, LogOp, Stmt, StmtKind, UnaryOp};
-use crate::sema::{Analysis, BooleanFlow, PrimitiveConstant};
+use crate::ast::{CmpOp, ExprId, ExprKind, LogOp, Stmt, UnaryOp};
+use crate::sema::PrimitiveConstant;
 use crate::span::Span;
 
 use super::super::instruction::*;
@@ -9,12 +9,8 @@ use super::super::{ClassResult, CodegenError};
 use super::Gen;
 
 impl<'m> Gen<'_, 'm> {
-    /// Lower an `if` statement directly to conditional branches and target
-    /// labels. A code-free condition emits only the taken arm with no condition
-    /// line and no branch. A statically decided runtime condition (such as
-    /// `(1 / 0 == 0) && false`) evaluates the condition for side effects and
-    /// drops the unreachable arm. An absent or code-free `else` arm emits no
-    /// trailing `goto`.
+    /// Emit an `if` statement. If the condition is decided without code, there is only the arm
+    /// that is taken, and no line for the condition.
     pub(super) fn gen_if(
         &mut self,
         stmt_span: Span,
@@ -23,157 +19,102 @@ impl<'m> Gen<'_, 'm> {
         then_stmt: &'m Stmt,
         else_stmt: Option<&'m Stmt>,
     ) -> ClassResult<()> {
-        let flow = self.analysis.boolean_flow(cond);
-        if let Some(taken) = flow.code_free() {
+        if let Some(taken) = self.analysis.decided_condition(cond) {
             let arm = if taken { Some(then_stmt) } else { else_stmt };
-            if let Some(arm) = arm {
-                self.gen_stmt(arm)?;
-            }
-            return Ok(());
+            return arm.map_or(Ok(()), |arm| self.gen_stmt(arm));
         }
-
         self.mark_line(line);
-        match flow {
-            BooleanFlow::Always(true) => {
-                self.gen_branch(cond, None, false)
-                    .map_err(|err| err.at(stmt_span))?;
-                self.gen_stmt(then_stmt)?;
-            }
-            BooleanFlow::Always(false) => {
-                self.gen_branch(cond, None, true)
-                    .map_err(|err| err.at(stmt_span))?;
-                if let Some(els) = else_stmt {
-                    self.gen_stmt(els)?;
-                }
-            }
-            BooleanFlow::Dynamic => {
-                let end_label = self.new_label();
-                if let Some(els) = else_stmt.filter(|arm| stmt_emits_code(arm, self.analysis)) {
-                    let else_label = self.new_label();
-                    self.gen_branch(cond, Some(else_label), false)
-                        .map_err(|err| err.at(stmt_span))?;
-                    self.gen_stmt(then_stmt)?;
-                    self.emit_goto(end_label).map_err(|err| err.at(stmt_span))?;
-                    self.place_label(else_label);
-                    self.gen_stmt(els)?;
-                } else {
-                    self.gen_branch(cond, Some(end_label), false)
-                        .map_err(|err| err.at(stmt_span))?;
-                    self.gen_stmt(then_stmt)?;
-                }
-                self.place_label(end_label);
-            }
-            BooleanFlow::CodeFree(_) => unreachable!("handled above"),
-        }
+        let then_label = self.new_label();
+        let else_label = self.new_label();
+        self.gen_condition(cond, then_label, else_label, true)
+            .map_err(|err| err.at(stmt_span))?;
+        self.place_label(then_label);
+        self.gen_stmt(then_stmt)?;
+        let Some(else_stmt) = else_stmt else {
+            self.place_label(else_label);
+            return Ok(());
+        };
+        let end = self.new_label();
+        self.start_else(else_label, end)
+            .map_err(|err| err.at(stmt_span))?;
+        self.gen_stmt(else_stmt)?;
+        self.place_label(end);
         Ok(())
     }
 
-    /// Lower `expr` as control flow: jump to `target` when `expr` evaluates to
-    /// `jump_when`, and fall through otherwise. `target` is `None` only when
-    /// `jump_when` is statically unreachable for `expr`. Preserves the operand
-    /// stack at both `target` and fallthrough.
-    pub(super) fn gen_branch(
+    /// End the code for one outcome of a condition with a jump to `end`, and start that for the
+    /// other outcome at `else_label`.
+    pub(super) fn start_else(&mut self, else_label: Label, end: Label) -> Result<(), CodegenError> {
+        self.emit_goto(end)?;
+        self.place_label(else_label);
+        Ok(())
+    }
+
+    /// Emit a condition that jumps to `when_true` or `when_false`. The caller places the label of
+    /// the outcome `next` behind the code, so no jump to it is needed at the end. No path leads to
+    /// the label of an outcome that is impossible. The operand stack stays as it is.
+    pub(super) fn gen_condition(
         &mut self,
         expr: ExprId,
-        target: Option<Label>,
-        jump_when: bool,
+        when_true: Label,
+        when_false: Label,
+        next: bool,
     ) -> Result<(), CodegenError> {
-        if let Some(value) = self.analysis.boolean_flow(expr).code_free() {
-            if value == jump_when {
-                let target = target.expect("unreachable boolean outcome emitted a branch");
-                self.emit_goto(target)?;
-            }
+        // The analysis can lack facts of an operand that is left out.
+        if !self.emitter.is_reachable() {
             return Ok(());
         }
+        if let Some(value) = self.analysis.decided_condition(expr) {
+            return if value == next {
+                Ok(())
+            } else {
+                self.emit_goto(if value { when_true } else { when_false })
+            };
+        }
+        let other = if next { when_false } else { when_true };
         match &self.exprs[expr] {
             // An unboxed value, whatever the expression is.
-            _ if self.analysis.is_unboxed(expr) => self.gen_value_branch(expr, target, jump_when),
-            ExprKind::Paren(inner) => self.gen_branch(*inner, target, jump_when),
+            _ if self.analysis.is_unboxed(expr) => self.gen_value_branch(expr, other, !next),
+            ExprKind::Paren(inner) => self.gen_condition(*inner, when_true, when_false, next),
             ExprKind::Unary {
                 op: UnaryOp::Not,
                 expr: inner,
-            } => self.gen_branch(*inner, target, !jump_when),
+            } => self.gen_condition(*inner, when_false, when_true, !next),
             ExprKind::Logical { op, left, right } => {
-                let left_flow = self.analysis.boolean_flow(*left);
-                let (short_circuit, right_reachable) = match op {
-                    LogOp::And => (false, left_flow.when_true()),
-                    LogOp::Or => (true, left_flow.when_false()),
-                };
-                if jump_when == short_circuit || !right_reachable {
-                    self.gen_branch(*left, target, jump_when)?;
-                    if right_reachable {
-                        self.gen_branch(*right, target, jump_when)?;
-                    }
-                } else {
-                    let left_can_short = if short_circuit {
-                        left_flow.when_true()
-                    } else {
-                        left_flow.when_false()
-                    };
-                    if !left_can_short {
-                        self.gen_branch(*left, None, short_circuit)?;
-                        self.gen_branch(*right, target, jump_when)?;
-                    } else {
-                        let fallthrough = self.new_label();
-                        self.gen_branch(*left, Some(fallthrough), short_circuit)?;
-                        self.gen_branch(*right, target, jump_when)?;
-                        self.place_label(fallthrough);
-                    }
+                let right_label = self.new_label();
+                match op {
+                    LogOp::And => self.gen_condition(*left, right_label, when_false, true)?,
+                    LogOp::Or => self.gen_condition(*left, when_true, right_label, false)?,
                 }
-                Ok(())
+                self.place_label(right_label);
+                self.gen_condition(*right, when_true, when_false, next)
             }
             ExprKind::Conditional {
                 cond,
                 then_expr,
                 else_expr,
-            } => match self.analysis.boolean_flow(*cond) {
-                BooleanFlow::CodeFree(true) => self.gen_branch(*then_expr, target, jump_when),
-                BooleanFlow::CodeFree(false) => self.gen_branch(*else_expr, target, jump_when),
-                BooleanFlow::Always(true) => {
-                    self.gen_branch(*cond, None, false)?;
-                    self.gen_branch(*then_expr, target, jump_when)
-                }
-                BooleanFlow::Always(false) => {
-                    self.gen_branch(*cond, None, true)?;
-                    self.gen_branch(*else_expr, target, jump_when)
-                }
-                BooleanFlow::Dynamic => {
-                    let else_label = self.new_label();
-                    let then_flow = self.analysis.boolean_flow(*then_expr);
-                    let then_can_fallthrough = if jump_when {
-                        then_flow.when_false()
-                    } else {
-                        then_flow.when_true()
-                    };
-                    let fallthrough_label = then_can_fallthrough.then(|| self.new_label());
-                    self.gen_branch(*cond, Some(else_label), false)?;
-                    self.gen_branch(*then_expr, target, jump_when)?;
-                    if let Some(fallthrough_label) = fallthrough_label {
-                        self.emit_goto(fallthrough_label)?;
-                    }
-                    self.place_label(else_label);
-                    self.gen_branch(*else_expr, target, jump_when)?;
-                    if let Some(fallthrough_label) = fallthrough_label {
-                        self.place_label(fallthrough_label);
-                    }
-                    Ok(())
-                }
-            },
-            ExprKind::Compare { op, left, right } => {
-                let target = target.expect("unreachable boolean outcome emitted a branch");
-                self.gen_compare_branch(expr, *op, *left, *right, target, jump_when)
+            } => {
+                let then_label = self.new_label();
+                let else_label = self.new_label();
+                self.gen_condition(*cond, then_label, else_label, true)?;
+                self.place_label(then_label);
+                self.gen_condition(*then_expr, when_true, when_false, next)?;
+                self.start_else(else_label, if next { when_true } else { when_false })?;
+                self.gen_condition(*else_expr, when_true, when_false, next)
             }
-            _ => self.gen_value_branch(expr, target, jump_when),
+            ExprKind::Compare { op, left, right } => {
+                self.gen_compare_branch(expr, *op, *left, *right, other, !next)
+            }
+            _ => self.gen_value_branch(expr, other, !next),
         }
     }
 
     fn gen_value_branch(
         &mut self,
         expr: ExprId,
-        target: Option<Label>,
+        target: Label,
         jump_when: bool,
     ) -> Result<(), CodegenError> {
-        let target = target.expect("unreachable boolean outcome emitted a branch");
         self.gen_value(expr)?;
         self.emit_cond_branch(if jump_when { IFNE } else { IFEQ }, target)
     }
@@ -214,8 +155,7 @@ impl<'m> Gen<'_, 'm> {
                 let right_is_zero = matches!(
                     self.analysis.expr_primitive_constant(right),
                     Some(PrimitiveConstant::Int(0) | PrimitiveConstant::Char(0))
-                ) || self.analysis.boolean_flow(right).code_free()
-                    == Some(false);
+                ) || self.analysis.decided_condition(right) == Some(false);
                 if right_is_zero {
                     self.gen_value(left)?;
                     int_zero_branch(op, jump_when)
@@ -255,104 +195,23 @@ impl<'m> Gen<'_, 'm> {
         self.emit_cond_branch(opcode, target)
     }
 
-    /// Materialize a non-code-free boolean expression (`Compare`, `UnaryOp::Not`,
-    /// or `Logical`) as `0` or `1` on top of the current operand stack (empty or live).
+    /// Emit a `boolean` operator whose value is not decided without code as `0` or `1` on the
+    /// operand stack.
     pub(super) fn gen_bool_value(&mut self, expr: ExprId) -> Result<(), CodegenError> {
-        let flow = self.analysis.boolean_flow(expr);
-        debug_assert!(
-            flow.code_free().is_none(),
-            "code-free boolean reached gen_bool_value"
-        );
-        if let ExprKind::Logical { op, left, right } = &self.exprs[expr]
-            && self.analysis.boolean_flow(*left).code_free() == Some(*op == LogOp::And)
+        if let ExprKind::Logical { left, right, .. } = &self.exprs[expr]
+            && self.analysis.decided_condition(*left).is_some()
         {
             return self.gen_value(*right);
         }
-
-        match flow {
-            BooleanFlow::Always(false) => {
-                self.gen_branch(expr, None, true)?;
-                self.emit_op(ICONST_0)
-            }
-            BooleanFlow::Always(true) => {
-                self.gen_branch(expr, None, false)?;
-                self.emit_op(ICONST_1)
-            }
-            BooleanFlow::Dynamic => {
-                let false_label = self.new_label();
-                let merge_label = self.new_label();
-                self.gen_branch(expr, Some(false_label), false)?;
-                self.emit_op(ICONST_1)?;
-                self.emit_goto(merge_label)?;
-                self.place_label(false_label);
-                self.emit_op(ICONST_0)?;
-                self.place_label(merge_label);
-                Ok(())
-            }
-            BooleanFlow::CodeFree(_) => unreachable!("checked above"),
-        }
-    }
-}
-
-fn for_init_emits_code(init: &ForInit) -> bool {
-    match init {
-        ForInit::None => false,
-        ForInit::LocalDecl(decl) => decl.declarators.iter().any(|item| item.init.is_some()),
-        ForInit::Exprs(exprs) => !exprs.is_empty(),
-    }
-}
-
-/// Whether lowering the statements of a block emits at least one bytecode instruction.
-pub(super) fn block_emits_code(stmts: &[Stmt], analysis: &Analysis) -> bool {
-    stmts.iter().any(|it| stmt_emits_code(it, analysis))
-}
-
-/// Whether lowering `stmt` emits at least one bytecode instruction. A condition with side
-/// effects counts, as in `if ((1 / 0 == 0) && false) {}`. A `finally` clause for which this
-/// returns false is not emitted.
-fn stmt_emits_code(stmt: &Stmt, analysis: &Analysis) -> bool {
-    match &stmt.kind {
-        StmtKind::Empty | StmtKind::LocalClass(_) => false,
-        StmtKind::Block(stmts) | StmtKind::Try { block: stmts, .. } => {
-            block_emits_code(stmts, analysis)
-        }
-        StmtKind::Assert { condition, .. } => analysis.assertion_has_code(*condition),
-        StmtKind::TryResource(_) | StmtKind::Synchronized(_) => true,
-        StmtKind::TryFinally { block, finally, .. } => {
-            block_emits_code(block, analysis) || block_emits_code(finally, analysis)
-        }
-        StmtKind::LocalDecl(decl) => decl.declarators.iter().any(|item| item.init.is_some()),
-        StmtKind::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => match analysis.boolean_flow(*cond).code_free() {
-            Some(true) => stmt_emits_code(then_branch, analysis),
-            Some(false) => else_branch
-                .as_deref()
-                .is_some_and(|arm| stmt_emits_code(arm, analysis)),
-            None => true,
-        },
-        StmtKind::ConstructorCall { .. }
-        | StmtKind::Expr(_)
-        | StmtKind::Return { .. }
-        | StmtKind::Throw { .. }
-        | StmtKind::Break { .. }
-        | StmtKind::Continue { .. }
-        | StmtKind::EnhancedFor(_)
-        | StmtKind::Switch { .. } => true,
-        StmtKind::Labeled { body, .. } => stmt_emits_code(body, analysis),
-        StmtKind::While { cond, .. } => analysis.boolean_flow(*cond).code_free() != Some(false),
-        StmtKind::Do { body, cond, .. } => {
-            analysis.boolean_flow(*cond).code_free() != Some(false)
-                || stmt_emits_code(body, analysis)
-        }
-        StmtKind::For(for_stmt) => {
-            for_init_emits_code(&for_stmt.init)
-                || for_stmt
-                    .cond
-                    .as_ref()
-                    .is_none_or(|c| analysis.boolean_flow(c.expr).code_free() != Some(false))
-        }
+        let true_label = self.new_label();
+        let false_label = self.new_label();
+        let end = self.new_label();
+        self.gen_condition(expr, true_label, false_label, true)?;
+        self.place_label(true_label);
+        self.emit_op(ICONST_1)?;
+        self.start_else(false_label, end)?;
+        self.emit_op(ICONST_0)?;
+        self.place_label(end);
+        Ok(())
     }
 }

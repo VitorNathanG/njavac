@@ -7,7 +7,6 @@ use super::variable::FieldReference;
 use crate::ast::ExprId;
 use crate::desugar::LibraryMethod;
 use crate::primitive::PrimitiveType;
-use crate::sema::BooleanFlow;
 use crate::source_type::ClassType;
 
 impl Gen<'_, '_> {
@@ -20,7 +19,6 @@ impl Gen<'_, '_> {
         if !self.analysis.assertion_has_code(condition) {
             return Ok(());
         }
-        let flow = self.analysis.boolean_flow(condition);
         self.mark_line(line);
         let end = self.new_label();
         let ClassType::Source(class) = self.this_class else {
@@ -36,12 +34,10 @@ impl Gen<'_, '_> {
             is_static: true,
         })?;
         self.emit_cond_branch(IFNE, end)?;
-        match flow {
-            BooleanFlow::CodeFree(_) => {}
-            BooleanFlow::Always(value) => self.gen_branch(condition, None, !value)?,
-            BooleanFlow::Dynamic => self.gen_branch(condition, Some(end), true)?,
-        }
-        if flow != BooleanFlow::Always(true) {
+        let failure = self.new_label();
+        self.gen_condition(condition, end, failure, false)?;
+        self.place_label(failure);
+        if self.emitter.is_reachable() {
             self.mark_line(line);
             let error = LibraryMethod::AssertionError {
                 message: message.map(|it| self.analysis.expr_type(it)),

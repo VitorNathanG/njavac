@@ -1211,7 +1211,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             } => {
                 self.validate_condition(*cond, exprs, "if condition")?;
 
-                let taken = self.expr_facts.boolean_flow(*cond).code_free();
+                let taken = self.expr_facts.decided_condition(*cond);
                 let is_omitted = self.is_omitted;
 
                 self.is_omitted = is_omitted || taken == Some(false);

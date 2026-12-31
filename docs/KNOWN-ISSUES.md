@@ -14,20 +14,20 @@ Evidence: static inspection across `crates/njavac-compiler/src/{ast.rs,parser/,s
 | Concatenation in nested call arguments `q(q("s" + 1) + 1)` | 1,800 | 240 |
 | Plain nested calls `q(q(s))` | 2,200 | 340 |
 | Nested anonymous classes `new X(new X(null) { }) { }` | 2,290 | 370 |
-| Nested object creations `new X(new X(null))` | 2,850 | 590 |
-| Nested `try` statements with `catch` and `finally` | 4,110 | 260 |
-| Nested blocks | 4,110 | 540 |
-| Nested `synchronized` statements | 4,110 | 540 |
-| Nested `try` statements with `catch`, `finally`, or a resource; each resource of a list counts | 4,110 | 430 |
+| Nested object creations `new X(new X(null))` | 2,800 | 590 |
+| Nested `try` statements with `catch` and `finally` | 4,230 | 260 |
+| Nested blocks | 4,250 | 540 |
+| Nested `synchronized` statements | 4,250 | 540 |
+| Nested `try` statements with `catch`, `finally`, or a resource; each resource of a list counts | 4,250 | 430 |
 | Flat `a.clone().clone()` chain | 4,410 | 680 |
-| Nested array creations `new int[]{new int[]{1}[0]}[0]` | 4,510 | 430 |
-| `else if` chain | 5,930 | 520 |
-| Nested parenthesized `(a - (a - ...))` | 6,370 | 880 |
+| Nested array creations `new int[]{new int[]{1}[0]}[0]` | 4,690 | 430 |
+| `else if` chain | 6,140 | 520 |
+| Nested parenthesized `(a - (a - ...))` | 6,540 | 880 |
 | Flat `&&` chain | 8,150 | 1,210 |
 | Chained assignments to a field `i = i = 1` | 8,150 | 1,040 |
-| Nested indexing `a[a[0]]` | 9,010 | 680 |
+| Nested indexing `a[a[0]]` | 9,340 | 680 |
 | Chained `?:` | 9,670 | 1,110 |
-| Flat `a + a + ...` | 23,770 | 4,010 |
+| Flat `a + a + ...` | 24,890 | 4,640 |
 | Flat chain of field selections `n.n.n` | 21,800 | 3,360 |
 | Nested array initializer braces `{{...}}` | 37,300 | 4,860 |
 

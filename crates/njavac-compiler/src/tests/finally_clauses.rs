@@ -239,6 +239,11 @@ fn a_handler_protects_no_copy_of_its_finally_block() {
             "try { L: { break L; } } catch (U x) { a = 3; } return a;",
             " / 1 4 / stack U, same",
         ),
+        // A clause with only an empty statement has a handler.
+        (
+            "try { i(); } finally { ; } return a;",
+            "0-4:7 any / 1 4 / stack java/lang/Throwable, same",
+        ),
     ] {
         assert_eq!(handlers_of(body), expected, "{body}");
     }

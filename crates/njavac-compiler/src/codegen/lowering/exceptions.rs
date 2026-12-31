@@ -8,7 +8,6 @@ use crate::types::Type;
 use super::super::assembler::TryRange;
 use super::super::instruction::RETURN;
 use super::super::{ClassResult, CodegenError};
-use super::condition::block_emits_code;
 use super::{Cleanup, ControlScope, Gen, JumpTarget, stack_value};
 
 impl<'m> Gen<'_, 'm> {
@@ -57,7 +56,7 @@ impl<'m> Gen<'_, 'm> {
         block: &'m [Stmt],
         finally: &'m [Stmt],
     ) -> ClassResult<()> {
-        if !block_emits_code(finally, self.analysis) {
+        if finally.is_empty() {
             return self.gen_block(block);
         }
         let cleanup = Cleanup::Finally(finally);

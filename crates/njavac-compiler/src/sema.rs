@@ -20,7 +20,7 @@
 //! resolved in this analysis too, because they follow from the type of `e`.
 //!
 //! Attribution records each expression's static type, selected operand
-//! conversions and promoted types, constant values, boolean flows, and resolved
+//! conversions and promoted types, constant values, decided conditions, and resolved
 //! invocation facts. Lowering consumes those decisions while retaining ownership
 //! of physical JVM forms.
 
@@ -51,9 +51,7 @@ pub(crate) mod subtyping;
 mod throws;
 
 pub(crate) use accessor::{Accessor, AccessorId, AccessorOperation, FieldRoute};
-pub(crate) use constants::{
-    BooleanFlow, CompileConstant, PrimitiveConstant, compile_constant_to_utf16,
-};
+pub(crate) use constants::{CompileConstant, PrimitiveConstant, compile_constant_to_utf16};
 pub(crate) use overriding::Bridge;
 pub(crate) use parameters::{ParameterIndex, ParameterRole, Parameters};
 pub(crate) use throws::exception_name;
@@ -539,7 +537,8 @@ struct ExprFacts {
     types: Vec<Option<SourceType>>,
     attributions: Vec<ExpressionAttribution>,
     constants: Vec<Option<ConstantFact>>,
-    boolean_flows: Vec<Option<BooleanFlow>>,
+    /// For each recorded expression, the value of a condition that is decided without code.
+    decided_conditions: Vec<Option<bool>>,
     /// The values of members whose type is not that of the descriptor, has several bounds, or is an
     /// interface that the object need not have, of assignments that store a value with a wider type
     /// in an array element, of clones of arrays with such a type, and of casts that check nothing,
@@ -590,7 +589,7 @@ impl ExprFacts {
             types: vec![None; expr_count],
             attributions: vec![ExpressionAttribution::Missing; expr_count],
             constants: vec![None; expr_count],
-            boolean_flows: vec![None; expr_count],
+            decided_conditions: vec![None; expr_count],
             member_values: FxHashMap::default(),
             merged_types: FxHashMap::default(),
             use_conversions: FxHashMap::default(),
@@ -638,7 +637,7 @@ impl ExprFacts {
         index: usize,
         ty: Option<SourceType>,
         constant: ConstantFact,
-        boolean_flow: BooleanFlow,
+        decided: Option<bool>,
     ) {
         match self.types[index] {
             Some(_) => assert_eq!(
@@ -648,18 +647,20 @@ impl ExprFacts {
             None => self.types[index] = ty,
         }
         match &self.constants[index] {
-            None => self.constants[index] = Some(constant),
-            Some(previous) => assert_eq!(
-                previous, &constant,
-                "expression constant changed between visits"
-            ),
-        }
-        match self.boolean_flows[index] {
-            None => self.boolean_flows[index] = Some(boolean_flow),
-            Some(previous) => assert_eq!(
-                previous, boolean_flow,
-                "expression boolean flow changed between visits"
-            ),
+            None => {
+                self.constants[index] = Some(constant);
+                self.decided_conditions[index] = decided;
+            }
+            Some(previous) => {
+                assert_eq!(
+                    previous, &constant,
+                    "expression constant changed between visits"
+                );
+                assert_eq!(
+                    self.decided_conditions[index], decided,
+                    "the decision of a condition changed between visits"
+                );
+            }
         }
     }
 
@@ -669,10 +670,10 @@ impl ExprFacts {
         ty: Option<SourceType>,
         attribution: DirectAttribution,
         constant: ConstantFact,
-        boolean_flow: BooleanFlow,
+        decided: Option<bool>,
     ) {
         let index = expr.index();
-        self.record_common(index, ty, constant, boolean_flow);
+        self.record_common(index, ty, constant, decided);
         let expected = match attribution {
             DirectAttribution::Leaf => ExpressionAttribution::Leaf,
             DirectAttribution::Binary(ty) => ExpressionAttribution::Binary(ty),
@@ -699,10 +700,10 @@ impl ExprFacts {
         ty: SourceType,
         call: ResolvedCall,
         constant: ConstantFact,
-        boolean_flow: BooleanFlow,
+        decided: Option<bool>,
     ) {
         let index = expr.index();
-        self.record_common(index, Some(ty), constant, boolean_flow);
+        self.record_common(index, Some(ty), constant, decided);
         match self.attributions[index] {
             ExpressionAttribution::Missing => {
                 let id = CallId::new(self.calls.len());
@@ -934,16 +935,14 @@ impl ExprFacts {
         self.constant_fact(expr).primitive()
     }
 
-    fn boolean_flow(&self, expr: ExprId) -> BooleanFlow {
-        self.boolean_flows
-            .get(expr.index())
-            .copied()
-            .flatten()
-            .unwrap_or_else(|| panic!("sema did not record boolean flow for {expr:?}"))
+    fn decided_condition(&self, expr: ExprId) -> Option<bool> {
+        // Panics if the expression is not recorded.
+        self.constant_fact(expr);
+        self.decided_conditions[expr.index()]
     }
 
     fn assertion_has_code(&self, condition: ExprId) -> bool {
-        self.boolean_flow(condition).code_free() != Some(true)
+        self.decided_condition(condition) != Some(true)
     }
 }
 
@@ -2791,8 +2790,8 @@ impl<'l> Analysis<'l> {
         self.expr_facts.expr_primitive_constant(expr)
     }
 
-    pub(crate) fn boolean_flow(&self, expr: ExprId) -> BooleanFlow {
-        self.expr_facts.boolean_flow(expr)
+    pub(crate) fn decided_condition(&self, expr: ExprId) -> Option<bool> {
+        self.expr_facts.decided_condition(expr)
     }
 
     /// Whether an `assert` statement with this condition has code where it can run.
@@ -3659,7 +3658,7 @@ mod tests {
                 SourceType::Void,
                 int_call(),
                 super::ConstantFact::NonConstant,
-                super::BooleanFlow::Dynamic,
+                None,
             );
             facts.record_expr(
                 leaf_expr,
@@ -3668,7 +3667,7 @@ mod tests {
                 super::ConstantFact::Value(super::CompileConstant::Primitive(
                     super::PrimitiveConstant::Int(1),
                 )),
-                super::BooleanFlow::Dynamic,
+                None,
             );
         }
         assert_eq!(facts.calls.len(), 1);
@@ -3689,14 +3688,14 @@ mod tests {
             SourceType::Void,
             call_with(PrimitiveType::Int),
             super::ConstantFact::NonConstant,
-            super::BooleanFlow::Dynamic,
+            None,
         );
         facts.record_call(
             expr,
             SourceType::Void,
             call_with(PrimitiveType::Long),
             super::ConstantFact::NonConstant,
-            super::BooleanFlow::Dynamic,
+            None,
         );
     }
 
@@ -3709,14 +3708,14 @@ mod tests {
             SourceType::Void,
             call_with(PrimitiveType::Int),
             super::ConstantFact::NonConstant,
-            super::BooleanFlow::Dynamic,
+            None,
         );
         facts.record_expr(
             expr,
             Some(SourceType::Void),
             super::DirectAttribution::Leaf,
             super::ConstantFact::NonConstant,
-            super::BooleanFlow::Dynamic,
+            None,
         );
     }
 
@@ -3729,14 +3728,14 @@ mod tests {
             Some(SourceType::Void),
             super::DirectAttribution::Leaf,
             super::ConstantFact::NonConstant,
-            super::BooleanFlow::Dynamic,
+            None,
         );
         facts.record_call(
             expr,
             SourceType::Void,
             call_with(PrimitiveType::Int),
             super::ConstantFact::NonConstant,
-            super::BooleanFlow::Dynamic,
+            None,
         );
     }
 
@@ -3749,14 +3748,14 @@ mod tests {
             Some(PrimitiveType::Int.into()),
             super::DirectAttribution::Leaf,
             super::ConstantFact::NonConstant,
-            super::BooleanFlow::Dynamic,
+            None,
         );
         facts.record_expr(
             expr,
             Some(PrimitiveType::Long.into()),
             super::DirectAttribution::Leaf,
             super::ConstantFact::NonConstant,
-            super::BooleanFlow::Dynamic,
+            None,
         );
     }
 
@@ -3771,7 +3770,7 @@ mod tests {
             super::ConstantFact::Value(super::CompileConstant::Primitive(
                 super::PrimitiveConstant::Int(1),
             )),
-            super::BooleanFlow::Dynamic,
+            None,
         );
         facts.record_expr(
             expr,
@@ -3780,27 +3779,27 @@ mod tests {
             super::ConstantFact::Value(super::CompileConstant::Primitive(
                 super::PrimitiveConstant::Int(2),
             )),
-            super::BooleanFlow::Dynamic,
+            None,
         );
     }
 
     #[test]
-    #[should_panic(expected = "expression boolean flow changed between visits")]
-    fn expr_facts_revisit_panics_on_mismatched_boolean_flow() {
+    #[should_panic(expected = "the decision of a condition changed between visits")]
+    fn expr_facts_revisit_panics_on_mismatched_decision() {
         let (expr, mut facts) = revisit_fixture();
         facts.record_expr(
             expr,
             Some(PrimitiveType::Boolean.into()),
             super::DirectAttribution::Leaf,
             super::ConstantFact::NonConstant,
-            super::BooleanFlow::Always(true),
+            Some(true),
         );
         facts.record_expr(
             expr,
             Some(PrimitiveType::Boolean.into()),
             super::DirectAttribution::Leaf,
             super::ConstantFact::NonConstant,
-            super::BooleanFlow::Always(false),
+            Some(false),
         );
     }
 

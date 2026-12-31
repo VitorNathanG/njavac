@@ -21,9 +21,7 @@ use crate::library::{
 use crate::span::Span;
 
 use super::super::accessor::FieldUse;
-use super::super::constants::{
-    BooleanFlow, ConcatFact, ConstantFact, eval_boolean_flow, eval_constant,
-};
+use super::super::constants::{ConcatFact, ConstantFact, decide_condition, eval_constant};
 use super::super::conversion::{
     Context, Converted, Holder, Phase, argument_relation, conversion, fits_after,
     step_of_permitted, with_cast,
@@ -61,7 +59,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         exprs: &ExprArena,
         expr: ExprId,
         ty: SourceType,
-    ) -> (ConstantFact, BooleanFlow) {
+    ) -> (ConstantFact, Option<bool>) {
         let constant = eval_constant(
             exprs,
             expr,
@@ -81,10 +79,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 None => None,
             },
         );
-        let flow = eval_boolean_flow(exprs, expr, ty, constant.primitive(), &|child| {
-            self.expr_facts.boolean_flow(child)
+        let decided = decide_condition(exprs, expr, ty, constant.primitive(), &|child| {
+            self.expr_facts.decided_condition(child)
         });
-        (constant, flow)
+        (constant, decided)
     }
 
     pub(super) fn record_expr_facts(
@@ -94,9 +92,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         ty: SourceType,
         attribution: DirectAttribution,
     ) -> ConstantFact {
-        let (constant, flow) = self.eval_expr_facts(exprs, expr, ty);
+        let (constant, decided) = self.eval_expr_facts(exprs, expr, ty);
         self.expr_facts
-            .record_expr(expr, Some(ty), attribution, constant.clone(), flow);
+            .record_expr(expr, Some(ty), attribution, constant.clone(), decided);
         constant
     }
 
@@ -108,15 +106,15 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         exprs: &ExprArena,
         attribution: DirectAttribution,
     ) {
-        let (constant, flow) = match *expected {
+        let (constant, decided) = match *expected {
             Expected::Assignment(target, _) => self.eval_expr_facts(exprs, expr, target),
-            Expected::Argument => (ConstantFact::NonConstant, BooleanFlow::Dynamic),
+            Expected::Argument => (ConstantFact::NonConstant, None),
             Expected::Standalone | Expected::Cast(_) => {
                 unreachable!("the context gives no type")
             }
         };
         self.expr_facts
-            .record_expr(expr, None, attribution, constant, flow);
+            .record_expr(expr, None, attribution, constant, decided);
     }
 
     pub(super) fn validate_expr_value(
@@ -136,8 +134,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         call: ResolvedCall,
         exprs: &ExprArena,
     ) {
-        let (constant, flow) = self.eval_expr_facts(exprs, expr, ty);
-        self.expr_facts.record_call(expr, ty, call, constant, flow);
+        let (constant, decided) = self.eval_expr_facts(exprs, expr, ty);
+        self.expr_facts
+            .record_call(expr, ty, call, constant, decided);
     }
 
     /// Record the call of a method, whose expression has the type `ty`. Returns that.
@@ -1231,7 +1230,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     Some(SourceType::string()),
                     attr,
                     ConstantFact::NonConstant,
-                    BooleanFlow::Dynamic,
+                    None,
                 );
             }
         }
@@ -1244,13 +1243,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         ) -> ConstantFact {
             let fact = val.into_fact();
             if let Some(attr) = pending_attr {
-                expr_facts.record_expr(
-                    expr,
-                    Some(SourceType::string()),
-                    attr,
-                    fact.clone(),
-                    BooleanFlow::Dynamic,
-                );
+                expr_facts.record_expr(expr, Some(SourceType::string()), attr, fact.clone(), None);
             }
             fact
         }
@@ -1342,7 +1335,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                                 Some(ty),
                                 DirectAttribution::StringConcat,
                                 fact.clone(),
-                                BooleanFlow::Dynamic,
+                                None,
                             );
                             stack.push((expr, ty, ConcatFact::Fact(fact), None));
                         }
@@ -1373,7 +1366,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.validate_condition(left, exprs, "logical operator")?;
 
         let is_omitted = self.is_omitted;
-        let decided = self.expr_facts.boolean_flow(left).code_free();
+        let decided = self.expr_facts.decided_condition(left);
         self.is_omitted = is_omitted || decided == Some(op == LogOp::Or);
         self.validate_condition(right, exprs, "logical operator")?;
         self.is_omitted = is_omitted;
@@ -1405,7 +1398,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.validate_condition(cond, exprs, "conditional condition")?;
 
         let is_omitted = self.is_omitted;
-        let taken = self.expr_facts.boolean_flow(cond).code_free();
+        let taken = self.expr_facts.decided_condition(cond);
         self.is_omitted = is_omitted || taken == Some(false);
         let then_ty = self.validate_expr(then_expr, expected, exprs)?;
 

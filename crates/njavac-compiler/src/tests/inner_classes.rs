@@ -142,6 +142,26 @@ fn a_class_keeps_its_enclosing_instance_only_if_something_reads_it_later() {
         ("boolean f() { return false || x == 0; }", a),
         ("boolean f() { return true && x == 0; }", a),
         ("int f() { return false ? 0 : x; }", a),
+        (
+            "int f(int p) { if ((false && p > 0) ? x > 0 : p > 1) p = 0; return p; }",
+            "",
+        ),
+        (
+            "int f(int p) { if (p > 0 && ((true || x > 0) ? p < 9 : x > 1)) p = 0; return p; }",
+            "",
+        ),
+        (
+            "int f(int p) { while ((true || p > 0) ? p > 1 : x > 1) p = 0; return p; }",
+            "",
+        ),
+        (
+            "int f(int p) { do p--; while (p > 0 || (false && x > 0)); return p; }",
+            "",
+        ),
+        (
+            "int f(int p) { for (; !(true || x > 0) || p > 0; p--) ; return p; }",
+            "",
+        ),
         // An inner class goes through this one, also from its constructor.
         ("class D { D() { x = 1; } }", a),
         ("class D { int f() { return x; } }", a),

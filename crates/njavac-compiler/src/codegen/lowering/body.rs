@@ -6,8 +6,8 @@ use crate::desugar::LibraryMethod;
 use crate::java_string::JavaString;
 use crate::primitive::PrimitiveType;
 use crate::sema::{
-    BooleanFlow, CallReceiver, CompileConstant, Conversion, EnclosingInstance, PrimitiveConstant,
-    ResolvedCall, ResolvedInvocation, SwitchDispatch, UseConversion,
+    CallReceiver, CompileConstant, Conversion, EnclosingInstance, PrimitiveConstant, ResolvedCall,
+    ResolvedInvocation, SwitchDispatch, UseConversion,
 };
 use crate::source_type::ClassType;
 use crate::span::Span;
@@ -20,10 +20,9 @@ use super::variable::VariableTarget;
 use super::{ControlScope, Gen, stack_value};
 
 impl<'a, 'm> Gen<'a, 'm> {
-    /// Emit one statement. Each reachable statement starts with an empty operand
-    /// stack. Empty statements, blocks, uninitialized declarators, labeled empty
-    /// statements, code-free `if` conditions, and zero-code loops emit no line
-    /// entry of their own.
+    /// Emit one statement. Each reachable statement starts with an empty operand stack. Empty
+    /// statements, blocks, declarators without an initializer, labeled empty statements, `if`
+    /// conditions that are decided without code, and loops without code have no line of their own.
     pub(super) fn gen_stmt(&mut self, stmt: &'m Stmt) -> ClassResult<()> {
         self.gen_stmt_with_label(stmt, None)
     }
@@ -206,19 +205,11 @@ impl<'a, 'm> Gen<'a, 'm> {
         update: &[ForExpr],
         immediate_label: Option<&'m str>,
     ) -> ClassResult<()> {
-        let cond_flow = cond.map_or(BooleanFlow::CodeFree(true), |(c, _, _)| {
-            self.analysis.boolean_flow(c)
+        let decided = cond.map_or(Some(true), |(cond, _, _)| {
+            self.analysis.decided_condition(cond)
         });
-        match cond_flow {
-            BooleanFlow::CodeFree(false) => return Ok(()),
-            BooleanFlow::Always(false) => {
-                let (c, c_line, c_span) = cond.expect("Always(false) requires condition");
-                self.mark_line(c_line);
-                self.gen_branch(c, None, true)
-                    .map_err(|err| err.at(c_span))?;
-                return Ok(());
-            }
-            BooleanFlow::CodeFree(true) | BooleanFlow::Always(true) | BooleanFlow::Dynamic => {}
+        if decided == Some(false) {
+            return Ok(());
         }
 
         let loop_head = self.new_label();
@@ -229,11 +220,12 @@ impl<'a, 'm> Gen<'a, 'm> {
             self.new_label()
         };
         self.place_label(loop_head);
-        if let Some((c, c_line, c_span)) = cond.filter(|_| cond_flow.code_free().is_none()) {
-            let exit = (cond_flow == BooleanFlow::Dynamic).then_some(break_label);
-            self.mark_line(c_line);
-            self.gen_branch(c, exit, false)
-                .map_err(|err| err.at(c_span))?;
+        if let Some((cond, cond_line, cond_span)) = cond.filter(|_| decided.is_none()) {
+            let body_label = self.new_label();
+            self.mark_line(cond_line);
+            self.gen_condition(cond, body_label, break_label, true)
+                .map_err(|err| err.at(cond_span))?;
+            self.place_label(body_label);
         }
 
         self.control_stack.push(ControlScope::Loop {
@@ -253,9 +245,7 @@ impl<'a, 'm> Gen<'a, 'm> {
             self.gen_expr_stmt(item.expr)
                 .map_err(|err| err.at(item.span))?;
         }
-        if cond_flow == BooleanFlow::CodeFree(true)
-            && self.emitter.instruction_count() == before_body_len
-        {
+        if decided.is_some() && self.emitter.instruction_count() == before_body_len {
             self.mark_line(loop_line);
         }
         self.emit_goto(loop_head).map_err(|err| err.at(stmt_span))?;
@@ -286,28 +276,17 @@ impl<'a, 'm> Gen<'a, 'm> {
         self.control_stack.pop();
         self.place_label(continue_label);
 
-        match self.analysis.boolean_flow(cond) {
-            BooleanFlow::CodeFree(false) => {}
-            BooleanFlow::CodeFree(true) => {
+        match self.analysis.decided_condition(cond) {
+            Some(false) => {}
+            Some(true) => {
                 if self.emitter.instruction_count() == before_body_len {
                     self.mark_line(cond_line);
                 }
                 self.emit_goto(loop_head).map_err(|err| err.at(stmt_span))?;
             }
-            BooleanFlow::Always(false) => {
+            None => {
                 self.mark_line(cond_line);
-                self.gen_branch(cond, None, true)
-                    .map_err(|err| err.at(stmt_span))?;
-            }
-            BooleanFlow::Always(true) => {
-                self.mark_line(cond_line);
-                self.gen_branch(cond, None, false)
-                    .map_err(|err| err.at(stmt_span))?;
-                self.emit_goto(loop_head).map_err(|err| err.at(stmt_span))?;
-            }
-            BooleanFlow::Dynamic => {
-                self.mark_line(cond_line);
-                self.gen_branch(cond, Some(loop_head), true)
+                self.gen_condition(cond, loop_head, break_label, false)
                     .map_err(|err| err.at(stmt_span))?;
             }
         }
@@ -927,14 +906,14 @@ impl<'a, 'm> Gen<'a, 'm> {
         ty.expect("the operator has a primitive type")
     }
 
-    /// Emit the primitive value of `expr` through `conversion`. A constant or code-free boolean
-    /// is loaded directly in the target type.
+    /// Emit the primitive value of `expr` through `conversion`. A constant, or a `boolean`
+    /// that is decided without code, is loaded directly in the target type.
     fn gen_primitive(&mut self, expr: ExprId, conversion: Conversion) -> Result<(), CodegenError> {
         let target = conversion.target();
         if let Some(c) = self.analysis.expr_primitive_constant(expr) {
             self.load_const(c.convert(target))
         } else if target == PrimitiveType::Boolean
-            && let Some(value) = self.analysis.boolean_flow(expr).code_free()
+            && let Some(value) = self.analysis.decided_condition(expr)
         {
             self.load_const(PrimitiveConstant::Boolean(value))
         } else {
@@ -1010,44 +989,30 @@ impl<'a, 'm> Gen<'a, 'm> {
         then_expr: ExprId,
         else_expr: ExprId,
     ) -> Result<(), CodegenError> {
-        let is_ref = self.analysis.is_ref_conditional(expr);
-        match self.analysis.boolean_flow(cond) {
-            BooleanFlow::CodeFree(true) => self.gen_value(then_expr),
-            BooleanFlow::CodeFree(false) => self.gen_value(else_expr),
-            BooleanFlow::Always(true) => {
-                self.mark_line(self.operand_line(cond));
-                self.gen_branch(cond, None, false)?;
-                self.mark_line(self.operand_line(then_expr));
-                self.gen_value(then_expr)
-            }
-            BooleanFlow::Always(false) => {
-                self.mark_line(self.operand_line(cond));
-                self.gen_branch(cond, None, true)?;
-                self.mark_line(self.operand_line(else_expr));
-                self.gen_value(else_expr)
-            }
-            BooleanFlow::Dynamic => {
-                let else_label = self.new_label();
-                let merge_label = self.new_label();
-                let merged_top = is_ref.then(|| stack_value(self.analysis.given_type(expr)));
-                self.mark_line(self.operand_line(cond));
-                self.gen_branch(cond, Some(else_label), false)?;
-                self.mark_line(self.operand_line(then_expr));
-                self.gen_value(then_expr)?;
-                if let Some(target) = merged_top {
-                    self.emitter.widen_stack_top(target);
-                }
-                self.emit_goto(merge_label)?;
-                self.place_label(else_label);
-                self.mark_line(self.operand_line(else_expr));
-                self.gen_value(else_expr)?;
-                if let Some(target) = merged_top {
-                    self.emitter.widen_stack_top(target);
-                }
-                self.place_label(merge_label);
-                Ok(())
-            }
+        if let Some(taken) = self.analysis.decided_condition(cond) {
+            return self.gen_value(if taken { then_expr } else { else_expr });
         }
+        let then_label = self.new_label();
+        let else_label = self.new_label();
+        let end = self.new_label();
+        let is_ref = self.analysis.is_ref_conditional(expr);
+        let merged_top = is_ref.then(|| stack_value(self.analysis.given_type(expr)));
+        self.mark_line(self.operand_line(cond));
+        self.gen_condition(cond, then_label, else_label, true)?;
+        self.place_label(then_label);
+        self.mark_line(self.operand_line(then_expr));
+        self.gen_value(then_expr)?;
+        if let Some(target) = merged_top {
+            self.emitter.widen_stack_top(target);
+        }
+        self.start_else(else_label, end)?;
+        self.mark_line(self.operand_line(else_expr));
+        self.gen_value(else_expr)?;
+        if let Some(target) = merged_top {
+            self.emitter.widen_stack_top(target);
+        }
+        self.place_label(end);
+        Ok(())
     }
 
     fn gen_binary(
