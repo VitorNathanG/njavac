@@ -4,7 +4,7 @@ use super::capture::{Environment, VariableId};
 use super::library_member::{MemberView, NoType, Parameter, parameter_types, result_type};
 use super::overriding::invocation;
 use super::scope::Scope;
-use super::{ClassMembers, FieldId, Fields, MethodHeader, ResolvedInvocation};
+use super::{ClassMembers, FieldId, Fields, InvocationMode, MethodHeader, ResolvedInvocation};
 use crate::ast::Name;
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::library::{
@@ -124,14 +124,16 @@ impl<'a> FoundMethod<'a> {
     pub(super) fn invocation(
         self,
         classes: &ClassTable<'_>,
+        mode: InvocationMode,
         owner: ClassType,
     ) -> Result<ResolvedInvocation, LibraryError> {
         let TypeSource::Header(header) = self.types else {
-            return invocation(classes, owner, self.record());
+            return invocation(classes, mode, owner, self.record());
         };
         let (name, params) = (header.name.clone(), header.params.clone());
         Ok(ResolvedInvocation::new(
             classes,
+            mode,
             owner,
             name,
             params,

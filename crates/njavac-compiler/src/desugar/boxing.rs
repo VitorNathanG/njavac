@@ -1,7 +1,7 @@
 //! The methods that box and unbox a value.
 
 use crate::primitive::PrimitiveType;
-use crate::sema::ResolvedInvocation;
+use crate::sema::{InvocationMode, ResolvedInvocation};
 use crate::source_type::ClassType;
 use crate::types::{ClassTable, Type};
 
@@ -12,7 +12,14 @@ pub(crate) fn boxing_call(
     value: PrimitiveType,
 ) -> ResolvedInvocation {
     let result = Type::Class(wrapper);
-    ResolvedInvocation::new(classes, wrapper, "valueOf", vec![value.into()], result)
+    ResolvedInvocation::new(
+        classes,
+        InvocationMode::Static,
+        wrapper,
+        "valueOf",
+        vec![value.into()],
+        result,
+    )
 }
 
 /// The method of `wrapper` that returns its value (JLS 25 §5.1.8).
@@ -22,5 +29,12 @@ pub(crate) fn unboxing_call(
     value: PrimitiveType,
 ) -> ResolvedInvocation {
     let name = format!("{}Value", value.source_name());
-    ResolvedInvocation::new(classes, wrapper, name, Vec::new(), value.into())
+    ResolvedInvocation::new(
+        classes,
+        InvocationMode::Virtual,
+        wrapper,
+        name,
+        Vec::new(),
+        value.into(),
+    )
 }

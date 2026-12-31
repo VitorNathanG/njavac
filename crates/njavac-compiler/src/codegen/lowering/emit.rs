@@ -7,7 +7,7 @@ use crate::java_string::JavaString;
 use crate::library::JAVA_LANG_THROWABLE;
 use crate::primitive::PrimitiveType;
 use crate::sema::{
-    AccessorId, CapturedVariable, CompileConstant, Conversion, PrimitiveConstant,
+    CapturedVariable, CompileConstant, Conversion, InvocationMode, PrimitiveConstant,
     ResolvedInvocation, VariableId,
 };
 use crate::source_type::{ClassId, ClassType};
@@ -358,7 +358,8 @@ impl<'m> Gen<'_, 'm> {
         if let SelectedField::Accessed(id) = field {
             let accessed = self.analysis.accessed_field(id);
             self.mark_line(self.exprs.line(accessed.expr));
-            return self.emit_accessor_call(accessed.read.expect("the code reads the field"));
+            let accessor = accessed.read.expect("the code reads the field");
+            return self.emit_method_call(&self.analysis.accessor(accessor).method);
         }
         self.emit_get(self.field_reference(field))
     }
@@ -379,7 +380,8 @@ impl<'m> Gen<'_, 'm> {
         if let SelectedField::Accessed(id) = field {
             let accessed = self.analysis.accessed_field(id);
             self.mark_line(self.exprs.line(accessed.expr));
-            return self.emit_accessor_call(accessed.write.expect("the code assigns the field"));
+            let accessor = accessed.write.expect("the code assigns the field");
+            return self.emit_method_call(&self.analysis.accessor(accessor).method);
         }
         self.emit_put(self.field_reference(field))
     }
@@ -404,20 +406,27 @@ impl<'m> Gen<'_, 'm> {
         let (member, descriptor) = (invocation.member(), invocation.descriptor());
         let pool = &mut self.lowering.cp;
         Ok(if invocation.has_interface_owner() {
-            pool.interface_methodref(owner, member, descriptor)?
+            pool.interface_methodref(&owner, member, descriptor)?
         } else {
-            pool.methodref(owner, member, descriptor)?
+            pool.methodref(&owner, member, descriptor)?
         })
     }
 
     /// Call a method whose object and arguments are on the stack.
     pub(super) fn emit_method_call(
         &mut self,
-        opcode: u8,
         invocation: &ResolvedInvocation,
     ) -> Result<(), CodegenError> {
         let method = self.methodref(invocation)?;
-        let receiver = (opcode != INVOKESTATIC).then(|| StackValue::Class(invocation.owner()));
+        let mode = invocation.mode();
+        let opcode = match mode {
+            InvocationMode::Static => INVOKESTATIC,
+            InvocationMode::Special => INVOKESPECIAL,
+            InvocationMode::Virtual if invocation.has_interface_owner() => INVOKEINTERFACE,
+            InvocationMode::Virtual => INVOKEVIRTUAL,
+        };
+        let receiver =
+            (mode != InvocationMode::Static).then(|| stack_value(invocation.owner().into()));
         self.emitter.emit(Emission::invoke(
             opcode,
             method,
@@ -435,7 +444,7 @@ impl<'m> Gen<'_, 'm> {
         value: PrimitiveType,
     ) -> Result<(), CodegenError> {
         let call = boxing_call(self.analysis.classes(), wrapper, value);
-        self.emit_method_call(INVOKESTATIC, &call)
+        self.emit_method_call(&call)
     }
 
     /// Unbox the reference on top of the stack.
@@ -445,19 +454,7 @@ impl<'m> Gen<'_, 'm> {
         value: PrimitiveType,
     ) -> Result<(), CodegenError> {
         let call = unboxing_call(self.analysis.classes(), wrapper, value);
-        self.emit_method_call(INVOKEVIRTUAL, &call)
-    }
-
-    /// Call an accessor whose object and arguments are on the stack. The call of a private
-    /// method of the nest selects no other method (JVMS 25 §5.4.6).
-    pub(super) fn emit_accessor_call(&mut self, id: AccessorId) -> Result<(), CodegenError> {
-        let accessor = self.analysis.accessor(id);
-        let opcode = if accessor.is_static {
-            INVOKESTATIC
-        } else {
-            INVOKEVIRTUAL
-        };
-        self.emit_method_call(opcode, &accessor.method)
+        self.emit_method_call(&call)
     }
 
     /// Call `Throwable.addSuppressed` with an object and an argument of the type `throwable`.
@@ -493,7 +490,7 @@ impl<'m> Gen<'_, 'm> {
         &mut self,
         constructor: &ResolvedInvocation,
     ) -> Result<(), CodegenError> {
-        let class = constructor.owner();
+        let class = constructor.constructed_class();
         let index = self.methodref(constructor)?;
         let parameters = parameter_values(constructor);
         self.emitter

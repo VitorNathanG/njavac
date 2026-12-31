@@ -136,13 +136,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         &mut self,
         host: Option<ClassId>,
         mut call: ResolvedCall,
-        is_static: bool,
-        is_super: bool,
     ) -> SemaResult<ResolvedCall> {
         if let Some(host) = host {
             let classes = self.class.classes;
             let accessors = &mut self.expr_facts.accessors;
-            let id = accessors.call_accessor(classes, host, &call, is_static, is_super)?;
+            let id = accessors.call_accessor(classes, host, &call)?;
             call.accessor = Some(id);
         }
         Ok(call)

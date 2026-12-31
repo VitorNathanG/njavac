@@ -1,7 +1,10 @@
 //! The synthetic methods through which code of a nested class uses members that only a class
 //! around it can use. The nest gives access only to `private` members (JVMS 25 §5.4.4).
 
-use super::{FieldAccess, FieldFacts, ResolvedCall, ResolvedInvocation, ResolvedVar};
+use super::{
+    FieldAccess, FieldFacts, InvocationMode, MethodOwner, ResolvedCall, ResolvedInvocation,
+    ResolvedVar,
+};
 use crate::ast::ExprId;
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::library::LibraryError;
@@ -22,8 +25,6 @@ pub(crate) struct Accessor {
     host: ClassId,
     /// The accessor itself, a method of its host.
     pub(crate) method: ResolvedInvocation,
-    /// Whether the member is static, and with it the accessor.
-    pub(crate) is_static: bool,
     /// The subclass of the host to which `this` is cast, because the use names the member as
     /// one of this class (JLS 25 §13.1).
     pub(crate) cast: Option<ClassType>,
@@ -35,12 +36,8 @@ pub(crate) enum AccessorOperation {
     Read(ResolvedVar),
     /// Store the parameter in a field.
     Write(ResolvedVar),
-    /// Call a method with the parameters. `is_super` tells whether the class of the object does
-    /// not choose the method.
-    Call {
-        method: ResolvedInvocation,
-        is_super: bool,
-    },
+    /// Call a method with the parameters.
+    Call(ResolvedInvocation),
 }
 
 /// Index of a use of a field through accessors in [`Accessors`].
@@ -72,8 +69,7 @@ pub(super) enum FieldUse {
 enum OperationKind {
     Read,
     Write,
-    Call,
-    SuperCall,
+    Call(InvocationMode),
 }
 
 /// What tells apart the accessors of a program.
@@ -180,27 +176,22 @@ impl Accessors {
         classes: &ClassTable<'_>,
         host: ClassId,
         call: &ResolvedCall,
-        is_static: bool,
-        is_super: bool,
     ) -> Result<AccessorId, LibraryError> {
         let method = call.invocation();
+        let MethodOwner::Class(owner) = method.owner() else {
+            unreachable!("the methods of an array are public")
+        };
         let key = Key {
             host,
-            kind: if is_super {
-                OperationKind::SuperCall
-            } else {
-                OperationKind::Call
-            },
-            owner: method.owner(),
+            kind: OperationKind::Call(method.mode()),
+            owner,
             member: method.member().to_owned(),
             descriptor: method.descriptor().to_owned(),
         };
         let params = method.parameter_types().to_vec();
-        let operation = AccessorOperation::Call {
-            method: method.clone(),
-            is_super,
-        };
+        let operation = AccessorOperation::Call(method.clone());
         let result = method.return_type();
+        let is_static = method.mode() == InvocationMode::Static;
         self.accessor_for(classes, key, params, result, is_static, operation)
     }
 
@@ -220,10 +211,15 @@ impl Accessors {
         let owner = key.owner;
         let is_cast = !is_static && owner != host && is_class_subtype(classes, owner, host)?;
         let id = AccessorId(index(self.accessors.len()));
+        // The call of a private method of the nest selects no other method (JVMS 25 §5.4.6).
+        let mode = if is_static {
+            InvocationMode::Static
+        } else {
+            InvocationMode::Virtual
+        };
         self.accessors.push(Accessor {
             host: key.host,
-            method: ResolvedInvocation::new(classes, host, NAME_PREFIX, params, result),
-            is_static,
+            method: ResolvedInvocation::new(classes, mode, host, NAME_PREFIX, params, result),
             cast: is_cast.then_some(owner),
             operation,
         });

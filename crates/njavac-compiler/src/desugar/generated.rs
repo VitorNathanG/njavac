@@ -8,8 +8,8 @@ use crate::ast::Class;
 use crate::library::{ACC_FINAL, ACC_PUBLIC, ACC_STATIC, ACC_SYNTHETIC};
 use crate::primitive::PrimitiveType;
 use crate::sema::{
-    ASSERTIONS_DISABLED, Accessor, AccessorOperation, Analysis, Bridge, CallReceiver,
-    ClassAnalysis, ResolvedInvocation, ResolvedVar,
+    ASSERTIONS_DISABLED, Accessor, AccessorOperation, Analysis, Bridge, ClassAnalysis,
+    InvocationMode, ResolvedInvocation, ResolvedVar,
 };
 use crate::source_type::{ClassId, ClassType};
 use crate::types::Type;
@@ -45,8 +45,9 @@ pub(crate) enum Value<'a> {
         object: Option<Box<Value<'a>>>,
         field: Field<'a>,
     },
+    /// The call of a method of `object`, which is None exactly for a static method.
     Call {
-        target: Target<'a>,
+        object: Option<Box<Value<'a>>>,
         method: &'a ResolvedInvocation,
         args: Vec<Value<'a>>,
     },
@@ -59,16 +60,6 @@ pub(crate) enum Parameter {
     Outer,
     Declared(usize),
     Captured(usize),
-}
-
-/// The object of a call, and whether its class chooses the method.
-pub(crate) enum Target<'a> {
-    /// The method is static.
-    Static,
-    /// The class of the object chooses the method.
-    Virtual(Box<Value<'a>>),
-    /// The call runs the named method, as `super.m()` does.
-    Direct(Box<Value<'a>>),
 }
 
 pub(crate) enum Field<'a> {
@@ -167,7 +158,7 @@ pub(super) fn determine_assertion_status<'a>(
     desired_status: &'a ResolvedInvocation,
 ) -> Operation<'a> {
     let is_enabled = Value::Call {
-        target: Target::Virtual(Box::new(Value::ClassLiteral(outermost))),
+        object: Some(Box::new(Value::ClassLiteral(outermost))),
         method: desired_status,
         args: Vec::new(),
     };
@@ -191,12 +182,8 @@ pub(super) fn forward(bridge: &Bridge) -> Operation<'_> {
             cast(parameter, *expected)
         }
     });
-    let this = Box::new(Value::This);
     let result = Value::Call {
-        target: match bridge.receiver {
-            CallReceiver::Super => Target::Direct(this),
-            _ => Target::Virtual(this),
-        },
+        object: Some(Box::new(Value::This)),
         method: target,
         args: args.collect(),
     };
@@ -210,7 +197,8 @@ pub(super) fn forward(bridge: &Bridge) -> Operation<'_> {
 /// Perform the operation of `accessor` with the parameters. Its result is returned if it has
 /// one.
 pub(super) fn access(accessor: &Accessor) -> Operation<'_> {
-    let object = (!accessor.is_static).then(|| match accessor.cast {
+    let is_static = accessor.method.mode() == InvocationMode::Static;
+    let object = (!is_static).then(|| match accessor.cast {
         Some(class) => cast(Value::This, Type::Class(class)),
         None => Value::This,
     });
@@ -224,15 +212,11 @@ pub(super) fn access(accessor: &Accessor) -> Operation<'_> {
             field: Field::Resolved(*variable),
             value: Value::Parameter(Parameter::Declared(0)),
         },
-        AccessorOperation::Call { method, is_super } => {
+        AccessorOperation::Call(method) => {
             let parameters = 0..method.parameter_types().len();
             let args = parameters.map(|index| Value::Parameter(Parameter::Declared(index)));
             Operation::Return(Value::Call {
-                target: match object.map(Box::new) {
-                    None => Target::Static,
-                    Some(object) if *is_super => Target::Direct(object),
-                    Some(object) => Target::Virtual(object),
-                },
+                object: object.map(Box::new),
                 method,
                 args: args.collect(),
             })

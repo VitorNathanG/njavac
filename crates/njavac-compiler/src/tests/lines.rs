@@ -210,7 +210,7 @@ fn calls_mark_their_parenthesis_after_the_arguments() {
             "o = m . clone ( ) [ 0 ] ;",
             "0:o 19 | 5:( b6 c0 03 32 3a | 11:} b1",
         ),
-        ("a . clone ( ) ;", "0:a 19 | 3:( b6 c0 57 | 6:} b1"),
+        ("a . clone ( ) ;", "0:a 19 | 3:( b6 57 | 6:} b1"),
     ]);
 }
 

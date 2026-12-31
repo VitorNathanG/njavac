@@ -803,12 +803,7 @@ fn array_element_operations_emit_expected_sequences() {
         (
             "int[] a",
             "a.clone();",
-            "aload; invokevirtual [I.clone()Ljava/lang/Object;; checkcast [I; pop",
-        ),
-        (
-            "",
-            "new int[1].clone();",
-            "1; newarray 10; invokevirtual [I.clone()Ljava/lang/Object;; checkcast [I; pop",
+            "aload; invokevirtual [I.clone()Ljava/lang/Object;; pop",
         ),
         (
             "int[] a",
@@ -845,12 +840,7 @@ fn null_conditional_receivers_keep_every_instruction() {
         (
             "int[] a",
             "(true ? null : a).clone();",
-            "null; invokevirtual [I.clone()Ljava/lang/Object;; checkcast [I; pop",
-        ),
-        (
-            "String[] a",
-            "(true ? null : a).clone();",
-            "null; invokevirtual [Ljava/lang/String;.clone()Ljava/lang/Object;; checkcast [Ljava/lang/String;; pop",
+            "null; invokevirtual [I.clone()Ljava/lang/Object;; pop",
         ),
         (
             "int[][] a, int r",
@@ -860,7 +850,7 @@ fn null_conditional_receivers_keep_every_instruction() {
         (
             "int[][] a",
             "((true ? null : a)[0]).clone();",
-            "null; 0; aaload; invokevirtual [I.clone()Ljava/lang/Object;; checkcast [I; pop",
+            "null; 0; aaload; invokevirtual [I.clone()Ljava/lang/Object;; pop",
         ),
         (
             "int[][] a",

@@ -5,7 +5,7 @@ use crate::diagnostic::CompileResult;
 use crate::types::Type;
 
 use super::super::CodegenError;
-use super::super::instruction::{IFNULL, INVOKEINTERFACE, INVOKEVIRTUAL, Label};
+use super::super::instruction::{IFNULL, Label};
 use super::{Cleanup, Gen, OpenResource, stack_value};
 
 impl<'m> Gen<'_, 'm> {
@@ -96,14 +96,9 @@ impl<'m> Gen<'_, 'm> {
     fn emit_close(&mut self, resource: OpenResource, if_null: Label) -> Result<(), CodegenError> {
         let closed = self.info.closed_resource(resource.id);
         let close = closed.call.invocation();
-        let opcode = if close.has_interface_owner() {
-            INVOKEINTERFACE
-        } else {
-            INVOKEVIRTUAL
-        };
         self.emit_load(resource.slot, closed.ty)?;
         self.emit_cond_branch(IFNULL, if_null)?;
         self.emit_load(resource.slot, closed.ty)?;
-        self.emit_method_call(opcode, close)
+        self.emit_method_call(close)
     }
 }

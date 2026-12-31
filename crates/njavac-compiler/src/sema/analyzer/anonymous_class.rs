@@ -6,7 +6,7 @@ use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::sema::completion::{Bodies, Group};
 use crate::sema::throws::{constructor_clause, read_exceptions};
 use crate::sema::{
-    Arguments, CONSTRUCTOR_NAME, CallReceiver, EnclosingInstance, ResolvedCall, ResolvedInvocation,
+    Arguments, CallReceiver, EnclosingInstance, ResolvedCall, ResolvedInvocation,
     constructor_header,
 };
 use crate::source_type::{ClassId, ClassType, SourceType};
@@ -103,13 +103,11 @@ impl MethodAnalyzer<'_, '_, '_> {
         let this_class = self.class.this_class();
         let enclosing =
             self.implicit_instance(ClassType::Source(class), self.scope.around(), name)?;
-        let invocation = ResolvedInvocation::with_outer(
+        let invocation = ResolvedInvocation::constructor(
             classes,
             ClassType::Source(class),
-            CONSTRUCTOR_NAME,
             header.outer.map(ClassType::Source),
             header.params.clone(),
-            Type::Void,
         );
         let call = ResolvedCall::new(CallReceiver::NewObject, invocation, arguments);
         let call = call.with_enclosing(enclosing);
@@ -180,13 +178,11 @@ impl MethodAnalyzer<'_, '_, '_> {
         let classes = self.class.classes;
         let class = self.class.this_class();
         let superclass = classes.superclass(class);
-        let invocation = ResolvedInvocation::with_outer(
+        let invocation = ResolvedInvocation::constructor(
             classes,
             superclass,
-            CONSTRUCTOR_NAME,
             classes.enclosing_instance(superclass)?,
             creation.super_params.clone(),
-            Type::Void,
         );
         let arguments = Arguments::fixed(creation.params.len());
         let call = ResolvedCall::new(CallReceiver::This, invocation, arguments);

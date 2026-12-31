@@ -14,7 +14,7 @@ mod generated;
 
 pub(crate) use boxing::{boxing_call, unboxing_call};
 pub(crate) use concat::{ConcatCall, concat_calls};
-pub(crate) use generated::{Field, GeneratedField, Operation, Parameter, Target, Value};
+pub(crate) use generated::{Field, GeneratedField, Operation, Parameter, Value};
 
 use std::ops::Range;
 
@@ -25,7 +25,7 @@ use crate::ast::{
 use crate::library::{ACC_BRIDGE, ACC_FINAL, ACC_MANDATED, ACC_PRIVATE, ACC_STATIC, ACC_SYNTHETIC};
 use crate::sema::{
     Accessor, Analysis, Bridge, ClassAnalysis, ConstructorCall, ConstructorInfo, EnclosingInstance,
-    FieldInfo, MethodHeader, MethodInfo, ResolvedCall, ResolvedInvocation,
+    FieldInfo, InvocationMode, MethodHeader, MethodInfo, ResolvedCall, ResolvedInvocation,
 };
 use crate::source_type::{ClassId, SourceType};
 use crate::span::Span;
@@ -492,7 +492,7 @@ fn bridge_method<'a>(class: &'a Class, bridge: &'a Bridge) -> LoweredMethod<'a> 
 }
 
 fn accessor_method<'a>(class: &'a Class, accessor: &'a Accessor) -> LoweredMethod<'a> {
-    let access = if accessor.is_static {
+    let access = if accessor.method.mode() == InvocationMode::Static {
         ACC_STATIC
     } else {
         ACC_PRIVATE

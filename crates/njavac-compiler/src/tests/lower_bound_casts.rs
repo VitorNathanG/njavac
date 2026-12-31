@@ -215,10 +215,7 @@ fn a_cast_to_a_type_above_a_lower_bound_checks_only_what_a_use_needs() {
         ),
         (
             "o = (b ? (Integer[]) u.of().all : new Long[1]).clone();",
-            vec![
-                "checkcast [Ljava/lang/Number;",
-                "checkcast [Ljava/lang/Number;",
-            ],
+            vec!["checkcast [Ljava/lang/Number;"],
         ),
         // The type of the parameter in the declaration decides, whatever gives that in the call.
         ("u.kept().put((Number) u.num());", vec![]),

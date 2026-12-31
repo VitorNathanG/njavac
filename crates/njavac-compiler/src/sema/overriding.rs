@@ -14,7 +14,7 @@ use super::member::{Members, undecided_methods};
 use super::relation::{CallTypes, converts_unchecked, hidden_in};
 use super::subtyping::is_erased_subtype;
 use super::throws::{erased_exceptions, has_unpermitted_exception, read_exceptions};
-use super::{CONSTRUCTOR_NAME, CallReceiver, MethodHeader, ResolvedInvocation};
+use super::{CONSTRUCTOR_NAME, InvocationMode, MethodHeader, ResolvedInvocation};
 use crate::ast::{Class, ClassKind, ClassMember, Visibility};
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
@@ -40,30 +40,28 @@ pub(crate) struct Bridge {
     pub(crate) target: ResolvedInvocation,
     /// Whether the result of the target needs a cast to that of the method.
     pub(crate) casts_result: bool,
-    /// `This`, or `Super` for a method of the superclass.
-    pub(crate) receiver: CallReceiver,
     /// The erasures of the exceptions that the overridden method declares.
     pub(crate) exceptions: Vec<SourceType>,
 }
 
 impl Bridge {
     /// The bridge of the class `id` with the name and descriptor of `overridden` that calls
-    /// `target`, a method that the class declares or, for `Super`, inherits.
+    /// `target`, a method that the class declares or, for `Special`, inherits.
     pub(super) fn new(
         classes: &ClassTable<'_>,
         id: ClassId,
         overridden: &MethodRecord,
         target: &MethodRecord,
-        receiver: CallReceiver,
+        mode: InvocationMode,
     ) -> Result<Self, LibraryError> {
         let class = ClassType::Source(id);
-        let owner = match receiver {
-            CallReceiver::Super => classes.superclass(id),
+        let owner = match mode {
+            InvocationMode::Special => classes.superclass(id),
             _ => class,
         };
         let access = target.flags & ACCESS;
-        let method = invocation(classes, class, overridden)?;
-        let target = invocation(classes, owner, target)?;
+        let method = invocation(classes, InvocationMode::Virtual, class, overridden)?;
+        let target = invocation(classes, mode, owner, target)?;
         let (result, target_result) = (method.return_type(), target.return_type());
         let casts_result = !result.is_void()
             && result != target_result
@@ -73,15 +71,14 @@ impl Bridge {
             method,
             target,
             casts_result,
-            receiver,
             exceptions: read_exceptions(classes, overridden)?,
         })
     }
 
     /// The method as the JVM finds it in `class`.
     fn record(&self, classes: &ClassTable<'_>, class: &str) -> MethodRecord {
-        let start = match self.receiver {
-            CallReceiver::Super => SearchStart::Superclass,
+        let start = match self.target.mode() {
+            InvocationMode::Special => SearchStart::Superclass,
             _ => SearchStart::Object(class.to_owned()),
         };
         let descriptor = self.target.descriptor().to_owned();
@@ -175,7 +172,13 @@ pub(super) fn check_methods(
                     own.descriptor != other.descriptor && !bridged.contains(&&*other.descriptor);
                 if !own.is_static() && is_new {
                     bridged.push(&other.descriptor);
-                    bridges.push(Bridge::new(classes, id, other, own, CallReceiver::This)?);
+                    bridges.push(Bridge::new(
+                        classes,
+                        id,
+                        other,
+                        own,
+                        InvocationMode::Virtual,
+                    )?);
                 }
             }
         }
@@ -584,7 +587,7 @@ fn add_access_bridges(
                     id,
                     method,
                     method,
-                    CallReceiver::Super,
+                    InvocationMode::Special,
                 )?);
             }
         }
@@ -595,6 +598,7 @@ fn add_access_bridges(
 /// The call of `method` as a member of `owner`.
 pub(super) fn invocation(
     classes: &ClassTable<'_>,
+    mode: InvocationMode,
     owner: ClassType,
     method: &MethodRecord,
 ) -> Result<ResolvedInvocation, LibraryError> {
@@ -605,6 +609,6 @@ pub(super) fn invocation(
     let parameters = erased_parameters(classes, method)?;
     let name = method.name.clone();
     Ok(ResolvedInvocation::new(
-        classes, owner, name, parameters, result,
+        classes, mode, owner, name, parameters, result,
     ))
 }

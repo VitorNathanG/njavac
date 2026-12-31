@@ -5,7 +5,7 @@
 use super::member::undecided_methods;
 use super::overriding::{Bridge, has_result_for, parameters_of};
 use super::throws::{erased_exceptions, exceptions_of_member, has_unpermitted_exception};
-use super::{CONSTRUCTOR_NAME, CallReceiver};
+use super::{CONSTRUCTOR_NAME, InvocationMode};
 use crate::ast::{Class, ClassKind};
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
@@ -639,8 +639,8 @@ impl<'a> Inheritance<'a> {
             return Ok(());
         }
         let classes = self.classes;
-        let receiver = CallReceiver::Super;
-        let bridge = Bridge::new(classes, self.id, other.method, member.method, receiver)?;
+        let mode = InvocationMode::Special;
+        let bridge = Bridge::new(classes, self.id, other.method, member.method, mode)?;
         let (method, target) = (&bridge.method, &bridge.target);
         let parameters = method
             .parameter_types()

@@ -483,11 +483,11 @@ impl UseConversion {
 
 /// The reference that a call, a field, an array element or an assignment with a type variable in its
 /// declaration gives (JLS 25 §15.5), an assignment of a value with a wider type to an array
-/// element, the clone of such an array, or a cast that checks nothing.
+/// element, the clone of an array, or a cast that checks nothing.
 #[derive(Clone, Copy)]
 struct MemberValue {
     /// The erased type that it certainly has: that in the descriptor, or of the assigned
-    /// value, the cloned array or the operand of the cast.
+    /// value or the operand of the cast.
     declared: Type,
     /// The type to which it is cast, unless it has that: the type of the expression, that of a
     /// conditional expression around it, or the one that the use takes.
@@ -518,7 +518,6 @@ enum ExpressionAttribution {
     Compound(PrimitiveType),
     RefConditional(ConditionalKind),
     ArrayLength,
-    ArrayClone,
     InstanceOf(Type),
     ClassLiteral(Type),
     Call(CallId),
@@ -536,7 +535,6 @@ enum DirectAttribution {
     /// A conditional expression whose value is a reference.
     RefConditional(ConditionalKind),
     ArrayLength,
-    ArrayClone,
     /// `instanceof` with this type.
     InstanceOf(Type),
     /// The class literal of this type, which can be `void`.
@@ -691,7 +689,6 @@ impl ExprFacts {
             DirectAttribution::Compound(ty) => ExpressionAttribution::Compound(ty),
             DirectAttribution::RefConditional(kind) => ExpressionAttribution::RefConditional(kind),
             DirectAttribution::ArrayLength => ExpressionAttribution::ArrayLength,
-            DirectAttribution::ArrayClone => ExpressionAttribution::ArrayClone,
             DirectAttribution::InstanceOf(ty) => ExpressionAttribution::InstanceOf(ty),
             DirectAttribution::ClassLiteral(ty) => ExpressionAttribution::ClassLiteral(ty),
         };
@@ -897,13 +894,6 @@ impl ExprFacts {
         )
     }
 
-    fn is_array_clone(&self, expr: ExprId) -> bool {
-        matches!(
-            self.expression_attribution(expr),
-            ExpressionAttribution::ArrayClone
-        )
-    }
-
     fn tested_type(&self, expr: ExprId) -> Type {
         match self.expression_attribution(expr) {
             ExpressionAttribution::InstanceOf(ty) => ty,
@@ -1058,9 +1048,53 @@ pub(crate) struct ClosedResource {
     pub(crate) call: ResolvedCall,
 }
 
+/// How a call finds the method that it runs (JLS 25 §15.12.3).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum InvocationMode {
+    /// The method is static.
+    Static,
+    /// The call runs the selected method, as `super.m()` and a call of a constructor do.
+    Special,
+    /// The class of the object chooses the method, unless that is private. The owner can be an
+    /// interface.
+    Virtual,
+}
+
+/// The type that the reference to a method names (JLS 25 §13.1).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum MethodOwner {
+    Class(ClassType),
+    Array(ArrayType),
+}
+
+impl MethodOwner {
+    pub(crate) fn internal_name<'t>(self, classes: &'t ClassTable<'_>) -> Cow<'t, str> {
+        match self {
+            Self::Class(class) => class.internal_name(classes).into(),
+            Self::Array(array) => array.internal_name(classes).into(),
+        }
+    }
+}
+
+impl From<ClassType> for MethodOwner {
+    fn from(class: ClassType) -> Self {
+        Self::Class(class)
+    }
+}
+
+impl From<MethodOwner> for Type {
+    fn from(owner: MethodOwner) -> Self {
+        match owner {
+            MethodOwner::Class(class) => Type::Class(class),
+            MethodOwner::Array(array) => Type::Array(array),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) struct ResolvedInvocation {
-    owner: ClassType,
+    mode: InvocationMode,
+    owner: MethodOwner,
     member: Cow<'static, str>,
     descriptor: String,
     /// The class of the enclosing instance that a constructor takes before `parameter_types`.
@@ -1074,33 +1108,61 @@ pub(crate) struct ResolvedInvocation {
 }
 
 impl ResolvedInvocation {
+    /// The call of a method of the class or interface `owner`.
     pub(crate) fn new(
         classes: &ClassTable<'_>,
+        mode: InvocationMode,
         owner: ClassType,
         member: impl Into<Cow<'static, str>>,
-        parameter_types: Vec<Type>,
-        return_type: Type,
-    ) -> Self {
-        Self::with_outer(classes, owner, member, None, parameter_types, return_type)
-    }
-
-    fn with_outer(
-        classes: &ClassTable<'_>,
-        owner: ClassType,
-        member: impl Into<Cow<'static, str>>,
-        outer: Option<ClassType>,
         parameter_types: Vec<Type>,
         return_type: Type,
     ) -> Self {
         Self {
-            owner,
+            mode,
+            owner: owner.into(),
             member: member.into(),
-            descriptor: method_descriptor(classes, outer, &parameter_types, &[], return_type),
-            outer,
+            descriptor: method_descriptor(classes, None, &parameter_types, &[], return_type),
+            outer: None,
             parameter_types,
             captured: Vec::new(),
             return_type,
             has_interface_owner: is_interface(classes, owner),
+        }
+    }
+
+    /// The call of a constructor of `class`, whose enclosing instance has the class `outer`.
+    fn constructor(
+        classes: &ClassTable<'_>,
+        class: ClassType,
+        outer: Option<ClassType>,
+        parameter_types: Vec<Type>,
+    ) -> Self {
+        Self {
+            mode: InvocationMode::Special,
+            owner: class.into(),
+            member: CONSTRUCTOR_NAME.into(),
+            descriptor: method_descriptor(classes, outer, &parameter_types, &[], Type::Void),
+            outer,
+            parameter_types,
+            captured: Vec::new(),
+            return_type: Type::Void,
+            has_interface_owner: false,
+        }
+    }
+
+    /// The call of `clone()` on an array. The virtual machine finds only the method of `Object`,
+    /// whose descriptor returns an `Object` (JVMS 25 §5.4.3.3).
+    fn array_clone(classes: &ClassTable<'_>, array: ArrayType) -> Self {
+        Self {
+            mode: InvocationMode::Virtual,
+            owner: MethodOwner::Array(array),
+            member: "clone".into(),
+            descriptor: method_descriptor(classes, None, &[], &[], Type::object()),
+            outer: None,
+            parameter_types: Vec::new(),
+            captured: Vec::new(),
+            return_type: Type::object(),
+            has_interface_owner: false,
         }
     }
 
@@ -1115,17 +1177,24 @@ impl ResolvedInvocation {
 
     /// The constructor of `java.lang.Object`.
     fn object_constructor(classes: &ClassTable<'_>) -> Self {
-        Self::new(
-            classes,
-            ClassType::Object,
-            CONSTRUCTOR_NAME,
-            Vec::new(),
-            Type::Void,
-        )
+        Self::constructor(classes, ClassType::Object, None, Vec::new())
     }
 
-    pub(crate) fn owner(&self) -> ClassType {
+    pub(crate) fn mode(&self) -> InvocationMode {
+        self.mode
+    }
+
+    pub(crate) fn owner(&self) -> MethodOwner {
         self.owner
+    }
+
+    /// The class of the object that a constructor initializes.
+    pub(crate) fn constructed_class(&self) -> ClassType {
+        assert_eq!(self.member, CONSTRUCTOR_NAME);
+        match self.owner {
+            MethodOwner::Class(class) => class,
+            MethodOwner::Array(_) => unreachable!("an array has no constructor"),
+        }
     }
 
     pub(crate) fn has_interface_owner(&self) -> bool {
@@ -1189,8 +1258,6 @@ pub(crate) enum CallReceiver {
     This,
     /// The current instance of this class, which encloses the code.
     Enclosing(ClassId),
-    /// The current object, whose class does not choose the method.
-    Super,
     /// The value of the qualifier expression.
     Qualifier,
     /// The value of the qualifier expression, which can be each object: `Object` declares the
@@ -1574,7 +1641,7 @@ fn analyze_classes(program: &Program, classes: &ClassTable<'_>) -> Result<Analyz
     }
     let accessors = name_accessors(classes, members, &mut facts.accessors)?;
     let add_captured = |call: &mut ResolvedCall| {
-        if let ClassType::Source(class) = call.invocation.owner
+        if let MethodOwner::Class(ClassType::Source(class)) = call.invocation.owner
             && !captured[class.index()].is_empty()
             && call.invocation.member == CONSTRUCTOR_NAME
         {
@@ -2096,6 +2163,7 @@ fn analyze_class_bodies(
         let classes = context.classes;
         Some(ResolvedInvocation::new(
             classes,
+            InvocationMode::Virtual,
             classes.class_type(JAVA_LANG_CLASS)?,
             "desiredAssertionStatus",
             Vec::new(),
@@ -2817,7 +2885,7 @@ impl<'l> Analysis<'l> {
     /// The variables whose values the called constructor takes after the declared arguments.
     pub(crate) fn captured_arguments(&self, call: &ResolvedInvocation) -> &[CapturedVariable] {
         match call.owner {
-            ClassType::Source(class) if !call.captured.is_empty() => {
+            MethodOwner::Class(ClassType::Source(class)) if !call.captured.is_empty() => {
                 &self.class_analyses[class.index()].captured
             }
             _ => &[],
@@ -2888,10 +2956,6 @@ impl<'l> Analysis<'l> {
 
     pub(crate) fn is_array_length(&self, expr: ExprId) -> bool {
         self.expr_facts.is_array_length(expr)
-    }
-
-    pub(crate) fn is_array_clone(&self, expr: ExprId) -> bool {
-        self.expr_facts.is_array_clone(expr)
     }
 
     /// The type that the instruction of the `instanceof` expression `expr` tests.
@@ -3510,7 +3574,7 @@ mod tests {
             panic!("expected a superclass constructor call");
         };
         let super_constructor = call.invocation();
-        assert_eq!(super_constructor.owner(), ClassType::Object);
+        assert_eq!(super_constructor.constructed_class(), ClassType::Object);
         assert_eq!(super_constructor.member(), "<init>");
         assert_eq!(super_constructor.descriptor(), "()V");
         assert!(super_constructor.parameter_types().is_empty());
@@ -3764,6 +3828,7 @@ mod tests {
         let argument = SourceType::Primitive(argument);
         let invocation = super::ResolvedInvocation::new(
             &ClassTable::default(),
+            super::InvocationMode::Static,
             ClassType::Object,
             "println",
             vec![argument.erasure(&ClassTable::default())],

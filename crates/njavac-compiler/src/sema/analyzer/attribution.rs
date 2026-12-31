@@ -44,10 +44,10 @@ use super::super::subtyping::{
 use super::super::throws::{Thrown, exceptions_of_call};
 use super::super::{
     Arguments, ArrayType, CONSTRUCTOR_NAME, CallReceiver, ConditionalKind, Conversion,
-    DeclaredField, DirectAttribution, EnclosingInstance, ExprFacts, FieldAccess, MemberValue,
-    ResolvedCall, ResolvedInvocation, ResolvedVar, UseConversion, binary_promote,
-    conditional_numeric_type, erasures, is_integral, is_numeric, resolve_type, select_chain_root,
-    unary_promote,
+    DeclaredField, DirectAttribution, EnclosingInstance, ExprFacts, FieldAccess, InvocationMode,
+    MemberValue, MethodOwner, ResolvedCall, ResolvedInvocation, ResolvedVar, UseConversion,
+    binary_promote, conditional_numeric_type, erasures, is_integral, is_numeric, resolve_type,
+    select_chain_root, unary_promote,
 };
 use super::type_variables::{MemberKind, kind_of_variable, require_no_type_variable};
 use super::{
@@ -2722,8 +2722,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             self.use_instance(class);
         }
         let is_static = chosen.method.record().is_static();
-        let is_super = matches!(qualifier, MethodQualifier::EnclosingSuper(_)) && !is_static;
-        let host = if is_super {
+        let mode = match qualifier {
+            _ if is_static => InvocationMode::Static,
+            MethodQualifier::Super
+            | MethodQualifier::SuperOf(_)
+            | MethodQualifier::EnclosingSuper(_) => InvocationMode::Special,
+            _ => InvocationMode::Virtual,
+        };
+        let host = if !is_static && matches!(qualifier, MethodQualifier::EnclosingSuper(_)) {
             enclosing
         } else if is_imported {
             None
@@ -2756,7 +2762,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             {
                 return Err(abstract_super_call(callee).into());
             }
-            (MethodQualifier::Super | MethodQualifier::SuperOf(_), false) => CallReceiver::Super,
+            (MethodQualifier::Super | MethodQualifier::SuperOf(_), false) => CallReceiver::This,
             (MethodQualifier::SuperOf(_), true) => {
                 unreachable!("a call of a static method through `I.super` is refused")
             }
@@ -2840,16 +2846,17 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             result = result_use.of_polymorphic(result);
             ResolvedInvocation::new(
                 classes,
+                mode,
                 owner,
                 method.name.clone(),
                 erasures(classes, &params),
                 result.erasure(classes),
             )
         } else {
-            chosen.method.found.invocation(classes, owner)?
+            chosen.method.found.invocation(classes, mode, owner)?
         };
         let call = ResolvedCall::new(receiver, invocation, arguments);
-        let call = self.through_accessor(host, call, is_static, is_super)?;
+        let call = self.through_accessor(host, call)?;
         Ok((call, result))
     }
 
@@ -2992,13 +2999,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             let captures = &mut self.expr_facts.captures;
             captures.add_creation(classes, user, class, callee.name.span);
         }
-        let invocation = ResolvedInvocation::with_outer(
+        let invocation = ResolvedInvocation::constructor(
             classes,
             class,
-            CONSTRUCTOR_NAME,
             classes.enclosing_instance(class)?,
             parameters,
-            Type::Void,
         );
         Ok(ResolvedCall::new(caller.receiver(), invocation, arguments))
     }
@@ -3145,15 +3150,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.require_accessible_type(self.class.classes.upper(receiver), method_name)?;
         self.require_no_private_member(receiver, method_name, MemberKind::Method)?;
         if receiver.is_array() && *method_name.text == *"clone" && args.is_empty() {
-            self.record_expr_facts(expr, exprs, receiver, DirectAttribution::ArrayClone);
-            // The call names the class of the array type, and the clone is cast to it.
-            let declared = receiver.erasure(self.class.classes);
-            self.convert_receiver(qualifier, receiver, declared, exprs)?;
-            self.record_member_value(expr, declared, receiver, method_name.span)?;
-            if self.can_lack_class(qualifier, exprs) {
-                self.expr_facts.mark_without_class(expr);
-            }
-            return Ok(receiver);
+            return self.clone_array(expr, qualifier, receiver, method_name.span, result, exprs);
         }
         if !receiver.is_reference() {
             return Err(Diagnostic::semantic(
@@ -3182,12 +3179,37 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             let owner = match call.invocation().owner() {
                 // A `protected` method needs an object of the class of the code (JVMS 25
                 // §4.10.1.8).
-                ClassType::Object => receiver.erasure(self.class.classes),
-                owner => Type::Class(owner),
+                MethodOwner::Class(ClassType::Object) => receiver.erasure(self.class.classes),
+                owner => owner.into(),
             };
             self.convert_receiver(qualifier, receiver, owner, exprs)?;
         }
         self.record_method_call(expr, value, call, method_name.span, result, exprs)
+    }
+
+    /// Record that `expr` calls `clone()` on the array `qualifier` of the type `ty` (JLS 25 §10.7).
+    /// Outside `validate_call`, whose stack frame repeats for nested calls.
+    #[inline(never)]
+    fn clone_array(
+        &mut self,
+        expr: ExprId,
+        qualifier: ExprId,
+        ty: SourceType,
+        span: Span,
+        result: ResultUse,
+        exprs: &ExprArena,
+    ) -> SemaResult<SourceType> {
+        let classes = self.class.classes;
+        let owner = ty.erasure(classes);
+        self.convert_receiver(qualifier, ty, owner, exprs)?;
+        let array = owner.as_array().expect("the value is an array");
+        let invocation = ResolvedInvocation::array_clone(classes, array);
+        let call = ResolvedCall::new(CallReceiver::Qualifier, invocation, Arguments::fixed(0));
+        self.record_method_call(expr, ty, call, span, result, exprs)?;
+        if self.can_lack_class(qualifier, exprs) {
+            self.expr_facts.mark_without_class(expr);
+        }
+        Ok(ty)
     }
 
     /// Validate an operator other than string concatenation, and convert its operands. Returns

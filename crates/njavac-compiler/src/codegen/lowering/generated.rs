@@ -5,8 +5,9 @@ use super::super::instruction::*;
 use super::super::stack::StackValue;
 use super::Gen;
 use super::variable::{FieldReference, SelectedField};
-use crate::desugar::{Body, Field, GeneratedField, Operation, Parameter, Target, Value};
+use crate::desugar::{Body, Field, GeneratedField, Operation, Parameter, Value};
 use crate::library::{ACC_STATIC, JAVA_LANG_CLASS};
+use crate::sema::InvocationMode;
 use crate::source_type::ClassType;
 use crate::types::Type;
 
@@ -79,29 +80,18 @@ impl<'m> Gen<'_, 'm> {
                 self.emit_get(field)
             }
             Value::Call {
-                target,
+                object,
                 method,
                 args,
             } => {
-                let opcode = match target {
-                    Target::Static => INVOKESTATIC,
-                    Target::Direct(object) => {
-                        self.gen_generated_value(object, body)?;
-                        INVOKESPECIAL
-                    }
-                    Target::Virtual(object) => {
-                        self.gen_generated_value(object, body)?;
-                        if method.has_interface_owner() {
-                            INVOKEINTERFACE
-                        } else {
-                            INVOKEVIRTUAL
-                        }
-                    }
-                };
+                assert_eq!(object.is_none(), method.mode() == InvocationMode::Static);
+                if let Some(object) = object {
+                    self.gen_generated_value(object, body)?;
+                }
                 for arg in args {
                     self.gen_generated_value(arg, body)?;
                 }
-                self.emit_method_call(opcode, method)
+                self.emit_method_call(method)
             }
         }
     }

@@ -1,10 +1,10 @@
-use crate::ast::{ArrayInitId, ExprId, ExprKind, NewArrayExpr, NewArrayKind, VarInit};
+use crate::ast::{ArrayInitId, ExprId, NewArrayExpr, NewArrayKind, VarInit};
 use crate::types::{ArrayType, Type};
 
 use super::super::CodegenError;
 use super::super::instruction::*;
 use super::super::ops::{array_load_op, array_store_op};
-use super::super::stack::{StackArrayType, StackValue};
+use super::super::stack::StackArrayType;
 use super::Gen;
 
 impl Gen<'_, '_> {
@@ -113,38 +113,6 @@ impl Gen<'_, '_> {
     pub(super) fn gen_array_length(&mut self, array: ExprId) -> Result<(), CodegenError> {
         self.gen_value(array)?;
         self.emit_op(ARRAYLENGTH)
-    }
-
-    /// Emit `call`, whose callee is the selection `array.clone`, and cast the
-    /// `Object` result back to the array type.
-    pub(super) fn gen_array_clone(
-        &mut self,
-        call: ExprId,
-        callee: ExprId,
-    ) -> Result<(), CodegenError> {
-        let ExprKind::Select { qualifier, .. } = &self.exprs[callee] else {
-            panic!("array clone callee must be a member selection");
-        };
-        let array = *qualifier;
-        self.gen_value(array)?;
-        let ty = StackArrayType::new(self.expr_array_type(array));
-        let name = ty.internal_name(self.analysis.classes());
-        let method = self
-            .lowering
-            .cp
-            .methodref(&name, "clone", "()Ljava/lang/Object;")?;
-        self.mark_line(self.exprs.line(call));
-        self.emitter.emit(Emission::invoke(
-            INVOKEVIRTUAL,
-            method,
-            Some(StackValue::Array(ty)),
-            Vec::new(),
-            StackValue::from_type(Type::object()),
-        ))?;
-        let class = self.lowering.cp.class(&name)?;
-        self.emitter
-            .emit(Emission::check_cast(class, StackValue::Array(ty)))?;
-        Ok(())
     }
 
     /// The type of the array that `expr` gives, whose elements can lack the class of their type.

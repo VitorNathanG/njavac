@@ -524,10 +524,6 @@ impl<'a, 'm> Gen<'a, 'm> {
 
     fn gen_expr_stmt(&mut self, expr: ExprId) -> Result<(), CodegenError> {
         match &self.exprs[expr] {
-            ExprKind::Call { target, .. } if self.analysis.is_array_clone(expr) => {
-                self.gen_array_clone(expr, *target)?;
-                self.emit_op(POP)
-            }
             ExprKind::NewObject(_) => self.gen_discarded_object(expr),
             ExprKind::Call { target, args } => {
                 self.gen_call(expr, *target, args)?;
@@ -555,36 +551,23 @@ impl<'a, 'm> Gen<'a, 'm> {
         args: &[ExprId],
     ) -> Result<(), CodegenError> {
         let call = self.analysis.call(expr);
-        let invocation = call.invocation();
         let qualifier = || match &self.exprs[callee] {
             ExprKind::Select { qualifier, .. } => *qualifier,
             other => panic!("call receiver without a qualifier: {other:?}"),
         };
-        let mut opcode = if invocation.has_interface_owner() {
-            INVOKEINTERFACE
-        } else {
-            INVOKEVIRTUAL
-        };
         match call.receiver() {
-            CallReceiver::None => opcode = INVOKESTATIC,
-            CallReceiver::DiscardedQualifier => {
-                self.gen_discarded_object(qualifier())?;
-                opcode = INVOKESTATIC;
-            }
+            CallReceiver::None => {}
+            CallReceiver::DiscardedQualifier => self.gen_discarded_object(qualifier())?,
             CallReceiver::This => self.emit_this()?,
             CallReceiver::Enclosing(class) => self.emit_instance(class)?,
-            CallReceiver::Super => {
-                self.emit_this()?;
-                opcode = INVOKESPECIAL;
-            }
             CallReceiver::Qualifier | CallReceiver::AnyObject => self.gen_value(qualifier())?,
             CallReceiver::NewObject => panic!("constructor call in a method call expression"),
         }
         self.gen_arguments(call, args)?;
         self.mark_line(self.exprs.line(expr));
         match call.accessor() {
-            Some(accessor) => self.emit_accessor_call(accessor),
-            None => self.emit_method_call(opcode, invocation),
+            Some(accessor) => self.emit_method_call(&self.analysis.accessor(accessor).method),
+            None => self.emit_method_call(call.invocation()),
         }
     }
 
@@ -639,7 +622,7 @@ impl<'a, 'm> Gen<'a, 'm> {
     ) -> Result<(), CodegenError> {
         let call = self.analysis.call(expr);
         let constructor = call.invocation();
-        let class = constructor.owner();
+        let class = constructor.constructed_class();
         let index = self
             .lowering
             .cp
@@ -1008,9 +991,6 @@ impl<'a, 'm> Gen<'a, 'm> {
             ExprKind::Index { array, index } => self.gen_array_read(expr, *array, *index),
             ExprKind::Select { qualifier, .. } if self.analysis.is_array_length(expr) => {
                 self.gen_array_length(*qualifier)
-            }
-            ExprKind::Call { target, .. } if self.analysis.is_array_clone(expr) => {
-                self.gen_array_clone(expr, *target)
             }
             ExprKind::Name(_) | ExprKind::Select { .. } => self.gen_variable_read(expr),
             ExprKind::ClassLiteral(_) => self.gen_class_literal(expr),

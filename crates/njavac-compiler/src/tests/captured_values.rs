@@ -737,9 +737,11 @@ fn a_value_is_cast_to_its_type() {
         ("int i = u.ints().array().length;", &[integers]),
         ("int i = u.ints().array()[0];", &[integers]),
         ("Object o = u.ints().array()[0];", &[integers]),
-        // The method in the class file returns an `Object`, so that its result has a cast, too.
+        // The method in the class file returns an `Object`, which has a cast only for a use of
+        // the array.
+        ("Object o = u.ints().array().clone();", &[integers]),
         (
-            "Object o = u.ints().array().clone();",
+            "Integer[] n = u.ints().array().clone();",
             &[integers, integers],
         ),
         ("int i = u.ints().array().hashCode();", &[integers]),
@@ -758,13 +760,10 @@ fn a_value_is_cast_to_its_type() {
             "for (Left l : u.both().array().clone()) { }",
             &[objects, "Left"],
         ),
-        (
-            "Left[] l = u.both().array().clone();",
-            &[objects, "[LLeft;"],
-        ),
+        ("Left[] l = u.both().array().clone();", &["[LLeft;"]),
         (
             "Left[] l = (Left[]) u.bothAboveText().array().clone();",
-            &[objects, "[LLeft;"],
+            &["[LLeft;"],
         ),
         ("for (Right[] r : u.both().grid()) { }", &["[LRight;"]),
         (
@@ -799,7 +798,7 @@ fn a_value_is_cast_to_its_type() {
         ),
         (
             "Right r = (c ? u.both().array().clone() : u.rightArray())[0];",
-            &[objects, "[LRight;"],
+            &["[LRight;"],
         ),
         ("Left l = (Left) (c ? u.secrets().get() : null);", &["Left"]),
         // Each operand has the inaccessible interface.
@@ -861,7 +860,11 @@ fn a_value_is_cast_to_its_type() {
         // The call names the class of the array.
         (
             "int i = u.numBoxAboveText().arr.clone().length;",
-            &["[Ljava/lang/Number;", "[Ljava/lang/Number;"],
+            &["[Ljava/lang/Number;", objects],
+        ),
+        (
+            "Number n = u.numBoxAboveText().arr.clone()[0];",
+            &["[Ljava/lang/Number;", objects, "java/lang/Number"],
         ),
         // `Object` declares the method, so the call needs no `Number`.
         ("int i = u.numBoxAboveText().get().hashCode();", &[]),
