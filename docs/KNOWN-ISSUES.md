@@ -805,6 +805,22 @@ Evidence: executed program; both compilers behave alike. The frequency is an est
 
 Mitigation: results match the reference compiler. Remove when one class holds the status for a top-level class.
 
+## Unix systems only
+
+Affected scope and observable limit: `njavac` does not build on Windows. It reads the image of the JDK and archives with positional reads of Unix systems, and takes the bytes of file names from them. The separator `;` of a class path and drive letters are not supported either.
+
+Evidence: `std::os::unix` in `image.rs`, `archive.rs` and `class_path.rs` below `crates/njavac-compiler/src/library`. Impact 7: no use at all on that system. Frequency 3 (estimate over the developers who could use a Java compiler).
+
+Mitigation: use a Linux container or the Windows Subsystem for Linux; neither was tried on Windows. The limit is accepted for now. Revisit when Windows is to be supported.
+
+## Java 25 only
+
+Affected scope and observable limit: `njavac` compiles the language of Java 25 against the library of a JDK 25 and writes class files of major version 69, which older virtual machines refuse. It has no `--release`, `-source` or `-target` for other releases, so a project that sets 17 or 21 cannot be compiled without a change of its settings.
+
+Evidence: class files always have major version 69. Impact 7: such a project is not compiled at all. Frequency 5 (estimate over builds of existing projects, many of which set an older release).
+
+Mitigation: set the release of the project to 25, if it runs on a virtual machine of that version. The limit is permanent: other releases need their own rules of the language, their own library and other forms of the class file.
+
 ## Unnamed hanging program and dot files in the harness
 
 Affected scope and observable limit: if `njavac` does not end on a fixture or corpus program, the harness ends after 300 seconds with exit status 124 and names neither the program nor the time limit (Impact 3, Frequency 1). A regular file such as `._A.java` below `fixtures/` or `corpus/` counts as a program, and stops the run if it is not UTF-8 (Impact 2, Frequency 1).
