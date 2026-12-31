@@ -152,7 +152,7 @@ fn a_method_of_the_class_replaces_one_with_the_same_erased_signature() {
 }
 
 #[test]
-fn a_bound_that_names_its_own_variable_adds_no_members_to_a_class() {
+fn a_bound_that_names_its_own_variable_does_not_change_the_type_of_a_value() {
     let (_root, library) = class_path(
         "interface Cmp = <T:{O}>{O}
            over({O}){S} = (TT;){S}
@@ -238,25 +238,18 @@ fn a_bound_that_names_its_own_variable_adds_no_members_to_a_class() {
                 "virtual Own.over:(LOwn;)Ljava/lang/String;",
             ][..],
         ),
-        // The result has the type argument that the subclass gives.
         (
-            "u.own().get().me().own();",
-            &[
-                "checkcast Own",
-                "virtual Own.me:()Ljava/lang/Object;",
-                "checkcast Own",
-                "virtual Own.own:()I",
-            ],
+            "u.own().get().own();",
+            &["checkcast Own", "virtual Own.own:()I"],
         ),
         (
             "u.own().all()[0].own();",
             &["checkcast [LOwn;", "virtual Own.own:()I"],
         ),
+        // The result has the type argument of the class.
         (
-            "u.generic().get().me().item().length();",
+            "u.generic().get().item().length();",
             &[
-                "checkcast Gen",
-                "virtual Gen.me:()Ljava/lang/Object;",
                 "checkcast Gen",
                 "virtual Gen.item:()Ljava/lang/Object;",
                 "checkcast java/lang/String",
@@ -265,23 +258,13 @@ fn a_bound_that_names_its_own_variable_adds_no_members_to_a_class() {
         ),
         // The other type variable is above the class, but the class is a subtype of its bound, too.
         (
-            "u.beside().get().me().own();",
-            &[
-                "checkcast Own",
-                "virtual Own.me:()Ljava/lang/Object;",
-                "checkcast Own",
-                "virtual Own.own:()I",
-            ],
+            "u.beside().get().own();",
+            &["checkcast Own", "virtual Own.own:()I"],
         ),
         // The class is a subtype of a third bound without a wildcard.
         (
-            "u.withExact().get().me().listed();",
-            &[
-                "checkcast Listed",
-                "virtual Listed.me:()Ljava/lang/Object;",
-                "checkcast Listed",
-                "virtual Listed.listed:()I",
-            ],
+            "u.withExact().get().listed();",
+            &["checkcast Listed", "virtual Listed.listed:()I"],
         ),
         // The value has the wrapper class, so it is unboxed.
         (

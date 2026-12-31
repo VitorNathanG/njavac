@@ -165,9 +165,6 @@ fn a_method_is_a_member_once_for_each_type_of_its_interface() {
         ("u.near().it().get();", "Near.get:(){O}"),
         // Only a class file can declare the bound with the type variable before the other one.
         ("u.late().it().get().mine();", "Mine.mine:()I"),
-        // A bound that is a supertype of another one adds no members.
-        ("u.any().it().get();", "Cmp.get:(){O}"),
-        ("u.any().it().peers();", "Cmp.peers:()LList;"),
         ("u.base().seq().seq().one().length();", "{S}.length:()I"),
     ] {
         let expected = expected
@@ -221,6 +218,11 @@ fn bounds_whose_members_are_not_known_are_refused() {
         // The bound sees the interface as raw, or has a wildcard.
         ("u.raw().it().get();", of_value),
         ("u.owns().it().get();", of_value),
+        // The bound of the wildcard is a supertype of the declared one.
+        (
+            "u.any().it().get();",
+            "a call of method `get` on a value whose type variable has several bounds",
+        ),
         // The bound is a type variable.
         ("u.up().rec().it().of(null);", of_value),
         // The lower bound of the other type variable is outside its bound.

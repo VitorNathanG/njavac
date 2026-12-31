@@ -4,13 +4,18 @@
 use super::MethodAnalyzer;
 use super::attribution::{Candidates, MethodCandidate, MethodQualifier};
 use crate::ast::{ExprArena, ExprId, Name};
-use crate::diagnostic::SemaResult;
-use crate::library::{Access, LibraryError};
+use crate::diagnostic::{Diagnostic, SemaResult};
+use crate::library::{
+    ACC_PRIVATE, Access, LibraryError, MemberPosition, MethodPlace, MethodRecord, NamedMethods,
+    Supertype, View,
+};
 use crate::sema::library_member::type_or_reason;
 use crate::sema::member::{Denied, Found, FoundField, undecided_methods};
-use crate::sema::relation::written_erasures;
+use crate::sema::relation::{member_bounds, written_erasures};
 use crate::sema::subtyping::{is_erased_subtype, is_interface};
-use crate::source_type::{ClassType, ClassUse, IntersectionId, SourceType, UpperType};
+use crate::source_type::{
+    CaptureId, Certain, ClassType, ClassUse, IntersectionId, SourceType, UpperType,
+};
 use crate::types::Type;
 
 /// The part of an intersection type, or the bound of a type variable, that has a member.
@@ -33,7 +38,250 @@ impl Part {
     }
 }
 
+/// A call of the method `name` on a value of the type `ty`, a type variable.
+struct VariableCall<'a, 'c> {
+    ty: SourceType,
+    /// The type in which the candidates were found.
+    searched: ClassUse,
+    candidates: &'a [MethodCandidate<'c>],
+    name: &'a str,
+    argument_count: usize,
+}
+
 impl<'c> MethodAnalyzer<'_, 'c, '_> {
+    /// Refuse a call on a value of the type `ty` if this is a captured type variable whose bounds
+    /// can give the value other members than `candidates` (JLS 25 §4.4, §4.9, §8.4.8, §9.4.1).
+    /// They were found in `searched`, the type of the value, which leaves out some bounds.
+    pub(super) fn require_same_members(
+        &self,
+        ty: SourceType,
+        searched: ClassUse,
+        candidates: &Candidates<'c>,
+        name: &Name,
+        argument_count: usize,
+    ) -> SemaResult<()> {
+        if ty.is_array() || !ty.is_of_type_variable() {
+            return Ok(());
+        }
+        let call = VariableCall {
+            ty,
+            searched,
+            candidates: &candidates.usable,
+            name: &name.text,
+            argument_count,
+        };
+        if self.has_same_members(&call)? {
+            return Ok(());
+        }
+        let message = format!(
+            "a call of method `{}` on a value whose type variable has several bounds that can \
+             give it different members is unsupported",
+            name.text
+        );
+        Err(Diagnostic::unsupported_semantic(name.span, message).into())
+    }
+
+    /// Whether the candidates are certainly the members that all bounds together give the value.
+    // Few values have such a type.
+    #[inline(never)]
+    fn has_same_members(&self, call: &VariableCall<'_, 'c>) -> Result<bool, LibraryError> {
+        let classes = self.class.classes;
+        let Some((capture, position)) = classes.types().captured_variable(call.ty) else {
+            return Ok(true);
+        };
+        let Ok(bounds) = type_or_reason(member_bounds(classes, &capture, position))? else {
+            return Ok(false);
+        };
+        if bounds.classes.len() < 2 || self.has_only_methods_of_object(call, &bounds.classes)? {
+            return Ok(true);
+        }
+        let upper = classes.upper(call.ty);
+        let kept: Vec<ClassUse> = match upper.as_intersection() {
+            Some(id) => classes.intersection(id).parts().collect(),
+            None => upper.as_class().into_iter().collect(),
+        };
+        // It is open whether a member of an inaccessible bound is one that the code can use, and
+        // which methods the interface overrides that a type variable as a bound induces.
+        if bounds.has_variable || kept.len() > 1 && !self.are_accessible(&kept)? {
+            return Ok(false);
+        }
+        // The value inherits from the class that stays and from each interface (JLS 25 §4.9).
+        let counts = |it: &ClassUse| kept.contains(it) || is_interface(classes, it.class);
+        let bounds: Vec<ClassUse> = bounds
+            .classes
+            .into_iter()
+            .flatten()
+            .filter(counts)
+            .collect();
+        for &bound in bounds.iter().filter(|it| !kept.contains(it)) {
+            if !self.adds_no_method(call, bound, &bounds)? || self.can_replace(call, bound)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn are_accessible(&self, types: &[ClassUse]) -> Result<bool, LibraryError> {
+        for ty in types {
+            if !self
+                .class
+                .is_accessible_type(SourceType::erased(ty.class))?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether there are candidates and no bound has a method for the call other than the `public`
+    /// ones of `Object`, which every bound has.
+    fn has_only_methods_of_object(
+        &self,
+        call: &VariableCall<'_, 'c>,
+        bounds: &[Option<ClassUse>],
+    ) -> Result<bool, LibraryError> {
+        for bound in bounds.iter().flatten() {
+            let methods = self.methods_for(call, bound.class)?;
+            if !methods.is_some_and(|it| it.is_empty()) {
+                return Ok(false);
+            }
+        }
+        Ok(!call.candidates.is_empty())
+    }
+
+    fn is_public_in_object(&self, method: &MethodRecord) -> Result<bool, LibraryError> {
+        let object = self.class.classes.record(ClassType::Object)?;
+        let found = object.jvm_method(&method.name, &method.descriptor);
+        Ok(found.is_some_and(|(_, it)| it.is_public()))
+    }
+
+    /// The methods for the call that `class` has or inherits, whether or not the code can use them,
+    /// or nothing if they are not known. A `private` method, a `static` one of an interface, and a
+    /// `public` one of `Object` are left out.
+    fn methods_for(
+        &self,
+        call: &VariableCall<'_, 'c>,
+        class: ClassType,
+    ) -> Result<Option<Vec<MemberPosition>>, LibraryError> {
+        let classes = self.class.classes;
+        let hierarchy = classes.hierarchy(class)?;
+        let Ok(members) = hierarchy.methods(classes.types(), call.name) else {
+            return Ok(None);
+        };
+        let mut found = Vec::new();
+        for &member in members.iter() {
+            let declaring = &hierarchy.types[member.owner].record;
+            let method = &declaring.methods()[member.position];
+            let is_member = method.flags & ACC_PRIVATE == 0
+                && !(method.is_static() && declaring.is_interface())
+                && method.is_potentially_applicable(call.argument_count);
+            if is_member && !self.is_public_in_object(method)? {
+                found.push(member);
+            }
+        }
+        Ok(Some(found))
+    }
+
+    /// Whether each method for the call in `bound`, an interface that the type of the value leaves
+    /// out, is a candidate with the same types, or a method of another bound overrides it.
+    fn adds_no_method(
+        &self,
+        call: &VariableCall<'_, 'c>,
+        bound: ClassUse,
+        bounds: &[ClassUse],
+    ) -> Result<bool, LibraryError> {
+        let Some(methods) = self.methods_for(call, bound.class)? else {
+            return Ok(false);
+        };
+        let types = self.class.classes.supertypes(bound.class)?;
+        'methods: for member in methods {
+            let place = MethodPlace::new(&types[member.owner].record, member.position);
+            for candidate in call.candidates {
+                if self.is_same_member(call, candidate, bound, (member.owner, place))? {
+                    continue 'methods;
+                }
+            }
+            for other in bounds {
+                if self.overrides_method(call, other.class, place)? == Ok(true) {
+                    continue 'methods;
+                }
+            }
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Whether `candidate` is the method `place` of `bound`, and certainly has the same types.
+    /// `owner` is the position of its class in the hierarchy of `bound`.
+    fn is_same_member(
+        &self,
+        call: &VariableCall<'_, 'c>,
+        candidate: &MethodCandidate<'c>,
+        bound: ClassUse,
+        (owner, place): (usize, MethodPlace<'c>),
+    ) -> Result<bool, LibraryError> {
+        let classes = self.class.classes;
+        let method = place.method();
+        let signature = &method.signature;
+        if candidate.place() != place || signature.unmatched.is_some() {
+            return Ok(false);
+        }
+        let mut exceptions = method.exceptions.iter();
+        let throws_parameter = exceptions.any(|it| it.type_parameter().is_some());
+        if signature.is_erased() && !throws_parameter {
+            return Ok(true);
+        }
+        let searched = classes.supertypes(call.searched.class)?;
+        let at = Supertype::position_of(searched, place.declaring());
+        let (own, _) = classes.seen(call.searched, at)?;
+        let (other, _) = classes.seen(bound, owner)?;
+        match (own, other) {
+            (View::Raw, View::Raw) => Ok(true),
+            (View::NotRaw, View::NotRaw)
+                if !throws_parameter && signature.type_parameters.is_empty() =>
+            {
+                // This view serves only the comparison, so its capture is not recorded.
+                let capture = CaptureId::Comparison(1);
+                let members = self.class.sources.members;
+                let method = members.found_method(bound, capture, owner, place)?;
+                candidate.found().has_types_of(classes, method)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Whether `bound`, an interface that the type of the value leaves out, can override a
+    /// candidate, which the value then does not have.
+    fn can_replace(
+        &self,
+        call: &VariableCall<'_, 'c>,
+        bound: ClassUse,
+    ) -> Result<bool, LibraryError> {
+        for candidate in call.candidates {
+            if self.overrides_method(call, bound.class, candidate.place())? != Ok(false) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether a method of `class` overrides `method` from there. A value that also inherits from
+    /// `class` then does not inherit `method` (JLS 25 §8.4.8, §9.4.1).
+    fn overrides_method(
+        &self,
+        call: &VariableCall<'_, 'c>,
+        class: ClassType,
+        method: MethodPlace<'_>,
+    ) -> Result<Certain, LibraryError> {
+        let classes = self.class.classes;
+        let types = classes.supertypes(class)?;
+        if !types.iter().any(|it| it.record.is_same(method.declaring())) {
+            return Ok(Ok(false));
+        }
+        let methods = NamedMethods::new(classes.types(), types, call.name);
+        Ok(methods.is_overridden(0, &method.member_of(types)))
+    }
+
     /// Leave out the methods that no accessible part of the intersection type has. `access` is that
     /// of the call.
     pub(super) fn retain_accessible_methods(

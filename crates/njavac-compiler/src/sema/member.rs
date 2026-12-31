@@ -118,6 +118,29 @@ impl<'a> FoundMethod<'a> {
         self
     }
 
+    /// Whether the parameters and the result certainly have the same types as those of `other`, the
+    /// same declaration as a member of another type. Neither type sees the declaring one as raw,
+    /// and the method has no type parameters.
+    pub(super) fn has_types_of(
+        self,
+        classes: &ClassTable<'_>,
+        other: Self,
+    ) -> Result<bool, LibraryError> {
+        let (TypeSource::Record(own), TypeSource::Record(other)) = (self.types, other.types) else {
+            // The types of a source class are not compared.
+            return Ok(false);
+        };
+        let signature = &self.record().signature;
+        for ty in signature.parameters.iter().chain(&signature.result) {
+            let Some(ty) = &ty.generic else { continue };
+            let types = (own.substitute(classes, ty)?, other.substitute(classes, ty)?);
+            if classes.types().equals(types.0, types.1) != Ok(true) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     pub(super) fn way(self) -> Way {
         self.way
     }

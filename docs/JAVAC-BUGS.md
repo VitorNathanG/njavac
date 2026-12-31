@@ -1225,7 +1225,96 @@ public class TwoParameterizations {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and `java -Xverify:all TwoParameterizations` prints `Pack<Leaf>`. It takes the methods of `Cell` only with the type argument of the first bound, also if their signatures are not override-equivalent: with an overload `of(Object...)` in `Cell`, a call `of(5)` for the bounds `Leaf` and `Cell<Integer>` and a call `of("x")` for the bounds `Cell<Integer>` and `Cell<String>` select that overload, although `of(T)` is applicable without variable arity (§15.12.2.2). It does the same for a method `Pack<T> all(T... values)` that is called without arguments. It accepts a call of a method `List<T> peers()` of `Cell`, for which neither result can take the place of the other, as for `T get()` with the bounds `Cell<Integer>` and `Cell` of the type variable itself, and takes the constant of `Leaf` where `Leaf` and `Cell` declare one with the same name (§9.3), although both uses are ambiguous. If `Leaf` and `T` give a type parameter that the method throws different classes, it requires a handler for the exception of `Leaf`, also where only the method of the other bound is selected.
 - Required `njavac` behavior: print `Object`, and refuse the ambiguous uses. A call throws what the clauses of the selected methods permit (§15.12.2.5).
-- Current `njavac` status: with classes from class files, `of(null)` and `all()` have the required type, verified by compiler tests and by `SelectedByInterfaceBounds` in `corpus/divergences/`. The calls `of(5)` and `of("x")` select `of(T)`, verified by executed comparisons. The ambiguous uses return `NJS0001`, verified by compiler tests and by `ResultOfInterfaceBounds` and `ConstantOfInterfaceBounds` there. The exceptions are those of the selected methods, verified by compiler tests. If one of the bounds is a class that has itself as the type argument, `njavac` takes the members of that one alone, as described in [Known Issues](KNOWN-ISSUES.md#values-whose-type-is-a-type-variable-of-a-capture).
+- Current `njavac` status: with classes from class files, `of(null)` and `all()` have the required type, verified by compiler tests and by `SelectedByInterfaceBounds` in `corpus/divergences/`. The calls `of(5)` and `of("x")` select `of(T)`, verified by executed comparisons. The ambiguous uses return `NJS0001`, verified by compiler tests and by `ResultOfInterfaceBounds` and `ConstantOfInterfaceBounds` there. The exceptions are those of the selected methods, verified by compiler tests. If `Leaf` is a class, or the bound of `T` is raw or has a wildcard, such a call returns `NJS1001`, as described in [Known Issues](KNOWN-ISSUES.md#values-whose-type-is-a-type-variable-of-a-capture).
+
+#### Members of a Class That Only a Lower Bound Makes a Supertype Ignored (JLS 25 §4.4, §4.9, §4.10.2, §5.1.10)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: `hold.duo` has the type `Duo<? extends Own, ? super Own>`. In its capture, `Own` is a subtype of the second type variable (JLS 25 §4.10.2), which is a subtype of its bound `Base` (§5.1.10). So `Base` is the most specific class of which the bound `Own` is a subtype, and the class that the bounds of the first type variable induce extends it (§4.9). The value has the method `over(String)`, which applies without variable arity (§15.12.2.2).
+- Minimal reproducer (`LowerBoundMembers.java`):
+
+```java
+public class LowerBoundMembers {
+    static class Base {
+        String over(String s) { return "String"; }
+    }
+    interface Extra { }
+    interface Own extends Extra {
+        default String over(Object... values) { return "Object..."; }
+    }
+    static class Duo<T extends Extra, U extends Base> { T value; }
+    static class Hold<X> { Duo<? extends Own, ? super X> duo; }
+    static class Impl extends Base implements Own { }
+    public static void main(String[] args) {
+        Hold<Own> hold = new Hold<>();
+        Duo<Own, Base> duo = new Duo<>();
+        duo.value = new Impl();
+        hold.duo = (Duo) duo;
+        System.out.println(hold.duo.value.over("x"));
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and the program prints `Object...`.
+- Required `njavac` behavior: print `String`.
+- Current `njavac` status: with classes from class files, selects `over(Object...)`, too, as described in [Known Issues](KNOWN-ISSUES.md#values-whose-type-is-a-type-variable-of-a-capture).
+
+#### Members of a Bound Taken Instead of Those of the Class That Extends It (JLS 25 §4.4, §4.9, §8.4.8)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: the members of a type variable are those of the class that its bounds induce (JLS 25 §4.4, §4.9). That class extends `C<String[]>`. It inherits the concrete `m(String[])` and therefore not the `default` method `m(String...)` of `I`, which has the same signature (§8.4.8). The erasure of the signature is enough, too (§8.4.2), as for `m(T)` of a `C<List>` beside `m(List<String>)` of `I`. Of the methods that it has, only `m(Object...)` applies to a `String` (§15.12.2.4). A value of the type `C<String[]>` itself has the method of `I`, too, because the declaration of `C` inherits it (§4.5.2).
+- Minimal reproducer (`InducedClassMembers.java`):
+
+```java
+public class InducedClassMembers {
+    interface I {
+        default String m(String... values) { return "I"; }
+    }
+    static class C<T> implements I {
+        public String m(T value) { return "T"; }
+        public String m(Object... values) { return "Object..."; }
+    }
+    static class Box<X extends I> { X value; }
+    public static void main(String[] args) {
+        Box<C<String[]>> exact = new Box<>();
+        exact.value = new C<>();
+        Box<? extends C<String[]>> box = exact;
+        System.out.println(box.value.m("a"));
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and the program prints `I`.
+- Required `njavac` behavior: print `Object...`.
+- Current `njavac` status: with classes from class files, selects the method of `I`, too, as described in [Known Issues](KNOWN-ISSUES.md#values-whose-type-is-a-type-variable-of-a-capture).
+
+#### `static` Method of an Interface Selected on a Value of a Type Variable (JLS 25 §4.4, §4.9, §9.4.1, §15.12.2)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: the interface that the bounds `Sub` and `Top` induce (JLS 25 §4.9) does not inherit the `static` method of `Sub` (§9.4.1). The value has only `over(Object)`, which applies.
+- Minimal reproducer (`StaticBesideInherited.java`):
+
+```java
+public class StaticBesideInherited {
+    interface Top {
+        default String over(Object value) { return "Object"; }
+    }
+    interface Sub extends Top {
+        static String over(String value) { return "String"; }
+    }
+    static class Box<T extends Top> { T value; }
+    public static void main(String[] args) {
+        Box<Sub> exact = new Box<>();
+        exact.value = new Sub() { };
+        Box<? extends Sub> box = exact;
+        System.out.println(box.value.over("x"));
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `1` with `illegal static interface method call`.
+- Required `njavac` behavior: print `Object`.
+- Current `njavac` status: with classes from class files, refuses the call with `NJS0001`, too, as described in [Known Issues](KNOWN-ISSUES.md#values-whose-type-is-a-type-variable-of-a-capture).
 
 #### Array of Another Bound Than the Leftmost One of a Captured Type Variable (JLS 25 §5.1.10, §4.6, §15.12.4.2)
 
@@ -3219,6 +3308,26 @@ public class C extends p.B {}
 - Required `njavac` behavior: accept `C`.
 - Current `njavac` status: accepts `C` below class files of `A` and `B`, verified by compiler tests.
 
+A call can also select the `abstract` method that the class does not have. In `AbstractBesideConcrete.java`, `Impl` has the concrete `m(String[])` and not `m(T...)`, which has the same signature there, so only `m(Object...)` applies to a `String` (§15.12.2.4):
+
+```java
+public class AbstractBesideConcrete {
+    static abstract class G<T extends CharSequence> {
+        abstract String m(T... values);
+        String m(String[] values) { return "String[]"; }
+        String m(Object... values) { return "Object..."; }
+    }
+    static class Impl extends G<String> { }
+    public static void main(String[] args) {
+        System.out.println(new Impl().m("a"));
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and the program prints `String[]`.
+- Required `njavac` behavior: print `Object...`.
+- Current `njavac` status: with `G` from a class file, the call on a subclass of `G<String>` selects `m(Object...)`, verified by an executed comparison.
+
 #### `super.m()` Runs a Method That the Superclass Does Not Inherit (JLS 25 §8.2, §15.12.2)
 
 - OpenJDK JBS: None confirmed.
@@ -4269,7 +4378,7 @@ public class Right implements Hidden, Public {}
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0` and names `p.Hidden`, so the call throws `IllegalAccessError`. It does the same for a `public` method or field of a class with package access that `Left` and `Right` extend. It refuses a method that `Hidden` itself declares. For a `T[]` with `T extends Hidden & Public`, it names and casts to `Hidden[]` for `clone()`, and casts to it for `length`, an element and an enhanced `for` if the class file declares an array of another class, with the same error.
 - Required `njavac` behavior: name a part or bound that is accessible, so that the program prints `open`, and refuse a member that only inaccessible parts have.
-- Current `njavac` status: implemented (`corpus/divergences/IntersectionWithInaccessiblePart`).
+- Current `njavac` status: implemented (`corpus/divergences/IntersectionWithInaccessiblePart`), except if another part has a method that fits the call, which then runs. On a type variable with several bounds, such a call returns `NJS1001`. Both are described in [Known Issues](KNOWN-ISSUES.md#member-calls-refused-on-intersection-types).
 
 ### Interface Method Called Beside a `protected` Method of the Class of an Intersection Type (JLS 25 §4.9, §6.6.2.1, §8.4.8)
 
@@ -4420,6 +4529,11 @@ Items below are not classified as standalone JLS 25 / JVMS 25 `javac` bytecode-l
 - Early-construction `this.staticField = expr` accepted (no confirmed standalone `javac` JBS ID; related to specification issue `JDK-8373719`, "Clarify rules for this/super field accesses in early construction"): `javac 25.0.2` accepts `this.staticField = 2; super();` (distinct from `PrologueSuperStatic`'s `super.f = 2` rejection under §15.11.2); published JLS 25 §15.8.3 allows `this` as the qualifier of a field access that is the target of a simple assignment, whether the field is static or not; `njavac` matches `javac 25.0.2`, and the resolution of `JDK-8373719` remains pending (see Verification Limits).
 - Type of a `?:` over array types whose component types have an intersection as their least upper bound, such as `int[][]` and `long[][]` (JLS 25 §4.9, §4.10.4, §15.25.3): the literal least-upper-bound rules produce an intersection of array types (`Cloneable[]` and `Serializable[]`), for which §4.9 requires a compile-time error because neither is a subtype of the other. `javac 25.0.2` accepts the expression: it takes the least upper bound of the component types, one dimension at a time, and gives an array of `Object & Serializable & Cloneable`; `njavac` matches `javac 25.0.2`.
 - Static member of a generic interface that is selected through a value (JLS 25 §4.5.2, §15.11.1): §4.5.2 says that such a member "must be referred to using the name of the generic class or interface", or an error occurs. Its explanation limits this to a reference "by using a parameterized type", and §15.11.1 has a case for a `static` field of the type of a Primary. `njavac` and `javac` accept `value.KEY` for a constant of a generic interface.
+- Members of a type variable with several bounds (JLS 25 §4.4, §4.9, §5.1.10, §6.6.1, §9.4.1.1). The text leaves these questions open, among others:
+  - For a type variable among the bounds, §4.9 induces an interface "whose members are the same as the public members" of it, without superinterfaces. An interface overrides only methods of its superinterfaces (§9.4.1.1), so it is open whether this one overrides a method of another bound. With `Top { List<?> items(); }`, `Left extends Top` that declares `List items()` and `Right extends Top`, a value of the type variable `B` with `A extends Left` and `B extends A`, and the wildcard `? extends Right`, has the `items()` of `Left`, or both. Both compilers took that of `Left`. For `m("a", "b")` with `m(String...)` in `Top`, `m(String[])` in `Left`, `m(Object...)` in an `S extends Top`, `A extends S` and `? extends Left`, `javac` selects the method of `Left`. `njavac` returns `NJS1001` for each such call.
+  - Whether each of two equal bounds with wildcards has its own capture. `njavac` takes them as one bound; with two, some calls that both compilers accept are ambiguous.
+  - The package of the class that the bounds of a capture induce. §4.9 names the package in which the intersection type appears, and §4.4 the point where the type variable is declared. `njavac` takes the package of the code.
+  - Whether a member is accessible if the code can access only one of several bounds that have it. `njavac` returns `NJS1001`, but accepts a call of a `public` method of `Object`, such as `toString()`, which `javac` refuses.
 - Qualifying type of a member of an intersection type (JLS 25 §13.1 spec defect): the text names the erasure of the first type of `V1 & … & Vn` for each field, and for each method that `Object` does not declare. For a method that only another type has, the JVM would then find no method (JVMS 25 §5.4.3.3, §5.4.3.4). `njavac` names a type of the intersection that has the member, and so does `javac` apart from the entries above.
 - Implicit constructor of a class whose superclass constructor has a `throws` clause with only unchecked exceptions, as in `class B extends A {}` with `A() throws RuntimeException {}`: JLS 25 §8.8.9 literally requires a superclass constructor without a `throws` clause, although an explicit `B() {}` with the same call is valid. `javac 25.0.2` accepts the class and refuses it only for a checked exception; `njavac` matches `javac 25.0.2`.
 - Diagnostic-only quirks: unnamed-module cross-package `sealed` `permits` error swaps subclass/superclass names; `--source 8` with `import module java.base;` emits cascading `imported module not found` after the unsupported-feature error; escaped `\u000d\u000a` and `\u000a\u000d` do not advance diagnostic line numbers identically to raw `CRLF` and raw `LF` followed by `CR`; `njavac` does not replicate `javac` diagnostic-text errors and maps diagnostics and `LineNumberTable` via physical source byte spans.

@@ -2486,6 +2486,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     ) -> SemaResult<Candidates<'c>> {
         let access = self.method_access(qualifier)?;
         let mut candidates = self.method_candidates(searched, name, argument_count, access)?;
+        if let MethodQualifier::Expression(ty) = qualifier {
+            self.require_same_members(ty, searched, &candidates, name, argument_count)?;
+        }
         if let Some(id) = self.intersection_qualifier(qualifier) {
             self.retain_accessible_methods(id, &mut candidates, name, access)?;
         }
@@ -4037,6 +4040,10 @@ impl<'c> MethodCandidate<'c> {
 
     pub(super) fn record(&self) -> &'c MethodRecord {
         self.found.record()
+    }
+
+    pub(super) fn found(&self) -> FoundMethod<'c> {
+        self.found
     }
 
     /// The parameters, which are known.

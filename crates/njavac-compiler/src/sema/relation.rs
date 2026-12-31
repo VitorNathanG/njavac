@@ -179,10 +179,10 @@ pub(super) fn converts_unchecked(
 }
 
 /// The bounds that give a value the type of a captured type variable (JLS 25 §4.4, §4.9): one that
-/// has the members of all, or several that an intersection type has. No intersection type can have
-/// two classes. Bounds that give one supertype different type arguments are unsupported, unless all
-/// are interfaces whose members are known. So is an array as one of several bounds, and a wrapper
-/// class, because the value would be unboxed.
+/// stands for all, or several that an intersection type has. The others can have more members. No
+/// intersection type can have two classes. Bounds that give one supertype different type arguments
+/// are unsupported, unless all are interfaces whose members are known. So is an array as one of
+/// several bounds, and a wrapper class, because the value would be unboxed.
 pub(super) fn bounds_of_value(
     classes: &ClassTable<'_>,
     capture: &Capture,
@@ -232,6 +232,41 @@ pub(super) fn bounds_of_value(
         }
     }
     Ok(bounds)
+}
+
+/// The bounds of a captured type variable that can give a value members other than those of
+/// `Object`.
+pub(super) struct MemberBounds {
+    /// Each one once, with the bounds of another type variable in its place. An array has only the
+    /// members of `Object`, so it has no class here.
+    pub(super) classes: Vec<Option<ClassUse>>,
+    /// Whether another type variable is among the bounds, that of the wildcard included.
+    pub(super) has_variable: bool,
+}
+
+pub(super) fn member_bounds(
+    classes: &ClassTable<'_>,
+    capture: &Capture,
+    position: usize,
+) -> Result<MemberBounds, TypeError> {
+    let upper = Question::new(classes).upper_bounds(capture, position);
+    let has_variable = upper
+        .into_iter()
+        .any(|it| it.is_ok_and(SourceType::is_type_variable));
+    let mut bounds: Vec<SourceType> = Vec::new();
+    for bound in Question::new(classes).written_bounds(capture, position)? {
+        if bound != SourceType::object() && !bounds.contains(&bound) {
+            bounds.push(bound);
+        }
+    }
+    let class = |bound: SourceType| -> Result<Option<ClassUse>, TypeError> {
+        let class = erased(classes, bound)??.as_class();
+        Ok(class.map(|it| class_use(it.class, bound)))
+    };
+    Ok(MemberBounds {
+        classes: bounds.into_iter().map(class).collect::<Result<_, _>>()?,
+        has_variable,
+    })
 }
 
 /// Whether the bound `ty` of a type variable is known to be an interface.
@@ -968,11 +1003,11 @@ impl<'c, 'l> Question<'c, 'l> {
         Ok(least)
     }
 
-    /// Whether a value of the bound `own` has the members of all `bounds` of the type variable.
+    /// Whether the bound `own` alone gives a value its type, among all `bounds` of the variable.
     /// Each other one is then a supertype of `own`, except that it has the type variable as a type
     /// argument where `own` has itself. For `T extends Comparable<T>` and `? extends Integer`, the
     /// bounds are `Comparable<T>` and `Integer`, a subclass of `Comparable<Integer>`. A value of
-    /// the type `T` has the members of `Integer`, because its class has one parameterization of
+    /// the type `T` has the type `Integer`, because its class has one parameterization of
     /// `Comparable` (JLS 25 §4.4, §8.1.5).
     fn replaces_others(
         &mut self,
