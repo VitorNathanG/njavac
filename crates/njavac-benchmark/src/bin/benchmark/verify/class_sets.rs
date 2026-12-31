@@ -481,11 +481,16 @@ fn verify_assertion_helpers(
     let not_synthetic = mutate_class_access_flags(helper, |flags| flags & !0x1000)?;
     let other_field = mutate_member(helper, FIELD, "Z", |header| header.name = code)?;
     let with_method = mutate_member(helper, "<clinit>", "()V", |header| header.name = code)?;
-    let source_field = mutate_member_flags(class(&candidate, "SetCheck")?, FIELD, "Z", |_| 0x0019)?;
+    let source_field = mutate_member_flags(
+        class(&candidate, "SetCheck")?,
+        "$assertions-disabled",
+        "Z",
+        |_| 0x0019,
+    )?;
     let missing_helper = "missing class SetCheck$1";
     let missing_field =
         "SetCheck: no assertion status although the reference has the class SetCheck$1";
-    let field_mismatch = "SetCheck: declaration mismatch: field $assertionsDisabled Z";
+    let field_mismatch = "SetCheck: declaration mismatch: synthetic field $assertionsDisabled Z";
     for (reference, candidate, expected) in [
         (&reference, &no_field, missing_field),
         (

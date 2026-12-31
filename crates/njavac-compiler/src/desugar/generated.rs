@@ -8,7 +8,7 @@ use crate::ast::Class;
 use crate::library::{ACC_FINAL, ACC_PUBLIC, ACC_STATIC, ACC_SYNTHETIC};
 use crate::primitive::PrimitiveType;
 use crate::sema::{
-    ASSERTIONS_DISABLED, Accessor, AccessorOperation, Analysis, Bridge, CapturedVariable,
+    Accessor, AccessorOperation, Analysis, AssertionStatus, Bridge, CapturedVariable,
     ClassAnalysis, InvocationMode, ParameterIndex, ParameterRole, Parameters, ResolvedInvocation,
     SelectedField,
 };
@@ -77,9 +77,8 @@ pub(super) fn generated_fields<'a>(
     analysis: &Analysis<'_>,
 ) -> Vec<GeneratedField<'a>> {
     let mut fields = Vec::new();
-    if info.assertion_status.is_some() {
-        fields.push(assertion_field(class));
-    }
+    let status = info.assertion_status.as_ref();
+    fields.extend(status.map(|it| assertion_field(class, it)));
     let outer = analysis.classes().instance_outer(info.id);
     fields.extend(outer.and_then(|it| outer_field(info, Type::Class(ClassType::Source(it)))));
     fields.extend(captured_fields(info));
@@ -87,12 +86,12 @@ pub(super) fn generated_fields<'a>(
 }
 
 /// The field that tells whether assertions are disabled.
-fn assertion_field(class: &Class) -> GeneratedField<'static> {
+fn assertion_field<'a>(class: &Class, status: &'a AssertionStatus) -> GeneratedField<'a> {
     // An interface has only public fields (JVMS 25 §4.5).
     let visibility = if class.is_interface() { ACC_PUBLIC } else { 0 };
     GeneratedField {
         flags: visibility | ACC_STATIC | ACC_FINAL | ACC_SYNTHETIC,
-        name: ASSERTIONS_DISABLED,
+        name: &status.field,
         ty: PrimitiveType::Boolean.into(),
     }
 }
@@ -154,16 +153,16 @@ fn store_parameter(field: GeneratedField<'_>, parameter: ParameterIndex) -> Oper
 pub(super) fn determine_assertion_status<'a>(
     class: &Class,
     outermost: ClassId,
-    desired_status: &'a ResolvedInvocation,
+    status: &'a AssertionStatus,
 ) -> Operation<'a> {
     let is_enabled = Value::Call {
         object: Some(Box::new(Value::ClassLiteral(outermost))),
-        method: desired_status,
+        method: &status.desired,
         args: Vec::new(),
     };
     Operation::Assign {
         object: None,
-        field: Field::Generated(assertion_field(class)),
+        field: Field::Generated(assertion_field(class, status)),
         value: Value::Not(Box::new(is_enabled)),
     }
 }

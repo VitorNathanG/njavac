@@ -137,7 +137,7 @@ public final class Observe {
             Comparator.comparingInt(String::length).thenComparing(Comparator.naturalOrder());
     private static final Pattern CLASS_TYPE = Pattern.compile("L([^;]+);");
     /** The key of the declaration of the field in which a class keeps its assertion status. */
-    private static final String ASSERTION_FIELD = "field $assertionsDisabled Z";
+    private static final String ASSERTION_FIELD = "synthetic field $assertionsDisabled Z";
     private static final int INTERFACE_ASSERTION_FIELD_FLAGS =
             ACC_PUBLIC | ACC_STATIC | ACC_FINAL | ACC_SYNTHETIC;
     private static final int ACCESS_FLAGS = ACC_PUBLIC | ACC_PRIVATE | ACC_PROTECTED;
@@ -674,9 +674,9 @@ public final class Observe {
                 captured++;
                 // Variables with the same name have a number, which depends on the order.
                 key = key.replaceFirst("\\$[0-9]+ ", " ");
-                while (flags.containsKey(key)) {
-                    key += " again";
-                }
+            }
+            while (flags.containsKey(key)) {
+                key += " again";
             }
             flags.put(key, field.flags().flagsMask());
         }
@@ -761,6 +761,14 @@ public final class Observe {
     }
 
     private static String declarationKey(FieldModel field, TreeMap<String, String> names) {
+        // The name has a number if a declared field has the usual one, and another form in an
+        // interface.
+        if ((field.flags().flagsMask() & ACC_SYNTHETIC) != 0
+                && field.fieldType().equalsString("Z")
+                && field.fieldName().stringValue()
+                        .matches("\\$assertions(Disabled|-disabled)(\\$[0-9]+)?")) {
+            return ASSERTION_FIELD;
+        }
         return "field " + field.fieldName().stringValue() + " "
                 + renameTypes(field.fieldType().stringValue(), names);
     }

@@ -25,6 +25,7 @@
 //! of physical JVM forms.
 
 mod accessor;
+mod added_fields;
 mod analyzer;
 mod assignment;
 mod capture;
@@ -78,7 +79,7 @@ use crate::java_string::JavaString;
 use crate::library::{
     ACC_ABSTRACT, ACC_FINAL, ACC_NATIVE, ACC_STATIC, ACC_SYNCHRONIZED, ACC_TRANSIENT, ACC_VARARGS,
     ACC_VOLATILE, Access, Body, DeclaredException, FieldRecord, JAVA_LANG_CLASS, Library,
-    LibraryError, MethodRecord, SERIALIZABLE, Selection, Supertype,
+    LibraryError, MethodRecord, Selection,
 };
 use crate::primitive::PrimitiveType;
 use crate::source_type::{
@@ -86,10 +87,11 @@ use crate::source_type::{
 };
 use crate::span::Span;
 use crate::types::{
-    ArrayType, ClassTable, ClassTableError, CodeContext, InducedClass, LocalScope,
-    SurroundingClass, Type, erased_type, join_package,
+    ArrayType, ClassTable, ClassTableError, CodeContext, InducedClass, LocalScope, Type,
+    erased_type, join_package,
 };
 use accessor::{Accessors, NAME_PREFIX};
+use added_fields::{assertion_field, captured_field, outer_field};
 use analyzer::AnalyzedConstructor;
 pub(crate) use capture::CapturedVariable;
 use capture::{AnonymousCreation, Captures, Environment};
@@ -720,8 +722,7 @@ impl ExprFacts {
         }
     }
 
-    /// The identifier of `field`, the same for each selection as a member of `owner`. Its value has
-    /// the type `value`.
+    /// The identifier of `field`, the same for each selection as a member of `owner`.
     fn library_field_id(
         &mut self,
         classes: &ClassTable<'_>,
@@ -1011,8 +1012,13 @@ struct Jump {
     is_continue: bool,
 }
 
-/// The synthetic field that is true if the assertions of its class are disabled.
-pub(crate) const ASSERTIONS_DISABLED: &str = "$assertionsDisabled";
+/// How a class with assertions keeps whether they are disabled.
+pub(crate) struct AssertionStatus {
+    /// `Class.desiredAssertionStatus`.
+    pub(crate) desired: ResolvedInvocation,
+    /// The name of the synthetic field that is true if they are.
+    pub(crate) field: String,
+}
 
 /// How a `try` statement closes its resource.
 pub(crate) struct ClosedResource {
@@ -1353,8 +1359,8 @@ pub(crate) struct ClassAnalysis {
     /// The captured variables in the order of the constructor parameters.
     pub(crate) captured: Vec<CapturedVariable>,
     pub(crate) clinit: Option<MethodInfo>,
-    /// `Class.desiredAssertionStatus`, if an `assert` statement of the class can have code.
-    pub(crate) assertion_status: Option<ResolvedInvocation>,
+    /// Present if an `assert` statement of the class can have code.
+    pub(crate) assertion_status: Option<AssertionStatus>,
 }
 
 /// Name the accessors, and return those of each class. No source class has or inherits a method
@@ -1368,7 +1374,11 @@ fn name_accessors(
     if !accessors.is_empty() {
         for position in 0..members.declared.len() {
             for ty in classes.supertypes(ClassType::Source(classes.at(position)))? {
-                let methods = ty.record.methods().iter().chain(&ty.record.synthetic);
+                let methods = ty
+                    .record
+                    .methods()
+                    .iter()
+                    .chain(&ty.record.synthetic_methods);
                 let names = methods.map(|it| &it.name);
                 taken.extend(names.filter(|it| it.starts_with(NAME_PREFIX)).cloned());
             }
@@ -1600,58 +1610,6 @@ fn analyze_classes(program: &Program, classes: &ClassTable<'_>) -> Result<Analyz
     })
 }
 
-/// The name of the field with the enclosing instance of `class`, if `class` is an inner class
-/// and has the field. The number is that of the classes around the enclosing instance without a
-/// static context between.
-fn outer_field<'f>(
-    classes: &ClassTable<'_>,
-    class: ClassId,
-    own_fields: impl Iterator<Item = &'f FieldInfo> + Clone,
-    is_read: bool,
-) -> Result<Option<String>, LibraryError> {
-    let Some(outer) = classes.instance_outer(class) else {
-        return Ok(None);
-    };
-    let supertypes = if classes.has_supertypes(class) {
-        classes.supertypes(ClassType::Source(class))?
-    } else {
-        &[]
-    };
-    // The serialized form of an object contains the field.
-    if !is_read && !supertypes.iter().any(|it| it.record.name == SERIALIZABLE) {
-        return Ok(None);
-    }
-    let around = classes.around(SurroundingClass::new(outer, CodeContext::Instance));
-    let around = around.take_while(|it| it.context != CodeContext::Static);
-    let mut name = format!("this${}", around.count() - 1);
-    let ty = Type::Class(ClassType::Source(outer));
-    while has_field(classes, own_fields.clone(), supertypes, &name, ty) {
-        name.push('$');
-    }
-    Ok(Some(name))
-}
-
-/// Whether a class with the fields `own_fields` declares a field `name`, or inherits one with
-/// the type `ty`. The class file names an inherited field as a member of the class that selects
-/// it.
-fn has_field<'f>(
-    classes: &ClassTable<'_>,
-    mut own_fields: impl Iterator<Item = &'f FieldInfo>,
-    supertypes: &[Supertype],
-    name: &str,
-    ty: Type,
-) -> bool {
-    let mut inherited = supertypes.iter().flat_map(|it| it.record.fields());
-    own_fields.any(|it| it.name == name)
-        || inherited.any(|it| {
-            let mut descriptor = String::new();
-            it.name == name && {
-                ty.write_descriptor(classes, &mut descriptor);
-                it.descriptor == descriptor
-            }
-        })
-}
-
 /// The captured variables of each class, with the fields for them.
 fn captured_variables(
     source_classes: &[Class],
@@ -1673,18 +1631,18 @@ fn captured_variables(
             let supertypes = classes.supertypes(ClassType::Source(own.id))?;
             for &id in ids {
                 let variable = &facts.locals[id];
-                let is_taken = |name: &str| {
-                    captured.iter().any(|it| it.field == name)
-                        || has_field(classes, fields.clone(), supertypes, name, variable.ty)
-                };
-                let name = format!("val${}", variable.name);
-                let names = (1..).map(|number: usize| format!("{name}${number}"));
-                let mut names = std::iter::once(name.clone()).chain(names);
-                let field = names.find(|it| !is_taken(it));
+                let field = captured_field(
+                    classes,
+                    fields.clone(),
+                    supertypes,
+                    &captured,
+                    &variable.name,
+                    variable.ty,
+                );
                 captured.push(CapturedVariable {
                     id,
                     ty: variable.ty,
-                    field: field.expect("there are more numbers than fields"),
+                    field,
                 });
             }
         }
@@ -1919,7 +1877,7 @@ struct ClassBodies {
     /// The declared constructors in textual order, or the implicit one.
     constructors: Vec<AnalyzedConstructor>,
     methods: Vec<MethodInfo>,
-    assertion_status: Option<ResolvedInvocation>,
+    assertion_status: Option<AssertionStatus>,
 }
 
 /// Refuse an assertion in an instance method of an interface with initializers. The method can
@@ -2044,14 +2002,16 @@ fn analyze_class_bodies(
         .any(|body| body.live_assertion.is_some());
     let assertion_status = if has_assertions {
         let classes = context.classes;
-        Some(ResolvedInvocation::new(
+        let desired = ResolvedInvocation::new(
             classes,
             InvocationMode::Virtual,
             classes.class_type(JAVA_LANG_CLASS)?,
             "desiredAssertionStatus",
             Vec::new(),
             PrimitiveType::Boolean.into(),
-        ))
+        );
+        let field = assertion_field(classes, id)?;
+        Some(AssertionStatus { desired, field })
     } else {
         None
     };

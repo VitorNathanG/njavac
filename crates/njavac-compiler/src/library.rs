@@ -6,6 +6,7 @@ mod archive;
 mod class_file;
 mod class_path;
 mod dispatch;
+mod field_search;
 mod generic;
 mod hierarchy;
 mod image;
@@ -33,6 +34,7 @@ pub(crate) use class_file::{
     FieldRecord, InnerClassRecord, MethodRecord, Nesting, Origin, SearchStart,
 };
 pub(crate) use dispatch::JvmMethod;
+pub(crate) use field_search::is_behind_synthetic;
 pub(crate) use generic::GenericType;
 pub(crate) use hierarchy::{
     CapturedParameter, InducedPart, InducedTypes, NestedClass, SeenSupertype, SourceClasses,

@@ -587,13 +587,29 @@ Evidence: compared with pinned GraalVM CE `25.0.2`, which accepts the program. T
 
 Mitigation: the refusal is deterministic, and no program that runs both assignments is accepted. The same literal rule would permit `x = 1; return;` without the `if`, where both run. Remove when the exits of a clause no longer count for an assignment that never runs.
 
-## Assertion field in front of an inherited field
+## Fields behind a synthetic field of a class file
 
-Affected scope and observable limit: a class with an assertion gets the field `$assertionsDisabled` also if it inherits a `boolean` field with this name. A class file below it that was compiled before the class had an assertion then reads the synthetic field and not the inherited one, without an error (Impact 10, Frequency 1). A reference in the source through a class that inherits the field returns `NJS1001`.
+Affected scope and observable limit: if the JVM finds a synthetic field of a class file before the selected field, which has the same name and type, the selection returns `NJS1001` (Impact 4, Frequency 1). The synthetic field can be in the class that qualifies the selection, or in a superclass or superinterface of it. A constant is not concerned.
 
-Evidence: executed with `-ea` and with `Base`, `A extends Base` and `K extends A`, where only `A` is compiled again: `K` prints `false` instead of `true`. The reference compiler refuses `A`. The frequency is an estimate over supported programs.
+Evidence: a unit test refuses five such selections. The reference compiler writes such class files for an inherited field `$assertionsDisabled` of an interface. The frequency is an estimate over supported programs.
 
-Mitigation: rename the inherited field, or compile the classes together, which returns `NJS1001`. Remove when the name of the assertion field avoids the inherited one.
+Mitigation: select the field through the class that declares it, or, if the source of the class file is available, compile that again with `njavac`, which gives the synthetic field another name. The refusal is permanent: JLS 25 §13.1 has the reference name the class that qualifies the selection.
+
+## Field that a supertype gets after a class with an added field was compiled
+
+Affected scope and observable limit: the names `$assertionsDisabled`, `this$n` and `val$x` avoid the fields that the supertypes declare when the class is compiled. A supertype can later get a field with the same name and type while the class is not compiled again. A class file that selects the new field through the class, or through a class below it, then finds the synthetic field. A read can give the wrong value without an error (Impact 10, Frequency 1); a write, a read from another package, or a field that is `static` where the other is not can give a linkage error. JLS 25 §13.4.8 permits this: a field that is added to a class may break class files that are not compiled again.
+
+Evidence: executed with `-ea` for `K extends A extends Base`, where `Base` gets a field `$assertionsDisabled` and `A` stays the old class file. `K` prints `false` instead of `true`, as with pinned GraalVM CE `25.0.2`. If the old class file of `A` is on the class path when `K` is compiled, the selection returns `NJS1001`. The frequency is an estimate over supported programs.
+
+Mitigation: compile the class with the added field again. A name that Java source cannot declare would avoid this, but change the default `serialVersionUID` of `Serializable` classes with such a field. Remove when these names need not be those of the reference compiler.
+
+## Default serial version of a class beside a declared assertion field
+
+Affected scope and observable limit: a `Serializable` class with an assertion that inherits a `boolean` field `$assertionsDisabled` from an interface has the synthetic field `$assertionsDisabled$1`. The reference compiler names it `$assertionsDisabled`, so the default `serialVersionUID` differs, and an object that the classes of one compiler serialized cannot be read with those of the other (Impact 3, Frequency 1).
+
+Evidence: the default value depends on the names of the fields, except those that are `private` and also `static` or `transient`. The frequency is an estimate over supported programs.
+
+Mitigation: declare a `serialVersionUID`. The difference is permanent, because the name of the reference compiler hides the declared field.
 
 ## Synthetic assertion field without code that reads it
 
@@ -802,13 +818,13 @@ Mitigation: the harness ignores the parameters of bridge methods. Remove when th
 
 ## Assertion status in a public field of an interface
 
-Affected scope and observable limit: the reference compiler keeps the assertion status of an interface in a helper class such as `I$1`, and `njavac` in a `public` synthetic field of the interface. Reflection shows the field in the interface and as an inherited one in its subtypes (Impact 2, Frequency 1). A class file that implements the interface and inherits a `boolean` field `$assertionsDisabled` from a superclass, and was compiled before the interface had an assertion, reads the field of the interface instead, without an error (Impact 10, Frequency 1).
+Affected scope and observable limit: the reference compiler keeps the assertion status of an interface in a helper class such as `I$1`, and `njavac` in a `public` synthetic field of the interface. Reflection shows the field in the interface and as an inherited one in its subtypes (Impact 2, Frequency 1). Its name `$assertions-disabled` is no identifier of the Java language, so it hides no field that Java source declares.
 
-Evidence: executed with `-ea` for `K extends Base implements I`, where only `I` is compiled again: `K` prints `false`, and `true` if the reference compiler compiles `I`. `fixtures/exceptions/InterfaceAssertions.java` covers the behavior with assertions enabled and disabled, and a unit test the flags of the field. The frequencies are estimates over supported programs.
+Evidence: executed with `-ea` for a class file `K extends Base implements I`, where only `I` is compiled again with an assertion: `K` still reads the field `$assertionsDisabled` of `Base`. `fixtures/exceptions/InterfaceAssertions.java` covers the behavior with assertions enabled and disabled, and a unit test the flags of the field. The frequencies are estimates over supported programs.
 
 A read of the field initializes the interface, which the helper class avoids. An assertion in an instance method, which can run before that initialization, is therefore refused if the interface has a field whose value is not constant (Impact 5, Frequency 1).
 
-Mitigation: rename such an inherited field, or compile the classes together, which returns `NJS1001`. Classes and interfaces share the code for the field and the statement. Remove when `desugar` can emit classes of its own, and the status moves to one.
+Mitigation: classes and interfaces share the code for the field and the statement. Remove when `desugar` can emit classes of its own, and the status moves to one.
 
 ## Assertion status that changes between two classes
 

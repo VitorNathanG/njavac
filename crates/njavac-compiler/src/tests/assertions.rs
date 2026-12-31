@@ -3,8 +3,11 @@ use super::exceptions::{accept_members, refuse_members};
 use super::inheritance::{accept, refuse};
 use crate::codegen::decode_instructions_with_pc;
 use crate::diagnostic::DiagnosticCode::{ParseError, UnsupportedSemantic};
+use crate::library::Library;
 use crate::test_library::class_files::{Root, jdk};
-use crate::test_library::{ClassSpec, PUBLIC, STATIC};
+use crate::test_library::{
+    ABSTRACT, ClassSpec, FINAL, INTERFACE, PUBLIC, STATIC, SYNTHETIC, Value,
+};
 
 const FIELD: &str = "$assertionsDisabled:Z";
 
@@ -144,7 +147,7 @@ fn only_an_assertion_with_code_needs_the_field() {
         let field = class
             .fields
             .iter()
-            .find(|it| it.name == "$assertionsDisabled");
+            .find(|it| it.name.starts_with("$assertions"));
         let initialized = class.methods.iter().any(|it| it.name == "<clinit>");
         assert_eq!(field.is_some(), initialized, "{member}");
         field.map(|it| it.access_flags)
@@ -269,58 +272,109 @@ fn an_assertion_does_not_initialize_an_interface() {
     );
 }
 
+/// The assertion field of each class of the program that has one.
+fn assertion_fields(library: &Library, program: &str) -> Vec<String> {
+    let classes = accept(library, program);
+    let fields = classes.iter().flat_map(|class| {
+        let fields = class.fields.iter();
+        let fields = fields.filter(|it| it.access_flags & SYNTHETIC != 0);
+        fields.map(|it| format!("{}.{}", class.this_class, it.name))
+    });
+    fields.collect()
+}
+
 #[test]
-fn a_boolean_field_with_the_name_of_the_synthetic_one_is_refused() {
+fn the_field_does_not_hide_a_declared_one() {
     let library = jdk();
-    let base = "class B { static boolean $assertionsDisabled; } |";
-    let programs = [
-        format!("{base} class C extends B {{ boolean m() {{ return ¦$assertionsDisabled; }} }}"),
-        format!(
-            "{base} class C extends B {{ }} | class D {{ boolean m() {{ return C.¦$assertionsDisabled; }} }}"
+    let base = "class B { static boolean $assertionsDisabled; }";
+    let check = "interface I { default void m() { assert false; } }";
+    let flag =
+        "interface F { boolean $assertionsDisabled = g(); static boolean g() { return true; } }";
+    let rows: [(&str, &[&str]); 6] = [
+        (
+            "class C { boolean $assertionsDisabled, $assertionsDisabled$1; void m() { assert false; } }",
+            &["C.$assertionsDisabled$2"],
         ),
-        format!("{base} class C extends B {{ void m() {{ ¦$assertionsDisabled = true; }} }}"),
+        (
+            "class B { static int $assertionsDisabled; } | \
+             class C extends B { void m() { assert false; } }",
+            &["C.$assertionsDisabled"],
+        ),
+        (
+            "class B { void m() { assert false; } } | class C extends B { void m() { assert false; } }",
+            &["B.$assertionsDisabled", "C.$assertionsDisabled"],
+        ),
+        (
+            "{base} | class C extends B { } | class D extends C { void m() { assert false; } }",
+            &["D.$assertionsDisabled$1"],
+        ),
+        (
+            "{flag} | class C implements F { void m() { assert false; } }",
+            &["C.$assertionsDisabled$1"],
+        ),
+        // No class can declare the field of an interface.
+        (
+            "{check} | interface J extends I { default void n() { assert false; } }",
+            &["I.$assertions-disabled", "J.$assertions-disabled"],
+        ),
     ];
-    let own = "class C { static boolean $assertionsDisabled; void m() { ¦assert false; } }";
-    let programs: Vec<_> = programs.iter().map(String::as_str).collect();
-    refuse(
-        &library,
-        &[
-            (
-                UnsupportedSemantic,
-                "an inherited field `$assertionsDisabled` is unsupported",
-                &programs,
-            ),
-            (
-                UnsupportedSemantic,
-                "an assertion beside a `boolean` field `$assertionsDisabled` is unsupported",
-                &[own],
-            ),
-        ],
-    );
-    accept(
-        &library,
-        "class B { static boolean $assertionsDisabled; boolean m() { return $assertionsDisabled; } } | \
-         class C extends B { boolean n() { assert false; return B.$assertionsDisabled; } } | \
-         class D { static int $assertionsDisabled; int m() { assert false; return $assertionsDisabled; } } | \
-         class E extends D { int n() { assert false; return $assertionsDisabled; } }",
-    );
-    let base = ClassSpec::new(PUBLIC, "p/A").field(PUBLIC | STATIC, "$assertionsDisabled", "Z");
-    let derived = ClassSpec::new(PUBLIC, "p/B").extends("p/A");
-    let root = Root::with(&[base, derived]);
+    for (program, fields) in rows {
+        let program = program
+            .replace("{base}", base)
+            .replace("{check}", check)
+            .replace("{flag}", flag);
+        assert_eq!(assertion_fields(&library, &program), fields, "{program}");
+    }
+}
+
+#[test]
+fn a_field_behind_a_synthetic_one_is_refused() {
+    let class = |name: &str| ClassSpec::new(PUBLIC, name);
+    let interface = |name: &str| ClassSpec::new(PUBLIC | INTERFACE | ABSTRACT, name);
+    let hidden = PUBLIC | STATIC | FINAL | SYNTHETIC;
+    let root = Root::with(&[
+        class("p/A")
+            .field(PUBLIC | STATIC, "f", "Z")
+            .field(PUBLIC | STATIC | FINAL, "K", "I")
+            .constant(Value::Int(3)),
+        class("p/B")
+            .extends("p/A")
+            .field(hidden, "f", "Z")
+            .field(hidden, "K", "I"),
+        class("p/C").extends("p/B"),
+        class("p/Other").extends("p/A").field(hidden, "f", "I"),
+        interface("p/I").field(hidden, "f", "Z"),
+        interface("p/J").field(PUBLIC | STATIC | FINAL, "f", "Z"),
+        class("p/D").extends("p/A").implements(&["p/I"]),
+        // The superinterfaces are searched in the order of the declaration, each with its own
+        // superinterfaces before the next.
+        interface("p/Sub").implements(&["p/I"]),
+        class("p/First").implements(&["p/Sub", "p/J"]),
+        class("p/Second").implements(&["p/J", "p/I"]),
+        class("p/S").field(hidden, "f", "Z"),
+        class("p/E").extends("p/S").implements(&["p/J"]),
+    ]);
     let library = root.library(&["d"]);
-    accept(
-        &library,
-        "class X { boolean m() { return p.A.$assertionsDisabled; } }",
-    );
     refuse(
         &library,
         &[(
             UnsupportedSemantic,
-            "an inherited field `$assertionsDisabled` is unsupported",
+            "the field `f` behind a synthetic field of a class file is unsupported",
             &[
-                "class X { boolean m() { return p.B.¦$assertionsDisabled; } }",
-                "class X extends p.A { boolean m() { return ¦$assertionsDisabled; } }",
+                "class X { boolean m() { return p.B.¦f; } }",
+                "class X extends p.B { boolean m() { return ¦f; } }",
+                "class X { void m() { p.C.¦f = true; } }",
+                "class X { boolean m() { return p.D.¦f; } }",
+                "class X { boolean m() { return p.First.¦f; } }",
             ],
         )],
     );
+    // The class file has no reference to a constant.
+    accept(&library, "class X { int m() { return p.B.K; } }");
+    for class in ["p.Other", "p.E", "p.Second"] {
+        accept(
+            &library,
+            &format!("class X {{ boolean m() {{ return {class}.f; }} }}"),
+        );
+    }
 }

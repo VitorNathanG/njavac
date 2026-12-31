@@ -21,7 +21,7 @@ use crate::classfile::{
 };
 use crate::desugar::{
     Body, BodyKind, ConstructorArguments, ConstructorCallStatement, ConstructorQualifier, End,
-    GeneratedField, Initializer, LoweredClass, LoweredMethod, NO_PARAMETERS, Statement,
+    Initializer, LoweredClass, LoweredMethod, NO_PARAMETERS, Statement,
 };
 use crate::diagnostic::CompileResult;
 use crate::fxhash::FxHashMap;
@@ -258,7 +258,6 @@ struct Gen<'a, 'm> {
     return_type: Type,
     this_class: ClassType,
     instance_initializers: &'m [Initializer<'m>],
-    generated_fields: &'m [GeneratedField<'m>],
     /// The analysis of the instance initializers.
     instance_init: &'m MethodInfo,
     analysis: &'m Analysis<'m>,
@@ -303,7 +302,6 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
             return_type: body.return_type,
             this_class: source.this_class(),
             instance_initializers: &source.lowered.instance_initializers,
-            generated_fields: &source.lowered.generated_fields,
             instance_init: &source.lowered.info.instance_init,
             analysis: source.analysis,
             info,

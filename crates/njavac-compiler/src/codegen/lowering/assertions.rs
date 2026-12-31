@@ -3,8 +3,11 @@
 use super::super::CodegenError;
 use super::super::instruction::*;
 use super::Gen;
+use super::variable::FieldReference;
 use crate::ast::ExprId;
-use crate::sema::{ASSERTIONS_DISABLED, BooleanFlow};
+use crate::primitive::PrimitiveType;
+use crate::sema::BooleanFlow;
+use crate::source_type::ClassType;
 use crate::types::Type;
 
 impl Gen<'_, '_> {
@@ -20,10 +23,18 @@ impl Gen<'_, '_> {
         let flow = self.analysis.boolean_flow(condition);
         self.mark_line(line);
         let end = self.new_label();
-        let mut fields = self.generated_fields.iter();
-        let field = fields.find(|it| it.name == ASSERTIONS_DISABLED);
-        let field = field.expect("the class has the field, which is read");
-        self.emit_get(self.generated_field(*field))?;
+        let ClassType::Source(class) = self.this_class else {
+            unreachable!("the emitted class is one of the source")
+        };
+        let class = &self.analysis.class_analyses()[class.index()];
+        let status = class.assertion_status.as_ref();
+        let status = status.expect("the class has the status, which is read");
+        self.emit_get(FieldReference {
+            owner: self.this_class,
+            name: &status.field,
+            ty: PrimitiveType::Boolean.into(),
+            is_static: true,
+        })?;
         self.emit_cond_branch(IFNE, end)?;
         match flow {
             BooleanFlow::CodeFree(_) => {}

@@ -207,10 +207,10 @@ fn desugar_class<'a>(
     let mut methods = Vec::with_capacity(info.constructors.len() + info.methods.len() + 1);
     let mut instance_initializers = Vec::new();
     let mut static_initializers = Vec::new();
-    if let Some(query) = &info.assertion_status {
+    if let Some(status) = &info.assertion_status {
         let line = class.line;
         let outermost = analysis.classes().outermost(info.id);
-        let operation = generated::determine_assertion_status(class, outermost, query);
+        let operation = generated::determine_assertion_status(class, outermost, status);
         static_initializers.push(Statement::Generated { line, operation });
     }
 

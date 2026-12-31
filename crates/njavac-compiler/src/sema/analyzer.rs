@@ -26,7 +26,7 @@ use crate::ast::{
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::java_string::JavaString;
-use crate::library::Access;
+use crate::library::{Access, is_behind_synthetic};
 use crate::primitive::PrimitiveType;
 use crate::source_type::{Capture, ClassId, ClassType, SourceType, UpperType};
 use crate::span::Span;
@@ -42,11 +42,11 @@ use super::member::{FoundField, NamedField, NamedVariable};
 use super::scope;
 use super::subtyping::{boxed_value, uses_library};
 use super::{
-    ASSERTIONS_DISABLED, Arguments, CallReceiver, ClassContext, ConstructorCall, ConstructorId,
-    ConstructorInfo, DeclaredField, EnclosingInstance, ExprFacts, FieldAccess, FieldFacts, FieldId,
-    FieldInfo, Finality, Jump, LocalId, LocalInfo, MemberOrder, MethodHeader, MethodInfo,
-    ResolvedCall, ResolvedInvocation, ResolvedVar, SelectedField, SwitchDispatch, SwitchPlan,
-    java_string_hash, resolve_declared_type,
+    Arguments, CallReceiver, ClassContext, ConstructorCall, ConstructorId, ConstructorInfo,
+    DeclaredField, EnclosingInstance, ExprFacts, FieldAccess, FieldFacts, FieldId, FieldInfo,
+    Finality, Jump, LocalId, LocalInfo, MemberOrder, MethodHeader, MethodInfo, ResolvedCall,
+    ResolvedInvocation, ResolvedVar, SelectedField, SwitchDispatch, SwitchPlan, java_string_hash,
+    resolve_declared_type,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -704,13 +704,15 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 (DeclaredField::Library(id), ty)
             }
         };
-        // The class file names the field as a member of `owner`, which can have or inherit a
-        // synthetic field with this name and type.
-        if *name.text == *ASSERTIONS_DISABLED
-            && ty.is_boolean()
+        // The class file names the field as a member of `owner`. It does not name a constant.
+        if self.field_constant(id).is_none()
             && !field.place().declaring().is_same(classes.record(owner)?)
+            && is_behind_synthetic(classes.supertypes(owner)?, field.record())
         {
-            let message = format!("an inherited field `{ASSERTIONS_DISABLED}` is unsupported");
+            let message = format!(
+                "the field `{}` behind a synthetic field of a class file is unsupported",
+                name.text
+            );
             return Err(Diagnostic::unsupported_semantic(name.span, message).into());
         }
         let selected = SelectedField {

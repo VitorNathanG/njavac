@@ -2240,6 +2240,68 @@ public class InheritedOuterField {
 - Required `njavac` behavior: accept the program and print `true`.
 - Current `njavac` status: implemented (`corpus/divergences/InheritedOuterField.java`).
 
+#### Declared Field Conflicts With the Synthetic Field for Assertions (JLS 25 §3.8, §14.10)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: JLS 25 §3.8 permits `$assertionsDisabled` as the name of a field, and §14.10 forbids no class with an assertion to declare or inherit it.
+- Minimal reproducer (`AssertionFieldOfSuperclass.java`):
+
+```java
+public class AssertionFieldOfSuperclass {
+    static class Base {
+        static boolean $assertionsDisabled = true;
+    }
+
+    static class Checked extends Base { // javac: error
+        static int half(int value) {
+            assert value % 2 == 0 : value;
+            return value / 2;
+        }
+    }
+
+    public static void main(String[] args) {
+        System.out.println(Checked.half(4) + " " + Checked.$assertionsDisabled);
+        Checked.$assertionsDisabled = false;
+        System.out.println(Checked.half(5) + " " + Base.$assertionsDisabled);
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `1` with `the symbol $assertionsDisabled conflicts with a compiler-synthesized symbol in Base`. If `Checked` itself declares the `boolean` field, `javac` refuses the program too.
+- Required `njavac` behavior: accept the program and print `2 true` and `2 false`.
+- Current `njavac` status: implemented (`corpus/divergences/AssertionFieldOfSuperclass.java`).
+
+#### Field of an Interface Replaced by the Synthetic Field for Assertions (JLS 25 §8.3, §13.1)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: `Checked` inherits the fields of `Flags` (JLS 25 §8.3), and `Checked.$assertionsDisabled` denotes the inherited one.
+- Minimal reproducer (`AssertionFieldOfInterface.java`):
+
+```java
+public class AssertionFieldOfInterface {
+    interface Flags {
+        boolean $assertionsDisabled = Boolean.parseBoolean("false");
+        boolean $assertionsDisabled$1 = Boolean.parseBoolean("false");
+    }
+
+    static class Checked implements Flags {
+        static int half(int value) {
+            assert value % 2 == 0 : value;
+            return value / 2;
+        }
+    }
+
+    public static void main(String[] args) {
+        System.out.println(Checked.half(5));
+        System.out.println(Checked.$assertionsDisabled + " " + Checked.$assertionsDisabled$1);
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`. `Checked` gets a synthetic field `$assertionsDisabled`, and the reference `Checked.$assertionsDisabled` finds it instead of the one of `Flags`. Without `-ea` the program prints `true false` in the second line.
+- Required `njavac` behavior: print `2` and `false false` without `-ea`. With `-ea`, `Checked.half(5)` throws an `AssertionError`, and the two fields still have the value `false`.
+- Current `njavac` status: implemented (`corpus/divergences/AssertionFieldOfInterface.java`).
+
 #### Compiler Crash on a Local Class That Extends a Later Capturing Class in a Constructor (JLS 25 §8.1.3, §14.3)
 
 - OpenJDK JBS: None confirmed.

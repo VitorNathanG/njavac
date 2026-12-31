@@ -2,10 +2,10 @@
 
 use super::MethodAnalyzer;
 use crate::ast::{ExprArena, ExprId};
-use crate::diagnostic::{Diagnostic, SemaResult};
+use crate::diagnostic::SemaResult;
 use crate::library::{JAVA_LANG_ASSERTION_ERROR, JAVA_LANG_THROWABLE};
 use crate::primitive::PrimitiveType;
-use crate::sema::{ASSERTIONS_DISABLED, Parameters, ResolvedInvocation};
+use crate::sema::{Parameters, ResolvedInvocation};
 use crate::source_type::SourceType;
 use crate::span::Span;
 use crate::types::Type;
@@ -28,16 +28,6 @@ impl MethodAnalyzer<'_, '_, '_> {
             parameters.push(message_parameter(ty));
         }
 
-        if self
-            .class
-            .own_fields()
-            .any(|it| it.name == ASSERTIONS_DISABLED && it.source_type.is_boolean())
-        {
-            let message = format!(
-                "an assertion beside a `boolean` field `{ASSERTIONS_DISABLED}` is unsupported"
-            );
-            return Err(Diagnostic::unsupported_semantic(span, message).into());
-        }
         let classes = self.class.classes;
         let error = classes.class_type(JAVA_LANG_ASSERTION_ERROR)?;
         // The code throws a value of this type.

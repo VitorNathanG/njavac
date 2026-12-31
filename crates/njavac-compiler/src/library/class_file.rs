@@ -71,8 +71,10 @@ pub(crate) struct ClassFileRecord {
     pub(crate) signature: Option<ClassSignature>,
     /// Those of a source class are not known before its supertypes.
     members: OnceLock<DeclaredMembers>,
+    /// The synthetic fields, which source code cannot name but the JVM finds.
+    pub(crate) synthetic_fields: Vec<FieldRecord>,
     /// The synthetic methods, which source code cannot name but the JVM finds.
-    pub(crate) synthetic: Vec<MethodRecord>,
+    pub(crate) synthetic_methods: Vec<MethodRecord>,
     /// The bridges of a source class, once they are known.
     pub(crate) source_bridges: OnceLock<Vec<MethodRecord>>,
     pub(crate) inner_classes: Vec<InnerClassRecord>,
@@ -342,7 +344,8 @@ impl ClassFileRecord {
             interfaces: Vec::new(),
             signature: None,
             members: DeclaredMembers::new(Vec::new(), methods.collect()).into(),
-            synthetic: Vec::new(),
+            synthetic_fields: Vec::new(),
+            synthetic_methods: Vec::new(),
             source_bridges: OnceLock::new(),
             inner_classes: Vec::new(),
             top_level: None,
@@ -424,7 +427,7 @@ impl ClassFileRecord {
     /// The synthetic methods and the bridges of a source class.
     pub(crate) fn undeclared_methods(&self) -> impl Iterator<Item = &MethodRecord> {
         let source_bridges = self.source_bridges.get().into_iter().flatten();
-        self.synthetic.iter().chain(source_bridges)
+        self.synthetic_methods.iter().chain(source_bridges)
     }
 
     /// A source class or an induced one, whose members are not set yet.
@@ -444,7 +447,8 @@ impl ClassFileRecord {
             interfaces,
             signature: None,
             members: OnceLock::new(),
-            synthetic: Vec::new(),
+            synthetic_fields: Vec::new(),
+            synthetic_methods: Vec::new(),
             source_bridges: OnceLock::new(),
             inner_classes: nesting.inner_classes,
             top_level: Some(nesting.top_level),
@@ -844,8 +848,10 @@ pub(super) fn read_class(file: &[u8], origin: Origin) -> Decoded<ClassFileRecord
     if has_duplicate(methods.iter().map(|it| (&*it.name, &*it.descriptor))) {
         return Err("the class file repeats a method".into());
     }
-    fields.retain(|it| it.flags & ACC_SYNTHETIC == 0);
-    let (synthetic, mut methods): (Vec<_>, Vec<_>) = methods
+    let (synthetic_fields, fields) = fields
+        .into_iter()
+        .partition(|it| it.flags & ACC_SYNTHETIC != 0);
+    let (synthetic_methods, mut methods): (Vec<_>, Vec<_>) = methods
         .into_iter()
         .partition(|it| it.flags & ACC_SYNTHETIC != 0);
     let mut class = ClassFileRecord {
@@ -856,7 +862,8 @@ pub(super) fn read_class(file: &[u8], origin: Origin) -> Decoded<ClassFileRecord
         interfaces,
         signature: None,
         members: OnceLock::new(),
-        synthetic,
+        synthetic_fields,
+        synthetic_methods,
         source_bridges: OnceLock::new(),
         inner_classes: Vec::new(),
         top_level: None,

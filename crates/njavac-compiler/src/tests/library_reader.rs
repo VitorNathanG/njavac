@@ -182,7 +182,7 @@ fn the_method_that_a_bridge_calls_is_recognized() {
         let root = Root::with(&[class]);
         let record = root.library(&["d"]).find("p/Sample");
         let record = record.unwrap().unwrap();
-        let mut methods = record.synthetic.iter().chain(record.methods());
+        let mut methods = record.synthetic_methods.iter().chain(record.methods());
         let call = methods.next().unwrap().call.clone();
         call.map(|it| (it.start, it.descriptor))
     };
