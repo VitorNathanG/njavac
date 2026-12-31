@@ -1,8 +1,8 @@
-//! The methods of each class file, with those that the source does not declare, and the fields
-//! that the compiler adds.
+//! The content of each class file: the supertypes, the nest, the fields and the methods, with
+//! what the source does not declare.
 //!
-//! This stage applies the rules of the Java language about which methods a class file has
-//! and what they contain: implicit constructors, instance initializers in constructors,
+//! This stage applies the rules of the Java language about which fields and methods a class file
+//! has and what the methods contain: implicit constructors, instance initializers in constructors,
 //! `<clinit>`, bridge methods, and accessors. A body is a list of statements: those of the
 //! source, which stay in the syntax tree, and generated ones. The next stage also asks this
 //! one for the calls that compute a string concatenation when it reaches it, and whether code
@@ -25,26 +25,50 @@ use crate::ast::{
 };
 use crate::library::{ACC_BRIDGE, ACC_FINAL, ACC_MANDATED, ACC_PRIVATE, ACC_STATIC, ACC_SYNTHETIC};
 use crate::sema::{
-    Accessor, Analysis, Bridge, ClassAnalysis, ConstructorCall, ConstructorInfo, FieldInfo,
-    InvocationMode, MethodHeader, MethodInfo, ParameterIndex, ParameterRole, Parameters,
+    Accessor, Analysis, Bridge, ClassAnalysis, CompileConstant, ConstructorCall, ConstructorInfo,
+    FieldInfo, InvocationMode, MethodHeader, MethodInfo, ParameterIndex, ParameterRole, Parameters,
     ResolvedCall, ResolvedInvocation,
 };
-use crate::source_type::{ClassId, SourceType};
+use crate::source_type::{ClassId, ClassType, SourceType};
 use crate::span::Span;
-use crate::types::Type;
+use crate::types::{ClassTable, Type};
 
-/// A class with the methods of its class file.
+/// What this stage decides about a class file.
 pub struct LoweredClass<'a> {
-    pub(crate) class: &'a Class,
-    pub(crate) info: &'a ClassAnalysis,
-    /// What [`Statement::InstanceInitializers`] runs, in textual order.
-    pub(crate) instance_initializers: Vec<Initializer<'a>>,
-    /// In the order of the class file, after the fields of the source.
-    pub(crate) generated_fields: Vec<GeneratedField<'a>>,
+    /// The position of the source unit that the class file names.
+    pub(crate) unit: usize,
+    /// The position of errors about the whole class.
+    pub(crate) span: Span,
+    pub(crate) ty: ClassType,
+    /// Those of the class file, without `ACC_SUPER`.
+    pub(crate) flags: u16,
+    pub(crate) superclass: ClassType,
+    pub(crate) interfaces: Vec<ClassType>,
+    pub(crate) nest: Nest,
     /// For a local or anonymous class.
     pub(crate) enclosing_method: Option<EnclosingMethod<'a>>,
     /// In the order of the class file.
+    pub(crate) fields: Vec<LoweredField<'a>>,
+    /// What [`Statement::InstanceInitializers`] runs, in textual order.
+    pub(crate) instance_initializers: Vec<Initializer<'a>>,
+    /// In the order of the class file.
     pub(crate) methods: Vec<LoweredMethod<'a>>,
+}
+
+/// The part of a class in its nest (JVMS 25 §5.4.4).
+pub(crate) enum Nest {
+    /// It is the host of the other members, if there are any.
+    Host(Vec<ClassType>),
+    /// It is a member of the nest of this host.
+    Member(ClassType),
+}
+
+pub(crate) struct LoweredField<'a> {
+    pub(crate) flags: u16,
+    pub(crate) name: &'a str,
+    pub(crate) ty: Type,
+    /// The value of a constant variable.
+    pub(crate) constant: Option<&'a CompileConstant>,
 }
 
 /// Where the declaration of a local or anonymous class is (JVMS 25 §4.7.7).
@@ -94,8 +118,8 @@ pub(crate) enum Statement<'a> {
     /// Statements of the source in the scope of the method.
     Source(&'a [Stmt]),
     StaticInitializer(Initializer<'a>),
-    /// Run the instance initializers of the class.
-    InstanceInitializers,
+    /// Run the instance initializers of the class, which have this analysis.
+    InstanceInitializers(&'a MethodInfo),
     ConstructorCall(ConstructorCallStatement<'a>),
     /// Errors about it have the position of the method.
     Generated {
@@ -157,7 +181,7 @@ pub(crate) enum End {
     Unreachable,
 }
 
-/// Decide the methods of each class, in the order of the program.
+/// Decide the content of each class file, in the order of the program.
 pub fn desugar<'a>(program: &'a Program, analysis: &'a Analysis<'_>) -> Vec<LoweredClass<'a>> {
     let analyses = analysis.class_analyses();
     assert_eq!(program.classes.len(), analyses.len());
@@ -274,14 +298,53 @@ fn desugar_class<'a>(
             }),
         });
     }
+    let classes = analysis.classes();
+    let parents = classes.parents(info.id);
     LoweredClass {
-        class,
-        info,
-        instance_initializers,
-        generated_fields: generated::generated_fields(class, info, analysis),
+        unit: class.unit,
+        span: class.name_span,
+        ty: ClassType::Source(info.id),
+        flags: classes.access_flags(info.id),
+        superclass: parents.superclass,
+        interfaces: parents.interfaces.clone(),
+        nest: nest(classes, info.id),
         enclosing_method: None,
+        fields: fields_of(class, info, analysis),
+        instance_initializers,
         methods,
     }
+}
+
+fn nest(classes: &ClassTable<'_>, class: ClassId) -> Nest {
+    let host = classes.outermost(class);
+    if host == class {
+        let members = classes.classes_inside(class);
+        Nest::Host(members.map(ClassType::Source).collect())
+    } else {
+        Nest::Member(ClassType::Source(host))
+    }
+}
+
+/// The fields of the source, and then those that the compiler adds.
+fn fields_of<'a>(
+    class: &Class,
+    info: &'a ClassAnalysis,
+    analysis: &'a Analysis<'_>,
+) -> Vec<LoweredField<'a>> {
+    let declared = analysis.class_fields(info).map(|it| LoweredField {
+        flags: it.flags(),
+        name: &it.name,
+        ty: it.ty,
+        constant: it.constant_value(),
+    });
+    let generated = generated::generated_fields(class, info, analysis);
+    let generated = generated.into_iter().map(|it| LoweredField {
+        flags: it.flags,
+        name: it.name,
+        ty: it.ty,
+        constant: None,
+    });
+    declared.chain(generated).collect()
 }
 
 /// The initializers of a field declaration, whose fields are the next ones of `fields`. Each
@@ -406,7 +469,7 @@ fn constructor<'a>(
     }
     statements.push(Statement::ConstructorCall(call));
     if calls_superclass {
-        statements.push(Statement::InstanceInitializers);
+        statements.push(Statement::InstanceInitializers(&class_info.instance_init));
     }
     statements.push(Statement::Source(source));
     let parameter_flags = if outer.is_some() {

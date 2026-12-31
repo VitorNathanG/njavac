@@ -67,7 +67,7 @@ impl Printer<'_> {
                 let text = self.text(*span);
                 format!("call {text} @{line} ({paren_line:?}){arguments}{qualifier}")
             }
-            Statement::InstanceInitializers => "initializers".to_owned(),
+            Statement::InstanceInitializers(_) => "initializers".to_owned(),
             Statement::StaticInitializer(it) => self.initializer(it),
             Statement::Source(stmts) => {
                 let is_call = |kind: &StmtKind| matches!(kind, StmtKind::ConstructorCall { .. });

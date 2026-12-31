@@ -34,7 +34,7 @@ use crate::span::Span;
 use crate::types::Type;
 
 use super::CodegenError;
-use super::assembler::{Emitter, TryRange};
+use super::assembler::{Emitter, ThisClass, TryRange};
 use super::instruction::*;
 use super::stack::StackValue;
 
@@ -86,12 +86,6 @@ pub(super) struct ClassSource<'a> {
     pub(super) lowered: &'a LoweredClass<'a>,
 }
 
-impl ClassSource<'_> {
-    fn this_class(self) -> ClassType {
-        ClassType::Source(self.lowered.info.id)
-    }
-}
-
 fn stack_value(ty: Type) -> StackValue {
     StackValue::from_type(ty).expect("void used as an operand-stack value")
 }
@@ -138,7 +132,7 @@ fn gen_body(
 ) -> CompileResult<Option<CodeAttribute>> {
     let this = match body.kind {
         BodyKind::Static => None,
-        BodyKind::Instance => Some(StackValue::Class(source.this_class())),
+        BodyKind::Instance => Some(StackValue::Class(source.lowered.ty)),
         BodyKind::Constructor => Some(StackValue::UninitializedThis),
     };
     let no_locals = MethodInfo::default();
@@ -163,7 +157,7 @@ fn gen_body(
                     });
                 }
             }
-            Statement::InstanceInitializers => g.gen_instance_initializers()?,
+            Statement::InstanceInitializers(info) => g.gen_instance_initializers(info)?,
             Statement::ConstructorCall(call) => {
                 g.mark_line(call.line);
                 g.gen_constructor_call(call, body)
@@ -258,8 +252,6 @@ struct Gen<'a, 'm> {
     return_type: Type,
     this_class: ClassType,
     instance_initializers: &'m [Initializer<'m>],
-    /// The analysis of the instance initializers.
-    instance_init: &'m MethodInfo,
     analysis: &'m Analysis<'m>,
     info: &'a MethodInfo,
     exprs: &'m ExprArena,
@@ -285,7 +277,10 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
     ) -> Self {
         let (emitter, parameter_slots) = Emitter::new(
             source.analysis.classes(),
-            source.this_class(),
+            ThisClass {
+                ty: source.lowered.ty,
+                superclass: source.lowered.superclass,
+            },
             this,
             body.parameters.types().iter().copied(),
         );
@@ -300,9 +295,8 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
             lowering,
             span: body.span,
             return_type: body.return_type,
-            this_class: source.this_class(),
+            this_class: source.lowered.ty,
             instance_initializers: &source.lowered.instance_initializers,
-            instance_init: &source.lowered.info.instance_init,
             analysis: source.analysis,
             info,
             exprs: &source.program.exprs,
@@ -368,10 +362,9 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
 }
 
 impl<'a, 'm: 'a> Gen<'a, 'm> {
-    /// Emit the instance initializers of the class. Their locals follow the parameters of
-    /// the constructor.
-    fn gen_instance_initializers(&mut self) -> CompileResult<()> {
-        let info = self.instance_init;
+    /// Emit the instance initializers of the class, which have the analysis `info`. Their locals
+    /// follow the parameters of the constructor.
+    fn gen_instance_initializers(&mut self, info: &'a MethodInfo) -> CompileResult<()> {
         let constructor_info = std::mem::replace(&mut self.info, info);
         let slots = vec![None; info.locals.len()];
         let constructor_slots = std::mem::replace(&mut self.slots, slots);

@@ -26,13 +26,17 @@ use crate::classfile::{
     Attribute, ClassFile, ClassfileError, ConstantPool, ConstantValueEntry, Field, InnerClass,
     NestedClasses,
 };
-use crate::desugar::{EnclosingMethod, LoweredClass};
+use crate::desugar::{EnclosingMethod, LoweredClass, LoweredField, Nest};
 use crate::diagnostic::{CompileResult, Diagnostic, UnitDiagnostic};
-use crate::library::InnerClassRecord;
+use crate::library::{ACC_INTERFACE, InnerClassRecord};
 use crate::sema::{Analysis, CompileConstant, PrimitiveConstant};
 use crate::span::Span;
+use crate::types::ClassTable;
 
 use lowering::ClassSource;
+
+/// The flag of each class file of a class, which `invokespecial` once needed (JVMS 25 §4.1).
+const ACC_SUPER: u16 = 0x0020;
 
 #[cfg(test)]
 pub(crate) use test_decoder::{DecodedInsn, decode_instructions_with_pc};
@@ -147,7 +151,7 @@ pub fn plan(
                 lowered,
             };
             plan_class(source, Rc::clone(&nested_classes))
-                .map_err(|diagnostic| diagnostic.in_unit(lowered.class.unit))
+                .map_err(|diagnostic| diagnostic.in_unit(lowered.unit))
         })
         .collect()
 }
@@ -159,110 +163,83 @@ fn plan_class(
     let ClassSource {
         analysis, lowered, ..
     } = source;
-    let LoweredClass { class, info, .. } = *lowered;
+    let classes = analysis.classes();
     let mut lowering = lowering::ClassLowering::new();
 
-    let class_fields = analysis.class_fields(info);
-    let mut fields = Vec::with_capacity(class_fields.len());
-    for field in class_fields {
-        let access_flags = field.flags();
-        let mut descriptor = String::new();
-        field
-            .ty
-            .write_descriptor(analysis.classes(), &mut descriptor);
-        let cf_field = if let Some(constant) = field.constant_value() {
-            let entry = match constant {
-                CompileConstant::Primitive(PrimitiveConstant::Int(v)) => {
-                    ConstantValueEntry::Integer(*v)
-                }
-                CompileConstant::Primitive(PrimitiveConstant::Char(v)) => {
-                    ConstantValueEntry::Integer(i32::from(*v))
-                }
-                CompileConstant::Primitive(PrimitiveConstant::Boolean(v)) => {
-                    ConstantValueEntry::Integer(i32::from(*v))
-                }
-                CompileConstant::Primitive(PrimitiveConstant::Long(v)) => {
-                    ConstantValueEntry::Long(*v)
-                }
-                CompileConstant::Primitive(PrimitiveConstant::Float(bits)) => {
-                    ConstantValueEntry::Float(*bits)
-                }
-                CompileConstant::Primitive(PrimitiveConstant::Double(bits)) => {
-                    ConstantValueEntry::Double(*bits)
-                }
-                CompileConstant::String(s) => ConstantValueEntry::String(s.clone()),
-            };
-            Field::with_constant_value(access_flags, field.name.clone(), descriptor, entry)
-        } else {
-            Field::new(access_flags, field.name.clone(), descriptor)
-        };
-        fields.push(cf_field);
-    }
-
-    for field in &lowered.generated_fields {
-        let mut descriptor = String::new();
-        field
-            .ty
-            .write_descriptor(analysis.classes(), &mut descriptor);
-        fields.push(Field::new(field.flags, field.name.to_owned(), descriptor));
-    }
-
+    let fields = lowered.fields.iter().map(|it| field(it, classes)).collect();
     let mut methods = Vec::with_capacity(lowered.methods.len());
     for method in &lowered.methods {
         methods.extend(lowering::gen_method(&mut lowering, source, method)?);
     }
 
     let (cp, bootstrap_methods) = lowering.into_parts();
-    let acc_super = if class.is_interface() { 0 } else { 0x0020 };
+    let name = lowered.ty.internal_name(classes);
+    let is_interface = lowered.flags & ACC_INTERFACE != 0;
     let mut class_file = ClassFile::new(
-        analysis.classes().access_flags(info.id) | acc_super,
-        analysis.classes().internal_name(info.id).to_owned(),
-        analysis
-            .classes()
-            .superclass(info.id)
-            .internal_name(analysis.classes()),
+        lowered.flags | if is_interface { 0 } else { ACC_SUPER },
+        name.to_owned(),
+        lowered.superclass.internal_name(classes),
         fields,
         methods,
-        analysis.source_file(class),
+        analysis.source_file(lowered.unit),
     );
     if !bootstrap_methods.is_empty() {
         class_file
             .attributes
             .push(Attribute::BootstrapMethods(bootstrap_methods));
     }
-    let classes = analysis.classes();
     if let Some(EnclosingMethod { class, method }) = lowered.enclosing_method {
         class_file.attributes.push(Attribute::EnclosingMethod {
             class: classes.internal_name(class).to_owned(),
             method: method.map(|it| (it.name.clone(), it.descriptor.clone())),
         });
     }
-    let nest_host = classes.outermost(info.id);
-    if nest_host != info.id {
-        let host = classes.internal_name(nest_host).to_owned();
-        class_file.attributes.push(Attribute::NestHost(host));
-    } else {
-        let members = classes.classes_inside(info.id);
-        let members: Vec<_> = members
-            .map(|it| classes.internal_name(it).to_owned())
-            .collect();
-        if !members.is_empty() {
-            let members = Attribute::NestMembers(members);
+    match &lowered.nest {
+        Nest::Member(host) => {
+            let host = host.internal_name(classes).to_owned();
+            class_file.attributes.push(Attribute::NestHost(host));
+        }
+        Nest::Host(members) if members.is_empty() => {}
+        Nest::Host(members) => {
+            let members = members
+                .iter()
+                .map(|it| it.internal_name(classes).to_owned());
+            let members = Attribute::NestMembers(members.collect());
             class_file.attributes.push(members);
         }
     }
     class_file.nested_classes = nested_classes;
-    let interfaces = &analysis.classes().parents(info.id).interfaces;
-    let interfaces = interfaces.iter();
-    let interfaces = interfaces.map(|it| it.internal_name(analysis.classes()).to_owned());
+    let interfaces = lowered.interfaces.iter();
+    let interfaces = interfaces.map(|it| it.internal_name(classes).to_owned());
     class_file.interfaces = interfaces.collect();
     Ok(ClassPlan {
-        unit: class.unit,
-        name: analysis.classes().internal_name(info.id).replace('/', "."),
-        class_span: class.name_span,
+        unit: lowered.unit,
+        name: name.replace('/', "."),
+        class_span: lowered.span,
         class_file,
         constant_pool: cp,
     })
+}
+
+fn field(field: &LoweredField<'_>, classes: &ClassTable<'_>) -> Field {
+    let mut descriptor = String::new();
+    field.ty.write_descriptor(classes, &mut descriptor);
+    let name = field.name.to_owned();
+    let Some(constant) = field.constant else {
+        return Field::new(field.flags, name, descriptor);
+    };
+    let value = match constant {
+        CompileConstant::Primitive(constant) => match *constant {
+            PrimitiveConstant::Int(v) => ConstantValueEntry::Integer(v),
+            PrimitiveConstant::Char(v) => ConstantValueEntry::Integer(i32::from(v)),
+            PrimitiveConstant::Boolean(v) => ConstantValueEntry::Integer(i32::from(v)),
+            PrimitiveConstant::Long(v) => ConstantValueEntry::Long(v),
+            PrimitiveConstant::Float(bits) => ConstantValueEntry::Float(bits),
+            PrimitiveConstant::Double(bits) => ConstantValueEntry::Double(bits),
+        },
+        CompileConstant::String(v) => ConstantValueEntry::String(v.clone()),
+    };
+    Field::with_constant_value(field.flags, name, descriptor, value)
 }
 
 #[cfg(test)]

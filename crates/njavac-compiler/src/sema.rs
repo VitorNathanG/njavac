@@ -2619,9 +2619,9 @@ impl<'l> Analysis<'l> {
         self.arena_identity
     }
 
-    /// The basename of the source unit that declares `class`.
-    pub(crate) fn source_file(&self, class: &Class) -> &str {
-        &self.source_files[class.unit]
+    /// The name of the file with the source unit at the position `unit`.
+    pub(crate) fn source_file(&self, unit: usize) -> &str {
+        &self.source_files[unit]
     }
 
     pub fn field(&self, id: FieldId) -> &FieldInfo {

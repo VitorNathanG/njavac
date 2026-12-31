@@ -238,7 +238,7 @@ impl OperandStack {
     /// this class, or `this` in a constructor of `this_class`.
     fn construct(
         &mut self,
-        this_class: ClassType,
+        this_class: ThisClass,
         class: ClassType,
         parameters: &[StackValue],
         classes: &ClassTable<'_>,
@@ -251,11 +251,8 @@ impl OperandStack {
         let (is_constructible, constructed) = match object {
             StackValue::Uninitialized { class: created, .. } => (created == class, created),
             StackValue::UninitializedThis => {
-                let superclass = match this_class {
-                    ClassType::Source(this_class) => classes.superclass(this_class),
-                    _ => ClassType::Object,
-                };
-                (class == this_class || class == superclass, this_class)
+                let ThisClass { ty, superclass } = this_class;
+                (class == ty || class == superclass, ty)
             }
             _ => (false, class),
         };
@@ -641,14 +638,20 @@ struct LookupSwitchData {
     entries: Vec<(i32, Label)>,
 }
 
+/// The class that declares a method.
+#[derive(Clone, Copy)]
+pub(super) struct ThisClass {
+    pub(super) ty: ClassType,
+    pub(super) superclass: ClassType,
+}
+
 /// Symbolic per-method bytecode state. This is the single path for instruction
 /// recording, pending-line consumption, stack accounting, and the types of the locals
 /// and the reachability of the current position; `finish` owns
 /// per-branch relaxation, final layout, frame resolution, and encoding.
 pub(super) struct Emitter<'c> {
     classes: &'c ClassTable<'c>,
-    /// The class that declares the method.
-    this_class: ClassType,
+    this_class: ThisClass,
     instructions: Vec<Instruction>,
     labels: Vec<LabelBinding>,
     table_switches: Vec<TableSwitchData>,
@@ -675,7 +678,7 @@ impl<'c> Emitter<'c> {
     /// that of the current object `this`, if there is one.
     pub(super) fn new(
         classes: &'c ClassTable<'c>,
-        this_class: ClassType,
+        this_class: ThisClass,
         this: Option<StackValue>,
         parameters: impl Iterator<Item = Type>,
     ) -> (Self, Vec<u16>) {
@@ -846,7 +849,7 @@ impl<'c> Emitter<'c> {
                 )?;
             }
             EmissionTransfer::PutField { owner, value } => {
-                let this_class = self.this_class;
+                let this_class = self.this_class.ty;
                 self.stack
                     .put_field(this_class, owner, &value, self.classes, anchor);
             }
@@ -862,7 +865,7 @@ impl<'c> Emitter<'c> {
                     self.stack
                         .construct(this_class, class, &parameters, self.classes, anchor);
                 if object == StackValue::UninitializedThis {
-                    self.locals.set(0, StackValue::Class(this_class));
+                    self.locals.set(0, StackValue::Class(this_class.ty));
                 }
             }
             EmissionTransfer::CreateArray { dimensions, result } => {
@@ -1621,25 +1624,43 @@ mod tests {
 
     use super::*;
     use crate::codegen::instruction::{
-        AALOAD, AASTORE, ACONST_NULL, ARRAYLENGTH, BALOAD, BASTORE, CALOAD, CASTORE, DALOAD,
-        DASTORE, DCONST_0, DRETURN, DUP, DUP_X2, DUP2, DUP2_X2, FALOAD, FASTORE, FCONST_0, FRETURN,
-        I2L, IALOAD, IASTORE, ICONST_0, ICONST_1, IFEQ, IFNE, INVOKESTATIC, INVOKEVIRTUAL, IRETURN,
-        ISTORE, ISTORE_0, LALOAD, LASTORE, LCONST_0, LDC2_W, LNEG, LRETURN, LSHL, POP, POP2,
-        PrimitiveArrayCode, RETURN, SALOAD, SASTORE,
+        AALOAD, AASTORE, ACONST_NULL, ALOAD_0, ARRAYLENGTH, BALOAD, BASTORE, CALOAD, CASTORE,
+        DALOAD, DASTORE, DCONST_0, DRETURN, DUP, DUP_X2, DUP2, DUP2_X2, FALOAD, FASTORE, FCONST_0,
+        FRETURN, I2L, IALOAD, IASTORE, ICONST_0, ICONST_1, IFEQ, IFNE, INVOKESTATIC, INVOKEVIRTUAL,
+        IRETURN, ISTORE, ISTORE_0, LALOAD, LASTORE, LCONST_0, LDC2_W, LNEG, LRETURN, LSHL, POP,
+        POP2, PrimitiveArrayCode, RETURN, SALOAD, SASTORE,
     };
     use crate::sema::subtyping::least_upper_bound;
     use crate::source_type::SourceType;
     use crate::test_library::standard;
     use crate::types::{ArrayElement, ArrayType};
 
+    const OBJECT: ThisClass = ThisClass {
+        ty: ClassType::Object,
+        superclass: ClassType::Object,
+    };
+
     fn new_emitter() -> Emitter<'static> {
-        Emitter::new(
-            Box::leak(Box::default()),
-            ClassType::Object,
-            None,
-            std::iter::empty(),
-        )
-        .0
+        Emitter::new(Box::leak(Box::default()), OBJECT, None, std::iter::empty()).0
+    }
+
+    #[test]
+    fn a_constructor_calls_that_of_the_given_superclass() {
+        let mut classes = ClassTable::default();
+        let superclass = ClassType::Source(classes.declare("", "C", 0).unwrap());
+        let this_class = ThisClass {
+            ty: ClassType::String,
+            superclass,
+        };
+        let this = Some(StackValue::UninitializedThis);
+        let mut emitter = Emitter::new(&classes, this_class, this, std::iter::empty()).0;
+        emitter
+            .emit(Emission::push(Instruction::Simple(ALOAD_0), emitter.this()))
+            .unwrap();
+        emitter
+            .emit(Emission::construct(1, superclass, Vec::new()))
+            .unwrap();
+        assert_eq!(emitter.this(), StackValue::Class(ClassType::String));
     }
 
     #[test]
@@ -3466,7 +3487,7 @@ mod tests {
         widened: StackValue,
         stacks: [StackValue; 2],
     ) -> Vec<VerificationType> {
-        let mut emitter = Emitter::new(classes, ClassType::Object, None, std::iter::empty()).0;
+        let mut emitter = Emitter::new(classes, OBJECT, None, std::iter::empty()).0;
         let labels = stacks.map(|_| emitter.new_label());
         for (label, value) in labels.into_iter().zip(stacks) {
             emitter.stack.push(value).unwrap();
