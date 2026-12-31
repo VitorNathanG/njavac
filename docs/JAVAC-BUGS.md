@@ -155,6 +155,34 @@ class CapUnbox {
 - Required `njavac` behavior: allow narrowing reference conversion followed by unboxing whenever the source reference type has a narrowing reference conversion (§5.1.6.1) to the primitive's wrapper class (JLS 25 §5.5 restricts the `null` type separately to casts to reference types, keeping `(int) null` and `(boolean) null` as compile-time errors, while separately allowing unboxing (§5.1.8) optionally preceded by a widening reference conversion (§5.1.5) for wrapper-bounded type variables or intersections and optionally followed by a widening primitive conversion (§5.1.2), such as `(long) integerObj` or `(long) t` where `t` has type `T` with `<T extends Integer>`; see the paired spec-gap note below regarding `Comparable<? super Number>`).
 - Current `njavac` status: implemented for values of class files, such as a field of the type `Comparable<?>` or a value whose type is a type variable of a capture. Provably distinct type arguments are not refused yet. Types of the source with type arguments follow with Parameterized types in source in [Roadmap](ROADMAP.md).
 
+#### Cast to a Bound of a Type Variable Refused Beside a `final` Class (JLS 25 §4.10.2, §5.1.5, §5.5, §15.20.2, §15.21.3)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: a type variable is a subtype of each type in its bound (JLS 25 §4.10.2). A widening reference conversion leads from a subtype to its supertype (§5.1.5), and a casting context permits it (§5.5). A cast between the types makes `==` valid (§15.21.3), and one that is not unchecked makes `instanceof` valid (§15.20.2). That the bounds are a `final` class and an interface that this class does not implement changes none of these rules.
+- Minimal reproducer (`FinalBound.java`):
+
+```java
+public class FinalBound {
+    interface Named {}
+    static final class Plain {}
+
+    static <T extends Plain & Named> void use(T value, Plain plain) {
+        Plain assigned = value;
+        System.out.println((Plain) value);
+        System.out.println(value instanceof Named);
+        System.out.println(value == plain);
+    }
+
+    public static void main(String[] args) {
+        use(null, null);
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `1` with `incompatible types: T cannot be converted to Plain` for the cast, with the same error for `instanceof` and `Named`, and with `incomparable types` for `==`. Each of the three forms fails for both bounds. It accepts the assignment, and all of them if `Plain` implements `Named`. The same holds for the captured type variable of a value of a class file.
+- Required `njavac` behavior: accept the three expressions. The program then prints `null`, `false` and `true`.
+- Current `njavac` status: implemented for values of class files, verified by `CastToFinalBound` in `corpus/divergences/`. Type variables of the source follow with Generic declarations in [Roadmap](ROADMAP.md).
+
 #### Cast Accepted From a Sealed Type That Reaches a Class on Two Paths (JLS 25 §5.1.6.1, §5.5, §15.20.2)
 
 - OpenJDK JBS: None confirmed.
