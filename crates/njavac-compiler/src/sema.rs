@@ -2750,7 +2750,7 @@ fn resolve_type(
 ) -> SemaResult<SourceType> {
     let element: SourceElement = match base {
         TypeBase::Primitive(ty) => (*ty).into(),
-        TypeBase::Named(name) => scope.resolve_class_type(name, span)?.into(),
+        TypeBase::Class(class) => scope.resolve_class_type(class, span)?.into(),
     };
     let dims = u8::try_from(dims)
         .map_err(|_| Diagnostic::codegen(span, "array type exceeds JVM 255-dimension limit"))?;

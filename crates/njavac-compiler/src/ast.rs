@@ -52,6 +52,24 @@ impl QualifiedName {
     }
 }
 
+/// A class or interface as a type, such as `a.b.C` after `extends`. The name in `C.this`, which
+/// cannot have type arguments, is a `QualifiedName` instead.
+#[derive(Clone, Debug)]
+pub struct ClassTypeSyntax {
+    pub name: QualifiedName,
+}
+
+impl ClassTypeSyntax {
+    pub fn span(&self) -> Span {
+        self.name.span()
+    }
+
+    /// The last identifier.
+    pub fn simple_name(&self) -> &Name {
+        &self.name.name
+    }
+}
+
 #[derive(Debug)]
 pub enum Import {
     /// `import a.b.C;`
@@ -554,7 +572,7 @@ fn set_flag(flag: &mut bool, m: Modifier) -> Result<(), (Span, String)> {
 #[derive(Debug)]
 pub enum TypeBase {
     Primitive(PrimitiveType),
-    Named(QualifiedName),
+    Class(ClassTypeSyntax),
 }
 
 /// Unresolved syntactic type with array dimension count (`dims == 0` for non-arrays).
@@ -728,12 +746,12 @@ pub struct Class {
     pub name_span: Span,
     /// The type that `extends` names, or the class or interface before the arguments and the
     /// body of an anonymous class.
-    pub superclass: Option<QualifiedName>,
+    pub superclass: Option<ClassTypeSyntax>,
     /// Whether the class is that of `e.new In() { }`. The type of `e` decides then what
     /// `superclass` names.
     pub has_qualifier: bool,
     /// The types that `implements` names, or `extends` of an interface.
-    pub interfaces: Vec<QualifiedName>,
+    pub interfaces: Vec<ClassTypeSyntax>,
     /// Source line of the `class` or `interface` keyword, or of the `{` of an anonymous class,
     /// used by the implicit constructor and the bridge methods.
     pub line: u32,
@@ -863,7 +881,7 @@ pub struct MethodDecl {
     pub name: Name,
     pub params: Vec<Param>,
     /// The classes of the `throws` clause.
-    pub throws: Vec<QualifiedName>,
+    pub throws: Vec<ClassTypeSyntax>,
     pub body: MethodBody,
 }
 
@@ -874,7 +892,7 @@ pub struct ConstructorDecl {
     pub name_span: Span,
     pub params: Vec<Param>,
     /// The classes of the `throws` clause.
-    pub throws: Vec<QualifiedName>,
+    pub throws: Vec<ClassTypeSyntax>,
     /// Source line of the body's opening brace, used by an implicit `super()`.
     pub open_line: u32,
     pub body: Vec<Stmt>,
@@ -1046,7 +1064,7 @@ pub struct CatchClause {
     /// The line of `catch`.
     pub line: u32,
     pub is_final: bool,
-    pub classes: Vec<QualifiedName>,
+    pub classes: Vec<ClassTypeSyntax>,
     pub name: Name,
     pub block: Vec<Stmt>,
 }
@@ -1297,7 +1315,7 @@ pub enum VarInit {
 pub struct NewObjectExpr {
     /// The enclosing instance. With it, `class` is a simple name.
     pub qualifier: Option<ExprId>,
-    pub class: QualifiedName,
+    pub class: ClassTypeSyntax,
     pub args: Vec<ExprId>,
     /// The position in the program of the anonymous class that a body declares.
     pub body: Option<usize>,

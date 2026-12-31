@@ -24,10 +24,10 @@ mod type_lookahead;
 
 use crate::ast::{
     Annotation, ArrayInit, ArrayInitArena, ArrayInitId, Class, ClassKind, ClassMember,
-    ClassModifiers, ClassPlace, ConstructorDecl, ExprArena, ExprId, ExprKind, FieldDecl,
-    FieldDeclarator, FieldModifiers, Import, InitializerBlock, LocalKind, LocalPlace, MethodBody,
-    MethodDecl, MethodKind, MethodModifiers, Modifier, ModifierKind, Name, Param, Program,
-    QualifiedName, ReturnTypeSyntax, Stmt, StmtKind, TypeBase, TypeSyntax, Unit, VarInit,
+    ClassModifiers, ClassPlace, ClassTypeSyntax, ConstructorDecl, ExprArena, ExprId, ExprKind,
+    FieldDecl, FieldDeclarator, FieldModifiers, Import, InitializerBlock, LocalKind, LocalPlace,
+    MethodBody, MethodDecl, MethodKind, MethodModifiers, Modifier, ModifierKind, Name, Param,
+    Program, QualifiedName, ReturnTypeSyntax, Stmt, StmtKind, TypeBase, TypeSyntax, Unit, VarInit,
     Visibility, validate_constructor_modifiers, validate_no_duplicate_or_conflicting_access,
 };
 use crate::diagnostic::{CompileResult, Diagnostic, DiagnosticCode, UnitDiagnostic};
@@ -322,9 +322,9 @@ impl Parser {
         Ok(())
     }
 
-    // class -> modifiers `class` Name [ `extends` name ] [ `implements` names ] body
-    //        | modifiers `interface` Name [ `extends` names ] body
-    // names -> name { `,` name }
+    // class -> modifiers `class` Name [ `extends` class_type ] [ `implements` class_types ] body
+    //        | modifiers `interface` Name [ `extends` class_types ] body
+    // class_types -> class_type { `,` class_type }
     // body -> `{` { member | class | `;` } `}`
     /// The declaration after `modifiers`, which start at `start`. Return its position in the
     /// program.
@@ -372,7 +372,7 @@ impl Parser {
         }
         let superclass = if !is_interface && matches!(self.peek(), TokenKind::Extends) {
             self.bump();
-            Some(self.type_name()?)
+            Some(self.class_type()?)
         } else {
             None
         };
@@ -384,10 +384,10 @@ impl Parser {
         };
         if has_interfaces {
             self.bump();
-            interfaces.push(self.type_name()?);
+            interfaces.push(self.class_type()?);
             while matches!(self.peek(), TokenKind::Comma) {
                 self.bump();
-                interfaces.push(self.type_name()?);
+                interfaces.push(self.class_type()?);
             }
         }
         let is_local = place == ClassPlace::InBlock;
@@ -424,20 +424,20 @@ impl Parser {
     #[inline(never)]
     fn anonymous_class(
         &mut self,
-        name: &QualifiedName,
+        superclass: &ClassTypeSyntax,
         has_qualifier: bool,
     ) -> CompileResult<usize> {
         self.class_body(Class {
             unit: self.unit,
             outer: self.member.map(|it| it.class),
             local: Some(self.local_place(LocalKind::Anonymous)),
-            span: name.span(),
+            span: superclass.span(),
             is_static: false,
             visibility: Visibility::PackagePrivate,
             kind: ClassKind::Open,
-            name: format!("<anonymous {}>", name.name.text),
-            name_span: name.span(),
-            superclass: Some(name.clone()),
+            name: format!("<anonymous {}>", superclass.simple_name().text),
+            name_span: superclass.span(),
+            superclass: Some(superclass.clone()),
             has_qualifier,
             interfaces: Vec::new(),
             line: self.line(),
@@ -765,15 +765,15 @@ impl Parser {
         })
     }
 
-    // throws_clause -> [ 'throws' type_name (',' type_name)* ]
-    fn throws_clause(&mut self) -> CompileResult<Vec<QualifiedName>> {
+    // throws_clause -> [ 'throws' class_type (',' class_type)* ]
+    fn throws_clause(&mut self) -> CompileResult<Vec<ClassTypeSyntax>> {
         let mut classes = Vec::new();
         if matches!(self.peek(), TokenKind::Throws) {
             self.bump();
-            classes.push(self.type_name()?);
+            classes.push(self.class_type()?);
             while matches!(self.peek(), TokenKind::Comma) {
                 self.bump();
-                classes.push(self.type_name()?);
+                classes.push(self.class_type()?);
             }
         }
         Ok(classes)
@@ -815,16 +815,15 @@ impl Parser {
         Ok(ty)
     }
 
-    /// Parse a primitive keyword or a type name.
+    /// Parse a primitive keyword or a class type.
     fn parse_type_base(&mut self) -> CompileResult<TypeBase> {
         if is_primitive_type(self.peek()) {
             return Ok(TypeBase::Primitive(self.primitive_type()?));
         }
-        self.type_name().map(TypeBase::Named)
+        self.class_type().map(TypeBase::Class)
     }
 
-    /// Parse the name of a class or interface.
-    fn type_name(&mut self) -> CompileResult<QualifiedName> {
+    fn class_type(&mut self) -> CompileResult<ClassTypeSyntax> {
         let start = self.span();
         if !matches!(self.peek(), TokenKind::Ident(_)) {
             return Err(Diagnostic::parse(
@@ -841,7 +840,7 @@ impl Parser {
                 "parameterized type is unsupported",
             ));
         }
-        Ok(name)
+        Ok(ClassTypeSyntax { name })
     }
 
     /// Consume zero or more `[]` pairs and return their count, which saturates

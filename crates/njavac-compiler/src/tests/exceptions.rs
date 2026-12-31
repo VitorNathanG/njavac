@@ -589,7 +589,7 @@ fn a_clause_catches_exceptions_that_no_earlier_one_catches() {
         &[
             "void m() { try { e(); } catch (E|¦F x) { } }",
             "void m() { try { e(); } catch (F|¦E x) { } }",
-            "void m() { try { } catch (Error|RuntimeException|¦Error x) { } }",
+            "void m() { try { } catch (Error|RuntimeException|¦java.lang.Error x) { } }",
         ],
     );
     refuse_members(
@@ -605,6 +605,11 @@ fn a_clause_catches_exceptions_that_no_earlier_one_catches() {
         &library,
         "`U` has already been caught",
         &["void m() { try { } catch (RuntimeException x) { } catch (¦U x) { } }"],
+    );
+    refuse_members(
+        &library,
+        "`Error` has already been caught",
+        &["void m() { try { } catch (Error x) { } catch (¦java.lang.Error x) { } }"],
     );
 }
 

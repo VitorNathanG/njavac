@@ -1439,9 +1439,9 @@ mod tests {
     #[test]
     fn out_of_order_expr_ids_compile_without_stack_map() {
         use crate::ast::{
-            Class, ClassMember, ExprArena, ExprKind, LocalDecl, LocalDeclId, LocalDeclarator,
-            MethodBody, MethodDecl, MethodModifiers, Name, Param, QualifiedName, ReturnTypeSyntax,
-            Stmt, StmtKind, TypeBase, TypeSyntax,
+            Class, ClassMember, ClassTypeSyntax, ExprArena, ExprKind, LocalDecl, LocalDeclId,
+            LocalDeclarator, MethodBody, MethodDecl, MethodModifiers, Name, Param, QualifiedName,
+            ReturnTypeSyntax, Stmt, StmtKind, TypeBase, TypeSyntax,
         };
         use crate::primitive::PrimitiveType;
         use crate::sema::PrimitiveConstant;
@@ -1528,11 +1528,13 @@ mod tests {
                             span: Span::new(11, 15),
                         },
                         ty: TypeSyntax {
-                            base: TypeBase::Named(QualifiedName {
-                                qualifier: Vec::new(),
-                                name: Name {
-                                    text: "String".into(),
-                                    span: Span::new(6, 12),
+                            base: TypeBase::Class(ClassTypeSyntax {
+                                name: QualifiedName {
+                                    qualifier: Vec::new(),
+                                    name: Name {
+                                        text: "String".into(),
+                                        span: Span::new(6, 12),
+                                    },
                                 },
                             }),
                             dims: 1,

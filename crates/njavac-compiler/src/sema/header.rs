@@ -5,7 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use super::scope::{Scope, UnitScope};
-use crate::ast::{Class, QualifiedName};
+use crate::ast::{Class, ClassTypeSyntax};
 use crate::diagnostic::{CompileError, Diagnostic, HeaderError, SemaError, SemaResult};
 use crate::fxhash::FxHashSet;
 use crate::library::{
@@ -102,16 +102,13 @@ impl Header<'_> {
     }
 }
 
-/// The names in the clauses of `class`, each with the kind of type that it must name. The type
+/// The types in the clauses of `class`, each with the kind that it must have. The type
 /// before the body of an anonymous class can have both kinds.
-fn clauses(class: &Class) -> impl Iterator<Item = (Option<Kind>, &QualifiedName)> {
+fn clauses(class: &Class) -> impl Iterator<Item = (Option<Kind>, &ClassTypeSyntax)> {
     let of_superclass = (!class.is_anonymous()).then_some(Kind::Class);
-    let superclass = class
-        .superclass
-        .iter()
-        .map(move |name| (of_superclass, name));
+    let superclass = class.superclass.iter().map(move |ty| (of_superclass, ty));
     let interfaces = class.interfaces.iter();
-    let interfaces = interfaces.map(|name| (Some(Kind::Interface), name));
+    let interfaces = interfaces.map(|ty| (Some(Kind::Interface), ty));
     superclass.chain(interfaces)
 }
 
@@ -237,12 +234,12 @@ impl Headers<'_> {
         Diagnostic::unsupported_semantic(span, message).into()
     }
 
-    /// The first name in the clauses of `class`, or the name of a class without clauses.
+    /// The first type in the clauses of `class`, or the name of a class without clauses.
     fn span_of_clauses(&self, class: ClassId) -> Span {
         let class = &self.source_classes[class.index()];
         clauses(class)
             .next()
-            .map_or(class.name_span, |(_, name)| name.span())
+            .map_or(class.name_span, |(_, ty)| ty.span())
     }
 
     fn error_of(&self, class: ClassId, error: SemaError) -> CompileError {
@@ -318,8 +315,8 @@ impl Headers<'_> {
         }
         // Imports of imports would take exponential time, and their classes are resolved
         // later anyway.
-        let mut names = clauses(&self.source_classes[class.index()]);
-        if names.next().is_some() && self.import_depth.get() > 1 {
+        let mut types = clauses(&self.source_classes[class.index()]);
+        if types.next().is_some() && self.import_depth.get() > 1 {
             return Err(self.error_in(class, self.undecided(class), true));
         }
         let resolution = self.find(class)?;
@@ -549,18 +546,18 @@ impl Headers<'_> {
             }
             bodies = self.classes.bodies(outer)?;
         }
-        for (expected, name) in clauses(source) {
+        for (expected, ty) in clauses(source) {
             let group = self.completion.group.filter(|it| it.class == class);
             let parent = match group {
                 Some(group) => group.superclass,
-                None => self.resolve_parent(class, &bodies, name, is_provisional)?,
+                None => self.resolve_parent(class, &bodies, ty, is_provisional)?,
             };
-            let kind = self.check_parent(class, parent, expected, name)?;
+            let kind = self.check_parent(class, parent, expected, ty)?;
             match kind {
                 Kind::Class => parents.superclass = parent,
                 Kind::Interface if parents.interfaces.contains(&parent) => {
-                    let message = format!("`{}` is named twice", name.name.text);
-                    return Err(Diagnostic::semantic(name.span(), message).into());
+                    let message = format!("`{}` is named twice", ty.simple_name().text);
+                    return Err(Diagnostic::semantic(ty.span(), message).into());
                 }
                 Kind::Interface => parents.interfaces.push(parent),
             }
@@ -568,13 +565,13 @@ impl Headers<'_> {
         Ok(parents)
     }
 
-    /// The type that `name` in a clause of `class` names. `is_provisional` is set as in
+    /// The class of the type `ty` in a clause of `class`. `is_provisional` is set as in
     /// `find_parents`.
     fn resolve_parent(
         &self,
         class: ClassId,
         bodies: &[Body<'_>],
-        name: &QualifiedName,
+        ty: &ClassTypeSyntax,
         is_provisional: &Cell<bool>,
     ) -> SemaResult<ClassType> {
         let unit = &self.scopes[self.source_classes[class.index()].unit];
@@ -585,22 +582,22 @@ impl Headers<'_> {
             is_provisional: &Cell::new(false),
         };
         let scope = Scope::in_header(self.classes, unit, header, class, bodies);
-        let parent = scope.resolve_class(name, name.span());
+        let parent = scope.resolve_class(&ty.name, ty.span());
         is_provisional.set(is_provisional.get() || header.is_provisional.get());
         parent
     }
 
-    /// Check that `class` can extend or implement `parent`, called `name`. Return its kind,
+    /// Check that `class` can extend or implement `parent`, the class of `ty`. Return its kind,
     /// which must be the `expected` one.
     fn check_parent(
         &self,
         class: ClassId,
         parent: ClassType,
         expected: Option<Kind>,
-        name: &QualifiedName,
+        ty: &ClassTypeSyntax,
     ) -> SemaResult<Kind> {
-        let span = name.span();
-        let source_name = &name.name.text;
+        let span = ty.span();
+        let source_name = &ty.simple_name().text;
         let refuse = |reason: &str| {
             let message = format!("`{source_name}` {reason}");
             Err(Diagnostic::semantic(span, message).into())

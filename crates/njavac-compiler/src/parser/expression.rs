@@ -1,8 +1,9 @@
 use super::type_lookahead::TypeLookahead;
 use super::{Parser, check_type_name, is_primitive_type, primitive_type_of};
 use crate::ast::{
-    BinOp, CmpOp, ExprId, ExprKind, LogOp, Name, NewArrayExpr, NewArrayKind, NewObjectExpr,
-    QualifiedName, ReturnTypeSyntax, TypeBase, TypeSyntax, UnaryOp, UpdateForm, UpdateOp,
+    BinOp, ClassTypeSyntax, CmpOp, ExprId, ExprKind, LogOp, Name, NewArrayExpr, NewArrayKind,
+    NewObjectExpr, QualifiedName, ReturnTypeSyntax, TypeBase, TypeSyntax, UnaryOp, UpdateForm,
+    UpdateOp,
 };
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::lexer::TokenKind;
@@ -336,7 +337,7 @@ impl Parser {
         check_type_name(&name.name)?;
         let first = name.qualifier.first().unwrap_or(&name.name);
         let span = first.span.join(name.name.span);
-        self.class_literal_of_type(TypeBase::Named(name), span, anchor)
+        self.class_literal_of_type(TypeBase::Class(ClassTypeSyntax { name }), span, anchor)
     }
 
     #[inline(never)]
@@ -423,9 +424,11 @@ impl Parser {
         self.bump();
         let name = self.expect_name()?;
         check_type_name(&name)?;
-        let class = QualifiedName {
-            qualifier: Vec::new(),
-            name,
+        let class = ClassTypeSyntax {
+            name: QualifiedName {
+                qualifier: Vec::new(),
+                name,
+            },
         };
         self.new_object(Some(qualifier), class, anchor)
     }
@@ -434,7 +437,7 @@ impl Parser {
     fn new_object(
         &mut self,
         qualifier: Option<ExprId>,
-        class: QualifiedName,
+        class: ClassTypeSyntax,
         anchor: Anchor,
     ) -> CompileResult<ExprId> {
         let args = self.arguments()?;
@@ -498,7 +501,7 @@ impl Parser {
         Ok(args)
     }
 
-    // creation -> 'new' Name arguments | array_creation
+    // creation -> 'new' class_type arguments | array_creation
     // array_creation -> 'new' type ( ('[' expression ']')+ ('[' ']')* | ('[' ']')+ array_initializer )
     // Kept apart from `primary` so other operands do not pay for its frame.
     #[inline(never)]
@@ -507,7 +510,7 @@ impl Parser {
         let base = self.parse_type_base()?;
         let base_span = start.join(self.previous_span());
         let base = match base {
-            TypeBase::Named(class) if matches!(self.peek(), TokenKind::LParen) => {
+            TypeBase::Class(class) if matches!(self.peek(), TokenKind::LParen) => {
                 return self.new_object(None, class, anchor);
             }
             base => base,

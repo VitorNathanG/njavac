@@ -5,7 +5,7 @@ use super::library_member::{MemberView, record_bounds, record_lower_bound, type_
 use super::relation::CallTypes;
 use super::scope::Scope;
 use super::subtyping::{is_class_subtype, is_reference_subtype};
-use crate::ast::QualifiedName;
+use crate::ast::ClassTypeSyntax;
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::{
     GenericType, JAVA_LANG_THROWABLE, LibraryError, MethodPlace, MethodRecord, Supertype, View,
@@ -18,19 +18,22 @@ use std::iter;
 
 /// The types of a `throws` clause of the source.
 pub(super) fn resolve_clause(
-    throws: &[QualifiedName],
+    throws: &[ClassTypeSyntax],
     scope: Scope<'_>,
 ) -> SemaResult<Vec<SourceType>> {
-    let types = throws.iter().map(|name| resolve_exception(name, scope));
+    let types = throws.iter().map(|ty| resolve_exception(ty, scope));
     types.map(|it| it.map(SourceType::erased)).collect()
 }
 
-/// The class of exceptions that `name` denotes.
-pub(super) fn resolve_exception(name: &QualifiedName, scope: Scope<'_>) -> SemaResult<ClassType> {
-    let class = scope.resolve_class(name, name.span())?;
+/// The class of exceptions that `ty` denotes.
+pub(super) fn resolve_exception(ty: &ClassTypeSyntax, scope: Scope<'_>) -> SemaResult<ClassType> {
+    let class = scope.resolve_class_type(ty, ty.span())?.class;
     if !is_throwable(scope.classes, UpperType::erased(class))? {
-        let message = format!("`{}` is not a subclass of `Throwable`", name.name.text);
-        return Err(Diagnostic::semantic(name.span(), message).into());
+        let message = format!(
+            "`{}` is not a subclass of `Throwable`",
+            ty.simple_name().text
+        );
+        return Err(Diagnostic::semantic(ty.span(), message).into());
     }
     Ok(class)
 }

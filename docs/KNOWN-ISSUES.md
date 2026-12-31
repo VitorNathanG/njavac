@@ -769,7 +769,7 @@ Mitigation: each visit is one lookup or comparison. Remove when each step visits
 - If two files have names with `$` that look like generated ones, such as a local class `B$1` in `A` and a class `A$1B` around an anonymous one, the order of the files decides the numbers (Impact 2, Frequency 1).
 - A local or anonymous class of a sealed library class returns `NJS1001` instead of `NJS0001` if that class permits its binary name (Impact 1, Frequency 1).
 - If a sealed type of a class file permits a class file with the binary name of a local class, such as `A$1B`, a cast from the sealed type to an interface that no permitted class implements is accepted instead of refused with `NJS0001` (Impact 2, Frequency 1). Remove this when one lookup finds the class that a name in a class file means, which is never a local class.
-- `a.new In<>()` returns `NJP0001` instead of `NJP1001` (Impact 1, Frequency 1).
+- `a.new In<>()` and `a.new In<String>()` return `NJP0001` instead of `NJP1001` (Impact 1, Frequency 1).
 
 Evidence: executed reproducers. The frequencies are estimates over supported programs.
 

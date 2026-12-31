@@ -339,7 +339,9 @@ fn the_expression_has_the_type_of_the_class() {
         &[(
             SemanticError,
             "cannot assign `<anonymous Object>` to `Runnable`",
-            &["class A { Runnable f() { return ¦new Object() { public void run() {} }; } }"],
+            &[
+                "class A { Runnable f() { return ¦new java.lang.Object() { public void run() {} }; } }",
+            ],
         )],
     );
 }

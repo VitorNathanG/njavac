@@ -187,12 +187,13 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         let mut clauses: Vec<Vec<ClassType>> = Vec::with_capacity(catches.len());
         for clause in catches {
             let mut caught = Vec::with_capacity(clause.classes.len());
-            for name in &clause.classes {
-                let class = resolve_exception(name, self.scope)?;
+            for ty in &clause.classes {
+                let class = resolve_exception(ty, self.scope)?;
                 for &earlier in clauses.iter().flatten() {
                     if is_class_subtype(classes, class, earlier)? {
-                        let message = format!("`{}` has already been caught", name.name.text);
-                        return Err(Diagnostic::semantic(name.span(), message).into());
+                        let message =
+                            format!("`{}` has already been caught", ty.simple_name().text);
+                        return Err(Diagnostic::semantic(ty.span(), message).into());
                     }
                 }
                 for &other in &caught {
@@ -200,7 +201,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
                         || is_class_subtype(classes, other, class)?
                     {
                         return Err(Diagnostic::semantic(
-                            name.span(),
+                            ty.span(),
                             "the alternatives of a `catch` clause cannot be subclasses of each other",
                         )
                         .into());

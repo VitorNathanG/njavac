@@ -89,7 +89,7 @@ impl Handler {
         caught: Vec<ClassType>,
     ) -> SemaResult<Self> {
         let mut demands = Vec::new();
-        for (name, &class) in clause.classes.iter().zip(&caught) {
+        for (ty, &class) in clause.classes.iter().zip(&caught) {
             let is_common = matches!(
                 class.internal_name(classes),
                 "java/lang/Exception" | "java/lang/Throwable"
@@ -98,8 +98,8 @@ impl Handler {
             if !is_common && is_checked(classes, class)? {
                 demands.push(Demand {
                     class,
-                    name: name.name.text.clone(),
-                    span: name.span(),
+                    name: ty.simple_name().text.clone(),
+                    span: ty.span(),
                 });
             }
         }

@@ -36,7 +36,7 @@ impl MethodAnalyzer<'_, '_, '_> {
     ) -> SemaResult<SourceType> {
         let classes = self.class.classes;
         let class = classes.at(position);
-        let name = &new_object.class.name;
+        let name = new_object.class.simple_name();
         let place = classes.local_scope(class);
         let place = place.expect("an anonymous class has a place");
         // Only the classes in the constructor call itself are recorded as early.

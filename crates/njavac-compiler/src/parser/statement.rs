@@ -326,7 +326,7 @@ impl Parser {
         Ok((self.next_local_decl_id(), Resource::Variable(expr)))
     }
 
-    // `catch ([final] <type_name> {| <type_name>} name) <block>`
+    // `catch ([final] <class_type> {| <class_type>} name) <block>`
     fn catch_clause(&mut self) -> CompileResult<CatchClause> {
         let line = self.line();
         self.bump();
@@ -335,10 +335,10 @@ impl Parser {
         if is_final {
             self.bump();
         }
-        let mut classes = vec![self.type_name()?];
+        let mut classes = vec![self.class_type()?];
         while matches!(self.peek(), TokenKind::Pipe) {
             self.bump();
-            classes.push(self.type_name()?);
+            classes.push(self.class_type()?);
         }
         if matches!(self.peek(), TokenKind::Underscore) {
             return Err(Diagnostic::unsupported_syntax(

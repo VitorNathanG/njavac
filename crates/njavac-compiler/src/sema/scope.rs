@@ -5,7 +5,9 @@ use super::library_member::{member_classes, member_classes_among};
 use super::member::{Members, has_recorded_field};
 use super::relation::hidden_in;
 use super::static_import::StaticImport;
-use crate::ast::{Class, ExprArena, ExprId, ExprKind, Import, Name, QualifiedName, Unit};
+use crate::ast::{
+    Class, ClassTypeSyntax, ExprArena, ExprId, ExprKind, Import, Name, QualifiedName, Unit,
+};
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::fxhash::FxHashMap;
 use crate::library::{ACC_STATIC, Access, Body, InnerClassRecord, Library, Selection, View};
@@ -790,8 +792,8 @@ impl<'a> Scope<'a> {
         Ok(None)
     }
 
-    /// Resolve the name of a class where only a type can occur. The span is that of the
-    /// whole type.
+    /// Resolve the name of a class where no variable can occur. An error for an unknown class is
+    /// reported at `span`, and one for an unknown member of a class at the name of that member.
     pub(super) fn resolve_class(self, name: &QualifiedName, span: Span) -> SemaResult<ClassType> {
         let first = name.qualifier.first().unwrap_or(&name.name);
         let simple = self.find_simple(&first.text, first.span)?;
@@ -813,14 +815,15 @@ impl<'a> Scope<'a> {
         Ok(class)
     }
 
-    /// The type that the name of a class denotes where only a type can occur: a raw type if the
-    /// class is generic or an inner class of a raw type (JLS 25 §4.8).
+    /// The type that `ty`, which is no direct supertype of a class declaration, denotes: a raw type
+    /// if the class is generic or an inner class of a raw type (JLS 25 §4.8). The span is that of
+    /// the whole type.
     pub(super) fn resolve_class_type(
         self,
-        name: &QualifiedName,
+        ty: &ClassTypeSyntax,
         span: Span,
     ) -> SemaResult<ClassUse> {
-        Ok(ClassUse::erased(self.resolve_class(name, span)?))
+        Ok(ClassUse::erased(self.resolve_class(&ty.name, span)?))
     }
 
     /// The class that the longest possible part of the dotted name `chain` names, whose

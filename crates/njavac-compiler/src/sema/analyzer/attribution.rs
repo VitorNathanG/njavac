@@ -3056,7 +3056,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             return self.validate_anonymous_class(expr, new_object, position, exprs);
         }
         let class = &new_object.class;
-        let name = &class.name;
+        let name = class.simple_name();
         let (qualifier, created) = match new_object.qualifier {
             Some(qualifier) => {
                 let (ty, created) = self.resolve_inner_class(qualifier, name, exprs)?;
