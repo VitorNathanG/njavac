@@ -187,9 +187,7 @@ impl<'a, 'm> Gen<'a, 'm> {
                 .take_local(ty)
                 .map_err(|err| err.at(item.name.span))?;
             self.set_slot(id, slot);
-            if let Some(init) = item.init
-                && self.emitter.is_reachable()
-            {
+            if let Some(init) = item.init {
                 self.mark_line(item.line);
                 self.gen_var_init(init, ty)
                     .and_then(|()| self.emit_store(slot, ty))
@@ -250,19 +248,17 @@ impl<'a, 'm> Gen<'a, 'm> {
             self.place_label(continue_label);
         }
 
-        if self.emitter.is_reachable() {
-            for item in update {
-                self.mark_line(item.line);
-                self.gen_expr_stmt(item.expr)
-                    .map_err(|err| err.at(item.span))?;
-            }
-            if cond_flow == BooleanFlow::CodeFree(true)
-                && self.emitter.instruction_count() == before_body_len
-            {
-                self.mark_line(loop_line);
-            }
-            self.emit_goto(loop_head).map_err(|err| err.at(stmt_span))?;
+        for item in update {
+            self.mark_line(item.line);
+            self.gen_expr_stmt(item.expr)
+                .map_err(|err| err.at(item.span))?;
         }
+        if cond_flow == BooleanFlow::CodeFree(true)
+            && self.emitter.instruction_count() == before_body_len
+        {
+            self.mark_line(loop_line);
+        }
+        self.emit_goto(loop_head).map_err(|err| err.at(stmt_span))?;
         self.place_label(break_label);
         Ok(())
     }
@@ -290,31 +286,29 @@ impl<'a, 'm> Gen<'a, 'm> {
         self.control_stack.pop();
         self.place_label(continue_label);
 
-        if self.emitter.is_reachable() {
-            match self.analysis.boolean_flow(cond) {
-                BooleanFlow::CodeFree(false) => {}
-                BooleanFlow::CodeFree(true) => {
-                    if self.emitter.instruction_count() == before_body_len {
-                        self.mark_line(cond_line);
-                    }
-                    self.emit_goto(loop_head).map_err(|err| err.at(stmt_span))?;
-                }
-                BooleanFlow::Always(false) => {
+        match self.analysis.boolean_flow(cond) {
+            BooleanFlow::CodeFree(false) => {}
+            BooleanFlow::CodeFree(true) => {
+                if self.emitter.instruction_count() == before_body_len {
                     self.mark_line(cond_line);
-                    self.gen_branch(cond, None, true)
-                        .map_err(|err| err.at(stmt_span))?;
                 }
-                BooleanFlow::Always(true) => {
-                    self.mark_line(cond_line);
-                    self.gen_branch(cond, None, false)
-                        .map_err(|err| err.at(stmt_span))?;
-                    self.emit_goto(loop_head).map_err(|err| err.at(stmt_span))?;
-                }
-                BooleanFlow::Dynamic => {
-                    self.mark_line(cond_line);
-                    self.gen_branch(cond, Some(loop_head), true)
-                        .map_err(|err| err.at(stmt_span))?;
-                }
+                self.emit_goto(loop_head).map_err(|err| err.at(stmt_span))?;
+            }
+            BooleanFlow::Always(false) => {
+                self.mark_line(cond_line);
+                self.gen_branch(cond, None, true)
+                    .map_err(|err| err.at(stmt_span))?;
+            }
+            BooleanFlow::Always(true) => {
+                self.mark_line(cond_line);
+                self.gen_branch(cond, None, false)
+                    .map_err(|err| err.at(stmt_span))?;
+                self.emit_goto(loop_head).map_err(|err| err.at(stmt_span))?;
+            }
+            BooleanFlow::Dynamic => {
+                self.mark_line(cond_line);
+                self.gen_branch(cond, Some(loop_head), true)
+                    .map_err(|err| err.at(stmt_span))?;
             }
         }
 
@@ -435,7 +429,7 @@ impl<'a, 'm> Gen<'a, 'm> {
                 self.gen_stmt(inner)?;
             }
             let is_last = idx + 1 == groups.len();
-            if form == SwitchForm::Rules && !is_last && self.emitter.is_reachable() {
+            if form == SwitchForm::Rules && !is_last {
                 self.emit_goto(end_label).map_err(|err| err.at(stmt_span))?;
             }
         }
@@ -454,6 +448,10 @@ impl<'a, 'm> Gen<'a, 'm> {
         default_label: Label,
         stmt_span: Span,
     ) -> ClassResult<()> {
+        // The call of `equals` is used for several instructions, so it is interned before them.
+        if !self.emitter.is_reachable() {
+            return Ok(());
+        }
         let string_ty = Type::string();
         let selector_slot = self
             .emitter
@@ -484,7 +482,7 @@ impl<'a, 'm> Gen<'a, 'm> {
                 self.emit_load(selector_slot, string_ty)
                     .and_then(|()| self.emit_string_const(case_str))
                     .and_then(|()| self.emitter.emit(equals.clone()))
-                    .and_then(|_| self.emit_cond_branch(IFNE, group_labels[*group_idx]))
+                    .and_then(|()| self.emit_cond_branch(IFNE, group_labels[*group_idx]))
                     .map_err(|err| err.at(stmt_span))?;
             }
             self.emit_goto(default_label)
@@ -596,8 +594,7 @@ impl<'a, 'm> Gen<'a, 'm> {
         if let Some(qualifier) = new_object.qualifier {
             self.gen_enclosing_qualifier(qualifier)?;
         }
-        let index = self.class_index(Type::Class(class))?;
-        self.emitter.emit(Emission::new_object(index, class))?;
+        self.emit_new_object(class)?;
         if new_object.qualifier.is_some() {
             self.emit_op(DUP_X1)?;
             self.emit_op(SWAP)?;
@@ -983,9 +980,10 @@ impl<'a, 'm> Gen<'a, 'm> {
             | ExprKind::ReferenceCast { expr: inner, .. } => self.gen_value(*inner),
             ExprKind::InstanceOf { expr: inner, .. } => {
                 self.gen_value(*inner)?;
-                let index = self.class_index(self.analysis.tested_type(expr))?;
-                self.emitter.emit(Emission::instance_of(index))?;
-                Ok(())
+                self.emit_with(|g| {
+                    let index = g.class_index(g.analysis.tested_type(expr))?;
+                    Ok(Emission::instance_of(index))
+                })
             }
             ExprKind::Binary { op, left, right } => self.gen_binary(expr, *op, *left, *right),
             ExprKind::Compare { .. } | ExprKind::Logical { .. } => self.gen_bool_value(expr),
@@ -1029,7 +1027,6 @@ impl<'a, 'm> Gen<'a, 'm> {
                 self.gen_value(else_expr)
             }
             BooleanFlow::Dynamic => {
-                let base_stack = self.emitter.stack_snapshot();
                 let else_label = self.new_label();
                 let merge_label = self.new_label();
                 let merged_top = is_ref.then(|| stack_value(self.analysis.given_type(expr)));
@@ -1041,7 +1038,6 @@ impl<'a, 'm> Gen<'a, 'm> {
                     self.emitter.widen_stack_top(target);
                 }
                 self.emit_goto(merge_label)?;
-                self.emitter.restore_stack(base_stack);
                 self.place_label(else_label);
                 self.mark_line(self.operand_line(else_expr));
                 self.gen_value(else_expr)?;

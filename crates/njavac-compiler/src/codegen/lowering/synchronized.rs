@@ -49,13 +49,11 @@ impl<'m> Gen<'_, 'm> {
         close_line: u32,
         end: Label,
     ) -> Result<(), CodegenError> {
-        if self.emitter.is_reachable() {
-            self.emitter.resume_try(range);
-            self.mark_line(close_line);
-            self.emit_unlock(lock)?;
-            self.emitter.pause_try(range);
-            self.emit_goto(end)?;
-        }
+        self.emitter.resume_try(range);
+        self.mark_line(close_line);
+        self.emit_unlock(lock)?;
+        self.emitter.pause_try(range);
+        self.emit_goto(end)?;
         let throwable = Type::Class(self.throwable()?);
         let handler = self
             .emitter

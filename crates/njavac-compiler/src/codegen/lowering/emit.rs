@@ -17,6 +17,30 @@ use super::super::instruction::*;
 use super::super::ops::*;
 use super::{Gen, stack_value, stack_value_or_void};
 
+/// The instruction that loads the constant of one word at `index` of the pool.
+pub(super) fn load_constant(index: u16, value: StackValue) -> Emission {
+    let instruction = match u8::try_from(index) {
+        Ok(operand) => Instruction::U8 {
+            opcode: LDC,
+            operand,
+        },
+        Err(_) => Instruction::U16 {
+            opcode: LDC_W,
+            operand: index,
+        },
+    };
+    Emission::push(instruction, value)
+}
+
+/// The instruction that loads the constant of two words at `index` of the pool.
+fn load_wide_constant(index: u16, value: StackValue) -> Emission {
+    let instruction = Instruction::U16 {
+        opcode: LDC2_W,
+        operand: index,
+    };
+    Emission::push(instruction, value)
+}
+
 impl<'m> Gen<'_, 'm> {
     // -------- emitters --------
 
@@ -37,24 +61,20 @@ impl<'m> Gen<'_, 'm> {
         match v {
             -1 => self.emit_op(ICONST_M1),
             0..=5 => self.emit_op(ICONST_0 + v as u8),
-            -128..=127 => {
-                self.emitter.emit(Instruction::U8 {
-                    opcode: BIPUSH,
-                    operand: v as u8,
-                })?;
-                Ok(())
-            }
-            -32768..=32767 => {
-                self.emitter.emit(Instruction::U16 {
-                    opcode: SIPUSH,
-                    operand: v as u16,
-                })?;
-                Ok(())
-            }
-            _ => {
-                let idx = self.lowering.cp.integer(v)?;
-                self.emit_ldc(idx, StackValue::Primitive(StackTy::Int))
-            }
+            -128..=127 => self.emitter.emit(Instruction::U8 {
+                opcode: BIPUSH,
+                operand: v as u8,
+            }),
+            -32768..=32767 => self.emitter.emit(Instruction::U16 {
+                opcode: SIPUSH,
+                operand: v as u16,
+            }),
+            _ => self.emit_with(|g| {
+                Ok(load_constant(
+                    g.lowering.cp.integer(v)?,
+                    StackValue::Primitive(StackTy::Int),
+                ))
+            }),
         }
     }
 
@@ -62,17 +82,12 @@ impl<'m> Gen<'_, 'm> {
         match v {
             0 => self.emit_op(LCONST_0),
             1 => self.emit_op(LCONST_1),
-            _ => {
-                let idx = self.lowering.cp.long(v)?;
-                self.emitter.emit(Emission::push(
-                    Instruction::U16 {
-                        opcode: LDC2_W,
-                        operand: idx,
-                    },
+            _ => self.emit_with(|g| {
+                Ok(load_wide_constant(
+                    g.lowering.cp.long(v)?,
                     StackValue::Primitive(StackTy::Long),
-                ))?;
-                Ok(())
-            }
+                ))
+            }),
         }
     }
 
@@ -83,10 +98,12 @@ impl<'m> Gen<'_, 'm> {
             b if b == 0.0f32.to_bits() => self.emit_op(FCONST_0),
             b if b == 1.0f32.to_bits() => self.emit_op(FCONST_1),
             b if b == 2.0f32.to_bits() => self.emit_op(FCONST_2),
-            _ => {
-                let idx = self.lowering.cp.float(v)?;
-                self.emit_ldc(idx, StackValue::Primitive(StackTy::Float))
-            }
+            _ => self.emit_with(|g| {
+                Ok(load_constant(
+                    g.lowering.cp.float(v)?,
+                    StackValue::Primitive(StackTy::Float),
+                ))
+            }),
         }
     }
 
@@ -94,66 +111,39 @@ impl<'m> Gen<'_, 'm> {
         match v.to_bits() {
             b if b == 0.0f64.to_bits() => self.emit_op(DCONST_0),
             b if b == 1.0f64.to_bits() => self.emit_op(DCONST_1),
-            _ => {
-                let idx = self.lowering.cp.double(v)?;
-                self.emitter.emit(Emission::push(
-                    Instruction::U16 {
-                        opcode: LDC2_W,
-                        operand: idx,
-                    },
+            _ => self.emit_with(|g| {
+                Ok(load_wide_constant(
+                    g.lowering.cp.double(v)?,
                     StackValue::Primitive(StackTy::Double),
-                ))?;
-                Ok(())
-            }
+                ))
+            }),
         }
     }
 
     /// Load a UTF-16 `String` constant onto the operand stack via `ldc`/`ldc_w`.
     pub(super) fn emit_string_const(&mut self, s: &JavaString) -> Result<(), CodegenError> {
-        let idx = self.lowering.cp.string_utf16(s.units())?;
-        self.emit_ldc(idx, stack_value(Type::string()))
+        self.emit_with(|g| {
+            let index = g.lowering.cp.string_utf16(s.units())?;
+            Ok(load_constant(index, stack_value(Type::string())))
+        })
     }
 
     /// Outside `gen_nonconst`, whose stack frame repeats for nested expressions.
     #[inline(never)]
     pub(super) fn gen_class_literal(&mut self, expr: ExprId) -> Result<(), CodegenError> {
-        let value = stack_value(self.analysis.expr_type(expr));
-        let wrapper = match self.analysis.class_literal_type(expr) {
-            Type::Void => "java/lang/Void",
-            Type::Primitive(ty) => ty.wrapper_name(),
-            ty => {
-                let index = self.class_index(ty)?;
-                return self.emit_ldc(index, value);
-            }
-        };
-        // The field is read when the code runs, so the library must have its class.
-        self.analysis.classes().class_type(wrapper)?;
-        let cp = &mut self.lowering.cp;
-        let index = cp.fieldref(wrapper, "TYPE", "Ljava/lang/Class;")?;
-        self.emitter.emit(Emission::get_static(index, value))?;
-        Ok(())
-    }
-
-    /// `ldc`/`ldc_w` of a single-word pool entry (Integer/Float/String/Class).
-    pub(super) fn emit_ldc(&mut self, idx: u16, value: StackValue) -> Result<(), CodegenError> {
-        if idx <= 0xff {
-            self.emitter.emit(Emission::push(
-                Instruction::U8 {
-                    opcode: LDC,
-                    operand: idx as u8,
-                },
-                value,
-            ))?;
-        } else {
-            self.emitter.emit(Emission::push(
-                Instruction::U16 {
-                    opcode: LDC_W,
-                    operand: idx,
-                },
-                value,
-            ))?;
-        }
-        Ok(())
+        self.emit_with(|g| {
+            let value = stack_value(g.analysis.expr_type(expr));
+            let wrapper = match g.analysis.class_literal_type(expr) {
+                Type::Void => "java/lang/Void",
+                Type::Primitive(ty) => ty.wrapper_name(),
+                ty => return Ok(load_constant(g.class_index(ty)?, value)),
+            };
+            // The field is read when the code runs, so the library must have its class.
+            g.analysis.classes().class_type(wrapper)?;
+            let cp = &mut g.lowering.cp;
+            let index = cp.fieldref(wrapper, "TYPE", "Ljava/lang/Class;")?;
+            Ok(Emission::get_static(index, value))
+        })
     }
 
     /// Pop a reference and throw `NullPointerException` if it is null.
@@ -192,15 +182,12 @@ impl<'m> Gen<'_, 'm> {
         if let Some(prim) = ty.as_primitive() {
             self.emit_op(return_op(prim))
         } else {
-            self.emitter.emit(Emission::return_ref(stack_value(ty)))?;
-            Ok(())
+            self.emitter.emit(Emission::return_ref(stack_value(ty)))
         }
     }
 
     pub(super) fn emit_throw(&mut self) -> Result<(), CodegenError> {
-        let throwable = self.throwable()?;
-        self.emitter.emit(Emission::throw(throwable))?;
-        Ok(())
+        self.emit_with(|g| Ok(Emission::throw(g.throwable()?)))
     }
 
     /// The type of the values that a handler for all exceptions catches.
@@ -212,8 +199,7 @@ impl<'m> Gen<'_, 'm> {
     pub(super) fn emit_this(&mut self) -> Result<(), CodegenError> {
         let value = self.emitter.this();
         self.emitter
-            .emit(Emission::push(Instruction::Simple(ALOAD_0), value))?;
-        Ok(())
+            .emit(Emission::push(Instruction::Simple(ALOAD_0), value))
     }
 
     /// The field with the enclosing instance of the inner class `class`, which has the class
@@ -337,14 +323,15 @@ impl<'m> Gen<'_, 'm> {
     }
 
     pub(super) fn emit_get(&mut self, field: FieldReference<'_>) -> Result<(), CodegenError> {
-        let index = self.fieldref(field)?;
-        let value = stack_value(field.ty);
-        self.emitter.emit(if field.is_static {
-            Emission::get_static(index, value)
-        } else {
-            Emission::get_field(index, field.owner, value)
-        })?;
-        Ok(())
+        self.emit_with(|g| {
+            let index = g.fieldref(field)?;
+            let value = stack_value(field.ty);
+            Ok(if field.is_static {
+                Emission::get_static(index, value)
+            } else {
+                Emission::get_field(index, field.owner, value)
+            })
+        })
     }
 
     /// Store into the field that `expr` denotes. An instance field takes its object from below the
@@ -366,14 +353,15 @@ impl<'m> Gen<'_, 'm> {
     }
 
     pub(super) fn emit_put(&mut self, field: FieldReference<'_>) -> Result<(), CodegenError> {
-        let index = self.fieldref(field)?;
-        let value = stack_value(field.ty);
-        self.emitter.emit(if field.is_static {
-            Emission::put_static(index, value)
-        } else {
-            Emission::put_field(index, field.owner, value)
-        })?;
-        Ok(())
+        self.emit_with(|g| {
+            let index = g.fieldref(field)?;
+            let value = stack_value(field.ty);
+            Ok(if field.is_static {
+                Emission::put_static(index, value)
+            } else {
+                Emission::put_field(index, field.owner, value)
+            })
+        })
     }
 
     /// Intern the method or constructor that `invocation` selects. The result is its index and
@@ -408,9 +396,7 @@ impl<'m> Gen<'_, 'm> {
         &mut self,
         invocation: &ResolvedInvocation,
     ) -> Result<(), CodegenError> {
-        let call = self.method_call(invocation)?;
-        self.emitter.emit(call)?;
-        Ok(())
+        self.emit_with(|g| g.method_call(invocation))
     }
 
     /// The instruction that calls a method.
@@ -442,9 +428,7 @@ impl<'m> Gen<'_, 'm> {
     /// Outside its callers, some of whose stack frames repeat for nested expressions.
     #[inline(never)]
     pub(super) fn emit_library_call(&mut self, method: LibraryMethod) -> Result<(), CodegenError> {
-        let call = self.library_call(method)?;
-        self.emitter.emit(call)?;
-        Ok(())
+        self.emit_with(|g| g.library_call(method))
     }
 
     /// The instruction that calls a method of the runtime library.
@@ -455,10 +439,18 @@ impl<'m> Gen<'_, 'm> {
 
     /// Cast the reference on top of the stack.
     pub(super) fn emit_check_cast(&mut self, target: Type) -> Result<(), CodegenError> {
-        let index = self.class_index(target)?;
-        self.emitter
-            .emit(Emission::check_cast(index, stack_value(target)))?;
-        Ok(())
+        self.emit_with(|g| {
+            let index = g.class_index(target)?;
+            Ok(Emission::check_cast(index, stack_value(target)))
+        })
+    }
+
+    /// Create an object whose constructor has not run yet.
+    pub(super) fn emit_new_object(&mut self, class: ClassType) -> Result<(), CodegenError> {
+        self.emit_with(|g| {
+            let index = g.class_index(Type::Class(class))?;
+            Ok(Emission::new_object(index, class))
+        })
     }
 
     /// Call a constructor whose object and arguments are on the stack.
@@ -466,11 +458,11 @@ impl<'m> Gen<'_, 'm> {
         &mut self,
         constructor: &ResolvedInvocation,
     ) -> Result<(), CodegenError> {
-        let class = constructor.constructed_class();
-        let (index, parameters) = self.callee(constructor)?;
-        self.emitter
-            .emit(Emission::construct(index, class, parameters))?;
-        Ok(())
+        self.emit_with(|g| {
+            let class = constructor.constructed_class();
+            let (index, parameters) = g.callee(constructor)?;
+            Ok(Emission::construct(index, class, parameters))
+        })
     }
 
     pub(super) fn emit_binop(&mut self, p: PrimitiveType, op: BinOp) -> Result<(), CodegenError> {
@@ -489,14 +481,7 @@ impl<'m> Gen<'_, 'm> {
     pub(super) fn emit_bitnot(&mut self, p: PrimitiveType) -> Result<(), CodegenError> {
         match p.stack() {
             StackTy::Long => {
-                let idx = self.lowering.cp.long(-1)?;
-                self.emitter.emit(Emission::push(
-                    Instruction::U16 {
-                        opcode: LDC2_W,
-                        operand: idx,
-                    },
-                    StackValue::Primitive(StackTy::Long),
-                ))?;
+                self.emit_long_const(-1)?;
                 self.emit_op(LXOR)
             }
             _ => {

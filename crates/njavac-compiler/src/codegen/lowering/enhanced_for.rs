@@ -71,12 +71,10 @@ impl<'m> Gen<'_, 'm> {
         self.gen_stmt(&statement.body)?;
         self.control_stack.pop();
         self.place_label(continue_label);
-        if self.emitter.is_reachable() {
-            self.mark_line(line);
-            let emitted = self.emit_iinc(index, 1).map_err(at_statement)?;
-            debug_assert!(emitted);
-            self.emit_goto(head).map_err(at_statement)?;
-        }
+        self.mark_line(line);
+        let emitted = self.emit_iinc(index, 1).map_err(at_statement)?;
+        debug_assert!(emitted);
+        self.emit_goto(head).map_err(at_statement)?;
         self.place_label(break_label);
         self.emitter.free_locals_from(first_free);
         Ok(())

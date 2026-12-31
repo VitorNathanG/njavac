@@ -59,12 +59,6 @@ impl Gen<'_, '_> {
     }
 
     fn emit_concat_call(&mut self, call: ConcatCall) -> Result<(), CodegenError> {
-        let mut arguments = Vec::with_capacity(1 + call.constants.len());
-        arguments.push(BootstrapArg::String(call.recipe));
-        for constant in call.constants {
-            arguments.push(constant_argument(constant)?);
-        }
-
         let mut descriptor = String::from("(");
         let mut stack = Vec::with_capacity(usize::from(call.appends) + call.operands.len());
         let mut push_parameter = |ty: Type| {
@@ -83,21 +77,24 @@ impl Gen<'_, '_> {
         }
         descriptor.push_str(")Ljava/lang/String;");
 
-        let bootstrap = self.lowering.intern_bootstrap_method(BootstrapMethod {
-            kind: ReferenceKind::InvokeStatic,
-            owner: STRING_CONCAT_FACTORY.to_owned(),
-            name: MAKE_CONCAT_WITH_CONSTANTS.to_owned(),
-            descriptor: MAKE_CONCAT_BSM_DESC.to_owned(),
-            arguments,
-        })?;
-        let call_site =
-            self.lowering
-                .cp
-                .invoke_dynamic(bootstrap, MAKE_CONCAT_WITH_CONSTANTS, &descriptor)?;
-        let result = StackValue::Class(ClassType::String);
-        self.emitter
-            .emit(Emission::invoke_dynamic(call_site, stack, result))?;
-        Ok(())
+        self.emit_with(|g| {
+            let mut arguments = Vec::with_capacity(1 + call.constants.len());
+            arguments.push(BootstrapArg::String(call.recipe));
+            for constant in call.constants {
+                arguments.push(constant_argument(constant)?);
+            }
+            let bootstrap = g.lowering.intern_bootstrap_method(BootstrapMethod {
+                kind: ReferenceKind::InvokeStatic,
+                owner: STRING_CONCAT_FACTORY.to_owned(),
+                name: MAKE_CONCAT_WITH_CONSTANTS.to_owned(),
+                descriptor: MAKE_CONCAT_BSM_DESC.to_owned(),
+                arguments,
+            })?;
+            let pool = &mut g.lowering.cp;
+            let index = pool.invoke_dynamic(bootstrap, MAKE_CONCAT_WITH_CONSTANTS, &descriptor)?;
+            let result = StackValue::Class(ClassType::String);
+            Ok(Emission::invoke_dynamic(index, stack, result))
+        })
     }
 
     /// Emit a concatenation, or with `appends` append `expr` to the `String` on the stack.

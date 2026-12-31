@@ -245,6 +245,7 @@ mod tests {
     mod type_equality;
     mod type_syntax;
     mod units;
+    mod unreachable_code;
 
     use super::{CompileObserver, CompilePhase, CompiledClass, SourceUnit, compile_observed};
     use crate::classfile::{self, DecodedFrame, decode_stack_map};

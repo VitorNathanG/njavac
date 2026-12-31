@@ -141,6 +141,7 @@ fn gen_body(
 
     let mut initializer_line = None;
     for statement in &body.statements {
+        // A statement can use locals of one that was not visited.
         if !g.emitter.is_reachable() {
             break;
         }
@@ -182,12 +183,10 @@ fn gen_body(
             None
         }
     };
-    if g.emitter.is_reachable() {
-        if let Some(line) = return_line {
-            g.mark_line(line);
-        }
-        g.emit_op(RETURN).map_err(at_body)?;
+    if let Some(line) = return_line {
+        g.mark_line(line);
     }
+    g.emit_op(RETURN).map_err(at_body)?;
     g.finish().map(Some)
 }
 
@@ -369,9 +368,6 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
         let constructor_slots = std::mem::replace(&mut self.slots, slots);
         let parameters = std::mem::replace(&mut self.parameters, &NO_PARAMETERS);
         for initializer in self.instance_initializers {
-            if !self.emitter.is_reachable() {
-                break;
-            }
             self.gen_initializer(initializer)?;
         }
         self.info = constructor_info;
@@ -420,8 +416,20 @@ impl<'m> Gen<'_, 'm> {
 
     /// Emit one fixed, operand-free instruction through the physical chokepoint.
     fn emit_op(&mut self, opcode: u8) -> Result<(), CodegenError> {
-        self.emitter.emit(Instruction::Simple(opcode))?;
-        Ok(())
+        self.emitter.emit(Instruction::Simple(opcode))
+    }
+
+    /// Emit the instruction that `make` returns. At a position that no path reaches, `make` does
+    /// not run, so that it interns no constant and reads no class.
+    fn emit_with(
+        &mut self,
+        make: impl FnOnce(&mut Self) -> Result<Emission, CodegenError>,
+    ) -> Result<(), CodegenError> {
+        if !self.emitter.is_reachable() {
+            return Ok(());
+        }
+        let emission = make(self)?;
+        self.emitter.emit(emission)
     }
 
     /// Reserve a fresh, not-yet-placed label.
@@ -435,14 +443,12 @@ impl<'m> Gen<'_, 'm> {
 
     /// Emit an unconditional `goto` whose target remains symbolic until final layout.
     fn emit_goto(&mut self, label: Label) -> Result<(), CodegenError> {
-        self.emitter.emit_goto(label)?;
-        Ok(())
+        self.emitter.emit_goto(label)
     }
 
     /// Emit a conditional branch whose target remains symbolic until final layout.
     fn emit_cond_branch(&mut self, opcode: u8, label: Label) -> Result<(), CodegenError> {
-        self.emitter.emit_cond_branch(opcode, label)?;
-        Ok(())
+        self.emitter.emit_cond_branch(opcode, label)
     }
 
     /// The end of the statement that a `break` ends.

@@ -3,7 +3,7 @@ use super::inheritance::accept;
 use crate::library::Library;
 use crate::test_library::{library_of, standard_classes};
 
-fn jdk_without(class: &str) -> Library {
+pub(super) fn jdk_without(class: &str) -> Library {
     let mut classes = standard_classes();
     let count = classes.len();
     classes.retain(|it| it.name != class);

@@ -40,10 +40,10 @@ impl Gen<'_, '_> {
             u8::try_from(dim_exprs.len()).expect("array dimension expressions exceed array type");
         let result = StackArrayType::new(array);
         let name = result.internal_name(self.analysis.classes());
-        let index = self.lowering.cp.class(&name)?;
-        self.emitter
-            .emit(Emission::new_multi_array(index, dimensions, result))?;
-        Ok(())
+        self.emit_with(|g| {
+            let index = g.lowering.cp.class(&name)?;
+            Ok(Emission::new_multi_array(index, dimensions, result))
+        })
     }
 
     fn gen_array_init(&mut self, id: ArrayInitId) -> Result<(), CodegenError> {
@@ -76,15 +76,15 @@ impl Gen<'_, '_> {
     fn emit_new_array(&mut self, array: ArrayType) -> Result<(), CodegenError> {
         let component = array.component_type();
         if let Some(primitive) = component.as_primitive() {
-            self.emitter.emit(Instruction::NewArray(primitive.into()))?;
-            return Ok(());
+            return self.emitter.emit(Instruction::NewArray(primitive.into()));
         }
-        let index = self.class_index(component)?;
-        self.emitter.emit(Emission::new_reference_array(
-            index,
-            StackArrayType::new(array),
-        ))?;
-        Ok(())
+        self.emit_with(|g| {
+            let index = g.class_index(component)?;
+            Ok(Emission::new_reference_array(
+                index,
+                StackArrayType::new(array),
+            ))
+        })
     }
 
     /// Intern a class, interface, or array type.

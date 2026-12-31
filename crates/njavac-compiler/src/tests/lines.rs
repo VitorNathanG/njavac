@@ -299,6 +299,14 @@ fn loop_conditions_and_switch_selectors_have_their_own_lines() {
 }
 
 #[test]
+fn a_catch_clause_starts_on_its_line() {
+    assert_statement_lines(&[(
+        "try { return ; } catch ( RuntimeException e ) { i = 1 ; }",
+        "2:return b1 | 5:catch 3a | 11:i 04 3b | 16:} b1",
+    )]);
+}
+
+#[test]
 fn static_field_initializers_mark_calls_and_conditionals() {
     for (field, expected) in [
         (

@@ -4,6 +4,7 @@ use super::super::CodegenError;
 use super::super::instruction::*;
 use super::super::stack::StackValue;
 use super::Gen;
+use super::emit::load_constant;
 use super::variable::FieldReference;
 use crate::desugar::{Body, Field, GeneratedField, Method, Operation, Value};
 use crate::library::{ACC_STATIC, JAVA_LANG_CLASS};
@@ -53,9 +54,12 @@ impl<'m> Gen<'_, 'm> {
             Value::This => self.emit_this(),
             Value::Parameter(parameter) => self.emit_parameter(*parameter),
             Value::ClassLiteral(class) => {
-                let index = self.class_index(Type::Class(ClassType::Source(*class)))?;
-                let class = self.analysis.classes().class_type(JAVA_LANG_CLASS)?;
-                self.emit_ldc(index, StackValue::Class(class))
+                let literal = Type::Class(ClassType::Source(*class));
+                self.emit_with(|g| {
+                    let index = g.class_index(literal)?;
+                    let class = g.analysis.classes().class_type(JAVA_LANG_CLASS)?;
+                    Ok(load_constant(index, StackValue::Class(class)))
+                })
             }
             Value::Not(value) => {
                 self.gen_generated_value(value)?;

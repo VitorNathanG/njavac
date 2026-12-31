@@ -53,9 +53,7 @@ impl<'m> Gen<'_, 'm> {
                     self.gen_branch(cond, Some(else_label), false)
                         .map_err(|err| err.at(stmt_span))?;
                     self.gen_stmt(then_stmt)?;
-                    if self.emitter.is_reachable() {
-                        self.emit_goto(end_label).map_err(|err| err.at(stmt_span))?;
-                    }
+                    self.emit_goto(end_label).map_err(|err| err.at(stmt_span))?;
                     self.place_label(else_label);
                     self.gen_stmt(els)?;
                 } else {
@@ -281,13 +279,11 @@ impl<'m> Gen<'_, 'm> {
                 self.emit_op(ICONST_1)
             }
             BooleanFlow::Dynamic => {
-                let base_stack = self.emitter.stack_snapshot();
                 let false_label = self.new_label();
                 let merge_label = self.new_label();
                 self.gen_branch(expr, Some(false_label), false)?;
                 self.emit_op(ICONST_1)?;
                 self.emit_goto(merge_label)?;
-                self.emitter.restore_stack(base_stack);
                 self.place_label(false_label);
                 self.emit_op(ICONST_0)?;
                 self.place_label(merge_label);

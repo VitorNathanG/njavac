@@ -24,9 +24,16 @@ struct LabelBinding {
     /// The first slot that was free when the label was created. The locals from there on
     /// do not exist at its position.
     first_free_local: u16,
-    /// The types of the locals at the position, or before it is known, those on which the
-    /// branches to the label agree. None if no code reaches the label.
-    locals: Option<LocalTypesId>,
+    /// The types at the position, or before it is known, those on which the branches to the
+    /// label agree. None if no code reaches the label.
+    entry: Option<LabelEntry>,
+}
+
+/// The types of the locals and of the operand stack at the position of a label.
+#[derive(Clone, Copy)]
+struct LabelEntry {
+    locals: LocalTypesId,
+    stack: StackId,
 }
 
 struct LineEvent {
@@ -53,11 +60,6 @@ struct FallthroughFrameReq {
     branch: InstructionAnchor,
     locals: LocalTypesId,
     stack: StackId,
-}
-
-#[derive(Clone)]
-pub(super) struct StackSnapshot {
-    stack: OperandStack,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -570,16 +572,6 @@ impl OperandStack {
         Ok(())
     }
 
-    fn snapshot(&self) -> StackSnapshot {
-        StackSnapshot {
-            stack: self.clone(),
-        }
-    }
-
-    fn restore(&mut self, snapshot: StackSnapshot) {
-        *self = snapshot.stack;
-    }
-
     fn is_empty(&self) -> bool {
         self.first.is_none()
     }
@@ -649,6 +641,9 @@ pub(super) struct ThisClass {
 /// recording, pending-line consumption, stack accounting, and the types of the locals
 /// and the reachability of the current position; `finish` owns
 /// per-branch relaxation, final layout, frame resolution, and encoding.
+///
+/// At a position that no path reaches, instructions, lines, and changes of types have no
+/// effect, and the operand stack is empty.
 pub(super) struct Emitter<'c> {
     classes: &'c ClassTable<'c>,
     this_class: ThisClass,
@@ -667,7 +662,7 @@ pub(super) struct Emitter<'c> {
     locals: Locals,
     /// The types of the locals at the start of the code.
     entry_locals: LocalTypesId,
-    /// Distinct non-empty stacks requested by frames, in first-use order.
+    /// Distinct non-empty stacks at labels and branches, in first-use order.
     /// `StackId` `n + 1` names entry `n`; `StackId::EMPTY` has no entry.
     frame_stacks: Vec<Rc<OperandStack>>,
     frame_stack_ids: FxHashMap<Rc<OperandStack>, StackId>,
@@ -754,12 +749,13 @@ impl<'c> Emitter<'c> {
         value: StackValue,
     ) -> Result<(), CodegenError> {
         self.emit(store)?;
-        self.locals.set(slot, value);
+        if self.is_reachable {
+            self.locals.set(slot, value);
+        }
         Ok(())
     }
 
     fn record(&mut self, instruction: Instruction) -> InstructionAnchor {
-        assert!(self.is_reachable, "instruction at an unreachable position");
         let anchor = InstructionAnchor(self.instructions.len());
         if let Some(line) = self.pending_line.take()
             && self.line_events.last().map(|event| event.line) != Some(line)
@@ -770,48 +766,37 @@ impl<'c> Emitter<'c> {
             });
         }
         self.instructions.push(instruction);
+        self.update_max_stack();
         self.record_control_flow(instruction);
         anchor
     }
 
-    /// Give the types of the locals to the targets of `instruction`, and end the reachable
-    /// code if it does not continue.
+    /// Give the current types to the target of a branch, and end the reachable code if
+    /// `instruction` does not continue.
     fn record_control_flow(&mut self, instruction: Instruction) {
-        let labels = &mut self.labels;
-        let locals = &mut self.locals;
-        self.is_reachable = match instruction {
+        let continues = match instruction {
             Instruction::Branch { opcode, target } => {
-                record_branch(labels, locals, target);
+                self.record_branches([target]);
                 opcode != GOTO
             }
-            Instruction::TableSwitch(id) => {
-                let data = &self.table_switches[id.0 as usize];
-                for &target in data.targets.iter().chain([&data.default]) {
-                    record_branch(labels, locals, target);
-                }
-                false
-            }
-            Instruction::LookupSwitch(id) => {
-                let data = &self.lookup_switches[id.0 as usize];
-                let targets = data.entries.iter().map(|(_, target)| target);
-                for &target in targets.chain([&data.default]) {
-                    record_branch(labels, locals, target);
-                }
-                false
-            }
+            Instruction::TableSwitch(_) | Instruction::LookupSwitch(_) => false,
             Instruction::Simple(opcode) => !matches!(opcode, IRETURN..=RETURN | ATHROW),
             _ => true,
         };
+        if !continues {
+            self.is_reachable = false;
+            self.stack = OperandStack::new();
+        }
     }
 
     fn update_max_stack(&mut self) {
         self.max_stack = self.max_stack.max(self.stack.words);
     }
 
-    pub(super) fn emit(
-        &mut self,
-        emission: impl Into<Emission>,
-    ) -> Result<InstructionAnchor, CodegenError> {
+    pub(super) fn emit(&mut self, emission: impl Into<Emission>) -> Result<(), CodegenError> {
+        if !self.is_reachable {
+            return Ok(());
+        }
         let (instruction, transfer) = emission.into().into_parts();
         let anchor = InstructionAnchor(self.instructions.len());
         match transfer {
@@ -881,8 +866,7 @@ impl<'c> Emitter<'c> {
         }
         let recorded = self.record(instruction);
         debug_assert_eq!(recorded, anchor);
-        self.update_max_stack();
-        Ok(recorded)
+        Ok(())
     }
 
     fn position(&self) -> CodePosition {
@@ -895,29 +879,33 @@ impl<'c> Emitter<'c> {
         self.labels.push(LabelBinding {
             position: None,
             first_free_local: self.locals.first_free(),
-            locals: None,
+            entry: None,
         });
         label
     }
 
     /// Bind a label at the current instruction boundary. The position is reachable from the
     /// code before it and from the branches to the label, and has the types of the locals on
-    /// which they agree. Labels without a branch are dropped before PC resolution.
+    /// which they agree. All have the same operand stack. Labels without a branch are dropped
+    /// before PC resolution.
     pub(super) fn place_label(&mut self, label: Label) {
+        if self.is_reachable {
+            self.record_branches([label]);
+        }
         let position = self.position();
         let binding = &mut self.labels[label.0];
         debug_assert!(binding.position.is_none(), "branch label placed twice");
         binding.position = Some(position);
-        if self.is_reachable {
-            let joined = self.locals.join(binding.locals, binding.first_free_local);
-            binding.locals = Some(joined);
-        }
-        let Some(locals) = binding.locals else {
+        let Some(LabelEntry { locals, stack }) = binding.entry else {
             return;
         };
         self.locals.enter(locals);
-        self.is_reachable = true;
-        let stack = self.frame_stack_id();
+        if !self.is_reachable {
+            self.is_reachable = true;
+            if stack != StackId::EMPTY {
+                self.stack = OperandStack::clone(&self.frame_stacks[stack.0 - 1]);
+            }
+        }
         self.label_frames.push(LabelFrameReq {
             label,
             locals,
@@ -966,11 +954,15 @@ impl<'c> Emitter<'c> {
     ) -> Result<Label, CodegenError> {
         assert!(!self.is_reachable, "code runs into an exception handler");
         assert!(range.start.is_none(), "a handler protects itself");
-        self.assert_stack_empty();
+        assert!(!range.is_empty(), "no code reaches the handler");
         let handler = self.new_label();
-        self.labels[handler.0].locals = Some(range.locals);
         self.stack.push(exception)?;
         self.update_max_stack();
+        let stack = self.frame_stack_id();
+        self.labels[handler.0].entry = Some(LabelEntry {
+            locals: range.locals,
+            stack,
+        });
         self.place_label(handler);
         self.add_handler_rows(range, caught, handler)?;
         Ok(handler)
@@ -1006,7 +998,7 @@ impl<'c> Emitter<'c> {
         Ok(())
     }
 
-    pub(super) fn emit_goto(&mut self, target: Label) -> Result<InstructionAnchor, CodegenError> {
+    pub(super) fn emit_goto(&mut self, target: Label) -> Result<(), CodegenError> {
         self.emit(Instruction::Branch {
             opcode: GOTO,
             target,
@@ -1017,12 +1009,16 @@ impl<'c> Emitter<'c> {
         &mut self,
         opcode: u8,
         target: Label,
-    ) -> Result<InstructionAnchor, CodegenError> {
+    ) -> Result<(), CodegenError> {
         assert!(
             is_cond_branch_opcode(opcode),
             "expected conditional branch opcode, got {opcode:#x}"
         );
-        let anchor = self.emit(Instruction::Branch { opcode, target })?;
+        if !self.is_reachable {
+            return Ok(());
+        }
+        let anchor = InstructionAnchor(self.instructions.len());
+        self.emit(Instruction::Branch { opcode, target })?;
         let locals = self.locals.id();
         let stack = self.frame_stack_id();
         self.fallthrough_frames.push(FallthroughFrameReq {
@@ -1030,7 +1026,7 @@ impl<'c> Emitter<'c> {
             locals,
             stack,
         });
-        Ok(anchor)
+        Ok(())
     }
 
     pub(super) fn emit_table_switch(
@@ -1039,7 +1035,7 @@ impl<'c> Emitter<'c> {
         high: i32,
         default: Label,
         targets: Vec<Label>,
-    ) -> Result<InstructionAnchor, CodegenError> {
+    ) -> Result<(), CodegenError> {
         assert!(low <= high, "tableswitch low ({low}) exceeds high ({high})");
         let expected_span = i64::from(high) - i64::from(low) + 1;
         assert_eq!(
@@ -1047,8 +1043,12 @@ impl<'c> Emitter<'c> {
             Ok(expected_span),
             "tableswitch target count does not match high - low + 1"
         );
+        if !self.is_reachable {
+            return Ok(());
+        }
         let anchor = InstructionAnchor(self.instructions.len());
         self.stack.apply(StackEffect::Pop(StackTy::Int), anchor)?;
+        self.record_branches(targets.iter().copied().chain([default]));
         let id = TableSwitchId(
             u32::try_from(self.table_switches.len()).expect("tableswitch side table exceeds u32"),
         );
@@ -1060,21 +1060,24 @@ impl<'c> Emitter<'c> {
         });
         let recorded = self.record(Instruction::TableSwitch(id));
         debug_assert_eq!(recorded, anchor);
-        self.update_max_stack();
-        Ok(recorded)
+        Ok(())
     }
 
     pub(super) fn emit_lookup_switch(
         &mut self,
         default: Label,
         entries: Vec<(i32, Label)>,
-    ) -> Result<InstructionAnchor, CodegenError> {
+    ) -> Result<(), CodegenError> {
         assert!(
             entries.windows(2).all(|w| w[0].0 < w[1].0),
             "lookupswitch keys must be strictly ascending signed i32"
         );
+        if !self.is_reachable {
+            return Ok(());
+        }
         let anchor = InstructionAnchor(self.instructions.len());
         self.stack.apply(StackEffect::Pop(StackTy::Int), anchor)?;
+        self.record_branches(entries.iter().map(|&(_, target)| target).chain([default]));
         let id = LookupSwitchId(
             u32::try_from(self.lookup_switches.len()).expect("lookupswitch side table exceeds u32"),
         );
@@ -1082,8 +1085,7 @@ impl<'c> Emitter<'c> {
             .push(LookupSwitchData { default, entries });
         let recorded = self.record(Instruction::LookupSwitch(id));
         debug_assert_eq!(recorded, anchor);
-        self.update_max_stack();
-        Ok(recorded)
+        Ok(())
     }
 
     pub(super) fn assert_stack_empty(&self) {
@@ -1093,23 +1095,40 @@ impl<'c> Emitter<'c> {
         );
     }
 
-    pub(super) fn stack_snapshot(&self) -> StackSnapshot {
-        self.stack.snapshot()
-    }
-
-    pub(super) fn restore_stack(&mut self, snapshot: StackSnapshot) {
-        self.stack.restore(snapshot);
-    }
-
     pub(super) fn widen_stack_top(&mut self, target: StackValue) {
-        self.stack.widen_top(target, self.classes);
+        if self.is_reachable {
+            self.stack.widen_top(target, self.classes);
+        }
     }
 
     pub(super) fn set_pending_line(&mut self, line: u32) {
-        self.pending_line = u16::try_from(line).ok();
+        if self.is_reachable {
+            self.pending_line = u16::try_from(line).ok();
+        }
     }
 
-    /// Intern the current operand stack for a frame request.
+    /// Give the current types to labels to which the current position can jump or continue.
+    fn record_branches(&mut self, targets: impl IntoIterator<Item = Label>) {
+        let stack = self.frame_stack_id();
+        for target in targets {
+            let label = &mut self.labels[target.0];
+            let previous = label.entry;
+            if let Some(previous) = previous {
+                assert_eq!(previous.stack, stack, "the stacks at a label differ");
+            }
+            match (label.position, previous) {
+                (None, previous) => {
+                    let previous = previous.map(|it| it.locals);
+                    let locals = self.locals.join(previous, label.first_free_local);
+                    label.entry = Some(LabelEntry { locals, stack });
+                }
+                (Some(_), Some(head)) => self.locals.assert_loop(head.locals),
+                (Some(_), None) => panic!("branch back to an unreachable position"),
+            }
+        }
+    }
+
+    /// Intern the current operand stack.
     fn frame_stack_id(&mut self) -> StackId {
         if self.stack.is_empty() {
             return StackId::EMPTY;
@@ -1558,18 +1577,6 @@ impl<'c> Emitter<'c> {
     }
 }
 
-/// Give the current types of the locals to a label.
-fn record_branch(labels: &mut [LabelBinding], locals: &mut Locals, target: Label) {
-    let label = &mut labels[target.0];
-    match (label.position, label.locals) {
-        (None, previous) => {
-            label.locals = Some(locals.join(previous, label.first_free_local));
-        }
-        (Some(_), Some(head)) => locals.assert_loop(head),
-        (Some(_), None) => panic!("branch back to an unreachable position"),
-    }
-}
-
 fn verification_locals(
     locals: &LocalTypes,
     pcs: &[u16],
@@ -1626,9 +1633,9 @@ mod tests {
     use crate::codegen::instruction::{
         AALOAD, AASTORE, ACONST_NULL, ALOAD_0, ARRAYLENGTH, BALOAD, BASTORE, CALOAD, CASTORE,
         DALOAD, DASTORE, DCONST_0, DRETURN, DUP, DUP_X2, DUP2, DUP2_X2, FALOAD, FASTORE, FCONST_0,
-        FRETURN, I2L, IALOAD, IASTORE, ICONST_0, ICONST_1, IFEQ, IFNE, INVOKESTATIC, INVOKEVIRTUAL,
-        IRETURN, ISTORE, ISTORE_0, LALOAD, LASTORE, LCONST_0, LDC2_W, LNEG, LRETURN, LSHL, POP,
-        POP2, PrimitiveArrayCode, RETURN, SALOAD, SASTORE,
+        FRETURN, I2L, IADD, IALOAD, IASTORE, ICONST_0, ICONST_1, IFEQ, IFNE, INVOKESTATIC,
+        INVOKEVIRTUAL, IRETURN, ISTORE, ISTORE_0, LALOAD, LASTORE, LCONST_0, LDC2_W, LNEG, LRETURN,
+        LSHL, POP, POP2, PrimitiveArrayCode, RETURN, SALOAD, SASTORE,
     };
     use crate::sema::subtyping::least_upper_bound;
     use crate::source_type::SourceType;
@@ -1692,28 +1699,6 @@ mod tests {
     }
 
     #[test]
-    fn frame_requests_snapshot_restored_stack_state() {
-        let receiver = StackValue::Class(ClassType::String);
-        let mut emitter = new_emitter();
-        emitter.emit(Emission::get_static(1, receiver)).unwrap();
-        let base = emitter.stack_snapshot();
-        emitter.emit(Instruction::Simple(ICONST_1)).unwrap();
-        emitter.restore_stack(base);
-        let target = emitter.new_label();
-        emitter.place_label(target);
-
-        let stack = verification_stack(
-            &emitter.frame_stacks[emitter.label_frames[0].stack.0 - 1],
-            &[],
-            &ClassTable::default(),
-        );
-        assert_eq!(
-            stack,
-            vec![VerificationType::Object("java/lang/String".into())]
-        );
-    }
-
-    #[test]
     fn code_is_reachable_through_a_branch_or_the_instruction_before_it() {
         let mut emitter = new_emitter();
         let unused = emitter.new_label();
@@ -1729,11 +1714,59 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "instruction at an unreachable position")]
-    fn unreachable_code_is_not_emitted() {
+    fn nothing_has_an_effect_at_an_unreachable_position() {
+        let int = StackValue::Primitive(StackTy::Int);
         let mut emitter = new_emitter();
+        let slot = emitter.locals.take(1).unwrap();
+        let merge = emitter.new_label();
+        let unused = emitter.new_label();
+        emitter.set_pending_line(1);
+        emitter.emit(Instruction::Simple(ICONST_1)).unwrap();
+        emitter.emit(Instruction::Simple(ICONST_1)).unwrap();
+        emitter.emit_goto(merge).unwrap();
+        emitter.set_pending_line(2);
+        emitter
+            .emit_store(Instruction::Simple(ISTORE_0), slot, int)
+            .unwrap();
+        emitter.emit_cond_branch(IFEQ, unused).unwrap();
+        emitter
+            .emit_table_switch(0, 0, unused, vec![unused])
+            .unwrap();
+        emitter
+            .emit_lookup_switch(unused, vec![(0, unused)])
+            .unwrap();
+        emitter.widen_stack_top(int);
         emitter.emit(Instruction::Simple(RETURN)).unwrap();
-        let _ = emitter.emit(Instruction::Simple(RETURN));
+        emitter.place_label(unused);
+        assert!(!emitter.is_reachable());
+        assert_eq!(emitter.locals.get(slot), None);
+        assert!(emitter.fallthrough_frames.is_empty());
+        // The label has the stack of the jump to it.
+        emitter.place_label(merge);
+        emitter.emit(Instruction::Simple(IADD)).unwrap();
+        emitter.emit(Instruction::Simple(POP)).unwrap();
+        emitter.emit(Instruction::Simple(RETURN)).unwrap();
+
+        let assembled = emitter.finish().unwrap();
+        assert_eq!(
+            assembled.code,
+            [ICONST_1, ICONST_1, GOTO, 0, 3, IADD, POP, RETURN]
+        );
+        assert_eq!(assembled.line_numbers, [(0, 1)]);
+        let stack_map = assembled.stack_map.expect("expected stack map");
+        assert_eq!(stack_map.frames.len(), 1);
+        assert!(stack_map.locals_table[stack_map.frames[0].locals.0].is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "the stacks at a label differ")]
+    fn all_paths_to_a_label_have_the_same_stack() {
+        let mut emitter = new_emitter();
+        let label = emitter.new_label();
+        emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
+        emitter.emit_cond_branch(IFEQ, label).unwrap();
+        emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
+        emitter.place_label(label);
     }
 
     #[test]
@@ -1750,13 +1783,13 @@ mod tests {
         // Place the unreferenced label with both fewer locals and a non-empty stack
         // at the same PC as the referenced label; label-bound filtering must drop it.
         emitter.place_label(referenced);
-        let after_ref = emitter.stack_snapshot();
+        let after_ref = emitter.stack.clone();
         emitter
             .stack
             .push(StackValue::Primitive(StackTy::Int))
             .unwrap();
         emitter.place_label(unreferenced);
-        emitter.restore_stack(after_ref);
+        emitter.stack = after_ref;
         emitter.emit(Instruction::Simple(RETURN)).unwrap();
 
         let assembled = emitter.finish().unwrap();
@@ -2304,8 +2337,9 @@ mod tests {
             let target = emitter.new_label();
             emitter.set_pending_line(10);
             emitter.emit_goto(target).unwrap();
+            emitter.is_reachable = true;
             emitter.set_pending_line(15);
-            emit_padding(&mut emitter, pad_bytes);
+            emit_stack_neutral_bytes(&mut emitter, pad_bytes);
             emitter.place_label(target);
             emitter.set_pending_line(20);
             emitter.emit(Instruction::Simple(RETURN)).unwrap();
@@ -2538,13 +2572,13 @@ mod tests {
         emitter.emit_cond_branch(IFEQ, long_target).unwrap();
         // Immediately place colliding_ref AND colliding_unref (incompatible stack).
         emitter.place_label(colliding_ref);
-        let snap = emitter.stack_snapshot();
+        let snap = emitter.stack.clone();
         emitter
             .stack
             .push(StackValue::Primitive(StackTy::Float))
             .unwrap();
         emitter.place_label(colliding_unref);
-        emitter.restore_stack(snap);
+        emitter.stack = snap;
         emit_stack_neutral_bytes(&mut emitter, 32_770);
         emitter.place_label(long_target);
         // Narrow sibling conditional after the long arm.
@@ -3505,6 +3539,8 @@ mod tests {
             emitter.place_label(label);
         }
         emit_stack_neutral_bytes(&mut emitter, 32_770);
+        emitter.stack.pop_raw(InstructionAnchor(0));
+        emitter.stack.push(widened).unwrap();
         emitter.place_label(far);
         emitter.emit(Instruction::Simple(POP)).unwrap();
         emitter.emit(Instruction::Simple(RETURN)).unwrap();

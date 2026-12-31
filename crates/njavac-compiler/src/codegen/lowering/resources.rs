@@ -38,17 +38,12 @@ impl<'m> Gen<'_, 'm> {
         };
         let cleanup = Cleanup::Close(resource);
         let range = self.gen_try_block(&statement.block, Some(cleanup))?;
-        if self.emitter.is_reachable() {
-            self.gen_cleanup(cleanup)?;
-        }
+        self.gen_cleanup(cleanup)?;
         if !range.is_empty() {
             let end = self.new_label();
-            if self.emitter.is_reachable() {
-                self.emit_goto(end).map_err(|err| err.at(statement.span))?;
-            }
-            self.mark_line(line);
+            self.emit_goto(end).map_err(|err| err.at(statement.span))?;
             self.throwable()
-                .and_then(|it| self.start_handler(&range, None, Type::Class(it)))
+                .and_then(|it| self.start_handler(&range, None, Type::Class(it), Some(line)))
                 .and_then(|exception| self.gen_close_after(exception, resource))
                 .map_err(|err| err.at(statement.span))?;
             self.place_label(end);
@@ -81,7 +76,7 @@ impl<'m> Gen<'_, 'm> {
         self.emitter.pause_try(&mut range);
         self.emit_goto(rethrow)?;
 
-        let suppressed = self.start_handler(&range, None, throwable)?;
+        let suppressed = self.start_handler(&range, None, throwable, None)?;
         self.emit_load(exception, throwable)?;
         self.emit_load(suppressed, throwable)?;
         self.emit_library_call(LibraryMethod::AddSuppressed)?;

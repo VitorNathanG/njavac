@@ -27,9 +27,7 @@ impl<'m> Gen<'_, 'm> {
         }
         let end = self.new_label();
         for clause in catches {
-            if self.emitter.is_reachable() {
-                self.emit_goto(end).map_err(|err| err.at(span))?;
-            }
+            self.emit_goto(end).map_err(|err| err.at(span))?;
             self.gen_catch(&range, clause)?;
         }
         self.place_label(end);
@@ -41,9 +39,8 @@ impl<'m> Gen<'_, 'm> {
         let parameter = self.analysis.declared_local(clause.id);
         let ty = self.analysis.locals()[parameter].ty;
         let caught = self.analysis.statements().caught_classes(clause.id);
-        self.mark_line(clause.line);
         let slot = self
-            .start_handler(range, Some(caught), ty)
+            .start_handler(range, Some(caught), ty, Some(clause.line))
             .map_err(|err| err.at(clause.name.span))?;
         self.set_slot(parameter, slot);
         self.gen_stmts(&clause.block)?;
@@ -65,28 +62,22 @@ impl<'m> Gen<'_, 'm> {
         }
         let cleanup = Cleanup::Finally(finally);
         let range = self.gen_try_block(block, Some(cleanup))?;
-        if self.emitter.is_reachable() {
-            self.gen_cleanup(cleanup)?;
-        }
+        self.gen_cleanup(cleanup)?;
         if range.is_empty() {
             return Ok(());
         }
         let end = self.new_label();
-        if self.emitter.is_reachable() {
-            self.emit_goto(end).map_err(|err| err.at(span))?;
-        }
+        self.emit_goto(end).map_err(|err| err.at(span))?;
 
         let first_free = self.emitter.first_free_local();
         let throwable = Type::Class(self.throwable().map_err(|err| err.at(span))?);
         let exception = self
-            .start_handler(&range, None, throwable)
+            .start_handler(&range, None, throwable, None)
             .map_err(|err| err.at(span))?;
         self.gen_cleanup(cleanup)?;
-        if self.emitter.is_reachable() {
-            self.emit_load(exception, throwable)
-                .and_then(|()| self.emit_throw())
-                .map_err(|err| err.at(span))?;
-        }
+        self.emit_load(exception, throwable)
+            .and_then(|()| self.emit_throw())
+            .map_err(|err| err.at(span))?;
         self.emitter.free_locals_from(first_free);
         self.place_label(end);
         Ok(())
@@ -109,14 +100,19 @@ impl<'m> Gen<'_, 'm> {
         Ok(range)
     }
 
-    /// Start a handler and store the exception of type `ty` in a new local. Return its slot.
+    /// Start a handler and store the exception of type `ty` in a new local, on `line` if it is
+    /// given. Return the slot of the local.
     pub(super) fn start_handler(
         &mut self,
         range: &TryRange,
         caught: Option<&[ClassType]>,
         ty: Type,
+        line: Option<u32>,
     ) -> Result<u16, CodegenError> {
         self.emitter.start_handler(range, caught, stack_value(ty))?;
+        if let Some(line) = line {
+            self.mark_line(line);
+        }
         self.store_new_local(ty)
     }
 
@@ -143,9 +139,7 @@ impl<'m> Gen<'_, 'm> {
     /// Emit a `break` or `continue`.
     pub(super) fn gen_jump(&mut self, span: Span, target: JumpTarget) -> ClassResult<()> {
         let left = self.leave_scopes(target.depth)?;
-        if self.emitter.is_reachable() {
-            self.emit_goto(target.label).map_err(|err| err.at(span))?;
-        }
+        self.emit_goto(target.label).map_err(|err| err.at(span))?;
         self.enter_scopes(left);
         Ok(())
     }
@@ -170,14 +164,12 @@ impl<'m> Gen<'_, 'm> {
             None
         };
         let left = self.leave_scopes(0)?;
-        if self.emitter.is_reachable() {
-            slot.map_or(Ok(()), |slot| self.emit_load(slot, ty))
-                .and_then(|()| match value {
-                    Some(_) => self.emit_return_value(ty),
-                    None => self.emit_op(RETURN),
-                })
-                .map_err(|err| err.at(span))?;
-        }
+        slot.map_or(Ok(()), |slot| self.emit_load(slot, ty))
+            .and_then(|()| match value {
+                Some(_) => self.emit_return_value(ty),
+                None => self.emit_op(RETURN),
+            })
+            .map_err(|err| err.at(span))?;
         self.enter_scopes(left);
         self.emitter.free_locals_from(first_free);
         Ok(())

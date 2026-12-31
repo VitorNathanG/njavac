@@ -27,7 +27,7 @@ Evidence: static inspection across `crates/njavac-compiler/src/{ast.rs,parser/,s
 | Chained assignments to a field `i = i = 1` | 8,150 | 1,040 |
 | Nested indexing `a[a[0]]` | 9,010 | 680 |
 | Chained `?:` | 9,670 | 1,110 |
-| Flat `a + a + ...` | 20,100 | 4,010 |
+| Flat `a + a + ...` | 23,770 | 4,010 |
 | Flat chain of field selections `n.n.n` | 21,800 | 3,360 |
 | Nested array initializer braces `{{...}}` | 37,300 | 4,860 |
 

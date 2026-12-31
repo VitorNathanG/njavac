@@ -9,7 +9,6 @@ use crate::desugar::LibraryMethod;
 use crate::primitive::PrimitiveType;
 use crate::sema::BooleanFlow;
 use crate::source_type::ClassType;
-use crate::types::Type;
 
 impl Gen<'_, '_> {
     pub(super) fn gen_assert(
@@ -44,13 +43,11 @@ impl Gen<'_, '_> {
         }
         if flow != BooleanFlow::Always(true) {
             self.mark_line(line);
-            let constructor = LibraryMethod::AssertionError {
+            let error = LibraryMethod::AssertionError {
                 message: message.map(|it| self.analysis.expr_type(it)),
             };
-            let constructor = constructor.call(self.analysis.classes())?;
-            let class = constructor.constructed_class();
-            let index = self.class_index(Type::Class(class))?;
-            self.emitter.emit(Emission::new_object(index, class))?;
+            let constructor = error.call(self.analysis.classes())?;
+            self.emit_new_object(constructor.constructed_class())?;
             self.emit_op(DUP)?;
             if let Some(message) = message {
                 self.gen_value(message)?;
