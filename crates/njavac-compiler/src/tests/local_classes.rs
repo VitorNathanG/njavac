@@ -552,6 +552,11 @@ fn a_name_denotes_the_variable_or_field_in_the_innermost_body() {
             "class A { int q; void f(int q) { class X { int g() { return q; } } } }",
             "getfield A$1X.val$q:I",
         ),
+        // The first local of each body.
+        (
+            "class A { void f(int q) { class X { int g() { int own = 1; return q; } } } }",
+            "getfield A$1X.val$q:I",
+        ),
         (
             "class A { void f(int q) { class X { int q; int g() { return q; } } } }",
             "getfield A$1X.q:I",

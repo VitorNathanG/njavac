@@ -10,7 +10,6 @@ mod variable_set;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-use super::capture::VariableId;
 use super::member::Members;
 use super::{ExprFacts, FieldId, FieldInfo, Finality, Jump, LocalId, MethodInfo};
 use crate::ast::{
@@ -449,16 +448,29 @@ impl<'a, 'r> Walk<'a, 'r> {
 
     /// Declare the parameters, which are the first locals and are assigned on entry.
     fn declare_parameters(&mut self, count: usize) {
-        for local in (0..count).map(LocalId) {
+        for &local in &self.body.locals[..count] {
             self.declare(local);
             self.initialize(local);
         }
     }
 
+    /// Whether the body declares `local`, and not the code around its class.
+    fn declares(&self, local: LocalId) -> bool {
+        let position = self.program.facts.locals.position(local, self.body);
+        position.is_some()
+    }
+
+    /// The number of the locals before `local`, which the body declares.
+    fn position(&self, local: LocalId) -> usize {
+        let position = self.program.facts.locals.position(local, self.body);
+        position.expect("the body declares the local")
+    }
+
     fn declare(&mut self, local: LocalId) {
+        let position = self.position(local);
         let index = VariableIndex(self.variable_count);
         self.variable_count += 1;
-        self.indexes[local.index()] = index;
+        self.indexes[position] = index;
         self.state.unassigned.insert(index);
     }
 
@@ -472,8 +484,9 @@ impl<'a, 'r> Walk<'a, 'r> {
 
     /// Assign the value of a parameter or of the initializer to `local`.
     fn initialize(&mut self, local: LocalId) {
-        let index = self.indexes[local.index()];
-        let assignments = &mut self.assignments[local.index()];
+        let position = self.position(local);
+        let index = self.indexes[position];
+        let assignments = &mut self.assignments[position];
         // The initializer can contain an assignment.
         *assignments = match assignments {
             Assignments::Repeated => Assignments::Repeated,
@@ -501,7 +514,7 @@ impl<'a, 'r> Walk<'a, 'r> {
 
     fn index_of(&self, variable: Variable) -> VariableIndex {
         match variable {
-            Variable::Local(local) => self.indexes[local.index()],
+            Variable::Local(local) => self.indexes[self.position(local)],
             Variable::BlankField(field) => {
                 let position = self.fields.binary_search(&field);
                 VariableIndex(position.expect("the body can assign the field"))
@@ -511,7 +524,7 @@ impl<'a, 'r> Walk<'a, 'r> {
 
     fn name_of(&self, variable: Variable) -> &'a str {
         match variable {
-            Variable::Local(local) => &self.body.locals[local.index()].name,
+            Variable::Local(local) => &self.program.facts.locals[local].name,
             Variable::BlankField(field) => &self.program.members.fields[field].name,
         }
     }
@@ -544,9 +557,10 @@ impl<'a, 'r> Walk<'a, 'r> {
         let is_unassigned = self.state.unassigned.contains(index);
         match variable {
             Variable::Local(local)
-                if self.body.locals[local.index()].finality == Finality::Mutable =>
+                if self.program.facts.locals[local].finality == Finality::Mutable =>
             {
-                let assignments = &mut self.assignments[local.index()];
+                let position = self.position(local);
+                let assignments = &mut self.assignments[position];
                 if !is_unassigned || *assignments == Assignments::Initializer {
                     *assignments = Assignments::Repeated;
                 }
@@ -605,12 +619,13 @@ impl<'a, 'r> Walk<'a, 'r> {
     }
 
     /// Read a variable of the code around the class.
-    fn read_outer(&self, id: VariableId, span: Span) -> SemaResult<()> {
+    fn read_outer(&self, local: LocalId, span: Span) -> SemaResult<()> {
+        let locals = &self.program.facts.locals;
         let mut around = self.around;
         while let Some(code) = around {
-            if let Some(local) = code.body.outer_variable(id) {
-                if !code.assigned.contains(code.indexes[local.index()]) {
-                    let name = &code.body.locals[local.index()].name;
+            if let Some(position) = locals.position(local, code.body) {
+                if !code.assigned.contains(code.indexes[position]) {
+                    let name = &locals[local].name;
                     let message =
                         format!("local `{name}` might not have been initialized before the class");
                     return Err(Diagnostic::semantic(span, message).into());
@@ -626,9 +641,9 @@ impl<'a, 'r> Walk<'a, 'r> {
     /// End the body, where each assignment is known.
     fn finish(self) -> LateErrors {
         let uses = self.final_uses.iter();
-        let uses = uses.filter(|it| self.assignments[it.0.index()] == Assignments::Repeated);
+        let uses = uses.filter(|it| self.assignments[self.position(it.0)] == Assignments::Repeated);
         let not_final = uses.min_by_key(|it| it.1.start).map(|&(local, span, usage)| {
-            let name = &self.body.locals[local.index()].name;
+            let name = &self.program.facts.locals[local].name;
             let message = match usage {
                 FinalUse::Resource => {
                     format!("the resource `{name}` is neither `final` nor effectively final")

@@ -68,10 +68,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             ty,
             &|child| self.expr_facts.constant_fact(child),
             &|variable| match self.expr_facts.variables[variable.index()] {
-                Some(ResolvedVar::Local(id)) => self.locals[id.0].constant.clone(),
-                Some(ResolvedVar::Outer(id)) => {
-                    self.expr_facts.captures.variable(id).constant.clone()
-                }
+                Some(ResolvedVar::Local(id)) => self.expr_facts.locals[id].constant.clone(),
                 Some(ResolvedVar::Field {
                     field,
                     access: FieldAccess::Direct | FieldAccess::Enclosing(_),

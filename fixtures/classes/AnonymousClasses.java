@@ -134,7 +134,8 @@ public class AnonymousClasses {
         }.outer(3);
     }
 
-    static int ofLocalClass(int start) {
+    // The class in braces captures both parameters, and its superclass only the second one.
+    static int ofLocalClass(int scale, int start) {
         class Counter {
             final int from;
 
@@ -148,7 +149,7 @@ public class AnonymousClasses {
         }
         return new Counter(4) {
             int next() {
-                return super.next() * start;
+                return super.next() * scale;
             }
         }.next();
     }
@@ -303,7 +304,7 @@ public class AnonymousClasses {
             int calls = 8;
         }.calls);
         System.out.println(object.new Inner().fromTwoLevelsOut());
-        System.out.println(ofLocalClass(6));
+        System.out.println(ofLocalClass(3, 6));
         places(args.length == 0);
         exceptions();
         ofLibrary();

@@ -1,6 +1,7 @@
 //! The fields and methods that classes have, declared or inherited (JLS 25 §8.2).
 
-use super::capture::{Environment, VariableId};
+use super::LocalId;
+use super::capture::Environment;
 use super::library_member::{MemberView, NoType, Parameter, parameter_types, result_type};
 use super::overriding::invocation;
 use super::scope::Scope;
@@ -58,7 +59,7 @@ impl<'a> FoundField<'a> {
 pub(super) enum NamedVariable<'a> {
     Field(NamedField<'a>),
     /// A local variable that is in scope at the declaration of the local class.
-    Outer(SurroundingClass, VariableId),
+    Outer(SurroundingClass, LocalId),
 }
 
 /// A field that a simple name denotes.

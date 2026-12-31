@@ -97,7 +97,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
     fn require_final_resource(&self, expr: ExprId, span: Span) -> SemaResult<()> {
         let is_final_field = match self.expr_facts.denoted_variable(expr) {
             // Whether a local is effectively final depends on all of its assignments.
-            Some(ResolvedVar::Local(_) | ResolvedVar::Outer(_)) => return Ok(()),
+            Some(ResolvedVar::Local(_)) => return Ok(()),
             Some(ResolvedVar::Field { field, .. }) => self.field_facts(field).is_final,
             Some(ResolvedVar::Accessed(_)) | None => unreachable!("the resource is a variable"),
         };

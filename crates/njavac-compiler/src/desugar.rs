@@ -5,16 +5,19 @@
 //! and what they contain: implicit constructors, instance initializers in constructors,
 //! `<clinit>`, bridge methods, and accessors. A body is a list of statements: those of the
 //! source, which stay in the syntax tree, and generated ones. The next stage also asks this
-//! one for the calls that compute a string concatenation when it reaches it. This stage knows
-//! no instructions, local slots, or reachability of bytecode, and reports no errors.
+//! one for the calls that compute a string concatenation when it reaches it, and whether code
+//! finds a local variable in its own body, in a constructor parameter or in a field. This stage
+//! knows no instructions, local slots, or reachability of bytecode, and reports no errors.
 
 mod boxing;
 mod concat;
 mod generated;
+mod variable_place;
 
 pub(crate) use boxing::{boxing_call, unboxing_call};
 pub(crate) use concat::{ConcatCall, concat_calls};
 pub(crate) use generated::{Field, GeneratedField, Operation, Value};
+pub(crate) use variable_place::{VariablePlace, variable_place};
 
 use crate::ast::{
     Class, ClassMember, ConstructorDecl, ExprId, FieldDecl, InitializerBlock, MethodBody,
@@ -65,7 +68,7 @@ pub(crate) struct LoweredMethod<'a> {
     pub(crate) body: Option<Body<'a>>,
 }
 
-static NO_PARAMETERS: Parameters = Parameters::NONE;
+pub(crate) static NO_PARAMETERS: Parameters = Parameters::NONE;
 
 pub(crate) struct Body<'a> {
     pub(crate) kind: BodyKind,

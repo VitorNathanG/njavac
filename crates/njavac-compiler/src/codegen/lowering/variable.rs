@@ -1,6 +1,6 @@
 use crate::ast::{ExprId, ExprKind};
 use crate::sema::{
-    AccessedFieldId, CompileConstant, DeclaredField, FieldAccess, LocalId, ResolvedVar, VariableId,
+    AccessedFieldId, CompileConstant, DeclaredField, FieldAccess, LocalId, ResolvedVar,
 };
 use crate::source_type::{ClassId, ClassType};
 use crate::types::Type;
@@ -32,7 +32,7 @@ impl SelectedField {
                 owner,
                 access,
             } => (Self::Direct { field, owner }, access),
-            ResolvedVar::Local(_) | ResolvedVar::Outer(_) | ResolvedVar::Accessed(_) => {
+            ResolvedVar::Local(_) | ResolvedVar::Accessed(_) => {
                 unreachable!("the variable is a field")
             }
         }
@@ -78,14 +78,31 @@ pub(super) enum VariableTarget {
 impl Gen<'_, '_> {
     pub(super) fn target_type(&self, target: VariableTarget) -> Type {
         match target {
-            VariableTarget::Local(id) => self.info.local_by_id(id).ty,
+            VariableTarget::Local(id) => self.analysis.locals()[id].ty,
             VariableTarget::Field { field, .. } => self.field_reference(field).ty,
             VariableTarget::ArrayElement { array, .. } => self.given_array(array).component_type(),
         }
     }
 
+    /// The slot of a local that the body declares.
     pub(super) fn local_slot(&self, id: LocalId) -> u16 {
-        self.slots[id.index()].expect("a used local has a slot")
+        self.slot_at(self.local_position(id))
+    }
+
+    /// The slot of the local at `position` of the body.
+    pub(super) fn slot_at(&self, position: usize) -> u16 {
+        self.slots[position].expect("a used local has a slot")
+    }
+
+    fn local_position(&self, id: LocalId) -> usize {
+        let position = self.analysis.locals().position(id, self.info);
+        position.expect("the body declares the local")
+    }
+
+    /// Record the slot of a local whose declaration is reached.
+    pub(super) fn set_slot(&mut self, id: LocalId, slot: u16) {
+        let position = self.local_position(id);
+        self.slots[position] = Some(slot);
     }
 
     /// Emit the operands that stay below the stored value: nothing for a local or
@@ -137,9 +154,6 @@ impl Gen<'_, '_> {
 
     /// Read the variable that a name or member selection denotes.
     pub(super) fn gen_variable_read(&mut self, expr: ExprId) -> Result<(), CodegenError> {
-        if let ResolvedVar::Outer(id) = self.analysis.variable(self.exprs.unwrap_parens(expr)) {
-            return self.gen_outer_variable(id);
-        }
         let target = self.resolve_variable_target(expr);
         match target {
             VariableTarget::Local(id) => self.emit_load_local(id),
@@ -164,15 +178,6 @@ impl Gen<'_, '_> {
         }
     }
 
-    /// Read a local variable around a local class, or load its constant value.
-    fn gen_outer_variable(&mut self, id: VariableId) -> Result<(), CodegenError> {
-        let analysis = self.analysis;
-        match analysis.outer_constant(id) {
-            Some(constant) => self.load_compile_const(constant),
-            None => self.emit_captured(id),
-        }
-    }
-
     pub(super) fn resolve_variable_target(&self, target: ExprId) -> VariableTarget {
         let inner = self.exprs.unwrap_parens(target);
         let qualifier = match &self.exprs[inner] {
@@ -190,9 +195,6 @@ impl Gen<'_, '_> {
         };
         let (field, access) = match self.analysis.variable(inner) {
             ResolvedVar::Local(id) => return VariableTarget::Local(id),
-            ResolvedVar::Outer(_) => {
-                unreachable!("a local class cannot assign a variable around it")
-            }
             ResolvedVar::Accessed(id) => {
                 let (_, access) = SelectedField::of(self.analysis.accessed_field(id).variable);
                 (SelectedField::Accessed(id), access)
@@ -253,7 +255,7 @@ impl Gen<'_, '_> {
     pub(super) fn emit_target_store(&mut self, target: VariableTarget) -> Result<(), CodegenError> {
         match target {
             VariableTarget::Local(id) => {
-                self.emit_store(self.local_slot(id), self.info.local_by_id(id).ty)
+                self.emit_store(self.local_slot(id), self.analysis.locals()[id].ty)
             }
             VariableTarget::Field { field, .. } => self.emit_put_field(field),
             VariableTarget::ArrayElement { .. } => {

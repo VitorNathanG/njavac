@@ -436,6 +436,7 @@ impl Walk<'_, '_> {
             Resource::Variable(expr) => {
                 self.visit_expr(*expr)?;
                 if let Some(ResolvedVar::Local(local)) = self.program.facts.denoted_variable(*expr)
+                    && self.declares(local)
                 {
                     let span = self.program.exprs.span(*expr);
                     self.final_uses.push((local, span, FinalUse::Resource));

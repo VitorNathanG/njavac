@@ -8,8 +8,9 @@ use crate::ast::Class;
 use crate::library::{ACC_FINAL, ACC_PUBLIC, ACC_STATIC, ACC_SYNTHETIC};
 use crate::primitive::PrimitiveType;
 use crate::sema::{
-    ASSERTIONS_DISABLED, Accessor, AccessorOperation, Analysis, Bridge, ClassAnalysis,
-    InvocationMode, ParameterIndex, ParameterRole, Parameters, ResolvedInvocation, ResolvedVar,
+    ASSERTIONS_DISABLED, Accessor, AccessorOperation, Analysis, Bridge, CapturedVariable,
+    ClassAnalysis, InvocationMode, ParameterIndex, ParameterRole, Parameters, ResolvedInvocation,
+    ResolvedVar,
 };
 use crate::source_type::{ClassId, ClassType};
 use crate::types::Type;
@@ -107,11 +108,15 @@ fn outer_field(info: &ClassAnalysis, outer: Type) -> Option<GeneratedField<'_>> 
 
 /// The fields for the captured variables, in the order of the constructor parameters.
 fn captured_fields(info: &ClassAnalysis) -> impl Iterator<Item = GeneratedField<'_>> {
-    info.captured.iter().map(|variable| GeneratedField {
+    info.captured.iter().map(captured_field)
+}
+
+pub(super) fn captured_field(variable: &CapturedVariable) -> GeneratedField<'_> {
+    GeneratedField {
         flags: ACC_FINAL | ACC_SYNTHETIC,
         name: &variable.field,
         ty: variable.ty,
-    })
+    }
 }
 
 /// Check that the enclosing instance, which the parameter `outer` has, is not null, and store it

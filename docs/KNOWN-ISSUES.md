@@ -16,7 +16,7 @@ Evidence: static inspection across `crates/njavac-compiler/src/{ast.rs,parser/,s
 | Nested anonymous classes `new X(new X(null) { }) { }` | 2,340 | 370 |
 | Nested `try` statements with `catch` and `finally` | 2,610 | 260 |
 | Nested object creations `new X(new X(null))` | 2,840 | 590 |
-| Nested `try` statements with `catch`, `finally`, or a resource; each resource of a list counts | 4,110 | 430 |
+| Nested `try` statements with `catch`, `finally`, or a resource; each resource of a list counts | 4,080 | 430 |
 | Nested blocks | 4,180 | 540 |
 | Nested `synchronized` statements | 4,180 | 540 |
 | Flat `a.clone().clone()` chain | 4,420 | 650 |

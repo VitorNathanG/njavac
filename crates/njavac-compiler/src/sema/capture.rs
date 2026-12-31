@@ -3,8 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use super::constants::CompileConstant;
-use super::exceptions::HandlerId;
+use super::locals::{LocalId, Locals};
 use crate::ast::{Class, Name};
 use crate::diagnostic::{CompileError, Diagnostic, SemaError};
 use crate::fxhash::FxHashMap;
@@ -12,27 +11,10 @@ use crate::source_type::{ClassId, SourceType};
 use crate::span::Span;
 use crate::types::{ClassTable, CodeContext, SurroundingClass, Type};
 
-/// Identity of a local variable or parameter that is in scope at a local or anonymous class. The
-/// order is that of the declarations, among the variables whose values one class keeps.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct VariableId(u32);
-
-/// A local variable or parameter that is in scope at a local or anonymous class.
-pub(super) struct OuterVariable {
-    pub(super) name: String,
-    pub(super) ty: SourceType,
-    /// The value of a constant variable, which no object keeps.
-    pub(super) constant: Option<CompileConstant>,
-    /// The class in whose member it is declared.
-    pub(super) class: ClassId,
-    /// The clause of an exception parameter.
-    pub(super) handler: Option<HandlerId>,
-}
-
 /// The variables of the enclosing code that are in scope at a local or anonymous class.
 pub(super) struct Environment<'a> {
     pub(super) class: ClassId,
-    pub(super) variables: FxHashMap<String, VariableId>,
+    pub(super) variables: FxHashMap<String, LocalId>,
     /// That of the innermost local or anonymous class around the declaration.
     pub(super) parent: Option<&'a Environment<'a>>,
     /// Present for an anonymous class.
@@ -54,7 +36,7 @@ pub(super) struct AnonymousCreation<'a> {
 
 /// A use of a variable in the body of `class`, which is inside the class of the variable.
 struct Use {
-    variable: VariableId,
+    variable: LocalId,
     class: ClassId,
 }
 
@@ -69,7 +51,7 @@ struct Creation {
 
 /// A variable whose value the objects of a class keep.
 pub(crate) struct CapturedVariable {
-    pub(crate) id: VariableId,
+    pub(crate) id: LocalId,
     pub(crate) ty: Type,
     /// The name of the synthetic field with the value.
     pub(crate) field: String,
@@ -78,23 +60,12 @@ pub(crate) struct CapturedVariable {
 /// What the analyzed bodies do with variables of enclosing code.
 #[derive(Default)]
 pub(super) struct Captures {
-    variables: Vec<OuterVariable>,
     uses: Vec<Use>,
     creations: Vec<Creation>,
 }
 
 impl Captures {
-    pub(super) fn add_variable(&mut self, variable: OuterVariable) -> VariableId {
-        let index = u32::try_from(self.variables.len());
-        self.variables.push(variable);
-        VariableId(index.expect("a program has fewer variables"))
-    }
-
-    pub(super) fn variable(&self, id: VariableId) -> &OuterVariable {
-        &self.variables[id.0 as usize]
-    }
-
-    pub(super) fn add_use(&mut self, variable: VariableId, class: ClassId) {
+    pub(super) fn add_use(&mut self, variable: LocalId, class: ClassId) {
         self.uses.push(Use { variable, class });
     }
 
@@ -123,18 +94,19 @@ impl Captures {
         &self,
         classes: &ClassTable<'_>,
         source_classes: &[Class],
-    ) -> Result<Vec<BTreeSet<VariableId>>, CompileError> {
+        locals: &Locals,
+    ) -> Result<Vec<BTreeSet<LocalId>>, CompileError> {
         let mut captured = vec![BTreeSet::new(); source_classes.len()];
         // Whether something is new.
-        let capture = |captured: &mut Vec<BTreeSet<VariableId>>, id: VariableId, user| {
+        let capture = |captured: &mut Vec<BTreeSet<LocalId>>, id: LocalId, user| {
             let mut is_new = false;
-            for class in self.keeping_classes(classes, user, id) {
+            for class in keeping_classes(classes, user, locals[id].class) {
                 is_new |= captured[class.index()].insert(id);
             }
             is_new
         };
         for it in &self.uses {
-            if self.variable(it.variable).constant.is_none() {
+            if locals[it.variable].constant.is_none() {
                 capture(&mut captured, it.variable, it.class);
             }
         }
@@ -149,8 +121,8 @@ impl Captures {
         }
         for creation in &self.creations {
             for &id in &captured[creation.created.index()] {
-                if !self.has_value(classes, creation, id) {
-                    let error = self.missing_value(classes, creation, id);
+                if !has_value(classes, creation, locals[id].class) {
+                    let error = missing_value(classes, creation, &locals[id].name);
                     let unit = source_classes[creation.user.index()].unit;
                     return Err(SemaError::from(error).in_unit(unit));
                 }
@@ -158,46 +130,38 @@ impl Captures {
         }
         Ok(captured)
     }
+}
 
-    /// The classes whose objects keep the variable `id` for code of `user`: that class and those
-    /// around it, inside the class of the variable, up to and including the first one whose
-    /// objects cannot use what the code around the class can.
-    fn keeping_classes(
-        &self,
-        classes: &ClassTable<'_>,
-        user: ClassId,
-        id: VariableId,
-    ) -> impl Iterator<Item = ClassId> {
-        let declaring = self.variable(id).class;
-        let around = classes.around(SurroundingClass::new(user, CodeContext::Instance));
-        let keeping = around.take_while(|it| it.context != CodeContext::Static);
-        keeping
-            .map(|it| it.class)
-            .take_while(move |&it| it != declaring)
-    }
+/// The classes whose objects keep a variable of `declaring` for code of `user`: that class and
+/// those around it, inside `declaring`, up to and including the first one whose objects cannot use
+/// what the code around the class can.
+fn keeping_classes(
+    classes: &ClassTable<'_>,
+    user: ClassId,
+    declaring: ClassId,
+) -> impl Iterator<Item = ClassId> {
+    let around = classes.around(SurroundingClass::new(user, CodeContext::Instance));
+    let keeping = around.take_while(|it| it.context != CodeContext::Static);
+    keeping
+        .map(|it| it.class)
+        .take_while(move |&it| it != declaring)
+}
 
-    /// Whether the code of `creation` has the value of the variable `id`: as a local variable,
-    /// or in an object of its class, which gets it from the code that creates it.
-    fn has_value(&self, classes: &ClassTable<'_>, creation: &Creation, id: VariableId) -> bool {
-        let mut keeping = self.keeping_classes(classes, creation.user, id).peekable();
-        if keeping.peek().is_some() && creation.is_static {
-            return false;
-        }
-        // An interface has no objects of its own that could keep the value.
-        keeping.all(|class| !classes.is_interface(class))
+/// Whether the code of `creation` has the value of a variable of `declaring`: as a local variable,
+/// or in an object of its class, which gets it from the code that creates it.
+fn has_value(classes: &ClassTable<'_>, creation: &Creation, declaring: ClassId) -> bool {
+    let mut keeping = keeping_classes(classes, creation.user, declaring).peekable();
+    if keeping.peek().is_some() && creation.is_static {
+        return false;
     }
+    // An interface has no objects of its own that could keep the value.
+    keeping.all(|class| !classes.is_interface(class))
+}
 
-    fn missing_value(
-        &self,
-        classes: &ClassTable<'_>,
-        creation: &Creation,
-        id: VariableId,
-    ) -> Diagnostic {
-        let message = format!(
-            "calling a constructor of `{}` in code that does not have the value of the variable `{}`, which the class uses, is unsupported",
-            classes.source_name(creation.created),
-            self.variable(id).name
-        );
-        Diagnostic::unsupported_semantic(creation.span, message)
-    }
+fn missing_value(classes: &ClassTable<'_>, creation: &Creation, variable: &str) -> Diagnostic {
+    let message = format!(
+        "calling a constructor of `{}` in code that does not have the value of the variable `{variable}`, which the class uses, is unsupported",
+        classes.source_name(creation.created),
+    );
+    Diagnostic::unsupported_semantic(creation.span, message)
 }

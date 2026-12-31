@@ -81,8 +81,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
     /// parameter, `throw expr` throws what the clause catches (JLS 25 §11.2.2).
     fn rethrown_handler(&self, expr: ExprId, exprs: &ExprArena) -> Option<HandlerId> {
         match self.expr_facts.variables[exprs.unwrap_parens(expr).index()]? {
-            ResolvedVar::Local(local) => self.handlers.get(&local).copied(),
-            ResolvedVar::Outer(id) => self.expr_facts.captures.variable(id).handler,
+            ResolvedVar::Local(local) => self.expr_facts.locals[local].handler,
             ResolvedVar::Field { .. } | ResolvedVar::Accessed(_) => None,
         }
     }
@@ -174,7 +173,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         let parameter = self.declare(&clause.name, ty, finality)?;
         self.expr_facts.record_local(clause.id, parameter);
         self.caught_classes.insert(clause.id, caught);
-        self.handlers.insert(parameter, handler);
+        self.expr_facts.locals[parameter].handler = Some(handler);
         let completes = self.validate_block(&clause.block, exprs)?;
         self.exit_scope();
         Ok(completes)

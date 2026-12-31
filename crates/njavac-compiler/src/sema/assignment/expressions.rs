@@ -144,7 +144,7 @@ impl Walk<'_, '_> {
     /// that the body can assign, with a simple name or `this`.
     pub(super) fn variable(&self, expr: ExprId) -> Option<Variable> {
         match self.program.facts.denoted_variable(expr)? {
-            ResolvedVar::Local(local) => Some(Variable::Local(local)),
+            ResolvedVar::Local(local) if self.declares(local) => Some(Variable::Local(local)),
             ResolvedVar::Field {
                 field: DeclaredField::Source(field),
                 ..
@@ -162,8 +162,10 @@ impl Walk<'_, '_> {
     }
 
     fn read(&self, expr: ExprId, span: Span) -> SemaResult<()> {
-        if let Some(ResolvedVar::Outer(id)) = self.program.facts.denoted_variable(expr) {
-            return self.read_outer(id, span);
+        if let Some(ResolvedVar::Local(local)) = self.program.facts.denoted_variable(expr)
+            && !self.declares(local)
+        {
+            return self.read_outer(local, span);
         }
         match self.variable(expr) {
             Some(variable) => self.require_assigned(variable, span),

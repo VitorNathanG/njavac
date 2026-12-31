@@ -205,7 +205,7 @@ fn operand(
         (ExprKind::Select { .. }, Some(_)) => return Ok(Operand::NotConstant),
         (_, Some(NamedVariable::Field(named))) => named.field,
         (_, Some(NamedVariable::Outer(_, variable))) => {
-            return Ok(match facts.captures.variable(variable).constant {
+            return Ok(match facts.locals[variable].constant {
                 Some(_) => Operand::Constant,
                 None => Operand::NotConstant,
             });

@@ -5,8 +5,8 @@ use crate::ast::{
 use crate::diagnostic::CompileResult;
 use crate::primitive::PrimitiveType;
 use crate::sema::{
-    BooleanFlow, CallReceiver, CompileConstant, Conversion, EnclosingInstance, LocalId,
-    PrimitiveConstant, ResolvedCall, ResolvedInvocation, SwitchDispatch, UseConversion,
+    BooleanFlow, CallReceiver, CompileConstant, Conversion, EnclosingInstance, PrimitiveConstant,
+    ResolvedCall, ResolvedInvocation, SwitchDispatch, UseConversion,
 };
 use crate::source_type::{ClassType, JAVA_LANG_STRING};
 use crate::span::Span;
@@ -182,12 +182,12 @@ impl<'a, 'm> Gen<'a, 'm> {
         for item in &decl.declarators {
             // The initializer can already use the local.
             let id = self.analysis.declared_local(item.id);
-            let ty = self.info.local_by_id(id).ty;
+            let ty = self.analysis.locals()[id].ty;
             let slot = self
                 .emitter
                 .take_local(ty)
                 .map_err(|err| err.into_diagnostic(item.name.span))?;
-            self.slots[id.index()] = Some(slot);
+            self.set_slot(id, slot);
             if let Some(init) = item.init
                 && self.emitter.is_reachable()
             {
@@ -598,7 +598,7 @@ impl<'a, 'm> Gen<'a, 'm> {
         invocation: &ResolvedInvocation,
     ) -> Result<(), CodegenError> {
         for variable in self.analysis.captured_arguments(invocation) {
-            self.emit_captured(variable.id)?;
+            self.emit_load_local(variable.id)?;
         }
         Ok(())
     }
@@ -653,10 +653,6 @@ impl<'a, 'm> Gen<'a, 'm> {
             return Ok(true);
         }
         Ok(false)
-    }
-
-    pub(super) fn emit_load_local(&mut self, id: LocalId) -> Result<(), CodegenError> {
-        self.emit_load(self.local_slot(id), self.info.local_by_id(id).ty)
     }
 
     fn gen_assign(

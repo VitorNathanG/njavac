@@ -41,13 +41,13 @@ impl<'m> Gen<'_, 'm> {
     fn gen_catch(&mut self, range: &TryRange, clause: &'m CatchClause) -> CompileResult<()> {
         let first_free = self.emitter.first_free_local();
         let parameter = self.analysis.declared_local(clause.id);
-        let ty = self.info.local_by_id(parameter).ty;
+        let ty = self.analysis.locals()[parameter].ty;
         let caught = self.info.caught_classes(clause.id);
         self.mark_line(clause.line);
         let slot = self
             .start_handler(range, Some(caught), ty)
             .map_err(|err| err.into_diagnostic(clause.name.span))?;
-        self.slots[parameter.index()] = Some(slot);
+        self.set_slot(parameter, slot);
         self.gen_stmts(&clause.block)?;
         self.emitter.free_locals_from(first_free);
         Ok(())

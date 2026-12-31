@@ -5,7 +5,7 @@ use super::super::instruction::*;
 use super::super::stack::StackValue;
 use super::Gen;
 use super::variable::{FieldReference, SelectedField};
-use crate::desugar::{Body, BodyKind, Field, GeneratedField, Operation, Value};
+use crate::desugar::{Body, Field, GeneratedField, Operation, Value};
 use crate::library::{ACC_STATIC, JAVA_LANG_CLASS};
 use crate::sema::{InvocationMode, ParameterIndex};
 use crate::source_type::ClassType;
@@ -20,7 +20,7 @@ impl<'m> Gen<'_, 'm> {
     ) -> Result<(), CodegenError> {
         match operation {
             Operation::CheckNotNull(value) => {
-                self.gen_generated_value(value, body)?;
+                self.gen_generated_value(value)?;
                 self.emit_null_check()
             }
             Operation::Assign {
@@ -31,13 +31,13 @@ impl<'m> Gen<'_, 'm> {
                 let field = self.generated_reference(field);
                 assert_eq!(object.is_none(), field.is_static);
                 if let Some(object) = object {
-                    self.gen_generated_value(object, body)?;
+                    self.gen_generated_value(object)?;
                 }
-                self.gen_generated_value(value, body)?;
+                self.gen_generated_value(value)?;
                 self.emit_put(field)
             }
             Operation::Return(value) => {
-                self.gen_generated_value(value, body)?;
+                self.gen_generated_value(value)?;
                 if body.return_type.is_void() {
                     assert!(matches!(value, Value::Call { .. }));
                     self.emit_op(RETURN)
@@ -48,14 +48,10 @@ impl<'m> Gen<'_, 'm> {
         }
     }
 
-    fn gen_generated_value(
-        &mut self,
-        value: &Value<'m>,
-        body: &Body<'_>,
-    ) -> Result<(), CodegenError> {
+    fn gen_generated_value(&mut self, value: &Value<'m>) -> Result<(), CodegenError> {
         match value {
             Value::This => self.emit_this(),
-            Value::Parameter(parameter) => self.emit_parameter(*parameter, body),
+            Value::Parameter(parameter) => self.emit_parameter(*parameter),
             Value::ClassLiteral(class) => {
                 let index = self.class_index(Type::Class(ClassType::Source(*class)))?;
                 let class = self.analysis.classes().class_type(JAVA_LANG_CLASS);
@@ -63,19 +59,19 @@ impl<'m> Gen<'_, 'm> {
                 self.emit_ldc(index, StackValue::Class(class))
             }
             Value::Not(value) => {
-                self.gen_generated_value(value, body)?;
+                self.gen_generated_value(value)?;
                 self.emit_op(ICONST_1)?;
                 self.emit_op(IXOR)
             }
             Value::Cast { value, target } => {
-                self.gen_generated_value(value, body)?;
+                self.gen_generated_value(value)?;
                 self.emit_check_cast(*target)
             }
             Value::Read { object, field } => {
                 let field = self.generated_reference(field);
                 assert_eq!(object.is_none(), field.is_static);
                 if let Some(object) = object {
-                    self.gen_generated_value(object, body)?;
+                    self.gen_generated_value(object)?;
                 }
                 self.emit_get(field)
             }
@@ -86,26 +82,22 @@ impl<'m> Gen<'_, 'm> {
             } => {
                 assert_eq!(object.is_none(), method.mode() == InvocationMode::Static);
                 if let Some(object) = object {
-                    self.gen_generated_value(object, body)?;
+                    self.gen_generated_value(object)?;
                 }
                 for arg in args {
-                    self.gen_generated_value(arg, body)?;
+                    self.gen_generated_value(arg)?;
                 }
                 self.emit_method_call(method)
             }
         }
     }
 
-    /// Load a parameter of the method with `body`.
-    pub(super) fn emit_parameter(
-        &mut self,
-        parameter: ParameterIndex,
-        body: &Body<'_>,
-    ) -> Result<(), CodegenError> {
-        let this = usize::from(body.kind != BodyKind::Static);
-        let slot = this + body.parameters.slots_before(parameter);
-        let slot = u16::try_from(slot).expect("a method has at most 255 parameter slots");
-        self.emit_load(slot, body.parameters.ty(parameter))
+    /// Load a parameter of the method.
+    pub(super) fn emit_parameter(&mut self, parameter: ParameterIndex) -> Result<(), CodegenError> {
+        let before = self.parameters.slots_before(parameter);
+        let before = u16::try_from(before).expect("a method has at most 255 parameter slots");
+        let slot = self.first_parameter_slot + before;
+        self.emit_load(slot, self.parameters.ty(parameter))
     }
 
     fn generated_reference(&self, field: &Field<'m>) -> FieldReference<'m> {

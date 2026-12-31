@@ -33,11 +33,10 @@ use crate::span::Span;
 use crate::types::{CodeContext, SurroundingClass, Type};
 
 use super::accessor::FieldUse;
-use super::capture::{AnonymousCreation, Environment, OuterVariable, VariableId};
+use super::capture::{AnonymousCreation, Environment};
 use super::constant_fields::InitialValue;
 use super::constants::{CompileConstant, PrimitiveConstant};
 use super::conversion::{Context, Holder, conversion};
-use super::exceptions::HandlerId;
 use super::library_member::{Parameter, field_type};
 use super::member::{FoundField, NamedField, NamedVariable};
 use super::scope;
@@ -369,9 +368,8 @@ struct MethodAnalyzer<'a, 'c, 'm> {
     has_outer_parameter: bool,
     /// Whether a constant condition excludes the code, so that the class file does not have it.
     is_omitted: bool,
-    locals: Vec<LocalInfo>,
-    /// The locals that code of a local class can use, in the order of their declarations.
-    outer_variables: Vec<(VariableId, LocalId)>,
+    /// The parameters and locals of the body so far.
+    locals: Vec<LocalId>,
     switch_plans: FxHashMap<ExprId, SwitchPlan>,
     /// The locals of each scope by their names.
     scopes: Vec<FxHashMap<String, LocalId>>,
@@ -384,8 +382,6 @@ struct MethodAnalyzer<'a, 'c, 'm> {
     recorded_jumps: FxHashMap<Span, Jump>,
     /// The `try` statements whose `finally` block cannot complete normally.
     abrupt_finally: FxHashSet<Span>,
-    /// The clause of each exception parameter.
-    handlers: FxHashMap<LocalId, HandlerId>,
     caught_classes: FxHashMap<LocalDeclId, Vec<ClassType>>,
     closed_resources: FxHashMap<LocalDeclId, ClosedResource>,
     element_conversions: FxHashMap<LocalDeclId, UseConversion>,
@@ -410,7 +406,6 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             has_outer_parameter: false,
             is_omitted: false,
             locals: Vec::new(),
-            outer_variables: Vec::new(),
             switch_plans: FxHashMap::default(),
             scopes: vec![FxHashMap::default()],
             assignable_fields: AssignableFields::None,
@@ -418,7 +413,6 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             jumps: Jumps::default(),
             recorded_jumps: FxHashMap::default(),
             abrupt_finally: FxHashSet::default(),
-            handlers: FxHashMap::default(),
             caught_classes: FxHashMap::default(),
             closed_resources: FxHashMap::default(),
             element_conversions: FxHashMap::default(),
@@ -436,7 +430,6 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             caught_classes: self.caught_classes,
             closed_resources: self.closed_resources,
             element_conversions: self.element_conversions,
-            outer_variables: self.outer_variables,
             assertion_errors: self.assertion_errors,
             live_assertion: self.live_assertion,
             jumps: self.recorded_jumps,
@@ -667,15 +660,17 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             )
             .into());
         }
-        let id = LocalId(self.locals.len());
-        self.locals.push(LocalInfo {
+        let id = self.expr_facts.locals.add(LocalInfo {
             name: name.text.clone().into_string(),
-            declaration: name.span,
             ty: ty.erasure(self.class.classes),
             source_type: ty,
             finality,
             constant: None,
+            class: self.class.this_class(),
+            handler: None,
+            position: self.locals.len(),
         });
+        self.locals.push(id);
         self.scopes
             .last_mut()
             .expect("root scope is missing")
@@ -938,23 +933,21 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     }
 
     fn local_type(&self, id: LocalId) -> SourceType {
-        self.locals[id.0].source_type
+        self.expr_facts.locals[id].source_type
     }
 
     fn require_target_writable(&mut self, target: &ActiveTarget, span: Span) -> SemaResult<()> {
         match *target {
             ActiveTarget::Local(local) => {
-                if self.locals[local.0].finality == Finality::NonBlankFinal {
+                let local = &self.expr_facts.locals[local];
+                if local.finality == Finality::NonBlankFinal {
                     return Err(Diagnostic::semantic(
                         span,
-                        format!(
-                            "cannot assign a value to final variable `{}`",
-                            self.locals[local.0].name
-                        ),
+                        format!("cannot assign a value to final variable `{}`", local.name),
                     )
                     .into());
                 }
-                if let Some(&handler) = self.handlers.get(&local) {
+                if let Some(handler) = local.handler {
                     self.expr_facts.exceptions.assign_parameter(handler);
                 }
                 Ok(())
@@ -1001,7 +994,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     }
                     VarInit::Expr(_) | VarInit::ArrayInit(_) => None,
                 };
-                self.locals[local.0].constant = constant;
+                self.expr_facts.locals[local].constant = constant;
             }
         }
         Ok(())

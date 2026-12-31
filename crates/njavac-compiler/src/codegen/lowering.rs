@@ -21,12 +21,12 @@ use crate::classfile::{
 };
 use crate::desugar::{
     Body, BodyKind, ConstructorArguments, ConstructorCallStatement, ConstructorQualifier, End,
-    GeneratedField, Initializer, LoweredClass, LoweredMethod, Statement,
+    GeneratedField, Initializer, LoweredClass, LoweredMethod, NO_PARAMETERS, Statement,
 };
 use crate::diagnostic::CompileResult;
 use crate::fxhash::FxHashMap;
 use crate::sema::{
-    Analysis, DeclaredField, EnclosingInstance, FieldInfo, MethodInfo, ParameterRole,
+    Analysis, DeclaredField, EnclosingInstance, FieldInfo, MethodInfo, ParameterRole, Parameters,
     exception_name,
 };
 use crate::source_type::ClassType;
@@ -268,12 +268,11 @@ struct Gen<'a, 'm> {
     array_inits: &'m ArrayInitArena,
     emitter: Emitter<'m>,
     control_stack: Vec<ControlScope<'m>>,
-    /// The slot of the parameter with the enclosing instance, where the code uses it: in a
-    /// constructor of an inner class outside its initializers.
-    outer_slot: Option<u16>,
-    /// The slots of the parameters with the captured variables of the class, where the code
-    /// uses them: in a constructor outside its initializers.
-    captured_slots: Vec<u16>,
+    /// The parameters that the code can use: none in the instance initializers, which become part
+    /// of several constructors.
+    parameters: &'a Parameters,
+    /// The slot of the first parameter.
+    first_parameter_slot: u16,
     /// The slot of each local of `info` whose declaration was reached.
     slots: Vec<Option<u16>>,
 }
@@ -284,7 +283,7 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
         source: ClassSource<'m>,
         info: &'a MethodInfo,
         this: Option<StackValue>,
-        body: &Body<'_>,
+        body: &Body<'a>,
     ) -> Self {
         let (emitter, parameter_slots) = Emitter::new(
             source.analysis.classes(),
@@ -292,15 +291,10 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
             this,
             body.parameters.types().iter().copied(),
         );
-        let mut outer_slot = None;
         let mut slots = Vec::with_capacity(info.locals.len());
-        let mut captured_slots = Vec::new();
         for (role, slot) in body.parameters.roles().zip(parameter_slots) {
-            match role {
-                ParameterRole::EnclosingInstance => outer_slot = Some(slot),
-                ParameterRole::SuperclassQualifier => {}
-                ParameterRole::Declared => slots.push(Some(slot)),
-                ParameterRole::Captured => captured_slots.push(slot),
+            if role == ParameterRole::Declared {
+                slots.push(Some(slot));
             }
         }
         slots.resize(slots.len().max(info.locals.len()), None);
@@ -318,8 +312,8 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
             array_inits: &source.program.array_inits,
             emitter,
             control_stack: Vec::new(),
-            outer_slot,
-            captured_slots,
+            parameters: body.parameters,
+            first_parameter_slot: u16::from(body.kind != BodyKind::Static),
             slots,
         }
     }
@@ -355,7 +349,7 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
             Some(EnclosingInstance::Qualifier) => {
                 match statement.qualifier.expect("the call has a qualifier") {
                     ConstructorQualifier::Expression(expr) => self.gen_enclosing_qualifier(expr)?,
-                    ConstructorQualifier::Parameter(index) => self.emit_parameter(index, body)?,
+                    ConstructorQualifier::Parameter(index) => self.emit_parameter(index)?,
                 }
             }
             None => {}
@@ -364,7 +358,7 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
             ConstructorArguments::Expressions(args) => self.gen_arguments(call, args)?,
             ConstructorArguments::Parameters => {
                 for index in body.parameters.with_role(ParameterRole::Declared) {
-                    self.emit_parameter(index, body)?;
+                    self.emit_parameter(index)?;
                 }
                 self.emit_captured_arguments(call.invocation())?;
             }
@@ -384,8 +378,7 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
         let constructor_info = std::mem::replace(&mut self.info, info);
         let slots = vec![None; info.locals.len()];
         let constructor_slots = std::mem::replace(&mut self.slots, slots);
-        let outer_slot = self.outer_slot.take();
-        let captured_slots = std::mem::take(&mut self.captured_slots);
+        let parameters = std::mem::replace(&mut self.parameters, &NO_PARAMETERS);
         for initializer in self.instance_initializers {
             if !self.emitter.is_reachable() {
                 break;
@@ -394,8 +387,7 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
         }
         self.info = constructor_info;
         self.slots = constructor_slots;
-        self.outer_slot = outer_slot;
-        self.captured_slots = captured_slots;
+        self.parameters = parameters;
         Ok(())
     }
 }

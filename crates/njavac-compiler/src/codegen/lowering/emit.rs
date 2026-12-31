@@ -2,13 +2,13 @@ use super::super::CodegenError;
 use super::super::stack::{StackTy, StackValue};
 use super::variable::{FieldReference, SelectedField};
 use crate::ast::{BinOp, ExprId, ExprKind};
-use crate::desugar::{boxing_call, unboxing_call};
+use crate::desugar::{VariablePlace, boxing_call, unboxing_call, variable_place};
 use crate::java_string::JavaString;
 use crate::library::JAVA_LANG_THROWABLE;
 use crate::primitive::PrimitiveType;
 use crate::sema::{
-    CapturedVariable, CompileConstant, Conversion, InvocationMode, PrimitiveConstant,
-    ResolvedInvocation, VariableId,
+    CompileConstant, Conversion, InvocationMode, LocalId, ParameterRole, PrimitiveConstant,
+    ResolvedInvocation,
 };
 use crate::source_type::{ClassId, ClassType};
 use crate::types::Type;
@@ -246,10 +246,10 @@ impl<'m> Gen<'_, 'm> {
             let outer = analysis.classes().instance_outer(class);
             outer.expect("the code has an instance of the class")
         };
-        match self.outer_slot {
-            Some(slot) if class != target => {
+        match self.parameters.first(ParameterRole::EnclosingInstance) {
+            Some(parameter) if class != target => {
                 class = outer_of(class);
-                self.emit_load(slot, Type::Class(ClassType::Source(class)))?;
+                self.emit_parameter(parameter)?;
             }
             _ => self.emit_this()?,
         }
@@ -262,40 +262,23 @@ impl<'m> Gen<'_, 'm> {
         Ok(())
     }
 
-    /// The variables that the emitted class captures.
-    fn captured_variables(&self) -> &'m [CapturedVariable] {
+    /// Load a local variable of the body, or one that the emitted class captures.
+    pub(super) fn emit_load_local(&mut self, variable: LocalId) -> Result<(), CodegenError> {
         let ClassType::Source(class) = self.this_class else {
             unreachable!("the emitted class is one of the source")
         };
-        &self.analysis.class_analyses()[class.index()].captured
-    }
-
-    /// The field of the emitted class for `variable`.
-    fn captured_field(&self, variable: &'m CapturedVariable) -> FieldReference<'m> {
-        FieldReference {
-            owner: self.this_class,
-            name: &variable.field,
-            ty: variable.ty,
-            is_static: false,
-            constant: None,
+        let locals = self.analysis.locals();
+        let class = &self.analysis.class_analyses()[class.index()];
+        match variable_place(variable, locals, self.info, class, self.parameters) {
+            VariablePlace::Local(position) => {
+                self.emit_load(self.slot_at(position), locals[variable].ty)
+            }
+            VariablePlace::Parameter(parameter) => self.emit_parameter(parameter),
+            VariablePlace::Field(field) => {
+                self.emit_this()?;
+                self.emit_get(self.generated_field(field))
+            }
         }
-    }
-
-    /// Load a variable that a class captures: from the variable itself, or from the parameter
-    /// or the field of a class that captures it, too.
-    pub(super) fn emit_captured(&mut self, id: VariableId) -> Result<(), CodegenError> {
-        if let Some(local) = self.info.outer_variable(id) {
-            return self.emit_load_local(local);
-        }
-        let captured = self.captured_variables();
-        let position = captured.iter().position(|it| it.id == id);
-        let position = position.expect("the class captures the variable");
-        let variable = &captured[position];
-        if let Some(&slot) = self.captured_slots.get(position) {
-            return self.emit_load(slot, variable.ty);
-        }
-        self.emit_this()?;
-        self.emit_get(self.captured_field(variable))
     }
 
     /// Evaluate the qualifier of a constructor call or object creation, which must not be

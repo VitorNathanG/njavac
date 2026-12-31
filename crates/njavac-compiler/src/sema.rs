@@ -37,6 +37,7 @@ mod fields;
 mod header;
 mod inheritance;
 mod library_member;
+mod locals;
 mod member;
 mod overriding;
 mod parameters;
@@ -91,11 +92,13 @@ use crate::types::{
 };
 use accessor::{Accessors, NAME_PREFIX};
 use analyzer::AnalyzedConstructor;
+pub(crate) use capture::CapturedVariable;
 use capture::{AnonymousCreation, Captures, Environment};
-pub(crate) use capture::{CapturedVariable, VariableId};
 use completion::{Bodies, Completion, Group, Sources, error_in_group, member_places};
 use fields::Fields;
 use library_member::{LibraryField, Parameter, erased_signature};
+use locals::LocalInfo;
+pub(crate) use locals::{LocalId, Locals};
 use member::{FoundField, Members};
 use relation::is_known_subtype;
 use scope::{Scope, UnitScope};
@@ -104,16 +107,6 @@ use throws::{constructor_clause, resolve_clause};
 
 /// Internal name of every constructor.
 const CONSTRUCTOR_NAME: &str = "<init>";
-
-/// Stable identity of one local declaration within one analyzed body.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct LocalId(usize);
-
-impl LocalId {
-    pub(crate) fn index(self) -> usize {
-        self.0
-    }
-}
 
 /// Stable identity of one field declared in the program.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -141,9 +134,8 @@ pub(crate) struct MemberOrder(usize);
 /// Resolved variable binding recorded for one source name or qualified field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ResolvedVar {
+    /// A local variable of the body, or of the code around a local or anonymous class.
     Local(LocalId),
-    /// A local variable of the code around a local or anonymous class.
-    Outer(VariableId),
     Field {
         field: DeclaredField,
         /// The class that the reference in the class file names (JLS 25 §13.1).
@@ -364,17 +356,6 @@ impl MethodHeader {
     }
 }
 
-/// Semantic information recorded for one parameter or local declaration.
-pub struct LocalInfo {
-    pub name: String,
-    pub declaration: Span,
-    /// The erasure of the declared type.
-    pub ty: Type,
-    source_type: SourceType,
-    pub(crate) finality: Finality,
-    pub(crate) constant: Option<CompileConstant>,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Conversion {
     source: PrimitiveType,
@@ -572,6 +553,7 @@ struct ExprFacts {
     store_conversions: FxHashMap<ExprId, UseConversion>,
     /// The variable that each name or member selection denotes.
     variables: Vec<Option<ResolvedVar>>,
+    locals: Locals,
     declared_locals: Vec<Option<LocalId>>,
     calls: Vec<ResolvedCall>,
     array_inits: Vec<Option<ArrayType>>,
@@ -607,6 +589,7 @@ impl ExprFacts {
             use_conversions: FxHashMap::default(),
             store_conversions: FxHashMap::default(),
             variables: vec![None; expr_count],
+            locals: Locals::default(),
             declared_locals: vec![None; local_decl_count as usize],
             calls: Vec::new(),
             array_inits: std::iter::repeat_with(|| None)
@@ -1012,7 +995,7 @@ pub(super) fn java_string_hash(value: &JavaString) -> i32 {
 #[derive(Default)]
 pub struct MethodInfo {
     /// Parameters followed by locals in declaration order.
-    pub locals: Vec<LocalInfo>,
+    pub(crate) locals: Vec<LocalId>,
     /// By the selector.
     switch_plans: FxHashMap<ExprId, SwitchPlan>,
     /// The classes that each `catch` clause catches, by its parameter.
@@ -1021,8 +1004,6 @@ pub struct MethodInfo {
     /// How the elements of the array of an enhanced `for` become values of its variable, if
     /// they change.
     element_conversions: FxHashMap<LocalDeclId, UseConversion>,
-    /// The locals that are in scope at a local class, in the order of their declarations.
-    outer_variables: Vec<(VariableId, LocalId)>,
     /// The constructor that each `assert` statement calls, by its condition.
     assertion_errors: FxHashMap<ExprId, ResolvedInvocation>,
     /// The first `assert` statement that can have code: its condition is not `true`, and no
@@ -1330,10 +1311,6 @@ impl ResolvedCall {
 }
 
 impl MethodInfo {
-    pub(crate) fn local_by_id(&self, id: LocalId) -> &LocalInfo {
-        &self.locals[id.0]
-    }
-
     /// The classes that the `catch` clause with `parameter` catches.
     pub(crate) fn caught_classes(&self, parameter: LocalDeclId) -> &[ClassType] {
         &self.caught_classes[&parameter]
@@ -1345,12 +1322,6 @@ impl MethodInfo {
 
     pub(crate) fn closed_resource(&self, resource: LocalDeclId) -> &ClosedResource {
         &self.closed_resources[&resource]
-    }
-
-    /// The local of the body that code of local classes knows as `id`.
-    pub(crate) fn outer_variable(&self, id: VariableId) -> Option<LocalId> {
-        let found = self.outer_variables.binary_search_by_key(&id, |it| it.0);
-        found.ok().map(|position| self.outer_variables[position].1)
     }
 
     pub(crate) fn assertion_error(&self, condition: ExprId) -> &ResolvedInvocation {
@@ -1613,7 +1584,7 @@ fn analyze_classes(program: &Program, classes: &ClassTable<'_>) -> Result<Analyz
         declared: &all_members,
         fields: &fields,
     };
-    let captured = captured_variables(&program.classes, classes, members, &facts.captures)?;
+    let captured = captured_variables(&program.classes, classes, members, &facts)?;
     let mut outer_fields = Vec::with_capacity(all_members.len());
     for (position, &is_read) in facts.reads_outer_field.iter().enumerate() {
         let members = members.of(classes.at(position));
@@ -1723,11 +1694,12 @@ fn captured_variables(
     source_classes: &[Class],
     classes: &ClassTable<'_>,
     members: Members<'_>,
-    captures: &Captures,
+    facts: &ExprFacts,
 ) -> Result<Vec<Vec<CapturedVariable>>, CompileError> {
     let mut all = Vec::with_capacity(source_classes.len());
-    for (position, ids) in captures
-        .captured(classes, source_classes)?
+    for (position, ids) in facts
+        .captures
+        .captured(classes, source_classes, &facts.locals)?
         .iter()
         .enumerate()
     {
@@ -1737,16 +1709,10 @@ fn captured_variables(
             let fields = members.fields.at(own.fields.clone());
             let supertypes = classes.supertypes(ClassType::Source(own.id))?;
             for &id in ids {
-                let variable = captures.variable(id);
+                let variable = &facts.locals[id];
                 let is_taken = |name: &str| {
                     captured.iter().any(|it| it.field == name)
-                        || has_field(
-                            classes,
-                            fields.clone(),
-                            supertypes,
-                            name,
-                            variable.ty.erasure(classes),
-                        )
+                        || has_field(classes, fields.clone(), supertypes, name, variable.ty)
                 };
                 let name = format!("val${}", variable.name);
                 let names = (1..).map(|number: usize| format!("{name}${number}"));
@@ -1754,7 +1720,7 @@ fn captured_variables(
                 let field = names.find(|it| !is_taken(it));
                 captured.push(CapturedVariable {
                     id,
-                    ty: variable.ty.erasure(classes),
+                    ty: variable.ty,
                     field: field.expect("there are more numbers than fields"),
                 });
             }
@@ -2805,9 +2771,8 @@ impl<'l> Analysis<'l> {
             .unwrap_or_else(|| panic!("sema did not resolve the variable {expr:?}"))
     }
 
-    /// The value of a variable around a local class, if it is constant.
-    pub(crate) fn outer_constant(&self, id: VariableId) -> Option<&CompileConstant> {
-        self.expr_facts.captures.variable(id).constant.as_ref()
+    pub(crate) fn locals(&self) -> &Locals {
+        &self.expr_facts.locals
     }
 
     /// The variables whose values the called constructor takes after the declared arguments.

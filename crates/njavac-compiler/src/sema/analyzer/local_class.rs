@@ -1,10 +1,10 @@
 //! Local classes, and the variables around local and anonymous classes (JLS 25 §14.3,
 //! §8.1.3).
 
-use super::{AnonymousCreation, Environment, MethodAnalyzer, OuterVariable, VariableId};
+use super::{AnonymousCreation, Environment, MethodAnalyzer};
 use crate::ast::{ExprArena, ExprId, Name};
 use crate::diagnostic::{Diagnostic, SemaResult};
-use crate::sema::ResolvedVar;
+use crate::sema::{LocalId, ResolvedVar};
 use crate::source_type::{ClassId, SourceType};
 use crate::span::Span;
 use crate::types::{CodeContext, SurroundingClass};
@@ -35,48 +35,19 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
 
     /// The variables that the code of `class`, which is declared here, can name.
     pub(super) fn environment<'e>(
-        &mut self,
+        &self,
         class: ClassId,
         creation: Option<&'e AnonymousCreation<'e>>,
     ) -> Environment<'e>
     where
         'c: 'e,
     {
-        self.add_outer_variables();
-        let ids = &self.outer_variables;
-        let mut environment = Environment {
+        let locals = self.scopes.iter().flatten();
+        Environment {
             class,
-            variables: Default::default(),
+            variables: locals.map(|(name, &local)| (name.clone(), local)).collect(),
             parent: self.class.environment,
             creation,
-        };
-        for scope in &self.scopes {
-            for (name, local) in scope {
-                let known = ids.binary_search_by_key(local, |it| it.1);
-                let variable = ids[known.expect("a local in scope is known")].0;
-                environment.variables.insert(name.clone(), variable);
-            }
-        }
-        environment
-    }
-
-    /// Give each local in scope an identity that code of local classes can use.
-    fn add_outer_variables(&mut self) {
-        let last = self.outer_variables.last().map(|it| it.1);
-        let locals = self.scopes.iter().flat_map(|it| it.values().copied());
-        let mut added: Vec<_> = locals.filter(|&it| Some(it) > last).collect();
-        added.sort_unstable();
-        for id in added {
-            let local = &self.locals[id.0];
-            let variable = OuterVariable {
-                name: local.name.clone(),
-                ty: local.source_type,
-                constant: local.constant.clone(),
-                class: self.class.this_class(),
-                handler: self.handlers.get(&id).copied(),
-            };
-            let variable = self.expr_facts.captures.add_variable(variable);
-            self.outer_variables.push((variable, id));
         }
     }
 
@@ -87,7 +58,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         expr: ExprId,
         name: &Name,
         around: &SurroundingClass,
-        id: VariableId,
+        id: LocalId,
     ) -> SemaResult<SourceType> {
         let refuse = |problem: &str| {
             let message = format!("local `{}` {problem}", name.text);
@@ -103,8 +74,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let user = self.class.this_class();
         self.expr_facts.captures.add_use(id, user);
         self.expr_facts
-            .record_variable(expr, ResolvedVar::Outer(id));
-        Ok(self.expr_facts.captures.variable(id).ty)
+            .record_variable(expr, ResolvedVar::Local(id));
+        Ok(self.local_type(id))
     }
 
     /// Whether code here can call a constructor of `class`, a local class of a static context:

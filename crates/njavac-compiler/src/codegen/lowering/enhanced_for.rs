@@ -51,9 +51,9 @@ impl<'m> Gen<'_, 'm> {
             .map_err(at_statement)?;
 
         let variable = self.analysis.declared_local(statement.id);
-        let variable_type = self.info.local_by_id(variable).ty;
+        let variable_type = self.analysis.locals()[variable].ty;
         let slot = self.emitter.take_local(variable_type).map_err(at_name)?;
-        self.slots[variable.index()] = Some(slot);
+        self.set_slot(variable, slot);
         self.emit_load(array, array_type).map_err(at_statement)?;
         self.emit_load(index, int).map_err(at_statement)?;
         self.emit_op(array_load_op(given.component_type()))
