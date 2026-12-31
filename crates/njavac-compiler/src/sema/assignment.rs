@@ -33,22 +33,51 @@ pub(super) struct AnalyzedProgram<'a> {
     pub(super) facts: &'a ExprFacts,
 }
 
+/// The errors of two kinds that come first in the source. They are only returned if a top-level
+/// class has no other error.
+#[must_use]
+#[derive(Default)]
+pub(super) struct LateErrors {
+    /// A use that requires a `final` or effectively final variable.
+    not_final: Option<Diagnostic>,
+    unsupported: Option<Diagnostic>,
+}
+
+impl LateErrors {
+    fn add(&mut self, other: Self) {
+        let first = |a: Option<Diagnostic>, b: Option<Diagnostic>| {
+            a.into_iter().chain(b).min_by_key(|it| it.span.start)
+        };
+        self.not_final = first(self.not_final.take(), other.not_final);
+        self.unsupported = first(self.unsupported.take(), other.unsupported);
+    }
+
+    pub(super) fn into_result(self) -> SemaResult<()> {
+        match self.not_final.or(self.unsupported) {
+            Some(error) => Err(error.into()),
+            None => Ok(()),
+        }
+    }
+}
+
 impl<'a> AnalyzedProgram<'a> {
     /// Check the bodies of `class`, which is no member class, and of the classes inside it.
-    pub(super) fn check_assignments(self, class: ClassId) -> SemaResult<()> {
+    pub(super) fn check_assignments(self, class: ClassId) -> SemaResult<LateErrors> {
         self.check_class(class, None)
     }
 
     /// Check the bodies of `class` and of its member classes. `around` is the code that declares
     /// it, if it is a local or anonymous class.
-    fn check_class(self, class: ClassId, around: Option<&Around<'_>>) -> SemaResult<()> {
+    fn check_class(self, class: ClassId, around: Option<&Around<'_>>) -> SemaResult<LateErrors> {
+        let mut late = LateErrors::default();
         for class in self.members.classes.with_member_classes(class) {
-            self.check_bodies(class, around)?;
+            late.add(self.check_bodies(class, around)?);
         }
-        Ok(())
+        Ok(late)
     }
 
-    fn check_bodies(self, class: ClassId, around: Option<&Around<'_>>) -> SemaResult<()> {
+    fn check_bodies(self, class: ClassId, around: Option<&Around<'_>>) -> SemaResult<LateErrors> {
+        let mut late = LateErrors::default();
         let declaration = &self.declarations[class.index()];
         let bodies = self.facts.class_bodies[class.index()].as_ref();
         let bodies = bodies.expect("the class is analyzed");
@@ -56,16 +85,17 @@ impl<'a> AnalyzedProgram<'a> {
             let mut walk = Walk::new(self, body, self.blank_fields(class, true), around);
             walk.visit_initializers(declaration, class, true)?;
             walk.require_fields_assigned(None)?;
-            walk.finish()?;
+            late.add(walk.finish());
         }
         let fields = self.blank_fields(class, false);
-        let initialized = self.check_instance_init(
+        let (initialized, late_init) = self.check_instance_init(
             declaration,
             class,
             &bodies.instance_init,
             fields.clone(),
             around,
         )?;
+        late.add(late_init);
 
         let mut constructors = bodies.constructors.iter().map(|it| it.body());
         let mut methods = bodies.methods.iter();
@@ -74,11 +104,12 @@ impl<'a> AnalyzedProgram<'a> {
                 ClassMember::Constructor(constructor) => {
                     let body = constructors.next().expect("each constructor is analyzed");
                     let walk = Walk::constructor(self, body, &initialized, fields.clone(), around);
-                    walk.check_constructor(constructor)?;
+                    late.add(walk.check_constructor(constructor)?);
                 }
                 ClassMember::Method(method) => {
                     let body = methods.next().expect("each method is analyzed");
-                    Walk::new(self, body, Vec::new(), around).check_method(method)?;
+                    let walk = Walk::new(self, body, Vec::new(), around);
+                    late.add(walk.check_method(method)?);
                 }
                 ClassMember::Field(_)
                 | ClassMember::StaticInit(_)
@@ -90,7 +121,7 @@ impl<'a> AnalyzedProgram<'a> {
             walk.follow_super_call();
             walk.require_fields_assigned(None)?;
         }
-        Ok(())
+        Ok(late)
     }
 
     /// Return the state after the instance initializers.
@@ -101,12 +132,11 @@ impl<'a> AnalyzedProgram<'a> {
         init: &'a MethodInfo,
         fields: Vec<FieldId>,
         around: Option<&Around<'_>>,
-    ) -> SemaResult<State> {
+    ) -> SemaResult<(State, LateErrors)> {
         let mut walk = Walk::new(self, init, fields, around);
         walk.visit_initializers(declaration, class, false)?;
         let state = walk.state.clone();
-        walk.finish()?;
-        Ok(state)
+        Ok((state, walk.finish()))
     }
 
     fn own_fields(self, class: ClassId) -> impl Iterator<Item = &'a FieldInfo> + use<'a> {
@@ -265,6 +295,8 @@ struct Walk<'a, 'r> {
     variable_count: usize,
     assignments: Vec<Assignments>,
     final_uses: Vec<(LocalId, Span, FinalUse)>,
+    /// Those of the classes that the body declares.
+    late: LateErrors,
     /// The statements around the current position that can be the target of jumps.
     targets: Vec<Target>,
     try_blocks: Vec<TryBlock>,
@@ -297,6 +329,7 @@ impl<'a, 'r> Walk<'a, 'r> {
             indexes: vec![VariableIndex::default(); body.locals.len()],
             assignments: vec![Assignments::WhereUnassigned; body.locals.len()],
             final_uses: Vec::new(),
+            late: LateErrors::default(),
             targets: Vec::new(),
             try_blocks: Vec::new(),
             repeated: FxHashMap::default(),
@@ -324,16 +357,16 @@ impl<'a, 'r> Walk<'a, 'r> {
         }
     }
 
-    fn check_method(mut self, method: &'a MethodDecl) -> SemaResult<()> {
+    fn check_method(mut self, method: &'a MethodDecl) -> SemaResult<LateErrors> {
         let MethodBody::Block { stmts, .. } = &method.body else {
-            return Ok(());
+            return Ok(LateErrors::default());
         };
         self.declare_parameters(method.params.len());
         self.visit_stmts(stmts)?;
-        self.finish()
+        Ok(self.finish())
     }
 
-    fn check_constructor(mut self, constructor: &'a ConstructorDecl) -> SemaResult<()> {
+    fn check_constructor(mut self, constructor: &'a ConstructorDecl) -> SemaResult<LateErrors> {
         self.declare_parameters(constructor.params.len());
         if constructor.call.is_none() {
             self.follow_super_call();
@@ -341,17 +374,20 @@ impl<'a, 'r> Walk<'a, 'r> {
         self.visit_stmts(&constructor.body)?;
         self.require_fields_assigned(Some(constructor.name_span))?;
         let assigns_in_arguments = self.assigns_in_arguments;
-        self.finish()?;
-        // Reported after the other errors of the constructor, which the program must correct anyway.
+        let mut late = self.finish();
         let unsupported = match constructor.call {
             Some(1..) => "constructor call after another statement is unsupported",
             Some(0) if assigns_in_arguments => {
                 "assigning a final field in the arguments of a constructor call is unsupported"
             }
-            Some(0) | None => return Ok(()),
+            Some(0) | None => return Ok(late),
         };
         let call = &constructor.body[constructor.call.unwrap_or(0)];
-        Err(Diagnostic::unsupported_semantic(call.span, unsupported).into())
+        late.add(LateErrors {
+            unsupported: Some(Diagnostic::unsupported_semantic(call.span, unsupported)),
+            ..LateErrors::default()
+        });
+        Ok(late)
     }
 
     /// Visit the field initializers and initializer blocks of one kind in textual order.
@@ -560,10 +596,11 @@ impl<'a, 'r> Walk<'a, 'r> {
             around: self.around,
         };
         let class = self.program.members.classes.at(position);
-        self.program.check_class(class, Some(&around))?;
+        let late = self.program.check_class(class, Some(&around))?;
         let uses = around.uses.into_inner().into_iter();
         let uses = uses.map(|(local, span)| (local, span, FinalUse::Class));
         self.final_uses.extend(uses);
+        self.late.add(late);
         Ok(())
     }
 
@@ -587,11 +624,10 @@ impl<'a, 'r> Walk<'a, 'r> {
     }
 
     /// End the body, where each assignment is known.
-    fn finish(self) -> SemaResult<()> {
-        for (local, span, usage) in self.final_uses {
-            if self.assignments[local.index()] != Assignments::Repeated {
-                continue;
-            }
+    fn finish(self) -> LateErrors {
+        let uses = self.final_uses.iter();
+        let uses = uses.filter(|it| self.assignments[it.0.index()] == Assignments::Repeated);
+        let not_final = uses.min_by_key(|it| it.1.start).map(|&(local, span, usage)| {
             let name = &self.body.locals[local.index()].name;
             let message = match usage {
                 FinalUse::Resource => {
@@ -601,8 +637,13 @@ impl<'a, 'r> Walk<'a, 'r> {
                     "the local `{name}`, which a class in its scope uses, is neither `final` nor effectively final"
                 ),
             };
-            return Err(Diagnostic::semantic(span, message).into());
-        }
-        Ok(())
+            Diagnostic::semantic(span, message)
+        });
+        let mut late = LateErrors {
+            not_final,
+            unsupported: None,
+        };
+        late.add(self.late);
+        late
     }
 }

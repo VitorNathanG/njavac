@@ -1518,7 +1518,8 @@ fn analyze_classes(program: &Program, classes: &ClassTable<'_>) -> Result<Analyz
                 members,
                 facts: &facts,
             };
-            analyzed.check_assignments(context.this_class())
+            let late = analyzed.check_assignments(context.this_class())?;
+            late.into_result()
         });
         checked.map_err(|error| error.in_unit(context.source_class().unit))?;
     }

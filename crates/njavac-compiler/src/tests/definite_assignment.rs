@@ -81,11 +81,51 @@ fn assignments_are_checked_after_the_other_rules_for_each_top_level_class() {
                     "class X { static class In { void g() { int x; x++; } } void f() { int x; ¦x++; } }",
                     "class X { void f() { class L { void g() { int x; ¦x++; } } int x; x++; } }",
                     "class X { void f() { int c = 0; class L { int g() { return c; } } c = 1; int x; ¦x++; } }",
+                    // The other errors of the walk are returned last.
+                    "class X { void f() { int c = 0; class L { int g() { return c; } } c = 1; } void h() { int x; ¦x++; } }",
+                    "class X { X() { int a = 1; super(); } void h() { int x; ¦x++; } }",
+                    "class X { void f() { class L { L() { int a = 1; super(); } } int x; ¦x++; } }",
                     // Refused as unsupported after the walk.
                     "interface I { int A = g(); static int g() { return 1; } default void m() { assert false; } } class X { void f() { int x; ¦x++; } }",
                     "class X { void f() { class L { L() { int x; ; super(); ¦x++; } } } }",
                     "class X extends Y { final int b; X() { super(b = 1); int x; ¦x++; } } class Y { Y(int a) { } }",
                 ],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn the_first_use_of_a_variable_that_is_not_final_is_reported() {
+    let message = |name: &str| {
+        format!(
+            "the local `{name}`, which a class in its scope uses, is neither `final` nor effectively final"
+        )
+    };
+    let inner = "void g() { int d = 0; class M { int h() { return ¦d; } } d = 1; }";
+    let outer = "int k() { return ¦c; }";
+    let around = |members: &str| {
+        format!("class X {{ void f() {{ int c = 0; class L {{ {members} }} c = 1; }} }}")
+    };
+    let unmarked = |code: &str| code.replace('¦', "");
+    refuse(
+        &jdk(),
+        &[
+            (
+                SemanticError,
+                &message("d"),
+                &[
+                    &around(&format!("{inner} {}", unmarked(outer))),
+                    &format!(
+                        "class X {{ static class In {{ {inner} }} {} }}",
+                        unmarked(inner)
+                    ),
+                ],
+            ),
+            (
+                SemanticError,
+                &message("c"),
+                &[&around(&format!("{outer} {}", unmarked(inner)))],
             ),
         ],
     );
