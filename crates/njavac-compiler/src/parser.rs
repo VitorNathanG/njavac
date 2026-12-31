@@ -31,7 +31,7 @@ use crate::ast::{
     Visibility, validate_constructor_modifiers, validate_no_duplicate_or_conflicting_access,
 };
 use crate::diagnostic::{CompileResult, Diagnostic, UnitDiagnostic};
-use crate::lexer::{Token, TokenKind};
+use crate::lexer::{ContextualKeyword, Token, TokenKind};
 use crate::primitive::PrimitiveType;
 use crate::span::{Anchor, Span};
 use type_lookahead::TypeLookahead;
@@ -137,12 +137,17 @@ impl Parser {
         self.tokens[self.pos - 1].span
     }
 
+    fn previous_keyword(&self) -> Option<ContextualKeyword> {
+        self.tokens[self.pos - 1].keyword
+    }
+
     fn bump(&mut self) -> Token {
         let token = &mut self.tokens[self.pos];
         let t = Token {
             kind: std::mem::replace(&mut token.kind, TokenKind::Eof),
             line: token.line,
             span: token.span,
+            keyword: token.keyword,
         };
         // Never advance past the terminating Eof.
         if !matches!(t.kind, TokenKind::Eof) {
@@ -192,21 +197,14 @@ impl Parser {
 
     /// Consume an identifier as a source-level name occurrence.
     fn expect_name(&mut self) -> CompileResult<Name> {
-        let (text, span) = self.expect_ident_spanned()?;
-        Ok(Name { text, span })
-    }
-
-    /// Consume an identifier, returning its name and source span.
-    fn expect_ident_spanned(&mut self) -> CompileResult<(String, Span)> {
-        if matches!(self.peek(), TokenKind::Ident(_)) {
-            let token = self.bump();
-            let TokenKind::Ident(name) = token.kind else {
-                unreachable!()
-            };
-            Ok((name, token.span))
-        } else {
-            Err(self.missing("identifier"))
+        if !matches!(self.peek(), TokenKind::Ident(_)) {
+            return Err(self.missing("identifier"));
         }
+        let token = self.bump();
+        let TokenKind::Ident(text) = token.kind else {
+            unreachable!()
+        };
+        Ok(name_of(text, token.span, token.keyword))
     }
 
     // compilation unit -> [ `package` name `;` ] { import } { class | `;` }
@@ -237,8 +235,13 @@ impl Parser {
         })
     }
 
-    fn is_at_word(&self, word: &str) -> bool {
-        matches!(self.peek(), TokenKind::Ident(name) if name == word)
+    /// The contextual keyword that the token `n` tokens after the current one can be.
+    fn keyword(&self, n: usize) -> Option<ContextualKeyword> {
+        self.tokens.get(self.pos + n)?.keyword
+    }
+
+    fn is_at_keyword(&self, keyword: ContextualKeyword) -> bool {
+        self.keyword(0) == Some(keyword)
     }
 
     // import -> `import` [ `static` ] name `.` ( name | `*` ) `;`
@@ -247,7 +250,9 @@ impl Parser {
         let is_static = matches!(self.peek(), TokenKind::Static);
         if is_static {
             self.bump();
-        } else if self.is_at_word("module") && matches!(self.peek_kind(1), TokenKind::Ident(_)) {
+        } else if self.is_at_keyword(ContextualKeyword::Module)
+            && matches!(self.peek_kind(1), TokenKind::Ident(_))
+        {
             return Err(Diagnostic::unsupported_syntax(
                 self.span(),
                 "`import module` is unsupported",
@@ -321,8 +326,10 @@ impl Parser {
             next,
             TokenKind::Class | TokenKind::Interface | TokenKind::At
         ) || member_modifier_kind(next).is_some();
-        let is_sealed = self.is_at_word("sealed") && is_declaration
-            || self.is_at_word("non") && matches!(next, TokenKind::Minus);
+        let is_sealed = self.is_at_keyword(ContextualKeyword::Sealed) && is_declaration
+            || self.is_at_keyword(ContextualKeyword::Non)
+                && matches!(next, TokenKind::Minus)
+                && self.keyword(2) == Some(ContextualKeyword::Sealed);
         if is_sealed {
             return Err(Diagnostic::unsupported_syntax(
                 self.span(),
@@ -367,11 +374,11 @@ impl Parser {
             kind,
         } = ClassModifiers::validate(modifiers, place, is_interface)
             .map_err(|(s, m)| Diagnostic::parse(s, m))?;
-        let (name, name_span) = self.expect_ident_spanned()?;
-        if !is_valid_type_ident(&name) {
+        let name = self.expect_name()?;
+        if !name.can_name_type {
             return Err(Diagnostic::parse(
-                name_span,
-                format!("`{name}` cannot be used as a class name"),
+                name.span,
+                format!("`{}` cannot be used as a class name", name.text),
             ));
         }
         if matches!(self.peek(), TokenKind::Lt) {
@@ -409,8 +416,8 @@ impl Parser {
             is_static,
             visibility,
             kind,
-            name,
-            name_span,
+            name: name.text.into_string(),
+            name_span: name.span,
             superclass,
             has_qualifier: false,
             interfaces,
@@ -615,10 +622,10 @@ impl Parser {
                     "nested enum declaration is unsupported",
                 ));
             }
-            TokenKind::Ident(kw)
-                if kw == "record" && !matches!(self.peek_kind(1), TokenKind::Dot) =>
+            _ if self.is_at_keyword(ContextualKeyword::Record)
+                && !matches!(self.peek_kind(1), TokenKind::Dot) =>
             {
-                if matches!(self.peek_kind(1), TokenKind::Ident(n) if is_valid_type_ident(n))
+                if self.tokens[self.pos + 1].can_name_type()
                     && matches!(self.peek_kind(2), TokenKind::LParen | TokenKind::Lt)
                 {
                     return Err(Diagnostic::unsupported_syntax(
@@ -640,6 +647,7 @@ impl Parser {
             TokenKind::Ident(ident)
                 if class != ClassKind::Interface
                     && *ident == self.classes[position].name
+                    && self.tokens[self.pos].can_name_type()
                     && matches!(self.peek_kind(1), TokenKind::LParen) =>
             {
                 modifiers.refuse_annotations()?;
@@ -990,8 +998,17 @@ impl Parser {
     }
 }
 
+/// The name of an identifier token.
+fn name_of(text: String, span: Span, keyword: Option<ContextualKeyword>) -> Name {
+    Name {
+        text: text.into_boxed_str(),
+        span,
+        can_name_type: keyword.is_none_or(ContextualKeyword::can_name_type),
+    }
+}
+
 fn check_type_name(name: &Name) -> CompileResult<()> {
-    if is_valid_type_ident(&name.text) {
+    if name.can_name_type {
         return Ok(());
     }
     Err(Diagnostic::parse(
@@ -1034,9 +1051,4 @@ fn member_modifier_kind(k: &TokenKind) -> Option<ModifierKind> {
         TokenKind::Volatile => Some(ModifierKind::Volatile),
         _ => None,
     }
-}
-
-/// Whether the identifier can name a type (JLS 25 §3.8).
-fn is_valid_type_ident(name: &str) -> bool {
-    !matches!(name, "permits" | "record" | "sealed" | "var" | "yield")
 }

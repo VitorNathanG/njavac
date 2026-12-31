@@ -2372,7 +2372,7 @@ impl ClassMembers {
 fn check_duplicate_params(params: &[Param]) -> SemaResult<()> {
     let mut seen: FxHashSet<&str> = FxHashSet::default();
     for param in params {
-        if !seen.insert(param.name.text.as_str()) {
+        if !seen.insert(&*param.name.text) {
             return Err(Diagnostic::semantic(
                 param.name.span,
                 format!("duplicate parameter `{}`", param.name.text),
@@ -2529,7 +2529,7 @@ fn collect_class_headers(
         match member {
             ClassMember::Field(field) => {
                 for decl in &field.declarators {
-                    if !seen_fields.insert(decl.name.text.as_str()) {
+                    if !seen_fields.insert(&*decl.name.text) {
                         return Err(Diagnostic::semantic(
                             decl.name.span,
                             format!("duplicate field `{}`", decl.name.text),
@@ -2586,7 +2586,7 @@ fn collect_class_headers(
                         id,
                         owner: class_id,
                         is_static: field.modifiers.is_static(),
-                        name: decl.name.text.clone(),
+                        name: decl.name.text.clone().into_string(),
                         declaration: decl.name.span,
                         visibility: field.modifiers.visibility(),
                         finality,
@@ -2641,7 +2641,7 @@ fn collect_class_headers(
                 let descriptor = method_descriptor(classes, None, &erased, &[], result);
 
                 method_headers.push(MethodHeader {
-                    name: method.name.text.clone(),
+                    name: method.name.text.clone().into_string(),
                     visibility: method.modifiers.visibility(),
                     is_static: method.modifiers.is_static(),
                     is_final: method.modifiers.is_final(),
@@ -3579,6 +3579,7 @@ mod tests {
                 ExprKind::Name(Name {
                     text: "System".into(),
                     span: Span::new(base, base + 6),
+                    can_name_type: true,
                 }),
                 Anchor::NONE,
             );
@@ -3588,6 +3589,7 @@ mod tests {
                     name: Name {
                         text: "out".into(),
                         span: Span::new(base + 7, base + 10),
+                        can_name_type: true,
                     },
                 },
                 Anchor::NONE,
@@ -3598,6 +3600,7 @@ mod tests {
                     name: Name {
                         text: "println".into(),
                         span: Span::new(base + 11, base + 18),
+                        can_name_type: true,
                     },
                 },
                 Anchor::NONE,
@@ -3620,6 +3623,7 @@ mod tests {
                 name: Name {
                     text: name.into(),
                     span: Span::new(1, 5),
+                    can_name_type: true,
                 },
                 params: Vec::new(),
                 throws: Vec::new(),
@@ -3643,6 +3647,7 @@ mod tests {
                                     name: Name {
                                         text: "a".into(),
                                         span: Span::new(24, 25),
+                                        can_name_type: true,
                                     },
                                     extra_dims: 0,
                                     init: Some(VarInit::Expr(e1)),

@@ -464,7 +464,7 @@ impl<'a> Members<'a> {
                 })));
             }
             if let Some(outside) = environment.filter(|it| it.class == class) {
-                if let Some(&variable) = outside.variables.get(&name.text) {
+                if let Some(&variable) = outside.variables.get(&*name.text) {
                     return Ok(Some(NamedVariable::Outer(around, variable)));
                 }
                 environment = outside.parent;

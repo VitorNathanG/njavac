@@ -509,10 +509,9 @@ Mitigation: the last two end the compilation with the reason, and the first two 
 
 ## Rare class paths
 
-Affected scope and observable limit: three uses of a class path differ from the reference compiler or the specification:
+Affected scope and observable limit: two uses of a class path differ from the reference compiler or the specification:
 - On a file system that ignores case, the directory `p` also answers for a package `P`, so `import P.*;` is accepted. A class found there is refused, because its file declares another name (Impact 3, Frequency 1). A source class `a.Order` is refused as a clash if the class path has a package `a.order` (Impact 5, Frequency 2). A file system that ignores normalization treats names that differ only in it, such as `\u00e1` and `a\u0301`, in the same way (Impact 5, Frequency 1).
 - If a class has a superclass whose own superclass is missing, a field that the first superclass declares is refused with the missing class as the reason (Impact 4, Frequency 1). So is a method with the first class as its result, if it overrides one whose erased result is another type; the reference compiler ends with an internal error there (Impact 4, Frequency 1). If a class with type parameters has a missing superclass, so are its own fields and methods whose types have type arguments, such as `List<String> names`, on a value that has type arguments itself (Impact 4, Frequency 1). So is every simple name after an import of the member classes on demand of such a class, unless a class of the package or an import by name gives it (Impact 4, Frequency 1). In the opposite direction, a string concatenation, a `?:` whose operands have one type or classes without type parameters, and an unused static import on demand are accepted although a superclass is missing (Impact 1, Frequency 1).
-- An expression can name a class whose name is no valid type identifier, such as `p.A.record.k` with a member class `record`, although JLS 25 §6.5.2 does not count it (Impact 2, Frequency 1).
 
 Evidence: executed reproducers for the missing superclasses, and static traces for the others. Frequencies are estimates over supported compilations.
 

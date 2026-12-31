@@ -84,7 +84,7 @@ impl<'a, 'm> Gen<'a, 'm> {
             }
             StmtKind::TryResource(statement) => self.gen_try_resource(stmt.line, statement),
             StmtKind::Labeled { label, body } => {
-                let name = label.text.as_str();
+                let name = &*label.text;
                 let break_label = self.new_label();
                 self.control_stack
                     .push(ControlScope::Labeled { name, break_label });
@@ -96,12 +96,12 @@ impl<'a, 'm> Gen<'a, 'm> {
             }
             StmtKind::Break { label } => {
                 self.mark_line(stmt.line);
-                let target = self.break_target(label.as_ref().map(|n| n.text.as_str()));
+                let target = self.break_target(label.as_ref().map(|n| &*n.text));
                 self.gen_jump(stmt.span, target)
             }
             StmtKind::Continue { label } => {
                 self.mark_line(stmt.line);
-                let target = self.continue_target(label.as_ref().map(|n| n.text.as_str()));
+                let target = self.continue_target(label.as_ref().map(|n| &*n.text));
                 self.gen_jump(stmt.span, target)
             }
             StmtKind::While {

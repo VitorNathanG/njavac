@@ -1455,6 +1455,7 @@ mod tests {
             ExprKind::Name(Name {
                 text: "System".into(),
                 span: Span::new(10, 16),
+                can_name_type: true,
             }),
             Anchor::NONE,
         );
@@ -1464,6 +1465,7 @@ mod tests {
                 name: Name {
                     text: "out".into(),
                     span: Span::new(17, 20),
+                    can_name_type: true,
                 },
             },
             Anchor::NONE,
@@ -1474,6 +1476,7 @@ mod tests {
                 name: Name {
                     text: "println".into(),
                     span: Span::new(21, 28),
+                    can_name_type: true,
                 },
             },
             Anchor::NONE,
@@ -1516,6 +1519,7 @@ mod tests {
                     name: Name {
                         text: "main".into(),
                         span: Span::new(1, 5),
+                        can_name_type: true,
                     },
                     return_type: ReturnTypeSyntax::Void(Span::new(0, 1)),
                     throws: Vec::new(),
@@ -1526,6 +1530,7 @@ mod tests {
                         name: Name {
                             text: "args".into(),
                             span: Span::new(11, 15),
+                            can_name_type: true,
                         },
                         ty: TypeSyntax {
                             base: TypeBase::Class(ClassTypeSyntax {
@@ -1534,6 +1539,7 @@ mod tests {
                                     name: Name {
                                         text: "String".into(),
                                         span: Span::new(6, 12),
+                                        can_name_type: true,
                                     },
                                 },
                             }),
@@ -1561,6 +1567,7 @@ mod tests {
                                         name: Name {
                                             text: "a".into(),
                                             span: Span::new(24, 25),
+                                            can_name_type: true,
                                         },
                                         extra_dims: 0,
                                         init: Some(crate::ast::VarInit::Expr(init_expr)),

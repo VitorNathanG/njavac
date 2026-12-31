@@ -33,7 +33,7 @@ fn calls(consts: &[&str], expr: &str, appends: bool) -> Vec<(bool, String, Vec<u
         panic!("the expression is an assignment");
     };
     let name = |id: ExprId| match &program.exprs[id] {
-        ExprKind::Name(name) => name.text.clone(),
+        ExprKind::Name(name) => name.text.clone().into_string(),
         _ => "?".to_owned(),
     };
     let show = |call: ConcatCall| {

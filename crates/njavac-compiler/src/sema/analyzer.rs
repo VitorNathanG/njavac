@@ -575,7 +575,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     /// The name of `class`, as if it occurred at `span`.
     fn class_name_at(&self, class: ClassType, span: Span) -> Name {
         Name {
-            text: class.source_name(self.class.classes),
+            text: class.source_name(self.class.classes).into_boxed_str(),
+            can_name_type: true,
             span,
         }
     }
@@ -663,7 +664,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         if self
             .scopes
             .iter()
-            .any(|scope| scope.contains_key(&name.text))
+            .any(|scope| scope.contains_key(&*name.text))
         {
             return Err(Diagnostic::semantic(
                 name.span,
@@ -673,7 +674,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         }
         let id = LocalId(self.locals.len());
         self.locals.push(LocalInfo {
-            name: name.text.clone(),
+            name: name.text.clone().into_string(),
             declaration: name.span,
             ty: ty.erasure(self.class.classes),
             source_type: ty,
@@ -683,7 +684,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         self.scopes
             .last_mut()
             .expect("root scope is missing")
-            .insert(name.text.clone(), id);
+            .insert(name.text.clone().into_string(), id);
         Ok(id)
     }
 
@@ -739,7 +740,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         };
         // The class file names the field as a member of `owner`, which can have or inherit a
         // synthetic field with this name and type.
-        if name.text == ASSERTIONS_DISABLED
+        if *name.text == *ASSERTIONS_DISABLED
             && ty.is_boolean()
             && !field.place().declaring().is_same(classes.record(owner)?)
         {
@@ -1261,17 +1262,16 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             }
             StmtKind::Labeled { label, body } => {
                 if self.control_stack.iter().any(|target| {
-                    matches!(target, ControlTarget::Labeled { name } if *name == label.text)
+                    matches!(target, ControlTarget::Labeled { name } if *name == &*label.text)
                 }) {
                     return Err(Diagnostic::semantic(
                         label.span,
                         format!("duplicate label `{}`", label.text),
                     ).into());
                 }
-                self.control_stack.push(ControlTarget::Labeled {
-                    name: label.text.as_str(),
-                });
-                let child_label = body.kind.is_loop().then_some(label.text.as_str());
+                self.control_stack
+                    .push(ControlTarget::Labeled { name: &label.text });
+                let child_label = body.kind.is_loop().then_some(&*label.text);
                 let body_completes = self.validate_stmt_with_label(body, exprs, child_label)?;
                 let arrivals = self.end_target();
                 Ok(body_completes || arrivals.has_break)
@@ -1296,7 +1296,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                         .enumerate()
                         .rev()
                         .find_map(|(idx, target)| match target {
-                            ControlTarget::Labeled { name: label } if *label == name.text => {
+                            ControlTarget::Labeled { name: label } if *label == &*name.text => {
                                 Some(idx)
                             }
                             _ => None,
@@ -1343,7 +1343,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                         {
                             found
                         } else if self.control_stack.iter().any(|target| {
-                            matches!(target, ControlTarget::Labeled { name: label } if *label == name.text)
+                            matches!(target, ControlTarget::Labeled { name: label } if *label == &*name.text)
                         }) {
                             return Err(Diagnostic::semantic(
                                 name.span,

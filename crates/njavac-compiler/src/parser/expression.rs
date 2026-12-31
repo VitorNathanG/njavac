@@ -1,12 +1,12 @@
 use super::type_lookahead::TypeLookahead;
-use super::{Parser, check_type_name, is_primitive_type, primitive_type_of};
+use super::{Parser, check_type_name, is_primitive_type, name_of, primitive_type_of};
 use crate::ast::{
     BinOp, ClassTypeSyntax, CmpOp, ExprId, ExprKind, LogOp, Name, NewArrayExpr, NewArrayKind,
     NewObjectExpr, QualifiedName, ReturnTypeSyntax, TypeBase, TypeSyntax, UnaryOp, UpdateForm,
     UpdateOp,
 };
 use crate::diagnostic::{CompileResult, Diagnostic};
-use crate::lexer::TokenKind;
+use crate::lexer::{ContextualKeyword, TokenKind};
 use crate::span::{Anchor, Span};
 
 impl Parser {
@@ -228,13 +228,9 @@ impl Parser {
             TokenKind::Super if matches!(self.peek(), TokenKind::Dot) => {
                 self.expr(ExprKind::Super(None), anchor)
             }
-            TokenKind::Ident(name) => self.named_primary(
-                Name {
-                    text: name,
-                    span: token.span,
-                },
-                anchor,
-            )?,
+            TokenKind::Ident(name) => {
+                self.named_primary(name_of(name, token.span, token.keyword), anchor)?
+            }
             TokenKind::New => self.creation(anchor)?,
             TokenKind::Void => {
                 let ty = ReturnTypeSyntax::Void(token.span);
@@ -260,7 +256,9 @@ impl Parser {
     // Kept apart from `primary` so other operands do not pay for its frame.
     #[inline(never)]
     fn named_primary(&mut self, name: Name, anchor: Anchor) -> CompileResult<ExprId> {
-        if name.text == "yield" && matches!(self.peek(), TokenKind::LParen) {
+        if self.previous_keyword() == Some(ContextualKeyword::Yield)
+            && matches!(self.peek(), TokenKind::LParen)
+        {
             // JLS 25 §3.8, §15.12
             return Err(Diagnostic::parse(
                 name.span,

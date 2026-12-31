@@ -98,7 +98,7 @@ impl Handler {
             if !is_common && is_checked(classes, class)? {
                 demands.push(Demand {
                     class,
-                    name: ty.simple_name().text.clone(),
+                    name: ty.simple_name().text.clone().into_string(),
                     span: ty.span(),
                 });
             }

@@ -130,7 +130,7 @@ impl UnitScope {
                 Import::OnDemand(name) => scope.import_on_demand(name, classes)?,
                 Import::Member { class, name } => {
                     let class = Scope::outside(classes, &scope).imported_class(class)?;
-                    scope.add_static_import(class, Some(name.text.clone()));
+                    scope.add_static_import(class, Some(name.text.clone().into_string()));
                 }
                 Import::MembersOnDemand(name) => {
                     let class = Scope::outside(classes, &scope).imported_class(name)?;
@@ -182,6 +182,7 @@ impl UnitScope {
             let scope = Scope::outside(classes, self);
             let class = scope.imported_class(class)?;
             let mut imported = Vec::new();
+            // The declaration has an `Identifier` here, not a `TypeIdentifier` (JLS 25 §7.5.3).
             for member in scope.static_member_classes(class, &name.text)? {
                 imported.push(scope.member_type(&member, &name.text, name.span)?);
             }
@@ -235,7 +236,7 @@ impl UnitScope {
         own_classes: &[Class],
         classes: &ClassTable<'_>,
     ) -> SemaResult<()> {
-        let is_declared = top_level(own_classes).any(|class| class.name == name.text);
+        let is_declared = top_level(own_classes).any(|class| *class.name == *name.text);
         let declared = classes.find_in(&self.package, &name.text);
         if is_declared && imported.iter().any(|class| class.as_source() != declared) {
             return Err(Diagnostic::semantic(
@@ -244,7 +245,7 @@ impl UnitScope {
             )
             .into());
         }
-        let known = self.single.get(&name.text);
+        let known = self.single.get(&*name.text);
         if let Some(SingleImport { classes, span }) = known {
             let is_same =
                 classes.len() == imported.len() && imported.iter().all(|it| classes.contains(it));
@@ -267,7 +268,7 @@ impl UnitScope {
             classes: imported,
             span: name.span,
         };
-        self.single.insert(name.text.clone(), import);
+        self.single.insert(name.text.clone().into_string(), import);
         Ok(())
     }
 
@@ -445,7 +446,8 @@ impl<'a> Scope<'a> {
     fn declared_member(self, mut class: ClassType, names: &[&Name]) -> SemaResult<ClassType> {
         for name in names {
             let member = self.classes.declared_member_class(class, &name.text)?;
-            let member = member.filter(|&it| self.access.permits_member_class(it));
+            let member =
+                member.filter(|&it| name.can_name_type && self.access.permits_member_class(it));
             let member = member.ok_or_else(|| missing(name.span, &name.text))?;
             class = self.member_type(member.entry, &name.text, name.span)?;
         }
@@ -456,6 +458,9 @@ impl<'a> Scope<'a> {
     fn member_class(self, class: ClassType, name: &Name) -> SemaResult<Option<ClassType>> {
         if let Some(header) = self.header {
             header.require_qualifier(class)?;
+        }
+        if !name.can_name_type {
+            return Ok(None);
         }
         match member_classes(self.classes, class, &name.text, self.access)?[..] {
             [] => Ok(None),
@@ -669,7 +674,12 @@ impl<'a> Scope<'a> {
     }
 
     /// The class in scope with the simple name `name` (JLS 25 §6.4.1).
-    fn find_simple(self, name: &str, span: Span) -> SemaResult<Option<ClassType>> {
+    fn find_simple(self, name: &Name) -> SemaResult<Option<ClassType>> {
+        if !name.can_name_type {
+            return Ok(None);
+        }
+        let span = name.span;
+        let name = &*name.text;
         for around in self.around() {
             if let Some(found) = self.classes.find_local(around.local_class, name) {
                 return Ok(Some(ClassType::Source(found)));
@@ -760,10 +770,10 @@ impl<'a> Scope<'a> {
     /// segment is a package, and the length of that part (JLS 25 §6.5.2, §6.5.4.2).
     fn find_by_package(self, segments: &[&Name]) -> SemaResult<Option<(ClassType, usize)>> {
         let (first, rest) = segments.split_first().expect("a name has an identifier");
-        let mut package = first.text.clone();
+        let mut package = first.text.clone().into_string();
         for (index, segment) in rest.iter().enumerate() {
             let len = index + 2;
-            let found = if self.is_package(&package)? {
+            let found = if segment.can_name_type && self.is_package(&package)? {
                 self.class_of(&package, &segment.text)?
             } else {
                 PackageMember::Missing
@@ -796,7 +806,7 @@ impl<'a> Scope<'a> {
     /// reported at `span`, and one for an unknown member of a class at the name of that member.
     pub(super) fn resolve_class(self, name: &QualifiedName, span: Span) -> SemaResult<ClassType> {
         let first = name.qualifier.first().unwrap_or(&name.name);
-        let simple = self.find_simple(&first.text, first.span)?;
+        let simple = self.find_simple(first)?;
         if name.qualifier.is_empty() {
             return simple.ok_or_else(|| missing(span, &first.text).into());
         }
@@ -849,7 +859,7 @@ impl<'a> Scope<'a> {
         }
         parts.push((first, root));
         parts.reverse();
-        let (mut class, mut len) = match self.find_simple(&first.text, first.span)? {
+        let (mut class, mut len) = match self.find_simple(first)? {
             Some(class) => (class, 1),
             None => {
                 let segments: Vec<&Name> = parts.iter().map(|&(name, _)| name).collect();

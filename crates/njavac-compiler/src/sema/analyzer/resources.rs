@@ -72,7 +72,8 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
             return Err(Diagnostic::semantic(span, message).into());
         }
         let name = Name {
-            text: "close".to_owned(),
+            text: "close".into(),
+            can_name_type: true,
             span,
         };
         self.require_accessible_type(upper, &name)?;

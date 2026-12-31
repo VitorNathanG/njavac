@@ -93,12 +93,12 @@ impl MethodAnalyzer<'_, '_, '_> {
                 .class
                 .fields
                 .at(members.fields.clone())
-                .any(|it| it.name == name.text && it.visibility == Visibility::Private),
+                .any(|it| *it.name == *name.text && it.visibility == Visibility::Private),
             MemberKind::Method => members
                 .headers
                 .methods()
                 .iter()
-                .any(|it| it.name == name.text && it.visibility == Visibility::Private),
+                .any(|it| *it.name == *name.text && it.visibility == Visibility::Private),
             MemberKind::Class => {
                 let class = ClassType::Source(class);
                 let member = self

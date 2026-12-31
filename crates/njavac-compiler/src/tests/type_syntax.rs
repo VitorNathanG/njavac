@@ -1,4 +1,4 @@
-use super::units::assert_refused;
+use super::units::{assert_refused, compile};
 use crate::diagnostic::DiagnosticCode;
 
 fn assert_statement(code: DiagnosticCode, message: &str, statement: &str) {
@@ -155,5 +155,94 @@ fn comparisons_and_shifts_are_no_types() {
         ),
     ] {
         assert_statement(code, message, statement);
+    }
+}
+
+#[test]
+fn names_with_ignorable_characters_are_no_contextual_keywords() {
+    let files = [
+        (
+            "var.java",
+            "package p; public class v\u{200b}ar { public static int f; }",
+        ),
+        (
+            "X.java",
+            "import p.v\u{200b}ar; import static p.v\u{200b}ar.*; import static p.v\u{200b}ar.f; \
+             class X extends v\u{200b}ar { rec\u{200b}ord r; rec\u{200b}ord m(Object o, int k) { \
+             v\u{200b}ar x = (v\u{200b}ar) o; for (v\u{200b}ar[] y : new v\u{200b}ar[1][]) { } \
+             k = v\u{200b}ar.f; Class c = v\u{200b}ar[].class; Object i = this.new yi\u{200b}eld(); \
+             return o instanceof v\u{200b}ar ? null : r; } \
+             class yi\u{200b}eld { yi\u{200b}eld() { yi\u{200b}eld.this.toString(); } } } \
+             class rec\u{200b}ord { } \
+             class module { module next; } class non { non next; } class when { when next; }",
+        ),
+    ];
+    compile(&files).unwrap_or_else(|error| panic!("{error:?}"));
+}
+
+#[test]
+fn a_contextual_keyword_names_no_type() {
+    // Only the class of the package has the field.
+    let package = (
+        "X.java",
+        "package var; public class X { public static int f; }",
+    );
+    let class = "class C { static class v\u{200b}ar { static int f; static class X { } } \
+                 int m() { return var.X.f; } int n() { return new var.X().f; } }";
+    compile(&[package, ("C.java", class)]).unwrap_or_else(|error| panic!("{error:?}"));
+    let class = "class v\u{200b}ar { static int f; static void g() { } class In { } void m() { STATEMENT } }";
+    for (message, statement) in [
+        ("cannot find symbol `var`", "int x = ¦var.f;"),
+        ("cannot find symbol `var`", "Object x = ¦var.this;"),
+        ("cannot find symbol `var.In`", "Object x = (¦var.In) null;"),
+    ] {
+        assert_refused(
+            DiagnosticCode::SemanticError,
+            message,
+            &[&class.replace("STATEMENT", statement)],
+        );
+    }
+    let package = "package p; class v\u{200b}ar { public static int f; }";
+    let member = "package p; class A { public static class v\u{200b}ar { \
+                  public static int f; public static class In { } } }";
+    for (message, source) in [
+        (
+            "cannot find symbol `p.var`",
+            "package p; class C { int x = ¦p.var.f; }",
+        ),
+        (
+            "cannot find symbol `var`",
+            "package p; class C { int x = p.A.¦var.f; }",
+        ),
+        (
+            "cannot find symbol `var`",
+            "package p; import p.A.¦var.In; class C { }",
+        ),
+    ] {
+        assert_refused(
+            DiagnosticCode::SemanticError,
+            message,
+            &[source, package, member],
+        );
+    }
+    for (message, source) in [
+        (
+            "`var` cannot be used as a type name",
+            "class v\u{200b}ar { ¦var() { } }",
+        ),
+        (
+            "`var` cannot be used as a type name",
+            "class C { class v\u{200b}ar { } Object x = this.new ¦var(); }",
+        ),
+        (
+            "expected `class`, found `non`",
+            "¦non-seal\u{200b}ed class C { }",
+        ),
+        (
+            "expected `class`, found `sealed`",
+            "¦seal\u{200b}ed class C permits D { }",
+        ),
+    ] {
+        assert_refused(DiagnosticCode::ParseError, message, &[source]);
     }
 }

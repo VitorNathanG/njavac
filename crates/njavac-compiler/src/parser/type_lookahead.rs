@@ -1,5 +1,5 @@
-use super::{is_primitive_type, is_valid_type_ident};
-use crate::lexer::{Token, TokenKind};
+use super::is_primitive_type;
+use crate::lexer::{ContextualKeyword, Token, TokenKind};
 
 /// Cursor that reads types without a syntax tree, in one pass, to tell a declaration, a pattern
 /// or a cast from an expression.
@@ -40,6 +40,10 @@ impl<'a> TypeLookahead<'a> {
             return None;
         }
         self.tokens.get(self.pos).map(|t| &t.kind)
+    }
+
+    fn is_at_keyword(&self, keyword: ContextualKeyword) -> bool {
+        self.pending_gt == 0 && self.tokens[self.pos].keyword == Some(keyword)
     }
 
     fn peek_next_raw(&self) -> Option<&'a TokenKind> {
@@ -174,12 +178,13 @@ impl<'a> TypeLookahead<'a> {
         let mut has_arguments = false;
         loop {
             self.skip_annotations();
-            let Some(TokenKind::Ident(name)) = self.peek() else {
+            if !matches!(self.peek(), Some(TokenKind::Ident(_))) {
                 return None;
-            };
+            }
+            let can_name_type = self.tokens[self.pos].can_name_type();
             self.bump();
             let can_be_package = !has_arguments && matches!(self.peek(), Some(TokenKind::Dot));
-            has_valid_names &= can_be_package || is_valid_type_ident(name);
+            has_valid_names &= can_be_package || can_name_type;
             if matches!(self.peek(), Some(TokenKind::Lt)) {
                 if !self.match_type_arguments() {
                     return None;
@@ -274,7 +279,7 @@ impl<'a> TypeLookahead<'a> {
 
     pub(super) fn match_enhanced_for_header(&mut self) -> bool {
         self.skip_variable_modifiers();
-        if matches!(self.peek(), Some(TokenKind::Ident(s)) if s == "var")
+        if self.is_at_keyword(ContextualKeyword::Var)
             && !matches!(self.peek_next_raw(), Some(TokenKind::Dot))
         {
             self.bump();
@@ -306,7 +311,7 @@ impl<'a> TypeLookahead<'a> {
         }
         match self.peek() {
             Some(TokenKind::Colon | TokenKind::Arrow) => true,
-            Some(TokenKind::Ident(s)) if s == "when" => {
+            Some(_) if self.is_at_keyword(ContextualKeyword::When) => {
                 self.bump();
                 self.peek().is_some_and(can_start_java_expr)
             }
@@ -346,7 +351,7 @@ impl<'a> TypeLookahead<'a> {
         }
         let has_modifier = self.skip_variable_modifiers();
         if context == PatternContext::Component
-            && matches!(self.peek(), Some(TokenKind::Ident(s)) if s == "var")
+            && self.is_at_keyword(ContextualKeyword::Var)
             && !matches!(self.peek_next_raw(), Some(TokenKind::Dot))
         {
             self.bump();

@@ -24,7 +24,7 @@ mod punctuator;
 mod text_block;
 mod token;
 
-pub use token::{Token, TokenKind};
+pub use token::{ContextualKeyword, Token, TokenKind};
 
 /// It is ignored as the last character of a source (JLS 25 §3.5).
 const SUB: char = '\x1a';
@@ -275,6 +275,7 @@ impl Lexer<'_> {
                         kind: TokenKind::Eof,
                         line,
                         span: Span::empty(self.byte_offset(start)),
+                        keyword: None,
                     });
                     return Ok(tokens);
                 }
@@ -285,12 +286,14 @@ impl Lexer<'_> {
                         kind: TokenKind::Eof,
                         line: self.current_line(),
                         span: Span::empty(self.byte_offset(self.pos)),
+                        keyword: None,
                     });
                     return Ok(tokens);
                 }
                 Some(u) => u,
             };
 
+            let mut keyword = None;
             let kind = if self.is_at_text_block_delimiter() {
                 self.text_block()?
             } else if u == u16::from(b'"') {
@@ -302,7 +305,9 @@ impl Lexer<'_> {
             {
                 self.number()?
             } else if self.peek_char().is_some_and(identifier::is_start) {
-                self.ident_or_keyword()
+                let kind;
+                (kind, keyword) = self.ident_or_keyword();
+                kind
             } else {
                 self.punct()?
             };
@@ -310,6 +315,7 @@ impl Lexer<'_> {
                 kind,
                 line,
                 span: self.span_from(start),
+                keyword,
             });
         }
     }
@@ -362,7 +368,7 @@ impl Lexer<'_> {
         }
     }
 
-    fn ident_or_keyword(&mut self) -> TokenKind {
+    fn ident_or_keyword(&mut self) -> (TokenKind, Option<ContextualKeyword>) {
         let start = self.pos;
         let mut has_ignored = false;
         while let Some(c) = self.peek_char() {
@@ -383,15 +389,31 @@ impl Lexer<'_> {
                 Cow::Owned(String::from_utf16(&units[start..self.pos]).unwrap())
             }
         };
-        // A word is reserved only if it is written without ignored characters (JLS 25 §3.9).
-        keyword_kind(&text).unwrap_or_else(|| {
-            let mut name = text.into_owned();
-            if has_ignored {
-                name.retain(|c| !identifier::is_ignored(c));
-            }
-            TokenKind::Ident(name)
-        })
+        // A word is a keyword only if it is written without ignored characters (JLS 25 §3.9).
+        if let Some(kind) = keyword_kind(&text) {
+            return (kind, None);
+        }
+        let keyword = contextual_keyword(&text);
+        let mut name = text.into_owned();
+        if has_ignored {
+            name.retain(|c| !identifier::is_ignored(c));
+        }
+        (TokenKind::Ident(name), keyword)
     }
+}
+
+fn contextual_keyword(text: &str) -> Option<ContextualKeyword> {
+    Some(match text {
+        "module" => ContextualKeyword::Module,
+        "non" => ContextualKeyword::Non,
+        "permits" => ContextualKeyword::Permits,
+        "record" => ContextualKeyword::Record,
+        "sealed" => ContextualKeyword::Sealed,
+        "var" => ContextualKeyword::Var,
+        "when" => ContextualKeyword::When,
+        "yield" => ContextualKeyword::Yield,
+        _ => return None,
+    })
 }
 
 fn keyword_kind(text: &str) -> Option<TokenKind> {
@@ -502,6 +524,36 @@ mod tests {
         let text = |span: Span| &source[span.start..span.end];
         let word = |it: Token| (it.kind, text(it.span));
         tokens.into_iter().map(word).collect()
+    }
+
+    #[test]
+    fn a_contextual_keyword_has_no_ignored_character() {
+        let keywords = |source: &str| {
+            let tokens = lex(source).unwrap_or_else(|it| panic!("{source:?}: {it:?}"));
+            tokens.into_iter().map(|it| it.keyword).collect::<Vec<_>>()
+        };
+        for (word, keyword) in [
+            ("module", ContextualKeyword::Module),
+            ("non", ContextualKeyword::Non),
+            ("permits", ContextualKeyword::Permits),
+            ("record", ContextualKeyword::Record),
+            ("sealed", ContextualKeyword::Sealed),
+            ("var", ContextualKeyword::Var),
+            ("when", ContextualKeyword::When),
+            ("yield", ContextualKeyword::Yield),
+        ] {
+            assert_eq!(keywords(word), [Some(keyword), None], "{word}");
+            let (first, rest) = word.split_at(1);
+            let escaped = format!("\\u{:04x}{rest}", u32::from(first.as_bytes()[0]));
+            assert_eq!(keywords(&escaped), [Some(keyword), None], "{escaped}");
+            for other in [
+                format!("{first}\u{200b}{rest}"),
+                format!("{word}\x7f"),
+                format!("{first}\\u0000{rest}"),
+            ] {
+                assert_eq!(keywords(&other), [None, None], "{other:?}");
+            }
+        }
     }
 
     #[test]

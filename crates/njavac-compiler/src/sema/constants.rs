@@ -978,10 +978,12 @@ mod tests {
         let name_const = alloc(ExprKind::Name(Name {
             text: "C".into(),
             span: Span::new(0, 1),
+            can_name_type: true,
         }));
         let name_dyn = alloc(ExprKind::Name(Name {
             text: "x".into(),
             span: Span::new(2, 3),
+            can_name_type: true,
         }));
         let cast_bool = alloc(ExprKind::Cast {
             ty: PrimitiveType::Boolean,

@@ -11,9 +11,40 @@ pub struct Token {
     pub line: u32,
     /// Half-open byte range in the original source text.
     pub span: Span,
+    /// The contextual keyword that the identifier can be.
+    pub keyword: Option<ContextualKeyword>,
+}
+
+/// An identifier that is a keyword in some places (JLS 25 §3.9), or the `non` of `non-sealed`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContextualKeyword {
+    Module,
+    Non,
+    Permits,
+    Record,
+    Sealed,
+    Var,
+    When,
+    Yield,
+}
+
+impl ContextualKeyword {
+    /// Whether the word can name a type (JLS 25 §3.8).
+    pub(crate) fn can_name_type(self) -> bool {
+        !matches!(
+            self,
+            Self::Permits | Self::Record | Self::Sealed | Self::Var | Self::Yield
+        )
+    }
 }
 
 impl Token {
+    /// Whether the token is a valid `TypeIdentifier` (JLS 25 §3.8).
+    pub(crate) fn can_name_type(&self) -> bool {
+        matches!(self.kind, TokenKind::Ident(_))
+            && self.keyword.is_none_or(ContextualKeyword::can_name_type)
+    }
+
     pub(crate) fn anchor(&self) -> Anchor {
         Anchor {
             line: self.line,
@@ -86,7 +117,8 @@ pub enum TokenKind {
     Underscore, // _
 
     // Literals and names.
-    /// An identifier. Contextual keywords such as `var` are identifiers too.
+    /// An identifier without its ignorable characters. Contextual keywords such as `var` are
+    /// identifiers too.
     Ident(String),
     /// An integer literal, resolved to its 32-bit value (any radix/form).
     IntLit(i32),

@@ -266,7 +266,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             }
             return Ok(target);
         }
-        let message = if receiver.is_array() && name.text == "length" {
+        let message = if receiver.is_array() && *name.text == *"length" {
             "cannot assign a value to final variable `length`".to_owned()
         } else {
             format!("cannot assign to member `{}`", name.text)
@@ -1098,7 +1098,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     field_ty
                 }
                 ExprKind::Select { qualifier, name } => {
-                    let Some(array) = ty.as_array().filter(|_| name.text == "length") else {
+                    let Some(array) = ty.as_array().filter(|_| *name.text == *"length") else {
                         return Err(Diagnostic::semantic(
                             name.span,
                             format!("cannot access member `{}`", name.text),
@@ -3144,7 +3144,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let receiver = self.validate_expr_value(qualifier, exprs)?;
         self.require_accessible_type(self.class.classes.upper(receiver), method_name)?;
         self.require_no_private_member(receiver, method_name, MemberKind::Method)?;
-        if receiver.is_array() && method_name.text == "clone" && args.is_empty() {
+        if receiver.is_array() && *method_name.text == *"clone" && args.is_empty() {
             self.record_expr_facts(expr, exprs, receiver, DirectAttribution::ArrayClone);
             // The call names the class of the array type, and the clone is cast to it.
             let declared = receiver.erasure(self.class.classes);

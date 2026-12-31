@@ -6,7 +6,7 @@ use crate::ast::{
     SwitchForm, SwitchGroup, SwitchLabel, Synchronized, TryResource, TypeSyntax,
 };
 use crate::diagnostic::{CompileResult, Diagnostic};
-use crate::lexer::TokenKind;
+use crate::lexer::{ContextualKeyword, TokenKind};
 use crate::span::Span;
 
 impl Parser {
@@ -651,7 +651,7 @@ impl Parser {
 
     /// The type of a local variable. The type can be `var` if a name and `next` follow it.
     fn local_type(&mut self, next: &TokenKind) -> CompileResult<TypeSyntax> {
-        if matches!(self.peek(), TokenKind::Ident(name) if name == "var")
+        if self.is_at_keyword(ContextualKeyword::Var)
             && matches!(
                 self.peek_kind(1),
                 TokenKind::Ident(_) | TokenKind::Underscore

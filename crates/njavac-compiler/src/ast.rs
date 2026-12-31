@@ -29,8 +29,12 @@ use crate::span::{Anchor, Span};
 /// One source-level name occurrence.
 #[derive(Clone, Debug)]
 pub struct Name {
-    pub text: String,
+    /// The identifier without its ignorable characters.
+    pub text: Box<str>,
     pub span: Span,
+    /// Whether the identifier is a valid `TypeIdentifier` (JLS 25 §3.8). This depends on its
+    /// ignorable characters: `v\u200Bar` can name a type, and `var` cannot.
+    pub can_name_type: bool,
 }
 
 /// A name of one or more identifiers, such as `a.b.C`.
