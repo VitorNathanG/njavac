@@ -178,3 +178,73 @@ fn an_intersection_can_have_a_final_class() {
     let (_, reason) = library_failure(&library, "class X extends Sub {}");
     assert!(reason.contains("extends the final class"), "{reason}");
 }
+
+#[test]
+fn a_call_names_object_if_it_is_the_leftmost_bound() {
+    let (_root, library) = class_path(
+        "interface Right
+           m()I
+         interface Below : - Right
+           toString(){S}
+         interface Par = <A:{O}B:TA;>{O}
+           second(){O} = ()TB;
+         class Led = <T:{O}:LRight;>{O}
+           get(){O} = ()TT;
+           all()[{O} = ()[TT;
+         class Again = <T:{O}:LBelow;>{O}
+           get(){O} = ()TT;
+         class Alone = <T::LRight;>{O}
+           get()LRight; = ()TT;
+         class Through = <A:{O}:LRight;B:TA;>{O}
+           get(){O} = ()TB;
+         class LedPar = <T:{O}:LPar<+{I}*>;>{O}
+           get(){O} = ()TT;
+         class Use
+           static led()LLed; = ()LLed<*>;
+           static below()LLed; = ()LLed<+LBelow;>;
+           static again()LAgain; = ()LAgain<*>;
+           static alone()LAlone; = ()LAlone<*>;
+           static through()LThrough; = ()LThrough<**>;
+           static par()LLedPar; = ()LLedPar<*>;",
+    );
+    for (call, reference) in [
+        ("Use.led().get().toString()", "java/lang/Object.toString:"),
+        ("Use.led().get().notify()", "java/lang/Object.notify:"),
+        (
+            "Use.led().all()[0].toString()",
+            "java/lang/Object.toString:",
+        ),
+        ("Use.again().get().toString()", "java/lang/Object.toString:"),
+        (
+            "Use.through().get().toString()",
+            "java/lang/Object.toString:",
+        ),
+        (
+            "(c ? Use.led().get() : null).toString()",
+            "java/lang/Object.toString:",
+        ),
+        ("Use.led().get().m()", "Right.m:"),
+        // The wildcard gives the leftmost bound.
+        ("Use.below().get().toString()", "Below.toString:"),
+        ("Use.alone().get().toString()", "Right.toString:"),
+        // The operands have different type variables with one least upper bound.
+        (
+            "(c ? Use.led().get() : Use.led().get()).toString()",
+            "Right.toString:",
+        ),
+        // The other members are those of the interface.
+        ("Use.par().get().second()", "Par.second:"),
+    ] {
+        let source = format!("class X {{ void f(boolean c) {{ {call}; }} }}");
+        let found = references(&library, &source);
+        let last = found.last().unwrap();
+        assert!(last.contains(reference), "{source}: {last}");
+    }
+    // Only the interface needs a cast.
+    for (call, casts) in [("toString()", 0), ("m()", 1)] {
+        let source = format!("class X {{ void f() {{ Use.led().get().{call}; }} }}");
+        let found = references(&library, &source);
+        let found = found.iter().filter(|it| it.starts_with("checkcast "));
+        assert_eq!(found.count(), casts, "{source}");
+    }
+}

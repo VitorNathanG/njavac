@@ -28,6 +28,15 @@ public class Bounded<S> {
         return new Marked();
     }
 
+    /** The values are strings. */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    public Marked<? super S> filled() {
+        Marked marked = new Marked();
+        marked.value = "filled";
+        marked.values = new String[] {"first"};
+        return marked;
+    }
+
     @SuppressWarnings({"unchecked", "rawtypes"})
     public Ordered<? super S> ordered() {
         return new Ordered();

@@ -2465,7 +2465,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     /// Check that the JVM runs the method that the call selects. In class files that were
     /// compiled against other versions of each other, it can find another one with the
     /// descriptor, also one that the class does not inherit or the code cannot use. `part` is the
-    /// class that the reference names if the type of the object is an intersection.
+    /// class that the reference names if it is not the one in which the method was found.
     /// Outside `resolve_method_call`, whose stack frame repeats for nested calls.
     #[inline(never)]
     fn check_resolution(
@@ -2682,6 +2682,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             Some(id) => {
                 let access = self.method_access(qualifier)?;
                 Some(self.part_for_method(id, &chosen.method, name, access)?)
+            }
+            None if self.is_named_by_leftmost_object(receiver, &chosen.method)? => {
+                Some(ClassType::Object)
             }
             None => None,
         };
@@ -3153,7 +3156,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             call.receiver(),
             CallReceiver::AnyObject | CallReceiver::DiscardedQualifier
         ) {
-            self.leave_unchecked(qualifier, exprs)?;
+            self.take_any_receiver(qualifier, receiver, exprs)?;
         } else {
             let owner = match call.invocation().owner() {
                 // A `protected` method needs an object of the class of the code (JVMS 25

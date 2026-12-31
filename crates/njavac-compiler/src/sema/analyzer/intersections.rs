@@ -1,12 +1,17 @@
-//! The members of intersection types (JLS 25 §4.9), and the classes that references to them name.
+//! The members of intersection types and of type variables with several bounds (JLS 25 §4.4, §4.9),
+//! and the classes that references to them name.
 
 use super::MethodAnalyzer;
 use super::attribution::{Candidates, MethodCandidate};
-use crate::ast::Name;
+use crate::ast::{ExprArena, ExprId, Name};
 use crate::diagnostic::SemaResult;
 use crate::library::{Access, LibraryError};
+use crate::sema::library_member::type_or_reason;
 use crate::sema::member::{Denied, Found, FoundField, undecided_methods};
-use crate::source_type::{ClassType, ClassUse, IntersectionId, SourceType};
+use crate::sema::relation::erasure_of_variable;
+use crate::sema::subtyping::is_interface;
+use crate::source_type::{ClassType, ClassUse, IntersectionId, SourceType, UpperType};
+use crate::types::Type;
 
 /// The class or interface of an intersection type that has a member.
 struct Part {
@@ -101,6 +106,50 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Ok(part.named_class())
     }
 
+    /// Whether a call of `method` on a value of the type `receiver` names `Object`, although the
+    /// type is an interface: that has each `public` method of `Object`, but the erasure of a type
+    /// variable is that of its leftmost bound (JLS 25 §4.6, §13.1).
+    /// Outside `resolve_method_call`, whose stack frame repeats for nested calls.
+    #[inline(never)]
+    pub(super) fn is_named_by_leftmost_object(
+        &self,
+        receiver: Option<SourceType>,
+        method: &MethodCandidate<'c>,
+    ) -> Result<bool, LibraryError> {
+        let classes = self.class.classes;
+        let Some((capture, position)) =
+            receiver.and_then(|it| classes.types().captured_variable(it))
+        else {
+            return Ok(false);
+        };
+        if !self.is_method_of_object(method)? {
+            return Ok(false);
+        }
+        let leftmost = erasure_of_variable(classes, UpperType::object(), 0, &capture, position);
+        Ok(type_or_reason(leftmost)? == Ok(SourceType::object()))
+    }
+
+    /// Decide the cast of `object`, of the type `ty`, for a call that takes each object. A call on
+    /// a value with an interface as its type names `Object` only if that is the leftmost bound, and
+    /// the erasure of the type then needs no cast.
+    /// Outside `validate_call`, whose stack frame repeats for nested calls.
+    #[inline(never)]
+    pub(super) fn take_any_receiver(
+        &mut self,
+        object: ExprId,
+        ty: SourceType,
+        exprs: &ExprArena,
+    ) -> Result<(), LibraryError> {
+        let classes = self.class.classes;
+        let class = classes.upper(ty).as_class();
+        if class.is_some_and(|it| is_interface(classes, it.class)) {
+            self.take(object, Type::object(), exprs)?;
+        } else {
+            self.leave_unchecked(object, exprs)?;
+        }
+        Ok(())
+    }
+
     fn part_with_method(
         &self,
         id: IntersectionId,
@@ -121,9 +170,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         })
     }
 
-    /// Whether `method`, found in the type that an intersection induces, is one that every interface
-    /// has (JLS 25 §9.2), even if an interface declares it again. That is so only if this type is an
-    /// interface.
+    /// Whether `method` was found in an interface, or in one that an intersection type induces, and
+    /// is one that every interface has (JLS 25 §9.2), even if an interface declares it again.
     fn is_method_of_object(&self, method: &MethodCandidate<'c>) -> Result<bool, LibraryError> {
         let types = self.class.classes.supertypes(method.owner())?;
         // After the interfaces come the methods that they declare implicitly.

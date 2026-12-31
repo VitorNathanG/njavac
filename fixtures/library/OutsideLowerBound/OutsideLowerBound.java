@@ -25,6 +25,17 @@ public class OutsideLowerBound {
         } catch (ClassCastException e) {
             System.out.println("other bound");
         }
+        // `Object` declares these methods, so the object need not be a `Runnable`.
+        System.out.println(Bounded.text().filled().value.toString());
+        System.out.println(Bounded.text().filled().value.equals("filled"));
+        System.out.println(Bounded.text().filled().value.hashCode() == "filled".hashCode());
+        System.out.println((isEmpty ? Bounded.text().filled().value : null).toString());
+        System.out.println(Bounded.text().filled().values[0].toString());
+        try {
+            Bounded.text().filled().value.run();
+        } catch (ClassCastException e) {
+            System.out.println("method of the other bound");
+        }
 
         try {
             Bounded.text().quantity().all("a");
