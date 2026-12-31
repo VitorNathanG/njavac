@@ -8,7 +8,7 @@ public class CastThroughLowerBound {
         // An object passes if such a cast of it succeeds.
         System.out.println(Source.ANY.num() instanceof Number);
         System.out.println((Number) Source.ANY.num() instanceof Number);
-        System.out.println((args.length == 0 ? (Number) Source.ANY.num() : 1) instanceof Number);
+        System.out.println((args.length == 0 ? (Number) Source.ANY.num() : (Number) 1) instanceof Number);
         Object twice = (java.io.Serializable) (Number) Source.ANY.num();
         // The type `Object` is no subtype of `Number`, so this tests the class.
         System.out.println(number instanceof Number);

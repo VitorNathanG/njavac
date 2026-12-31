@@ -73,6 +73,9 @@ const CLASSES: &str = "
     class Chain = <A:LNum<-{O}>;B:TA;>{O}
     class NumS = <T:LShape;>{O}
       get()LShape; = ()TT;
+      cell()LCell;
+    class Caps = <T::LTk;>{O}
+      over({O})V
     class Tks = <T:LShape;U::LTk;>{O}
       u()LTk; = ()TU;
     class HideS = <A:LShape;B:TA;>{O}
@@ -104,6 +107,7 @@ const CLASSES: &str = "
       ints()LNumS; = ()LNumS<-{I}>;
       us()LTks; = ()LTks<-LTk;*>;
       hides()LHideS; = ()LHideS<*-LCell;>;
+      caps()LCaps; = ()LCaps<-LCaps<*>;>;
       cell()LCell;
       shape()LShape;
       tk()LTk;
@@ -157,6 +161,8 @@ fn a_lower_bound_counts_if_the_type_that_has_it_is_not_known() {
         "(c ? raw : u.nums()).self().over(\"\")",
         // A call that is perhaps unchecked, whose result has the bound.
         "Take.num(Take.perhaps((c ? raw : u.num()).self()), \"\")",
+        // The lower bound is behind the type of another value in the statement.
+        "Take.num(Take.perhaps((c ? raw : u.num()).self()).toString(), \"\")",
         // More types than the compiler records.
         "Take.num((c ? u.large() : u.largeInt()).x(), \"\")",
         // One part of an intersection type has a type variable of another capture.
@@ -244,6 +250,10 @@ fn a_conditional_whose_type_a_lower_bound_can_change_is_refused() {
         "(c ? u.ints().get() : 1).toString()",
         // The lower bound is hidden.
         "(c ? u.hides().self() : u.cell()).toString()",
+        // Both operands have the same type before their captures, which have other type variables.
+        "(c ? u.caps() : u.caps()).over(1)",
+        // The operand names no type variable of the value on which it is selected.
+        "(c ? u.cells().cell() : u.shape()).over(1)",
     ];
     let expected = "a conditional expression whose type can depend on a lower bound";
     refuse(&library, &calls, expected);

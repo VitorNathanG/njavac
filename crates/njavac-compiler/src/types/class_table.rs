@@ -12,7 +12,7 @@ use crate::library::{
     Supertype, TypeParameter, UsedClasses, View,
 };
 use crate::source_type::{
-    Capture, CaptureId, ClassId, ClassType, ClassUse, Intersection, IntersectionId,
+    Capture, CaptureId, ClassId, ClassType, ClassUse, Hidden, Intersection, IntersectionId,
     JAVA_LANG_STRING, LevelArguments, SourceType, TypeArgument, TypeArguments, TypeTable, Unknown,
     UpperType,
 };
@@ -342,6 +342,23 @@ impl<'l> ClassTable<'l> {
             arguments,
         });
         id
+    }
+
+    /// Remember that an expression has the type `ty`, which is captured also if nothing is selected
+    /// on the value (JLS 25 §6.5.6.1, §15.11.1, §15.12.3).
+    #[inline]
+    pub(crate) fn record_value(&self, ty: SourceType) {
+        match ty {
+            SourceType::Class(class, TypeArguments::Known(arguments)) => {
+                self.types.record_value(class, arguments);
+            }
+            SourceType::Class(
+                _,
+                TypeArguments::Given(Hidden::LowerBound)
+                | TypeArguments::Perhaps(Hidden::LowerBound),
+            ) => self.types.record_hidden_bound(),
+            _ => {}
+        }
     }
 
     /// Whether a type of `class` can be raw or have type arguments (JLS 25 §4.8). Its supertypes
@@ -1090,7 +1107,6 @@ impl<'l> ClassTable<'l> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source_type::Hidden;
     use crate::test_library::class_files::class_path;
 
     #[test]

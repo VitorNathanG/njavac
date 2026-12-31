@@ -54,7 +54,12 @@ impl MethodAnalyzer<'_, '_, '_> {
             let superclass = superclass.class;
             qualifier_type = Some(ty);
             let group = Group { class, superclass };
-            lists = self.class.complete_group(group, self.expr_facts)?;
+            // The checks of the class do not see the captures of the expression around it.
+            let types = self.class.classes.types();
+            let around = types.start_statement(types.next_capture());
+            let completed = self.class.complete_group(group, self.expr_facts);
+            types.end_statement(around);
+            lists = completed?;
             sources.bodies = Bodies {
                 start: position,
                 lists: &lists,

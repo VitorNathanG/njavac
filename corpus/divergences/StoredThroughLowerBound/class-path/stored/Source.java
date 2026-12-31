@@ -3,8 +3,8 @@ package stored;
 import java.util.function.Supplier;
 
 public class Source<S> {
-    /** Its arrays have the class `Object[]`. */
-    public static final Source<Object> ANY = new Source<>(() -> new Object[1]);
+    /** Its array has the class `Pear[]`. */
+    public static final Source<Pear> ANY = new Source<>(() -> new Pear[1]);
 
     public final Apples<? super S> apples;
     public final Mixed<? super S> mixed;

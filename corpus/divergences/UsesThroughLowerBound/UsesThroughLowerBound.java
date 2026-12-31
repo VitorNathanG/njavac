@@ -82,7 +82,7 @@ public class UsesThroughLowerBound {
             }
             // The value of an assignment to a field.
             case "field" -> {
-                Source.any.whole.value = new Mark();
+                Source.any.whole.value = new Mark("value");
                 print((Source.five.whole.value = Source.any.whole.value) instanceof Integer);
             }
             case "array field" -> print(

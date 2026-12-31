@@ -1,18 +1,18 @@
 conditional receiver: no such class
 clone of conditional: 2
-chain: mark
-concatenation: amark
+chain: second
+concatenation: asecond
 receiver: no such class
 variable: no such class
 instanceof: true
 monitor: locked
 length: 2
-loop: 5
-mark
+loop: first
+second
 field: true
 array field: 2
 interface of element: true
-cast to interface: mark
+cast to interface: second
 interface of assignment: true
 interface of clone: true
 variable of interface: no such class

@@ -175,6 +175,12 @@ const CLASSES: &str = "
       item()LItem; = ()LItem<TS;-{I}>;
     class OfItem = <T:LItem<-LRuns;*>;>{O}
       get()LItem; = ()TT;
+    class Sink = <T:{O}>{O}
+      self()LSink; = ()LSink<TT;>;
+      put({O})V = (TT;)V
+      varargs put([{O})V
+    class OfRuns = <T::LRuns;>{O}
+      sink()LSink; = ()LSink<-LRuns;>;
     class Via = <S:{N}>{O}
       num()LNum; = ()LNum<-TS;>;
     class Inner = <T:LNum<-{O}>;>{O}
@@ -464,7 +470,10 @@ const CLASSES: &str = "
       get()LSub; = ()TT;
     class SubOfX : X = <T:{N}>LX;
     class Use
+      field kept LNum; = LNum<-{S}>;
       num()LNum; = ()LNum<-{S}>;
+      numRuns()LNum; = ()LNum<-LRuns;>;
+      superTexts()LList; = ()LList<-{S}>;
       cell()LOfCell; = ()LOfCell<-{S}>;
       both({O}{N})V
       both({O}{O})V
@@ -521,6 +530,8 @@ const CLASSES: &str = "
       looseBoth()LLooseBoth; = ()LLooseBoth<{O}*>;
       par()LPar; = ()LPar<*-{S}>;
       hold()LHold; = ()LHold<-{S}>;
+      either(LList;){N} = (LList<{S}>;){N}
+      either({O}){N}
       pick({N}){N}
       pick({O}){N}
       box()LBox; = ()LBox<-LRuns;>;
@@ -644,6 +655,7 @@ const CLASSES: &str = "
       namesLinks()LLinks; = ()LLinks<-LNames;-{S}>;
       anyHold()LHold; = ()LHold<*>;
       via()LVia; = ()LVia<*>;
+      ofRuns()LOfRuns; = ()LOfRuns<-{I}>;
       sorted()LSorted; = ()LSorted<-{S}>;
       raws()LRaws; = ()LRaws<-{S}>;
       nestedIn()LNested; = ()LNested<-{S}-LList<+{N}>;>;
@@ -735,12 +747,50 @@ fn select(library: &Library, call: &str, parameters: &str) {
     assert!(last.contains(&format!("({parameters})")), "{call}: {last}");
 }
 
+/// The members to which the methods of all classes of the source refer.
+fn references_of_classes(library: &Library, source: &str) -> Vec<String> {
+    let units = compile(library, &[source]);
+    let units = units.unwrap_or_else(|error| panic!("{source}: {error:?}"));
+    let mut found = Vec::new();
+    for class in &units[0].classes {
+        let class = decode_full_class(&class.bytes);
+        let methods = class.methods.iter();
+        found.extend(methods.flat_map(|it| method_references(&class, it)));
+    }
+    found
+}
+
 /// Check that the source is refused because the selection is not known.
 fn refuse(library: &Library, source: &str) {
     let (code, message) = refusal(library, source);
     assert_eq!(code, UnsupportedSemantic, "{source}: {message}");
     let expected = "a lower bound whose effect is not known in a call of";
     assert!(message.contains(expected), "{source}: {message}");
+}
+
+#[test]
+fn a_call_that_another_capture_of_the_expression_can_change_is_refused() {
+    let (_root, library) = library();
+    for call in [
+        // The type of the argument names no type variable of the receiver before it.
+        "u.plain(u.num().toString())",
+        // The selection is in an argument of a call on the type with the wildcard.
+        "u.num().over(u.pick(\"x\"))",
+        // The receiver has the same class with another lower bound.
+        "u.numRuns().over(u.num().toString())",
+        // Nothing is selected on the value with the wildcard.
+        "u.both(u.num(), u.pick(\"x\"))",
+        // The bound of its type variable is raw, so an unchecked conversion can follow.
+        "u.both(u.rawListsOfInts(), u.either(ints))",
+        // The assigned variable has the wildcard.
+        "u.kept = u.pick(\"x\") == null ? null : null",
+        // The statement in the class body has its own captures, and those around it count again.
+        "u.both(u.num().toString() + new Object() { { u.num(); } }, u.pick(\"x\"))",
+        // Only the class `Runs` is between the two type variables.
+        "u.ofRuns().sink().self().put(5)",
+    ] {
+        refuse(&library, &in_method(&format!("{call};")));
+    }
 }
 
 #[test]
@@ -1201,17 +1251,29 @@ fn a_call_that_no_lower_bound_can_change_selects_a_method() {
         ("u.low().over(\"x\")", OBJECT),
         // Each type is below `Object`, also without its class file.
         ("u.gone().log(new int[0])", OBJECT),
-        // The type with the wildcard is that of the receiver of another call.
-        ("u.plain(u.num().toString())", OBJECT),
+        // An `Integer` is a `Number` without the lower bound.
+        ("u.plain(u.num().toString().length())", NUMBER),
+        // The lower bound is that of another statement.
+        ("u.num().toString(); u.plain(\"x\")", OBJECT),
         // A raw type converts in each case, perhaps without an unchecked conversion.
         ("u.rawLists().over(raw)", "LList;"),
     ] {
         select(&library, call, parameters);
     }
-    // The type of the receiver of the outer call does not count for the inner one.
-    let found = references(&library, &in_method("u.num().only(u.pick(\"x\"));"));
-    let inner = found.iter().find(|it| it.contains("pick")).unwrap();
-    assert!(inner.contains(&format!("({OBJECT})")), "{inner}");
+    // The value with the wildcard comes after the selection.
+    let is_selected = |it: &String| it.contains(&format!("Use.pick:({OBJECT})"));
+    for call in [
+        "u.both(u.pick(\"x\"), u.num());",
+        // The lower bound is within the declared one.
+        "u.both(u.superTexts(), u.pick(\"x\"));",
+    ] {
+        let found = references(&library, &in_method(call));
+        assert!(found.iter().any(is_selected), "{call}: {found:?}");
+    }
+    // The statement in the class body has its own captures.
+    let body = "u.both(u.num(), new Object() { { u.pick(\"x\"); } });";
+    let found = references_of_classes(&library, &in_method(body));
+    assert!(found.iter().any(is_selected), "{found:?}");
     // The raw type is no subtype of the lower bound, so only an unchecked conversion is left.
     let (code, message) = refusal(
         &library,
@@ -1327,14 +1389,7 @@ fn a_constructor_depends_on_the_type_of_the_enclosing_instance() {
         in_source("u.subOfX().new In(\"x\") { };"),
         format!("{} {source_subclass}", in_source("")),
     ] {
-        let units = compile(&library, &[&source]);
-        let units = units.unwrap_or_else(|error| panic!("{source}: {error:?}"));
-        let mut found = Vec::new();
-        for class in &units[0].classes {
-            let class = decode_full_class(&class.bytes);
-            let methods = class.methods.iter();
-            found.extend(methods.flat_map(|it| method_references(&class, it)));
-        }
+        let found = references_of_classes(&library, &source);
         let is_selected = |it: &String| it.contains("<init>") && it.contains(NUMBER);
         assert!(found.iter().any(is_selected), "{source}: {found:?}");
     }

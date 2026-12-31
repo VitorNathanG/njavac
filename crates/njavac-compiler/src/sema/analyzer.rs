@@ -28,7 +28,7 @@ use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::java_string::JavaString;
 use crate::library::{Access, is_behind_synthetic};
 use crate::primitive::PrimitiveType;
-use crate::source_type::{Capture, ClassId, ClassType, SourceType, UpperType};
+use crate::source_type::{Capture, ClassId, ClassType, SourceType, StatementCaptures, UpperType};
 use crate::span::Span;
 use crate::types::{CodeContext, SurroundingClass, Type};
 
@@ -213,7 +213,7 @@ pub(super) fn analyze_constructor(
         Some((ConstructorCallee::This, _, args, span)) => {
             let around = analyzer.start_captures();
             let (target, call) = analyzer.validate_alternate_call(args, span, exprs)?;
-            class.classes.types().replace_next_capture(around);
+            class.classes.types().end_statement(around);
             (ConstructorCall::This(call), Some((target, span)))
         }
         _ => {
@@ -223,7 +223,7 @@ pub(super) fn analyze_constructor(
             };
             let around = analyzer.start_captures();
             let call = analyzer.validate_super_call(qualifier, args, span, exprs)?;
-            class.classes.types().replace_next_capture(around);
+            class.classes.types().end_statement(around);
             analyzer.finish_early_construction();
             (ConstructorCall::Super(call), None)
         }
@@ -523,7 +523,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         };
         let around = self.start_captures();
         self.validate_var_init(init, field.source_type, Holder::None, exprs)?;
-        self.class.classes.types().replace_next_capture(around);
+        self.class.classes.types().end_statement(around);
         Ok(())
     }
 
@@ -1070,19 +1070,18 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     fn validate_stmt(&mut self, stmt: &'m Stmt, exprs: &ExprArena) -> SemaResult<bool> {
         let around = self.start_captures();
         let result = self.validate_stmt_with_label(stmt, exprs, None);
-        self.class.classes.types().replace_next_capture(around);
+        self.class.classes.types().end_statement(around);
         result
     }
 
     /// Start the numbers of the captures again for a statement, or for an expression outside of
     /// one. Only the types that it throws get into another one, where they are compared without
-    /// the captures of later selections. The types with a number stay few this way. Return the
-    /// number with which the code around goes on.
-    fn start_captures(&self) -> u32 {
+    /// the captures of later selections. The types with a number stay few this way.
+    fn start_captures(&self) -> StatementCaptures {
         self.class
             .classes
             .types()
-            .replace_next_capture(self.first_capture)
+            .start_statement(self.first_capture)
     }
 
     /// Validate the statements of a scope. Return whether the last one can complete normally.

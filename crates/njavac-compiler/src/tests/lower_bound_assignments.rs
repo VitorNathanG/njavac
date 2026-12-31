@@ -242,13 +242,8 @@ fn a_lower_bound_counts_for_a_field_of_the_source() {
 fn a_value_that_no_lower_bound_makes_assignable_is_refused() {
     let (_root, library) = library();
     for code in [
-        // The type `Number[]` names no type variable, and the object that has the array does not
-        // count.
-        "u.textNum().numbers[0] = \"x\";",
         // The path ends at `Number`.
         "u.textNum().character = \"x\";",
-        // The type of the variable itself has no capture.
-        "u.lowSelf = \"x\";",
         // `Num` is no subtype of `String`, and without a lower bound there is no path.
         "return u.textNum();",
         "return u.anyNum();",
@@ -278,6 +273,17 @@ fn an_assignment_whose_path_is_not_known_or_not_accessible_is_unsupported() {
         (
             "int i = u.lost(); return n;",
             "a lower bound whose effect is not known in a conversion of `Lost` to `int` is unsupported",
+        ),
+        // The type `Number[]` names no type variable, and it is not known whether the capture of
+        // the object that has the array counts.
+        (
+            "u.textNum().numbers[0] = \"x\"; return n;",
+            "a lower bound whose effect is not known in a conversion of `String` to `Number` is unsupported",
+        ),
+        // Nor is it known whether the capture of the assigned variable counts.
+        (
+            "u.lowSelf = \"x\"; return n;",
+            "a lower bound whose effect is not known in a conversion of `String` to `Self` is unsupported",
         ),
         // Two types with type arguments would be in the chain of conversions, which is an error.
         (

@@ -1,6 +1,6 @@
 package stored;
 
-public class Mixed<T extends Red & Blue> {
+public class Mixed<T extends Red & Blue> extends Pear {
     static <T extends Red & Blue> Mixed<T> like(Mixed<T> other) {
         return new Mixed<>();
     }

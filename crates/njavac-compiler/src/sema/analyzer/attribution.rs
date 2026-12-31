@@ -92,6 +92,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         ty: SourceType,
         attribution: DirectAttribution,
     ) -> ConstantFact {
+        self.class.classes.record_value(ty);
         let (constant, decided) = self.eval_expr_facts(exprs, expr, ty);
         self.expr_facts
             .record_expr(expr, Some(ty), attribution, constant.clone(), decided);
@@ -134,6 +135,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         call: ResolvedCall,
         exprs: &ExprArena,
     ) {
+        self.class.classes.record_value(ty);
         let (constant, decided) = self.eval_expr_facts(exprs, expr, ty);
         self.expr_facts
             .record_call(expr, ty, call, constant, decided);
@@ -185,7 +187,12 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 }
             }
             ExprKind::Select { qualifier, name } => {
-                self.resolve_select_target(inner, *qualifier, name, exprs, usage)
+                let target = self.resolve_select_target(inner, *qualifier, name, exprs, usage)?;
+                // Unlike that of a simple name (JLS 25 §6.5.6.1), its type is captured.
+                if let ActiveTarget::Field { ty, .. } = target {
+                    self.class.classes.record_value(ty);
+                }
+                Ok(target)
             }
             ExprKind::Index { array, index } => {
                 let array_ty = self.validate_expr_value(*array, exprs)?;

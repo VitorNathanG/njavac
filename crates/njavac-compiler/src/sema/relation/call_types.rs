@@ -40,9 +40,10 @@ pub(in crate::sema) struct CallTypes<'c, 'l> {
     /// The captures of the receiver whose type variables the types of the methods name.
     of_receiver: Vec<Capture>,
     /// The pairs of the captures of these types, of those that they mention, and of those that
-    /// mention one of these. For the receiver, those of its bounds are among them. Those of the
-    /// declared bounds in the pairs count only once a path has reached the bound. Beside them, the
-    /// receiver and each class type among these types with its captured form.
+    /// mention one of these, and then of the other captures of the statement. For the receiver,
+    /// those of its bounds are among them. Those of the declared bounds in the pairs count only
+    /// once a path has reached the bound. Beside them, the receiver and each class type among these
+    /// types with its captured form.
     pairs: OnceCell<(Pairs, Vec<(SourceType, SourceType)>)>,
 }
 
@@ -235,7 +236,10 @@ impl<'c, 'l> CallTypes<'c, 'l> {
 
     /// Whether there can be a pair for a question with `from` on the left. Most calls have none.
     pub(in crate::sema) fn can_have_path(&self, from: SourceType) -> bool {
-        !self.captured.is_empty() || !self.of_receiver.is_empty() || can_have_wildcards(from)
+        !self.captured.is_empty()
+            || !self.of_receiver.is_empty()
+            || can_have_wildcards(from)
+            || !self.classes.types().captures_with_lower_bound().is_empty()
     }
 
     /// The value of `pairs`.
@@ -252,6 +256,7 @@ impl<'c, 'l> CallTypes<'c, 'l> {
                     pairs.add_mentioned(self.classes, ty);
                 }
             }
+            pairs.add_unconnected(self.classes);
             (pairs, captured)
         })
     }
@@ -375,7 +380,8 @@ impl<'c, 'l> Search<'c, 'l> {
         let is_unknown = |pair: &Pair| matches!(pair, Pair::Unknown);
         self.pairs().found.iter().any(is_unknown)
             // Else this finds what the search for a certain path has found.
-            || self.has_open_step && self.follow(to, Use::Subtype, is_possible)
+            || (self.has_open_step || self.pairs().has_unconnected())
+                && self.follow(to, Use::Subtype, is_possible)
             || self.pairs().found.iter().any(is_unknown)
     }
 
@@ -455,6 +461,7 @@ impl<'c, 'l> Search<'c, 'l> {
                     lower,
                     upper,
                     is_within,
+                    is_connected,
                 } = pair
                 else {
                     continue;
@@ -464,12 +471,18 @@ impl<'c, 'l> Search<'c, 'l> {
                 };
                 let mut types = reached.iter().skip(count).rev();
                 let is_step = types.any(|&start| match raw_type {
-                    Some(_) => self.has_chain(start, lower, to),
+                    Some(_) => is_connected && self.has_chain(start, lower, to),
                     None => start
                         .ty
                         .component(depth)
                         .filter(|it| !matches!(it, SourceType::Primitive(_)))
-                        .is_some_and(|it| connects(self.step(it, lower))),
+                        .is_some_and(|it| {
+                            let found = self.step(it, lower);
+                            connects(match found {
+                                Ok(true) if !is_connected => Err(Unknown::LowerBound),
+                                _ => found,
+                            })
+                        }),
                 });
                 if !is_step {
                     step.compared = Some(reached.len());
@@ -664,6 +677,9 @@ enum Pair {
         /// wildcards of the declared one do not count then, but an unchecked conversion can follow
         /// after it.
         is_within: Certain,
+        /// Whether the types of the question lead to the capture. The specification does not say
+        /// whether another one in the expression counts, so a step through it is open.
+        is_connected: bool,
     },
     /// Stands for all pairs that the search does not find.
     Unknown,
@@ -729,6 +745,8 @@ pub(super) struct Pairs {
     /// pairs. The types can name its type variables.
     pub(super) comparisons: u32,
     extent: Extent,
+    /// Whether the captures that are added are connected with the types of the question.
+    is_connected: bool,
     /// The work that is left for the search.
     work: usize,
 }
@@ -771,6 +789,7 @@ impl Pairs {
     fn new(extent: Extent) -> Self {
         Self {
             extent,
+            is_connected: true,
             found: Vec::new(),
             visited: Vec::new(),
             bounds: Vec::new(),
@@ -880,6 +899,32 @@ impl Pairs {
     pub(super) fn continue_from(&mut self, used: &Self) {
         self.work = used.work;
         self.captures = used.captures;
+    }
+
+    /// Add the pairs of the other captures of the statement. Equal ones bring the same steps.
+    fn add_unconnected(&mut self, classes: &ClassTable<'_>) {
+        self.is_connected = false;
+        for recorded in &*classes.types().captures_with_lower_bound() {
+            match recorded.known {
+                Some(capture) if self.visited.iter().any(|it| is_same_type(it, &capture)) => {}
+                Some(capture) => self.add_open(classes, vec![Open::Capture(capture)]),
+                None => self.add_unknown(),
+            }
+        }
+        self.is_connected = true;
+    }
+
+    fn has_unconnected(&self) -> bool {
+        let is_unconnected = |it: &Pair| {
+            matches!(
+                it,
+                Pair::Known {
+                    is_connected: false,
+                    ..
+                }
+            )
+        };
+        self.found.iter().any(is_unconnected)
     }
 
     /// Whether the capture of `ty` has pairs that are not among these.
@@ -1072,6 +1117,7 @@ impl Pairs {
                     lower,
                     upper: bound,
                     is_within,
+                    is_connected: self.is_connected,
                 });
                 // The bounds of an unknown bound are not known.
                 if matches!(bound.element().0, SourceElement::Unknown(_)) {
@@ -1156,13 +1202,20 @@ pub(in crate::sema) fn hidden_in(
     }
 }
 
-/// Whether one of `types` can be a subtype of the lower bound of a type variable of their captures.
-/// It then has supertypes that its class does not tell (JLS 25 §4.10.2).
+/// Whether one of `types` can be a subtype of the lower bound of a type variable of their captures
+/// or of another one of the statement. It then has supertypes that its class does not tell (JLS 25
+/// §4.10.2).
 pub(in crate::sema) fn can_be_below_lower_bound(
     classes: &ClassTable<'_>,
     types: [SourceType; 2],
 ) -> bool {
-    let pairs = Pairs::of_types(classes, types);
+    // Two operands of the same type give it (JLS 25 §15.25.3), but each capture makes a new one.
+    let [ty, other] = types;
+    if ty == other && !can_have_own_wildcard(classes, ty) {
+        return false;
+    }
+    let mut pairs = Pairs::of_types(classes, types);
+    pairs.add_unconnected(classes);
     let is_below = |ty| pairs.can_have_path(classes, Some(classes.upper(ty)), false);
     types.into_iter().any(is_below)
 }

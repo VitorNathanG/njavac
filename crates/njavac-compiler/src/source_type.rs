@@ -3,7 +3,7 @@
 
 mod arguments;
 
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, Ref, RefCell};
 use std::num::NonZeroU8;
 use std::sync::Arc;
 
@@ -283,6 +283,30 @@ pub(crate) struct TypeTable {
     /// variables. They have wildcards, and can give this variable more subtypes and supertypes
     /// (JLS 25 §4.10.2).
     later_captures: RefCell<FxHashMap<Capture, Vec<Capture>>>,
+    /// The captures of the statement and of those around it that have, or can hide, a lower bound,
+    /// by number.
+    lower_captures: RefCell<Vec<LowerCapture>>,
+    /// The number of the first capture of the statement.
+    first_of_statement: Cell<u32>,
+}
+
+/// A capture whose type variables have a lower bound, or can have one that is not known.
+#[derive(Debug)]
+pub(crate) struct LowerCapture {
+    /// The number of the capture after it.
+    number: u32,
+    /// None if its type arguments are not known, or not all parts of them.
+    pub(crate) known: Option<Capture>,
+}
+
+/// The numbers with which the code around a statement goes on.
+pub(crate) struct StatementCaptures {
+    next: u32,
+    first: u32,
+}
+
+fn is_selection_before(capture: &Capture, number: u32) -> bool {
+    matches!(capture.id, CaptureId::Selection(own) if own < number)
 }
 
 impl TypeTable {
@@ -522,10 +546,57 @@ impl TypeTable {
         if arguments_of(&levels).all(|it| matches!(it, TypeArgument::Exact(_))) {
             return;
         }
+        if arguments_of(&levels).any(|it| matches!(it, TypeArgument::Super(_))) {
+            self.push_lower_capture(Some(capture));
+        }
         for mentioned in self.captures_in(capture.arguments) {
             let mut recorded = self.later_captures.borrow_mut();
             recorded.entry(mentioned).or_default().push(capture);
         }
+    }
+
+    /// Remember the capture of a value with these type arguments if it has a lower bound, and
+    /// also if they can hide one.
+    pub(crate) fn record_value(&self, class: ClassType, arguments: ArgumentsId) {
+        if self.has_hidden_bound(arguments) {
+            self.record_hidden_bound();
+        }
+        let levels = self.arguments(arguments);
+        let is_same = |it: &Capture| (it.class, it.arguments) == (class, arguments);
+        let is_recorded = |it: &LowerCapture| it.known.as_ref().is_some_and(is_same);
+        if arguments_of(&levels).any(|it| matches!(it, TypeArgument::Super(_)))
+            && !self.captures_with_lower_bound().iter().any(is_recorded)
+        {
+            self.push_lower_capture(Some(Capture {
+                id: CaptureId::Selection(self.take_capture_number()),
+                class,
+                arguments,
+            }));
+        }
+    }
+
+    /// Remember that a value of the statement can hide a type variable with a lower bound.
+    pub(crate) fn record_hidden_bound(&self) {
+        let is_recorded = |it: &LowerCapture| it.known.is_none();
+        if !self.captures_with_lower_bound().iter().any(is_recorded) {
+            self.take_capture_number();
+            self.push_lower_capture(None);
+        }
+    }
+
+    fn push_lower_capture(&self, known: Option<Capture>) {
+        let number = self.next_capture.get();
+        let recorded = LowerCapture { number, known };
+        self.lower_captures.borrow_mut().push(recorded);
+    }
+
+    /// The captures of the statement whose type variables have or hide a lower bound. For a
+    /// statement of a class body in an expression, those of this expression are not among them.
+    pub(crate) fn captures_with_lower_bound(&self) -> Ref<'_, [LowerCapture]> {
+        let first = self.first_of_statement.get();
+        Ref::map(self.lower_captures.borrow(), |recorded| {
+            &recorded[recorded.partition_point(|it| it.number <= first)..]
+        })
     }
 
     /// The captures of the statement that mention a type variable of `capture`.
@@ -534,14 +605,31 @@ impl TypeTable {
         recorded.get(capture).cloned().unwrap_or_default()
     }
 
-    /// Make `number` that of the next capture of an expression, and return the one that it
-    /// replaces. The captures from this number on are forgotten.
-    pub(crate) fn replace_next_capture(&self, number: u32) -> u32 {
+    /// Start a statement, or an expression outside of one, whose captures have numbers from `first`
+    /// on. Return what `end_statement` needs for the code around it.
+    pub(crate) fn start_statement(&self, first: u32) -> StatementCaptures {
+        self.forget_captures_from(first);
+        StatementCaptures {
+            next: self.next_capture.replace(first),
+            first: self.first_of_statement.replace(first),
+        }
+    }
+
+    pub(crate) fn end_statement(&self, around: StatementCaptures) {
+        self.forget_captures_from(self.first_of_statement.get());
+        self.next_capture.set(around.next);
+        self.first_of_statement.set(around.first);
+    }
+
+    fn forget_captures_from(&self, number: u32) {
+        let is_before = |it: &Capture| is_selection_before(it, number);
+        let mut lower = self.lower_captures.borrow_mut();
+        let kept = lower.partition_point(|it| it.number <= number);
+        lower.truncate(kept);
         self.later_captures.borrow_mut().retain(|_, later| {
-            later.retain(|it| matches!(it.id, CaptureId::Selection(own) if own < number));
+            later.retain(is_before);
             !later.is_empty()
         });
-        self.next_capture.replace(number)
     }
 }
 

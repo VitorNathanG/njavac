@@ -100,8 +100,9 @@ const CLASSES: &str = "
       items()LItems; = ()LItems<-{S}>;
       textNum()LNum; = ()LNum<-{S}>;
       of()LOf; = ()LOf<-{O}>;
+      marked()LOf; = ()LOf<-LMark;>;
       twin()LKeep; = ()LKeep<LTwin;>;
-      subs()LSubs; = ()LSubs<-{O}>;
+      subs()LSubs; = ()LSubs<-LMark;>;
       task()LTask; = ()LTask<-{O}>;
       runs()LValue; = ()LValue<-{S}>;
       loops()[LLoop; = ()[LLoop<-{O}>;
@@ -193,7 +194,7 @@ fn a_cast_to_a_type_above_a_lower_bound_checks_only_what_a_use_needs() {
         ),
         // A clone has the class of the array.
         (
-            "b = (b ? (Integer[][]) u.of().rows : new String[1][])[0].clone()[0] \
+            "b = (b ? (Integer[][]) u.marked().rows : new String[1][])[0].clone()[0] \
              instanceof java.io.Serializable;",
             vec![
                 "checkcast [Ljava/lang/Object;",
@@ -213,11 +214,11 @@ fn a_cast_to_a_type_above_a_lower_bound_checks_only_what_a_use_needs() {
         ),
         ("u.both().value.run();", vec!["checkcast Runs"]),
         (
-            "(b ? (b ? ((Integer[]) u.of().all)[0] : null) : n).intValue();",
+            "(b ? (b ? ((Integer[]) u.marked().all)[0] : null) : n).intValue();",
             vec![number],
         ),
         (
-            "o = (b ? (Integer[]) u.of().all : new Long[1]).clone();",
+            "o = (b ? (Integer[]) u.marked().all : new Long[1]).clone();",
             vec!["checkcast [Ljava/lang/Number;"],
         ),
         // The type of the parameter in the declaration decides, whatever gives that in the call.
@@ -403,11 +404,11 @@ fn instanceof_is_true_for_each_object_whose_cast_checks_nothing() {
         ),
         // The common type of the elements has only interfaces.
         (
-            "b = (b ? (Integer[]) u.of().all : new String[1])[0] instanceof java.io.Serializable;",
+            "b = (b ? (Integer[]) u.marked().all : new String[1])[0] instanceof java.io.Serializable;",
             "instanceof java/lang/Object",
         ),
         (
-            "b = ((b ? (Integer[]) u.of().all : new String[1])[0] = (Integer) u.of()) \
+            "b = ((b ? (Integer[]) u.marked().all : new String[1])[0] = (Integer) u.of()) \
              instanceof java.io.Serializable;",
             "instanceof java/lang/Object",
         ),
@@ -526,7 +527,7 @@ fn an_operand_can_be_a_string_where_a_call_names_an_interface_of_the_source() {
         class Words = <T:{S}:LRight;>{O}
           field value {S} = TT;
         class Use
-          lows()LLows; = ()LLows<-{O}>;
+          lows()LLows; = ()LLows<-Ljava/lang/Thread;>;
           words()LWords; = ()LWords<*>;",
     );
     compile(&library, &[source]).unwrap();
@@ -540,6 +541,17 @@ fn a_conversion_whose_path_is_not_known_or_not_used_yet_is_unsupported() {
         ("o = (Runs) u.lost();", UnsupportedSemantic, cause),
         ("b = u.lost() instanceof Runs;", UnsupportedSemantic, cause),
         ("b = u.lost() == n;", UnsupportedSemantic, "this comparison"),
+        // The type `String` names no type variable of the value on which it is selected.
+        (
+            "o = (Number) u.textNum().toString();",
+            UnsupportedSemantic,
+            cause,
+        ),
+        (
+            "b = u.textNum().toString() == n;",
+            UnsupportedSemantic,
+            "this comparison",
+        ),
         (
             "u.lost().number += \"x\";",
             UnsupportedSemantic,
