@@ -3,7 +3,7 @@ use super::{Parser, member_modifier_kind};
 use crate::ast::{
     CatchClause, ClassPlace, ConstructorCallee, EnhancedFor, ExprId, ExprKind, ForCond, ForExpr,
     ForInit, ForStmt, LocalDecl, LocalDeclId, LocalDeclarator, Name, Resource, Stmt, StmtKind,
-    SwitchForm, SwitchGroup, SwitchLabel, Synchronized, TryResource,
+    SwitchForm, SwitchGroup, SwitchLabel, Synchronized, TryResource, TypeSyntax,
 };
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::lexer::TokenKind;
@@ -132,7 +132,7 @@ impl Parser {
             }
             _ if self.starts_local_decl() => {
                 self.check_local_decl(allow_local_decl)?;
-                let decl = self.local_decl_body(&[TokenKind::Semicolon])?;
+                let decl = self.local_decl_body()?;
                 self.expect(&TokenKind::Semicolon)?;
                 StmtKind::LocalDecl(decl)
             }
@@ -297,7 +297,7 @@ impl Parser {
     fn resource(&mut self) -> CompileResult<(LocalDeclId, Resource)> {
         let start = self.span();
         if self.starts_local_decl() {
-            let mut decl = self.local_decl_body(&[TokenKind::Semicolon, TokenKind::RParen])?;
+            let mut decl = self.local_decl_body()?;
             decl.is_final = true;
             let [declarator] = &decl.declarators[..] else {
                 return Err(Diagnostic::parse(
@@ -331,22 +331,13 @@ impl Parser {
         let line = self.line();
         self.bump();
         self.expect(&TokenKind::LParen)?;
-        let is_final = matches!(self.peek(), TokenKind::Final);
-        if is_final {
-            self.bump();
-        }
+        let is_final = self.final_modifier();
         let mut classes = vec![self.class_type()?];
         while matches!(self.peek(), TokenKind::Pipe) {
             self.bump();
             classes.push(self.class_type()?);
         }
-        if matches!(self.peek(), TokenKind::Underscore) {
-            return Err(Diagnostic::unsupported_syntax(
-                self.span(),
-                "unnamed exception parameter (_) is unsupported",
-            ));
-        }
-        let name = self.expect_name()?;
+        let name = self.local_name(&TokenKind::RParen)?;
         self.expect(&TokenKind::RParen)?;
         let id = self.next_local_decl_id();
         let (block, _) = self.parse_braced_body()?;
@@ -426,7 +417,7 @@ impl Parser {
                 ForInit::None
             }
             _ if self.starts_local_decl() => {
-                let decl = self.local_decl_body(&[TokenKind::Semicolon])?;
+                let decl = self.local_decl_body()?;
                 self.expect(&TokenKind::Semicolon)?;
                 ForInit::LocalDecl(decl)
             }
@@ -472,26 +463,9 @@ impl Parser {
 
     // `[final] <ty> name []* : <array>) <body>`
     fn enhanced_for(&mut self) -> CompileResult<StmtKind> {
-        let is_final = matches!(self.peek(), TokenKind::Final);
-        if is_final {
-            self.bump();
-        }
-        if matches!(self.peek(), TokenKind::Ident(name) if name == "var")
-            && !matches!(self.peek_kind(1), TokenKind::Dot)
-        {
-            return Err(Diagnostic::unsupported_syntax(
-                self.span(),
-                "`var` in an enhanced `for` is unsupported",
-            ));
-        }
-        let mut ty = self.parse_type_syntax()?;
-        if matches!(self.peek(), TokenKind::Underscore) {
-            return Err(Diagnostic::unsupported_syntax(
-                self.span(),
-                "unnamed local variable (_) is unsupported",
-            ));
-        }
-        let name = self.expect_name()?;
+        let is_final = self.final_modifier();
+        let mut ty = self.local_type(&TokenKind::Colon)?;
+        let name = self.local_name(&TokenKind::Colon)?;
         let dims = self.parse_array_dims()?;
         ty.add_dims(dims, self.previous_span());
         self.expect(&TokenKind::Colon)?;
@@ -643,60 +617,64 @@ impl Parser {
         id
     }
 
-    // `[final] <ty> name []* [= init], ...` before one of the tokens `ends`
-    fn local_decl_body(&mut self, ends: &[TokenKind]) -> CompileResult<LocalDecl> {
-        let is_final = if matches!(self.peek(), TokenKind::Final) {
-            self.bump();
-            true
-        } else {
-            false
-        };
-        let ty = self.parse_type_syntax()?;
+    // `[final] <ty> name []* [= init], ...`
+    fn local_decl_body(&mut self) -> CompileResult<LocalDecl> {
+        let is_final = self.final_modifier();
+        let ty = self.local_type(&TokenKind::Assign)?;
         let mut declarators = Vec::new();
-        let mut unnamed_span: Option<Span> = None;
         loop {
-            if matches!(self.peek(), TokenKind::Underscore)
-                && matches!(self.peek_kind(1), TokenKind::Assign)
-            {
-                let span = self.span();
-                unnamed_span.get_or_insert(span);
-                self.bump(); // _
-                self.bump(); // =
-                let _ = self.var_initializer()?;
-            } else {
-                let line = self.line();
-                let name = self.expect_name()?;
-                let extra_dims = self.parse_array_dims()?;
-                let init = self.optional_declarator_init()?;
-                let id = self.next_local_decl_id();
-                declarators.push(LocalDeclarator {
-                    id,
-                    span: name.span.join(self.previous_span()),
-                    line,
-                    extra_dims,
-                    name,
-                    init,
-                });
-            }
+            let line = self.line();
+            let name = self.local_name(&TokenKind::Assign)?;
+            let extra_dims = self.parse_array_dims()?;
+            let init = self.optional_declarator_init()?;
+            let id = self.next_local_decl_id();
+            declarators.push(LocalDeclarator {
+                id,
+                span: name.span.join(self.previous_span()),
+                line,
+                extra_dims,
+                name,
+                init,
+            });
             if matches!(self.peek(), TokenKind::Comma) {
                 self.bump();
             } else {
                 break;
             }
         }
-        if let Some(span) = unnamed_span
-            && ends.contains(self.peek())
-        {
-            return Err(Diagnostic::unsupported_syntax(
-                span,
-                "unnamed local variable (_) is unsupported",
-            ));
-        }
         Ok(LocalDecl {
             is_final,
             ty,
             declarators,
         })
+    }
+
+    /// The type of a local variable. The type can be `var` if a name and `next` follow it.
+    fn local_type(&mut self, next: &TokenKind) -> CompileResult<TypeSyntax> {
+        if matches!(self.peek(), TokenKind::Ident(name) if name == "var")
+            && matches!(
+                self.peek_kind(1),
+                TokenKind::Ident(_) | TokenKind::Underscore
+            )
+            && self.peek_kind(2) == next
+        {
+            return Err(Diagnostic::unsupported_syntax(
+                self.span(),
+                "`var` as the type of a local variable is unsupported",
+            ));
+        }
+        self.parse_type_syntax()
+    }
+
+    /// The name of a local variable or an exception parameter. It can be `_` if `next` follows it.
+    fn local_name(&mut self, next: &TokenKind) -> CompileResult<Name> {
+        if matches!(self.peek(), TokenKind::Underscore) && self.peek_kind(1) == next {
+            return Err(Diagnostic::unsupported_syntax(
+                self.span(),
+                "unnamed variable (_) is unsupported",
+            ));
+        }
+        self.expect_name()
     }
 
     fn is_enhanced_for_header(&self) -> bool {

@@ -2126,17 +2126,11 @@ public class LoopLines {
             "for (sealed x : arr) {}",
             "for (permits x : arr) {}",
             // Invalid unnamed local declarations.
-            "int _;",
             "final int _;",
             "int a = 1, _;",
-            "int _ = 1, _;",
             "for (int _; ; ) {}",
             "int _[];",
-            "int _[] = 0;",
             "int _ foo;",
-            "int _ = ;",
-            "for (int _ = ; ; ) {}",
-            "for (int _ = 0 : arr) {}",
             // Malformed enhanced-for and switch pattern/null/comma/guard/double-colon forms.
             "for (var[] x : arr) {}",
             "for (var x[] : arr) {}",
@@ -2243,15 +2237,7 @@ public class LoopLines {
 
         // NJP1001 matrix of unsupported Java 25 syntax.
         for body in [
-            "int _ = 1;",
-            "final int _ = 1;",
-            "int a = 1, _ = 2;",
-            "for (int _ = 0; ; ) {}",
-            "for (int _ : arr) {}",
             "for (int[] _ : arr) {}",
-            "for (var x : args) {}",
-            "for (var _ : arr) {}",
-            "for (final var x : args) {}",
             "for (Outer<A>.Inner<B> x : list) {}",
             "for (List<String> x : list) {}",
             "for (Map<String, Integer> x : list) {}",

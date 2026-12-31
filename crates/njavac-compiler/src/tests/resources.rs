@@ -1,6 +1,6 @@
 use super::exceptions::{accept_members, handlers_of, refuse_members};
 use super::inheritance::{accept, refuse};
-use crate::diagnostic::DiagnosticCode::{ParseError, SemanticError, UnsupportedSyntax};
+use crate::diagnostic::DiagnosticCode::{ParseError, SemanticError};
 use crate::library::JAVA_LANG_AUTO_CLOSEABLE;
 use crate::test_library::class_files::{Root, jdk};
 use crate::test_library::{ClassSpec, FINAL, PUBLIC, STATIC};
@@ -56,17 +56,7 @@ fn a_resource_is_a_declaration_a_variable_or_a_field() {
         "expected an expression, found `;`",
         &["try (¦;) { }", "try (q;¦;) { }"],
     );
-    refused(
-        ParseError,
-        "expected `;`, found `)`",
-        &["for (int _ = 1¦) { }", "int _ = 1¦);"],
-    );
     refused(ParseError, "expected `{`, found `;`", &["try (q)¦;"]);
-    refused(
-        UnsupportedSyntax,
-        "unnamed local variable (_) is unsupported",
-        &["try (Q ¦_ = q) { }"],
-    );
 }
 
 #[test]

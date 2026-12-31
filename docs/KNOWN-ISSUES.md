@@ -168,7 +168,7 @@ Mitigation: the message names the class or the file. Revisit when adding multi-e
 Affected scope and observable limit: some refusals are correct but describe the problem in the wrong terms:
 - `switch (null) { default: ... }` returns `NJS0001` although the reference compiler accepts it (Impact 2, Frequency 1).
 - ``cannot assign `String` to `String` `` names both types alike if one is a source class `String` of the unnamed package (Impact 1, Frequency 1).
-- `try (Q _ = a, r = b) { }` returns `NJP1001` for the unnamed variable, although a resource with two variables is not valid Java (Impact 1, Frequency 1).
+- `var x =` and `int _ =` return `NJP1001` before the parser reads what follows, also if that is not valid Java, as in `var x = 1, y = 2;`, `int _ = 1, _;` and `try (Q _ = a, r = b) { }` (Impact 1, Frequency 1).
 - An annotation behind the first token of a type or pattern can return `NJP0001` instead of `NJP1001`, with an error about the token before it: `(int @A []) o`, `o instanceof int @A []`, the interface field `int x @A [] = { 1 };`, `case R(final @A int a)`, `case R(int a, @A int b)`, `for (List<? extends @A X> l : ls)`, and the local variables `List<? extends @A X> l;` and `Map<X, @A X> m;` (Impact 2, Frequency 1).
 - Errors of `this(...)`, `super(...)`, and implicit constructor calls name the class with its package, and those of `new` as the source does (Impact 1, Frequency 1).
 - A library class whose own name contains `$` is written with `.` in its place in some messages, such as `q.A.B` for a top-level class `q.A$B` (Impact 1, Frequency 1).

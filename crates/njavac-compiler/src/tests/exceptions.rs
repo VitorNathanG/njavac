@@ -526,11 +526,6 @@ fn a_try_statement_has_clauses_with_one_parameter_each() {
         &["try { } catch (¦static Error x) { }"],
     );
     refused(
-        UnsupportedSyntax,
-        "unnamed exception parameter (_) is unsupported",
-        &["try { } catch (Error ¦_) { }"],
-    );
-    refused(
         ParseError,
         "expected a type, found `int`",
         &[

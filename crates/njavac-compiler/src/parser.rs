@@ -901,12 +901,7 @@ impl Parser {
         }
         loop {
             let start = self.span();
-            let is_final = if matches!(self.peek(), TokenKind::Final) {
-                self.bump();
-                true
-            } else {
-                false
-            };
+            let is_final = self.final_modifier();
             let mut ty = self.parse_type_syntax()?;
             let is_variable_arity = matches!(self.peek(), TokenKind::Ellipsis);
             if is_variable_arity {
@@ -940,6 +935,15 @@ impl Parser {
             }
         }
         Ok(params)
+    }
+
+    /// Consume `final` before the type of a variable, if present.
+    fn final_modifier(&mut self) -> bool {
+        let is_final = matches!(self.peek(), TokenKind::Final);
+        if is_final {
+            self.bump();
+        }
+        is_final
     }
 
     /// Consume a primitive type keyword.
