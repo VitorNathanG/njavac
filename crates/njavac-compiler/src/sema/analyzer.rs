@@ -25,7 +25,7 @@ use crate::ast::{
     ExprKind, ForInit, LocalDecl, LocalDeclId, MethodBody, MethodDecl, Name, Param, Stmt, StmtKind,
     SwitchForm, SwitchGroup, SwitchLabel, VarInit,
 };
-use crate::diagnostic::{Diagnostic, SemaResult};
+use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::java_string::JavaString;
 use crate::library::Access;
@@ -36,6 +36,7 @@ use crate::types::{CodeContext, SurroundingClass, Type};
 
 use super::accessor::FieldUse;
 use super::capture::{AnonymousCreation, Environment, OuterVariable, VariableId};
+use super::constant_fields::InitialValue;
 use super::constants::{CompileConstant, PrimitiveConstant};
 use super::conversion::{Context, Holder, conversion};
 use super::library_member::{Parameter, field_type};
@@ -46,9 +47,9 @@ use super::throws::Thrown;
 use super::{
     ASSERTIONS_DISABLED, Arguments, CallReceiver, ClassContext, ClosedResource, ConstructorCall,
     ConstructorId, ConstructorInfo, DeclaredField, EnclosingInstance, ExprFacts, FieldAccess,
-    FieldFacts, FieldId, Finality, Jump, LocalId, LocalInfo, MemberOrder, MethodHeader, MethodInfo,
-    ResolvedCall, ResolvedInvocation, ResolvedVar, SwitchDispatch, SwitchPlan, UseConversion,
-    java_string_hash, resolve_declared_type,
+    FieldFacts, FieldId, FieldInfo, Finality, Jump, LocalId, LocalInfo, MemberOrder, MethodHeader,
+    MethodInfo, ResolvedCall, ResolvedInvocation, ResolvedVar, SwitchDispatch, SwitchPlan,
+    UseConversion, java_string_hash, resolve_declared_type,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -86,6 +87,20 @@ enum ControlTarget<'m> {
         label: Option<&'m str>,
     },
     Switch,
+}
+
+/// Analyze the initializer `init` of `field` before the other initializers of its class, which
+/// `class` describes. Return the value of the field if it is a constant variable.
+pub(super) fn analyze_constant_field(
+    class: &ClassContext<'_>,
+    field: &FieldInfo,
+    init: ExprId,
+    exprs: &ExprArena,
+    facts: &mut ExprFacts,
+) -> SemaResult<Option<CompileConstant>> {
+    let mut analyzer = MethodAnalyzer::new_initializer(class, field.is_static, facts);
+    analyzer.validate_field_init(field, VarInit::Expr(init), exprs)?;
+    Ok(facts.variable_constant(init, field.source_type))
 }
 
 pub(super) fn analyze_clinit(
@@ -296,7 +311,7 @@ fn object_takes_no_arguments(span: Span) -> Diagnostic {
     Diagnostic::semantic(span, message)
 }
 
-fn unknown_symbol(name: &Name) -> Diagnostic {
+pub(super) fn unknown_symbol(name: &Name) -> Diagnostic {
     Diagnostic::semantic(name.span, format!("cannot find symbol `{}`", name.text))
 }
 
@@ -533,12 +548,15 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                         let Some(init) = decl.init else {
                             continue;
                         };
-                        self.mode = AnalyzerMode::Initializer {
-                            current_order: field.member_order,
-                        };
-                        let around = self.start_captures();
-                        self.validate_var_init(init, field.source_type, Holder::None, exprs)?;
-                        self.class.classes.types().replace_next_capture(around);
+                        match field.initial_value() {
+                            InitialValue::Later => {
+                                self.validate_field_init(field, init, exprs)?;
+                            }
+                            InitialValue::Analyzed(_) => {}
+                            InitialValue::Wrong(error) => {
+                                return Err(SemaError::Constant(error.clone()));
+                            }
+                        }
                     }
                 }
                 ClassMember::StaticInit(block) | ClassMember::InstanceInit(block) => {
@@ -558,6 +576,21 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 ClassMember::Constructor(_) | ClassMember::Method(_) => {}
             }
         }
+        Ok(())
+    }
+
+    fn validate_field_init(
+        &mut self,
+        field: &FieldInfo,
+        init: VarInit,
+        exprs: &ExprArena,
+    ) -> SemaResult<()> {
+        self.mode = AnalyzerMode::Initializer {
+            current_order: field.member_order,
+        };
+        let around = self.start_captures();
+        self.validate_var_init(init, field.source_type, Holder::None, exprs)?;
+        self.class.classes.types().replace_next_capture(around);
         Ok(())
     }
 
@@ -703,6 +736,17 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         Ok(variable.map(Variable::Outside))
     }
 
+    /// Report the error in the initializer of `field`, if that was analyzed. Without its value, the
+    /// use of the field can lead to other errors.
+    fn require_right_initializer(&self, field: FoundField<'_>) -> SemaResult<()> {
+        if let Some(id) = self.class.sources.members.source_field(field)
+            && let InitialValue::Wrong(error) = self.class.fields[id].initial_value()
+        {
+            return Err(SemaError::Constant(error.clone()));
+        }
+        Ok(())
+    }
+
     /// Record that `name` in `expr` selects `field` as a member of `owner`. `is_qualified` tells
     /// whether anything but `this` qualifies the name.
     fn record_field(
@@ -763,6 +807,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             owner,
             around,
         } = named;
+        self.require_right_initializer(field)?;
         let Some(around) = around else {
             return self.record_field(expr, field, owner, FieldAccess::Direct, name, true);
         };
@@ -985,15 +1030,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 self.validate_var_init(init, target, Holder::None, exprs)?;
                 let constant = match init {
                     VarInit::Expr(expr) if decl.is_final => {
-                        match (target, self.expr_facts.expr_constant(expr)) {
-                            (SourceType::Primitive(p), Some(CompileConstant::Primitive(val))) => {
-                                Some(CompileConstant::Primitive(val.convert(p)))
-                            }
-                            (t, Some(CompileConstant::String(s))) if t == SourceType::string() => {
-                                Some(CompileConstant::String(s.clone()))
-                            }
-                            _ => None,
-                        }
+                        self.expr_facts.variable_constant(expr, target)
                     }
                     VarInit::Expr(_) | VarInit::ArrayInit(_) => None,
                 };

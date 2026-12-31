@@ -1,4 +1,4 @@
-//! Semantic analysis: validation, name resolution, constant pre-resolution, overload
+//! Semantic analysis: validation, name resolution, constant variables, overload
 //! selection, expression typing, and definite assignment.
 //!
 //! Declares the classes in the order of the program (JLS 25 §7.6), resolves the package
@@ -6,8 +6,8 @@
 //! superinterfaces (JLS 25 §8.1.4, §8.1.5, §9.1.3), collects the field, constructor, and
 //! method headers of all classes in that order (validating duplicate members and
 //! the JVMS 25 §4.3.3 255 parameter-slot limit), checks them
-//! against the inherited members (JLS 25 §8.4.8), pre-resolves acyclic `final`
-//! `ConstantValue` expressions, and analyzes the static initializers, the instance field
+//! against the inherited members (JLS 25 §8.4.8), analyzes the initializers of the fields that
+//! can be constant variables (JLS 25 §4.12.4), then the static initializers, the instance field
 //! initializers and initializer blocks once for all constructors, and each constructor and
 //! method body. Definite assignment (JLS 25 §16) is checked in a walk of its own, after the
 //! analysis of each top-level class with all classes inside it.
@@ -29,6 +29,7 @@ mod analyzer;
 mod assignment;
 mod capture;
 mod completion;
+mod constant_fields;
 mod constants;
 mod conversion;
 mod fields;
@@ -54,10 +55,8 @@ pub(crate) use overriding::Bridge;
 pub(crate) use throws::exception_name;
 
 use assignment::AnalyzedProgram;
-use constants::{
-    ConcatFact, ConstantFact, fold_binary, fold_cast, fold_compare, fold_conditional, fold_logical,
-    fold_paren, fold_reference_cast, fold_unary,
-};
+use constant_fields::{InitialValue, find_constant_fields};
+use constants::ConstantFact;
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
@@ -65,9 +64,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::ast::{
-    Annotation, ArrayInitArena, ArrayInitId, BinOp, Class, ClassMember, CmpOp, ExprArena, ExprId,
-    ExprKind, LocalDeclId, MethodBody, Name, Param, Program, ReturnTypeSyntax, TypeBase,
-    TypeSyntax, UnaryOp, Unit, VarInit, Visibility,
+    Annotation, ArrayInitArena, ArrayInitId, Class, ClassMember, ExprArena, ExprId, ExprKind,
+    LocalDeclId, MethodBody, Name, Param, Program, ReturnTypeSyntax, TypeBase, TypeSyntax, Unit,
+    VarInit, Visibility,
 };
 use crate::diagnostic::{CompileError, Diagnostic, SemaError, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
@@ -88,15 +87,15 @@ use crate::types::{
 };
 use accessor::{Accessors, NAME_PREFIX};
 use analyzer::AnalyzedConstructor;
-use capture::{AnonymousCreation, Captures, Environment, OuterVariable};
+use capture::{AnonymousCreation, Captures, Environment};
 pub(crate) use capture::{CapturedVariable, VariableId};
 use completion::{Bodies, Completion, Group, Sources, error_in_group, member_places};
 use fields::Fields;
-use library_member::{LibraryField, Parameter, erased_signature, field_type};
-use member::{FoundField, Members, NamedVariable};
+use library_member::{LibraryField, Parameter, erased_signature};
+use member::{FoundField, Members};
 use relation::is_known_subtype;
 use scope::{Scope, UnitScope};
-use subtyping::{Support, is_interface, least_upper_bound, reference_comparison};
+use subtyping::is_interface;
 use throws::resolve_clause;
 
 /// Internal name of every constructor.
@@ -251,7 +250,7 @@ pub struct FieldInfo {
     pub(crate) member_order: MemberOrder,
     pub(crate) init: Option<VarInit>,
     /// Set before the bodies are analyzed that can use the field.
-    constant_value: OnceCell<Option<CompileConstant>>,
+    initial_value: OnceCell<InitialValue>,
 }
 
 impl FieldInfo {
@@ -268,9 +267,16 @@ impl FieldInfo {
             | volatile_flag
     }
 
+    fn initial_value(&self) -> &InitialValue {
+        let value = self.initial_value.get();
+        value.expect("the constant fields are known")
+    }
+
     pub(crate) fn constant_value(&self) -> Option<&CompileConstant> {
-        let constant = self.constant_value.get();
-        constant.expect("the fields are evaluated").as_ref()
+        match self.initial_value() {
+            InitialValue::Analyzed(value) => value.as_ref(),
+            InitialValue::Later | InitialValue::Wrong(_) => None,
+        }
     }
 }
 
@@ -912,6 +918,20 @@ impl ExprFacts {
         self.constant_fact(expr).value()
     }
 
+    /// The value of a `final` variable of type `ty` that `init` initializes, if the variable is
+    /// constant (JLS 25 §4.12.4).
+    fn variable_constant(&self, init: ExprId, ty: SourceType) -> Option<CompileConstant> {
+        match (self.expr_constant(init)?, ty) {
+            (CompileConstant::Primitive(value), SourceType::Primitive(ty)) => {
+                Some(CompileConstant::Primitive(value.convert(ty)))
+            }
+            (CompileConstant::String(value), ty) if ty == SourceType::string() => {
+                Some(CompileConstant::String(value.clone()))
+            }
+            _ => None,
+        }
+    }
+
     fn expr_primitive_constant(&self, expr: ExprId) -> Option<PrimitiveConstant> {
         self.constant_fact(expr).primitive()
     }
@@ -1486,7 +1506,7 @@ fn analyze_classes(program: &Program, classes: &ClassTable<'_>) -> Result<Analyz
         .collect();
     // Each body can use the constant fields of all of them.
     for context in &contexts {
-        resolve_constant_values(&program.exprs, context, &facts.captures)?;
+        find_constant_fields(context, &program.exprs, &mut facts);
     }
     for context in &contexts {
         let analyzed = context.analyze_bodies(&program.exprs, &mut facts);
@@ -2140,7 +2160,7 @@ impl<'a> ClassContext<'a> {
         let mut context: ClassContext<'_> = *self;
         context.sources.bodies = bodies;
         let context = context.of_class(environment.class, Some(environment));
-        resolve_constant_values(exprs, &context, &facts.captures)?;
+        find_constant_fields(&context, exprs, facts);
         context.analyze_bodies(exprs, facts)
     }
 
@@ -2194,6 +2214,22 @@ impl<'a> ClassContext<'a> {
             None => &[],
         };
         Ok(self.scope.access.with(Selection::Through(types)))
+    }
+
+    /// The permission for a field of the type `object`, which `access` selects.
+    fn field_permission(
+        &self,
+        object: UpperType,
+        access: FieldAccess,
+    ) -> Result<Access<'a>, LibraryError> {
+        let permission = self.scope.access;
+        let is_super = matches!(access, FieldAccess::Super | FieldAccess::EnclosingSuper(_));
+        // Only a subclass can use a field because of the selecting type.
+        if is_super || !permission.is_in_subclass() {
+            Ok(permission)
+        } else {
+            self.access_through(object)
+        }
     }
 
     /// Whether the analyzed class can use the members of a value of type `ty`.
@@ -2517,7 +2553,7 @@ fn collect_class_headers(
                         source_type: ty,
                         member_order,
                         init: decl.init,
-                        constant_value: OnceCell::new(),
+                        initial_value: OnceCell::new(),
                     });
                 }
             }
@@ -2676,437 +2712,6 @@ fn resolve_type(
     let dims = u8::try_from(dims)
         .map_err(|_| Diagnostic::codegen(span, "array type exceeds JVM 255-dimension limit"))?;
     Ok(SourceType::with_dims(element, dims))
-}
-
-/// Typed, acyclic constant resolver for the `NonBlankFinal` fields of the class of `context`,
-/// which is no member class, and of its member classes (JLS 25 §4.12.4, §15.29). Defers all
-/// error diagnostics to initializer and method body analysis.
-fn resolve_constant_values(
-    exprs: &ExprArena,
-    context: &ClassContext<'_>,
-    captures: &Captures,
-) -> Result<(), LibraryError> {
-    struct Resolver<'a> {
-        classes: &'a ClassTable<'a>,
-        sources: Sources<'a>,
-        members: Members<'a>,
-        environment: Option<&'a Environment<'a>>,
-        captures: &'a Captures,
-        exprs: &'a ExprArena,
-        fields: &'a Fields,
-        /// The fields whose initializers are being evaluated.
-        evaluating: Vec<FieldId>,
-        /// The first failure of the library. It ends the compilation.
-        failure: Option<LibraryError>,
-    }
-
-    impl<'a> Resolver<'a> {
-        /// The answer of the library, or `None` after a failure.
-        fn answer<T>(&mut self, answer: Result<T, LibraryError>) -> Option<T> {
-            answer
-                .map_err(|error| self.failure.get_or_insert(error))
-                .ok()
-        }
-
-        fn is_comparable(&mut self, a: SourceType, b: SourceType) -> bool {
-            let (a, b) = (self.classes.upper(a), self.classes.upper(b));
-            let comparison = reference_comparison(self.classes, a, b);
-            self.answer(comparison) == Some(Support::Valid)
-        }
-
-        /// The result, or `None` after an error. Errors of the source are left to the
-        /// analysis of the initializer.
-        fn found<T>(&mut self, result: SemaResult<T>) -> Option<T> {
-            match result {
-                Ok(found) => Some(found),
-                Err(error) => self.answer(Err(error.library()?.clone())),
-            }
-        }
-
-        /// The class that the dotted name `qualifier` denotes in a field initializer of
-        /// `user`.
-        fn qualifier_class(&mut self, qualifier: ExprId, user: ClassId) -> Option<ClassType> {
-            let root = select_chain_root(self.exprs, qualifier)?;
-            if self.named_variable(root, user)?.is_some() {
-                // The variable obscures the class or package.
-                return None;
-            }
-            let scope = self.sources.scope(user);
-            let (class, part) = self.found(scope.resolve_qualifier(self.exprs, qualifier))?;
-            (part == qualifier).then_some(class)
-        }
-
-        /// The variable that the simple name `name` denotes in a field initializer of `user`,
-        /// or `None` after an error.
-        fn named_variable(
-            &mut self,
-            name: &Name,
-            user: ClassId,
-        ) -> Option<Option<NamedVariable<'a>>> {
-            let scope = self.sources.scope(user);
-            let environment = self.environment;
-            self.found(self.members.named_variable(scope, environment, name))
-        }
-
-        /// The type and the value of `field`.
-        fn field_fact(
-            &mut self,
-            field: FoundField<'a>,
-            span: Span,
-        ) -> Option<(SourceType, ConstantFact)> {
-            let (ty, constant) = match self.members.source_field(field) {
-                Some(id) => (self.fields[id].source_type, self.resolve_field(id)),
-                None => {
-                    let record = field.record();
-                    let ty = self.found(field_type(self.classes, record, field.view(), span))?;
-                    let field = self.answer(LibraryField::new(self.classes, record, ty))?;
-                    (ty, field.constant)
-                }
-            };
-            Some((
-                ty,
-                constant.map_or(ConstantFact::NonConstant, ConstantFact::Value),
-            ))
-        }
-
-        fn eval_binary_chain(
-            &mut self,
-            root: ExprId,
-            user: FieldId,
-        ) -> Option<(SourceType, ConstantFact)> {
-            enum Work {
-                Eval(ExprId),
-                FinishParen,
-                EvalRight { op: BinOp, right: ExprId },
-                CombineBinary(BinOp),
-            }
-
-            let mut work = vec![Work::Eval(root)];
-            let mut values: Vec<(SourceType, ConcatFact)> = Vec::new();
-
-            while let Some(step) = work.pop() {
-                match step {
-                    Work::Eval(expr) => match &self.exprs[expr] {
-                        ExprKind::Paren(inner) => {
-                            work.push(Work::FinishParen);
-                            work.push(Work::Eval(*inner));
-                        }
-                        ExprKind::Binary { op, left, right } => {
-                            work.push(Work::EvalRight {
-                                op: *op,
-                                right: *right,
-                            });
-                            work.push(Work::Eval(*left));
-                        }
-                        _ => {
-                            let (ty, fact) = self.eval_expr(expr, user)?;
-                            values.push((ty, ConcatFact::Fact(fact)));
-                        }
-                    },
-                    Work::FinishParen => {
-                        let (ty, val) = values.pop().expect("missing parenthesized operand");
-                        values.push((ty, val.fold_paren()));
-                    }
-                    Work::EvalRight { op, right } => {
-                        work.push(Work::CombineBinary(op));
-                        work.push(Work::Eval(right));
-                    }
-                    Work::CombineBinary(op) => {
-                        // Both operands are already evaluated unconditionally so cycles poison.
-                        let (rt_ty, rf) = values.pop().expect("missing right binary operand");
-                        let (lt_ty, lf) = values.pop().expect("missing left binary operand");
-                        if op == BinOp::Add && [lt_ty, rt_ty].contains(&SourceType::string()) {
-                            values.push((SourceType::string(), ConcatFact::combine(lf, rf)));
-                        } else {
-                            let (lt, rt) = (lt_ty.as_primitive()?, rt_ty.as_primitive()?);
-                            let (ConcatFact::Fact(lf), ConcatFact::Fact(rf)) = (lf, rf) else {
-                                unreachable!("primitive operand cannot be pending string")
-                            };
-                            let out_prim = if matches!(op, BinOp::And | BinOp::Or | BinOp::Xor)
-                                && lt == PrimitiveType::Boolean
-                                && rt == PrimitiveType::Boolean
-                            {
-                                PrimitiveType::Boolean
-                            } else if op.is_shift() {
-                                if !lt.is_integral() || !rt.is_integral() {
-                                    return None;
-                                }
-                                unary_promote(lt)
-                            } else if matches!(op, BinOp::And | BinOp::Or | BinOp::Xor) {
-                                if !lt.is_integral() || !rt.is_integral() {
-                                    return None;
-                                }
-                                binary_promote(lt, rt)
-                            } else {
-                                if !lt.is_numeric() || !rt.is_numeric() {
-                                    return None;
-                                }
-                                binary_promote(lt, rt)
-                            };
-                            values.push((
-                                out_prim.into(),
-                                ConcatFact::Fact(fold_binary(op, &lf, &rf)),
-                            ));
-                        }
-                    }
-                }
-            }
-
-            debug_assert_eq!(values.len(), 1);
-            let (ty, val) = values.pop().expect("missing binary root");
-            Some((ty, val.into_fact()))
-        }
-
-        fn resolve_field(&mut self, id: FieldId) -> Option<CompileConstant> {
-            let field = &self.fields[id];
-            if let Some(known) = field.constant_value.get() {
-                return known.clone();
-            }
-            if self.evaluating.contains(&id) {
-                return None;
-            }
-            self.evaluating.push(id);
-            let resolved = self.eval_field(field);
-            self.evaluating.pop();
-            field.constant_value.get_or_init(|| resolved).clone()
-        }
-
-        fn eval_field(&mut self, field: &FieldInfo) -> Option<CompileConstant> {
-            // An array initializer never denotes a constant.
-            let Some(VarInit::Expr(init)) = field.init else {
-                return None;
-            };
-            if field.finality != Finality::NonBlankFinal
-                || !field.source_type.is_primitive_or_string()
-            {
-                return None;
-            }
-            match self.eval_expr(init, field.id) {
-                Some((expr_ty, ConstantFact::Value(c))) => match (field.source_type, c) {
-                    (SourceType::Primitive(target_prim), CompileConstant::Primitive(prim_val)) => {
-                        let source = expr_ty.as_primitive()?;
-                        conversion::primitive_conversion(source, target_prim, Some(prim_val))?;
-                        Some(CompileConstant::Primitive(prim_val.convert(target_prim)))
-                    }
-                    (target, CompileConstant::String(s))
-                        if [target, expr_ty] == [SourceType::string(); 2] =>
-                    {
-                        Some(CompileConstant::String(s))
-                    }
-                    _ => None,
-                },
-                _ => None,
-            }
-        }
-
-        fn eval_expr(&mut self, expr: ExprId, user: FieldId) -> Option<(SourceType, ConstantFact)> {
-            use ConstantFact::{NonConstant, Value};
-            match &self.exprs[expr] {
-                ExprKind::IntLit(v) => Some((
-                    PrimitiveType::Int.into(),
-                    Value(CompileConstant::Primitive(PrimitiveConstant::Int(*v))),
-                )),
-                ExprKind::LongLit(v) => Some((
-                    PrimitiveType::Long.into(),
-                    Value(CompileConstant::Primitive(PrimitiveConstant::Long(*v))),
-                )),
-                ExprKind::FloatLit(v) => Some((
-                    PrimitiveType::Float.into(),
-                    Value(CompileConstant::Primitive(PrimitiveConstant::Float(
-                        v.to_bits(),
-                    ))),
-                )),
-                ExprKind::DoubleLit(v) => Some((
-                    PrimitiveType::Double.into(),
-                    Value(CompileConstant::Primitive(PrimitiveConstant::Double(
-                        v.to_bits(),
-                    ))),
-                )),
-                ExprKind::BoolLit(v) => Some((
-                    PrimitiveType::Boolean.into(),
-                    Value(CompileConstant::Primitive(PrimitiveConstant::Boolean(*v))),
-                )),
-                ExprKind::NullLit => Some((SourceType::Null, NonConstant)),
-                ExprKind::CharLit(v) => Some((
-                    PrimitiveType::Char.into(),
-                    Value(CompileConstant::Primitive(PrimitiveConstant::Char(*v))),
-                )),
-                ExprKind::StringLit(s) => Some((
-                    SourceType::string(),
-                    Value(CompileConstant::String(s.clone())),
-                )),
-                ExprKind::Name(name) => {
-                    let user_field = &self.fields[user];
-                    let field = match self.named_variable(name, user_field.owner)?? {
-                        NamedVariable::Field(it) => it.field,
-                        NamedVariable::Outer(_, variable) => {
-                            let outer = self.captures.variable(variable);
-                            let OuterVariable { ty, constant, .. } = outer;
-                            let fact = constant.clone();
-                            return Some((*ty, fact.map_or(NonConstant, Value)));
-                        }
-                    };
-                    if let Some(id) = self.members.source_field(field) {
-                        let target = &self.fields[id];
-                        if target.owner == user_field.owner
-                            && target.is_static == user_field.is_static
-                            && target.member_order >= user_field.member_order
-                        {
-                            return Some((target.source_type, NonConstant));
-                        }
-                    }
-                    self.field_fact(field, name.span)
-                }
-                ExprKind::Select { qualifier, name } => {
-                    let user = self.fields[user].owner;
-                    let owner = self.qualifier_class(*qualifier, user)?;
-                    let access = self.sources.scope(user).access;
-                    let field = self.found(self.members.find_field(
-                        ClassUse::erased(owner),
-                        name,
-                        access,
-                    ))??;
-                    let (ty, fact) = self.field_fact(field, name.span)?;
-                    Some((ty, if field.is_static() { fact } else { NonConstant }))
-                }
-                ExprKind::Paren(inner) => {
-                    let (ty, fact) = self.eval_expr(*inner, user)?;
-                    Some((ty, fold_paren(&fact)))
-                }
-                ExprKind::Unary { op, expr: inner } => {
-                    let (inner_ty, inner_fact) = self.eval_expr(*inner, user)?;
-                    let inner_prim = inner_ty.as_primitive()?;
-                    let out_prim = match op {
-                        UnaryOp::Not => {
-                            if inner_prim != PrimitiveType::Boolean {
-                                return None;
-                            }
-                            PrimitiveType::Boolean
-                        }
-                        UnaryOp::Plus | UnaryOp::Neg => {
-                            if !inner_prim.is_numeric() {
-                                return None;
-                            }
-                            unary_promote(inner_prim)
-                        }
-                        UnaryOp::BitNot => {
-                            if !inner_prim.is_integral() {
-                                return None;
-                            }
-                            unary_promote(inner_prim)
-                        }
-                    };
-                    Some((out_prim.into(), fold_unary(*op, &inner_fact)))
-                }
-                ExprKind::Cast { ty, expr: inner } => {
-                    let target = *ty;
-                    let (source_ty, inner_fact) = self.eval_expr(*inner, user)?;
-                    let source = source_ty.as_primitive()?;
-                    conversion::primitive_cast(source, target)?;
-                    Some((target.into(), fold_cast(target, &inner_fact)))
-                }
-                ExprKind::ReferenceCast { ty, expr: inner } => {
-                    let scope = self.sources.scope(self.fields[user].owner);
-                    let target = self.found(resolve_type(&ty.base, ty.dims, ty.span, scope))?;
-                    let (_, fact) = self.eval_expr(*inner, user)?;
-                    Some((target, fold_reference_cast(target, &fact)))
-                }
-                ExprKind::InstanceOf { .. } => Some((PrimitiveType::Boolean.into(), NonConstant)),
-                ExprKind::Binary { .. } => self.eval_binary_chain(expr, user),
-                ExprKind::Compare { op, left, right } => {
-                    let (lt, lf) = self.eval_expr(*left, user)?;
-                    let (rt, rf) = self.eval_expr(*right, user)?;
-                    let valid = if matches!(op, CmpOp::Eq | CmpOp::Ne) {
-                        (lt.is_boolean() && rt.is_boolean())
-                            || (is_numeric(lt) && is_numeric(rt))
-                            || (lt.is_reference_or_null()
-                                && rt.is_reference_or_null()
-                                && self.is_comparable(lt, rt))
-                    } else {
-                        is_numeric(lt) && is_numeric(rt)
-                    };
-                    if !valid {
-                        return None;
-                    }
-                    Some((PrimitiveType::Boolean.into(), fold_compare(*op, &lf, &rf)))
-                }
-                ExprKind::Logical { op, left, right } => {
-                    // Traverse both operands unconditionally so cycles in
-                    // unevaluated arms still poison to NonConstant.
-                    let (lt, lf) = self.eval_expr(*left, user)?;
-                    let (rt, rf) = self.eval_expr(*right, user)?;
-                    if !lt.is_boolean() || !rt.is_boolean() {
-                        return None;
-                    }
-                    Some((PrimitiveType::Boolean.into(), fold_logical(*op, &lf, &rf)))
-                }
-                ExprKind::Conditional {
-                    cond,
-                    then_expr,
-                    else_expr,
-                } => {
-                    // Traverse all three subexpressions unconditionally so cycles
-                    // in unevaluated arms poison to NonConstant.
-                    let (ct, cf) = self.eval_expr(*cond, user)?;
-                    let (tt, tf) = self.eval_expr(*then_expr, user)?;
-                    let (et, ef) = self.eval_expr(*else_expr, user)?;
-                    if !ct.is_boolean() {
-                        return None;
-                    }
-                    let result_ty = if tt.is_boolean() && et.is_boolean() {
-                        PrimitiveType::Boolean.into()
-                    } else if is_numeric(tt) && is_numeric(et) {
-                        conditional_numeric_type(
-                            tt.primitive(),
-                            et.primitive(),
-                            tf.primitive(),
-                            ef.primitive(),
-                        )
-                        .into()
-                    } else if tt.is_reference_or_null() && et.is_reference_or_null() {
-                        let types = [tt, et].map(|it| self.classes.upper(it));
-                        let ty = least_upper_bound(self.classes, &types);
-                        self.answer(ty)??.ty()
-                    } else {
-                        return None;
-                    };
-                    let folded = fold_conditional(result_ty, &cf, &tf, &ef);
-                    Some((result_ty, folded))
-                }
-                ExprKind::ClassLiteral(_)
-                | ExprKind::This(_)
-                | ExprKind::Super(_)
-                | ExprKind::NewObject(_)
-                | ExprKind::Index { .. }
-                | ExprKind::NewArray(_)
-                | ExprKind::Assign { .. }
-                | ExprKind::CompoundAssign { .. }
-                | ExprKind::Update { .. }
-                | ExprKind::Call { .. } => None,
-            }
-        }
-    }
-
-    let mut resolver = Resolver {
-        classes: context.classes,
-        sources: context.sources,
-        members: context.sources.members,
-        environment: context.environment,
-        captures,
-        exprs,
-        fields: context.fields,
-        evaluating: Vec::new(),
-        failure: None,
-    };
-    for class in context.classes.with_member_classes(context.this_class()) {
-        for position in context.sources.members.of(class).fields.clone() {
-            resolver.resolve_field(FieldId::new(position));
-        }
-    }
-    match resolver.failure {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
 }
 
 impl<'l> Analysis<'l> {

@@ -93,6 +93,15 @@ pub enum CompileError {
     Library(LibraryError),
 }
 
+impl CompileError {
+    fn library(&self) -> Option<&LibraryError> {
+        match self {
+            Self::Source(_) => None,
+            Self::Library(error) => Some(error),
+        }
+    }
+}
+
 impl From<UnitDiagnostic> for CompileError {
     fn from(value: UnitDiagnostic) -> Self {
         Self::Source(value)
@@ -113,6 +122,9 @@ pub(crate) enum SemaError {
     Library(Box<LibraryError>),
     /// An error in a clause of a class. It occurs only while clauses are resolved.
     Header(Box<HeaderError>),
+    /// An error in the initializer of a constant field, which can be in another unit than the code
+    /// that uses the field.
+    Constant(Box<CompileError>),
 }
 
 /// An error in the `extends` or `implements` clause of a class, which can be in another unit than
@@ -132,6 +144,7 @@ impl SemaError {
             Self::Source(diagnostic) => CompileError::Source(diagnostic.in_unit(unit)),
             Self::Library(error) => CompileError::Library(*error),
             Self::Header(error) => error.error,
+            Self::Constant(error) => *error,
         }
     }
 
@@ -140,10 +153,8 @@ impl SemaError {
         match self {
             Self::Source(_) => None,
             Self::Library(error) => Some(error),
-            Self::Header(error) => match &error.error {
-                CompileError::Source(_) => None,
-                CompileError::Library(error) => Some(error),
-            },
+            Self::Header(error) => error.error.library(),
+            Self::Constant(error) => error.library(),
         }
     }
 }

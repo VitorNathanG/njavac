@@ -256,10 +256,12 @@ impl Headers<'_> {
                 error.is_provisional |= is_provisional;
                 error
             }
-            SemaError::Source(_) | SemaError::Library(_) => Box::new(HeaderError {
-                error: self.error_of(class, error),
-                is_provisional,
-            }),
+            SemaError::Source(_) | SemaError::Library(_) | SemaError::Constant(_) => {
+                Box::new(HeaderError {
+                    error: self.error_of(class, error),
+                    is_provisional,
+                })
+            }
         })
     }
 

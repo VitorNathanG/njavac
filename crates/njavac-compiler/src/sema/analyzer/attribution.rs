@@ -340,13 +340,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     ) -> SemaResult<ActiveTarget> {
         let searched = self.class.searched_class(object)?;
         let searched = searched.expect("a field is selected from a class");
-        let permission = self.field_permission(object, access)?;
+        let permission = self.class.field_permission(object, access)?;
         let members = self.class.sources.members;
         let mut found = members.find_fields(searched, &name.text, permission)?;
         if let Some(id) = object.as_intersection() {
             self.retain_accessible_fields(id, &mut found, name, permission)?;
         }
         let field = found.only(name)?.ok_or_else(|| unknown_symbol(name))?;
+        self.require_right_initializer(field)?;
         let class = match object.as_intersection() {
             Some(id) => self.part_for_field(id, field, name, permission)?,
             None => searched.class,

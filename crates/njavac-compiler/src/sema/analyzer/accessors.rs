@@ -246,20 +246,4 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             || members.any(|it| matches!(it, ClassMember::StaticInit(_)))
             || initialized.any(|it| it.constant_value().is_none())
     }
-
-    /// The permission for a field of the type `object`, which `access` selects.
-    pub(super) fn field_permission(
-        &self,
-        object: UpperType,
-        access: FieldAccess,
-    ) -> Result<Access<'c>, LibraryError> {
-        let permission = self.scope.access;
-        let is_super = matches!(access, FieldAccess::Super | FieldAccess::EnclosingSuper(_));
-        // Only a subclass can use a field because of the selecting type.
-        if is_super || !permission.is_in_subclass() {
-            Ok(permission)
-        } else {
-            self.class.access_through(object)
-        }
-    }
 }

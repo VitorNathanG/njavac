@@ -191,7 +191,7 @@ pub(super) fn argument_relation(
 /// The conversion of a primitive value without a cast: identity, widening, or narrowing of a
 /// constant that fits.
 #[inline]
-pub(super) fn primitive_conversion(
+fn primitive_conversion(
     source: PrimitiveType,
     target: PrimitiveType,
     constant: Option<PrimitiveConstant>,
@@ -202,7 +202,7 @@ pub(super) fn primitive_conversion(
 }
 
 /// The conversion of a primitive value by a cast.
-pub(super) fn primitive_cast(source: PrimitiveType, target: PrimitiveType) -> Option<Conversion> {
+fn primitive_cast(source: PrimitiveType, target: PrimitiveType) -> Option<Conversion> {
     (source.is_numeric() == target.is_numeric()).then(|| Conversion::new(source, target))
 }
 

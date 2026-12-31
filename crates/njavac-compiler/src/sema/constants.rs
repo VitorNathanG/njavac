@@ -156,8 +156,8 @@ impl PendingStringConcat {
     }
 }
 
-/// Closed JLS 25 §15.29 string-concatenation constant fact shared by iterative
-/// binary-chain attribution and static-field constant resolution.
+/// The constant value of a chain of binary operators (JLS 25 §15.29) while it is attributed. The
+/// parts of a `String` are joined at the end.
 #[derive(Clone, Debug)]
 pub(super) enum ConcatFact {
     Fact(ConstantFact),
@@ -434,14 +434,14 @@ pub(super) fn eval_constant<'a>(
     }
 }
 
-pub(super) fn fold_paren(inner: &ConstantFact) -> ConstantFact {
+fn fold_paren(inner: &ConstantFact) -> ConstantFact {
     match inner {
         ConstantFact::Value(value) => ConstantFact::Value(value.clone()),
         ConstantFact::NonConstant | ConstantFact::AbruptConstant => ConstantFact::NonConstant,
     }
 }
 
-pub(super) fn fold_unary(op: UnaryOp, inner: &ConstantFact) -> ConstantFact {
+fn fold_unary(op: UnaryOp, inner: &ConstantFact) -> ConstantFact {
     use ConstantFact::{AbruptConstant, NonConstant, Value};
     match inner {
         NonConstant => NonConstant,
@@ -490,7 +490,7 @@ pub(super) fn fold_unary(op: UnaryOp, inner: &ConstantFact) -> ConstantFact {
 
 /// Of the casts to a reference type, only one of a constant to `String` is constant
 /// (JLS 25 §15.29).
-pub(super) fn fold_reference_cast(target: SourceType, inner: &ConstantFact) -> ConstantFact {
+fn fold_reference_cast(target: SourceType, inner: &ConstantFact) -> ConstantFact {
     match inner {
         ConstantFact::Value(value @ CompileConstant::String(_))
             if target == SourceType::string() =>
@@ -501,7 +501,7 @@ pub(super) fn fold_reference_cast(target: SourceType, inner: &ConstantFact) -> C
     }
 }
 
-pub(super) fn fold_cast(target: PrimitiveType, inner: &ConstantFact) -> ConstantFact {
+fn fold_cast(target: PrimitiveType, inner: &ConstantFact) -> ConstantFact {
     use ConstantFact::{AbruptConstant, NonConstant, Value};
     match inner {
         NonConstant => NonConstant,
@@ -522,7 +522,7 @@ pub(super) fn fold_cast(target: PrimitiveType, inner: &ConstantFact) -> Constant
     }
 }
 
-pub(super) fn fold_binary(op: BinOp, left: &ConstantFact, right: &ConstantFact) -> ConstantFact {
+fn fold_binary(op: BinOp, left: &ConstantFact, right: &ConstantFact) -> ConstantFact {
     use ConstantFact::{AbruptConstant, NonConstant, Value};
     match (left, right) {
         (NonConstant, _) | (_, NonConstant) => NonConstant,
@@ -552,7 +552,7 @@ pub(super) fn fold_binary(op: BinOp, left: &ConstantFact, right: &ConstantFact) 
     }
 }
 
-pub(super) fn fold_compare(op: CmpOp, left: &ConstantFact, right: &ConstantFact) -> ConstantFact {
+fn fold_compare(op: CmpOp, left: &ConstantFact, right: &ConstantFact) -> ConstantFact {
     use ConstantFact::{AbruptConstant, NonConstant, Value};
     match (left, right) {
         (NonConstant, _) | (_, NonConstant) => NonConstant,
@@ -595,7 +595,7 @@ pub(super) fn fold_compare(op: CmpOp, left: &ConstantFact, right: &ConstantFact)
     }
 }
 
-pub(super) fn fold_logical(op: LogOp, left: &ConstantFact, right: &ConstantFact) -> ConstantFact {
+fn fold_logical(op: LogOp, left: &ConstantFact, right: &ConstantFact) -> ConstantFact {
     use ConstantFact::{AbruptConstant, NonConstant, Value};
     let short = matches!(op, LogOp::Or);
     match (left, right) {
@@ -626,7 +626,7 @@ pub(super) fn fold_logical(op: LogOp, left: &ConstantFact, right: &ConstantFact)
     }
 }
 
-pub(super) fn fold_conditional(
+fn fold_conditional(
     result_ty: SourceType,
     cond_fact: &ConstantFact,
     then_fact: &ConstantFact,
