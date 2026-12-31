@@ -248,3 +248,89 @@ fn a_call_names_object_if_it_is_the_leftmost_bound() {
         assert_eq!(found.count(), casts, "{source}");
     }
 }
+
+#[test]
+fn an_array_has_the_erasure_of_the_leftmost_bound() {
+    let (_root, library) = class_path(
+        "interface Right
+           m()I
+         class Led = <T:{O}:LRight;>{O}
+           all()[{O} = ()[TT;
+           rows()[[{O} = ()[[TT;
+         class Alone = <T::LRight;>{O}
+           all()[{O} = ()[TT;
+         class Cell = <T:{O}>{O}
+           get(){O} = ()TT;
+         class Grid : Cell = <T:{O}:LRight;>LCell<[[TT;>;
+         class Use
+           static led()LLed; = ()LLed<*>;
+           static grid()LGrid; = ()LGrid<*>;
+           static alone()LAlone; = ()LAlone<*>;",
+    );
+    for (code, expected) in [
+        ("int n = Use.led().all().length;", &[][..]),
+        ("Right right = Use.led().all()[0];", &["checkcast Right"]),
+        // Without a lower bound, each test finds an object of another class.
+        (
+            "boolean is = Use.led().all()[0] instanceof Right;",
+            &["instanceof Right"],
+        ),
+        (
+            "boolean is = Use.led().rows()[0] instanceof Right[];",
+            &["instanceof [LRight;"],
+        ),
+        (
+            "Object o = (Right) Use.led().all()[0];",
+            &["checkcast Right"],
+        ),
+        (
+            "for (Right right : Use.led().all()) { }",
+            &["checkcast Right"],
+        ),
+        ("synchronized (Use.led().all()) { }", &[]),
+        (
+            "assert false : Use.led().all();",
+            &[
+                "getstatic X.$assertionsDisabled",
+                "special java/lang/AssertionError.<init>",
+            ],
+        ),
+        (
+            "int n = Use.grid().get().length;",
+            &["checkcast [[Ljava/lang/Object;"],
+        ),
+        (
+            "Use.led().all().toString();",
+            &["virtual java/lang/Object.toString"],
+        ),
+        (
+            "Use.led().rows().clone();",
+            &["virtual [[Ljava/lang/Object;.clone"],
+        ),
+        (
+            "int n = Use.led().all().clone().length;",
+            &[
+                "virtual [Ljava/lang/Object;.clone",
+                "checkcast [Ljava/lang/Object;",
+            ],
+        ),
+        ("Right[] all = Use.led().all();", &["checkcast [LRight;"]),
+        (
+            "Use.alone().all().clone();",
+            &["checkcast [LRight;", "virtual [LRight;.clone"],
+        ),
+    ] {
+        let found = references(&library, &format!("class X {{ void f() {{ {code} }} }}"));
+        let found: Vec<_> = found
+            .iter()
+            .filter(|it| {
+                !it.contains("Use.")
+                    && !it.contains("Led.")
+                    && !it.contains("Alone.")
+                    && !it.contains(".get")
+            })
+            .map(|it| it.split(':').next().unwrap())
+            .collect();
+        assert_eq!(found, expected, "{code}");
+    }
+}

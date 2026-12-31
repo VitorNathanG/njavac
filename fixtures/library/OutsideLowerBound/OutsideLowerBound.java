@@ -31,6 +31,8 @@ public class OutsideLowerBound {
         System.out.println(Bounded.text().filled().value.hashCode() == "filled".hashCode());
         System.out.println((isEmpty ? Bounded.text().filled().value : null).toString());
         System.out.println(Bounded.text().filled().values[0].toString());
+        // The erasure of the array type is `Object[]`.
+        System.out.println(Bounded.text().filled().rows.clone()[0].clone()[0].toString());
         try {
             Bounded.text().filled().value.run();
         } catch (ClassCastException e) {

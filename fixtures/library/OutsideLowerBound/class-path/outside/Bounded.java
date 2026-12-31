@@ -34,6 +34,7 @@ public class Bounded<S> {
         Marked marked = new Marked();
         marked.value = "filled";
         marked.values = new String[] {"first"};
+        marked.rows = new String[][] {{"row"}};
         return marked;
     }
 

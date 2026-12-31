@@ -71,7 +71,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
             let message = "`synchronized` requires a value of a reference type";
             return Err(Diagnostic::semantic(exprs.span(statement.object), message).into());
         }
-        self.leave_unchecked(statement.object, exprs)?;
+        self.take_any_object(statement.object, ty, exprs)?;
         self.validate_block(&statement.block, exprs)
     }
 

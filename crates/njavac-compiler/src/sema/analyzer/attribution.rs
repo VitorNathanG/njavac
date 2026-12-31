@@ -781,14 +781,17 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// Decide the cast of `array`, of the type `ty`, for a use that needs no class of its elements. A
-    /// value that can lack the class of its type is then used as any array of references.
+    /// value that can lack the class of its type is then used as any array of references, and one
+    /// whose leftmost bound is `Object` as its erasure.
     pub(super) fn take_array(
         &mut self,
         array: ExprId,
         ty: SourceArray,
         exprs: &ExprArena,
     ) -> Result<(), LibraryError> {
-        if ty.component_type().is_reference() {
+        if let Some(erasure) = self.erasure_to_object(SourceType::Array(ty))? {
+            self.take(array, erasure, exprs)?;
+        } else if ty.component_type().is_reference() {
             self.take_unchecked(array, Type::array_of_objects(), exprs)?;
         }
         Ok(())
@@ -3156,7 +3159,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             call.receiver(),
             CallReceiver::AnyObject | CallReceiver::DiscardedQualifier
         ) {
-            self.take_any_receiver(qualifier, receiver, exprs)?;
+            self.take_any_object(qualifier, receiver, exprs)?;
         } else {
             let owner = match call.invocation().owner() {
                 // A `protected` method needs an object of the class of the code (JVMS 25
@@ -3182,8 +3185,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         exprs: &ExprArena,
     ) -> SemaResult<SourceType> {
         let classes = self.class.classes;
-        let owner = ty.erasure(classes);
-        self.convert_receiver(qualifier, ty, owner, exprs)?;
+        let owner = if let Some(owner) = self.erasure_to_object(ty)? {
+            self.take(qualifier, owner, exprs)?;
+            owner
+        } else {
+            let owner = ty.erasure(classes);
+            self.convert_receiver(qualifier, ty, owner, exprs)?;
+            owner
+        };
         let array = owner.as_array().expect("the value is an array");
         let invocation = ResolvedInvocation::array_clone(classes, array);
         let call = ResolvedCall::new(CallReceiver::Qualifier, invocation, Arguments::fixed(0));
@@ -3477,8 +3486,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             return Ok(());
         }
         self.record_read_value(expr, declared, ty, exprs.span(expr))?;
-        // An array without its class can have elements without theirs.
-        if !has_class || self.can_lack_class(array, exprs) {
+        // An array that can lack its class can have elements without theirs. For another one, a use
+        // of the element checks the class, also if the array itself was not cast.
+        if self.can_lack_class(array, exprs) {
             self.expr_facts.mark_without_class(expr);
         }
         Ok(())
@@ -3575,7 +3585,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let expr = exprs.unwrap_parens(expr);
         if self.expr_facts.is_ref_conditional(expr) {
             self.take_unchecked(expr, target, exprs)?;
-            // The target is `Object` or a supertype of a wrapper class, which each code can access.
+            // The target is `Object`, an array of it or a supertype of a wrapper class, which each
+            // code can access.
             return Ok(true);
         }
         if let Some(value) = self.expr_facts.member_values.get_mut(&expr) {

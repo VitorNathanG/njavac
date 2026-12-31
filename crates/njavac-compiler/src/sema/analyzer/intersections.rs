@@ -9,7 +9,6 @@ use crate::library::{Access, LibraryError};
 use crate::sema::library_member::type_or_reason;
 use crate::sema::member::{Denied, Found, FoundField, undecided_methods};
 use crate::sema::relation::erasure_of_variable;
-use crate::sema::subtyping::is_interface;
 use crate::source_type::{ClassType, ClassUse, IntersectionId, SourceType, UpperType};
 use crate::types::Type;
 
@@ -107,8 +106,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// Whether a call of `method` on a value of the type `receiver` names `Object`, although the
-    /// type is an interface: that has each `public` method of `Object`, but the erasure of a type
-    /// variable is that of its leftmost bound (JLS 25 §4.6, §13.1).
+    /// type is an interface, which has each `public` method of `Object`, too (JLS 25 §13.1).
     /// Outside `resolve_method_call`, whose stack frame repeats for nested calls.
     #[inline(never)]
     pub(super) fn is_named_by_leftmost_object(
@@ -116,33 +114,40 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         receiver: Option<SourceType>,
         method: &MethodCandidate<'c>,
     ) -> Result<bool, LibraryError> {
-        let classes = self.class.classes;
-        let Some((capture, position)) =
-            receiver.and_then(|it| classes.types().captured_variable(it))
-        else {
+        let Some(receiver) = receiver else {
             return Ok(false);
         };
-        if !self.is_method_of_object(method)? {
-            return Ok(false);
-        }
-        let leftmost = erasure_of_variable(classes, UpperType::object(), 0, &capture, position);
-        Ok(type_or_reason(leftmost)? == Ok(SourceType::object()))
+        Ok(self.erasure_to_object(receiver)?.is_some() && self.is_method_of_object(method)?)
     }
 
-    /// Decide the cast of `object`, of the type `ty`, for a call that takes each object. A call on
-    /// a value with an interface as its type names `Object` only if that is the leftmost bound, and
-    /// the erasure of the type then needs no cast.
+    /// The erasure of `ty` if that is a type variable whose leftmost bound is `Object`, or an array
+    /// of one: `Object` takes the place of the variable, also if another bound gives a value its
+    /// type (JLS 25 §4.6).
+    pub(super) fn erasure_to_object(&self, ty: SourceType) -> Result<Option<Type>, LibraryError> {
+        let classes = self.class.classes;
+        if !ty.is_of_type_variable() {
+            return Ok(None);
+        }
+        let Some((capture, position)) = classes.types().captured_variable(ty) else {
+            return Ok(None);
+        };
+        let declared = UpperType::object();
+        let leftmost = erasure_of_variable(classes, declared, ty.dims(), &capture, position);
+        let erasure = type_or_reason(leftmost)?.ok();
+        let is_object = |it: &SourceType| it.component(ty.dims()) == Some(SourceType::object());
+        Ok(erasure.filter(is_object).map(|it| it.erasure(classes)))
+    }
+
+    /// Decide the cast of `object`, of the type `ty`, for a use that takes each object.
     /// Outside `validate_call`, whose stack frame repeats for nested calls.
     #[inline(never)]
-    pub(super) fn take_any_receiver(
+    pub(super) fn take_any_object(
         &mut self,
         object: ExprId,
         ty: SourceType,
         exprs: &ExprArena,
     ) -> Result<(), LibraryError> {
-        let classes = self.class.classes;
-        let class = classes.upper(ty).as_class();
-        if class.is_some_and(|it| is_interface(classes, it.class)) {
+        if self.erasure_to_object(ty)?.is_some() {
             self.take(object, Type::object(), exprs)?;
         } else {
             self.leave_unchecked(object, exprs)?;
