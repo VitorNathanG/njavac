@@ -2,17 +2,18 @@
 //! and the classes that references to them name.
 
 use super::MethodAnalyzer;
-use super::attribution::{Candidates, MethodCandidate};
+use super::attribution::{Candidates, MethodCandidate, MethodQualifier};
 use crate::ast::{ExprArena, ExprId, Name};
 use crate::diagnostic::SemaResult;
 use crate::library::{Access, LibraryError};
 use crate::sema::library_member::type_or_reason;
 use crate::sema::member::{Denied, Found, FoundField, undecided_methods};
-use crate::sema::relation::erasure_of_variable;
-use crate::source_type::{ClassType, ClassUse, IntersectionId, SourceType, UpperType};
+use crate::sema::relation::written_classes;
+use crate::sema::subtyping::{is_erased_subtype, is_interface};
+use crate::source_type::{ClassType, ClassUse, IntersectionId, SourceType};
 use crate::types::Type;
 
-/// The class or interface of an intersection type that has a member.
+/// The part of an intersection type, or the bound of a type variable, that has a member.
 struct Part {
     class: ClassType,
     is_accessible: bool,
@@ -24,7 +25,8 @@ impl Part {
         is_accessible: true,
     };
 
-    /// The class that a reference to a member names after `retain_accessible` kept the member.
+    /// The class that a reference to a member names. `retain_accessible` left out each other member
+    /// of an intersection type, and the code can access the class of each other value.
     fn named_class(self) -> ClassType {
         assert!(self.is_accessible, "the code can use the member");
         self.class
@@ -43,7 +45,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     ) -> SemaResult<()> {
         let Candidates { usable, denied } = candidates;
         self.retain_accessible(usable, denied, |it| {
-            self.part_with_method(id, it, name, access)
+            let intersection = self.class.classes.intersection(id);
+            self.part_with_method(intersection.parts(), it, name, access)
         })
     }
 
@@ -78,19 +81,39 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Ok(())
     }
 
-    /// The class that a reference to `method`, a member of the intersection type, names. In the
-    /// erasure of the type, which is its class, the JVM would not find a method of an interface.
+    /// The class that a reference to `method` names, a member of `qualifier`, if the type of that
+    /// is an intersection type or a type variable with another leftmost bound than the one that
+    /// gives a value its type. In the erasure of the type the JVM would not find a method of
+    /// another part or bound.
     /// Outside `resolve_method_call`, whose stack frame repeats for nested calls.
     #[inline(never)]
     pub(super) fn part_for_method(
         &self,
-        id: IntersectionId,
+        qualifier: MethodQualifier,
         method: &MethodCandidate<'c>,
         name: &Name,
-        access: Access<'c>,
-    ) -> SemaResult<ClassType> {
-        let part = self.part_with_method(id, method, name, access)?;
-        Ok(part.named_class())
+    ) -> SemaResult<Option<ClassType>> {
+        let MethodQualifier::Expression(ty) = qualifier else {
+            return Ok(None);
+        };
+        let upper = self.class.classes.upper(ty);
+        let intersection = upper.as_intersection();
+        let part = match (self.written_bounds(ty)?, intersection) {
+            (Some(bounds), _)
+                if intersection.is_some() || self.leftmost_of(&bounds, ty)?.is_some() =>
+            {
+                let access = self.method_access(qualifier)?;
+                self.part_with_method(bounds, method, name, access)?
+            }
+            (None, Some(id)) => {
+                let access = self.method_access(qualifier)?;
+                let intersection = self.class.classes.intersection(id);
+                self.part_with_method(intersection.parts(), method, name, access)?
+            }
+            _ => return Ok(None),
+        };
+        let part = part.named_class();
+        Ok(Some(part).filter(|&it| upper.as_class().is_none_or(|own| own.class != it)))
     }
 
     /// The class that a reference to `field`, a member of the intersection type, names.
@@ -105,37 +128,76 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Ok(part.named_class())
     }
 
-    /// Whether a call of `method` on a value of the type `receiver` names `Object`, although the
-    /// type is an interface, which has each `public` method of `Object`, too (JLS 25 §13.1).
-    /// Outside `resolve_method_call`, whose stack frame repeats for nested calls.
-    #[inline(never)]
-    pub(super) fn is_named_by_leftmost_object(
-        &self,
-        receiver: Option<SourceType>,
-        method: &MethodCandidate<'c>,
-    ) -> Result<bool, LibraryError> {
-        let Some(receiver) = receiver else {
-            return Ok(false);
-        };
-        Ok(self.erasure_to_object(receiver)?.is_some() && self.is_method_of_object(method)?)
-    }
-
-    /// The erasure of `ty` if that is a type variable whose leftmost bound is `Object`, or an array
-    /// of one: `Object` takes the place of the variable, also if another bound gives a value its
-    /// type (JLS 25 §4.6).
-    pub(super) fn erasure_to_object(&self, ty: SourceType) -> Result<Option<Type>, LibraryError> {
-        let classes = self.class.classes;
+    /// The erasures of the bounds of the type variable that `ty` is or has as array element, as they
+    /// are written, if they are known and only `Object` or interfaces. A class among the bounds is
+    /// the leftmost one in each declaration (JLS 25 §4.4), and gives a value its type.
+    fn written_bounds(&self, ty: SourceType) -> Result<Option<Vec<ClassUse>>, LibraryError> {
         if !ty.is_of_type_variable() {
             return Ok(None);
         }
+        let classes = self.class.classes;
         let Some((capture, position)) = classes.types().captured_variable(ty) else {
             return Ok(None);
         };
-        let declared = UpperType::object();
-        let leftmost = erasure_of_variable(classes, declared, ty.dims(), &capture, position);
-        let erasure = type_or_reason(leftmost)?.ok();
-        let is_object = |it: &SourceType| it.component(ty.dims()) == Some(SourceType::object());
-        Ok(erasure.filter(is_object).map(|it| it.erasure(classes)))
+        let bounds = type_or_reason(written_classes(classes, &capture, position))?.ok();
+        let is_any_type =
+            |it: &ClassUse| it.class == ClassType::Object || is_interface(classes, it.class);
+        Ok(bounds.filter(|it| it.iter().all(is_any_type)))
+    }
+
+    /// The erasure of `ty`, a type variable or an array of one (JLS 25 §4.6), if not only the
+    /// leftmost bound gives a value its type, and the code can access that bound.
+    pub(super) fn leftmost_erasure(&self, ty: SourceType) -> Result<Option<Type>, LibraryError> {
+        match self.written_bounds(ty)? {
+            Some(bounds) => self.leftmost_of(&bounds, ty),
+            None => Ok(None),
+        }
+    }
+
+    /// The function `leftmost_erasure` for a type with the written `bounds`.
+    fn leftmost_of(
+        &self,
+        bounds: &[ClassUse],
+        ty: SourceType,
+    ) -> Result<Option<Type>, LibraryError> {
+        let leftmost = bounds.first().expect("a type variable has a bound");
+        let erasure = SourceType::erased(leftmost.class).array(ty.dims());
+        let classes = self.class.classes;
+        let erasure = erasure
+            .expect("a type has as many dimensions")
+            .erasure(classes);
+        let is_other = erasure != ty.erasure(classes) || classes.upper(ty).intersection().is_some();
+        Ok((is_other && self.class.is_accessible_erasure(erasure)?).then_some(erasure))
+    }
+
+    /// Cast the value of `expr`, of the type `ty`, for a call that names `owner`: to the leftmost
+    /// bound if that is a subtype of `owner`, or to `owner`. For a conditional expression, for a
+    /// value that can lack the class of its type, and for each other type, `convert_receiver`
+    /// decides.
+    /// Outside `validate_call`, whose stack frame repeats for nested calls.
+    #[inline(never)]
+    pub(super) fn take_receiver(
+        &mut self,
+        expr: ExprId,
+        ty: SourceType,
+        owner: Type,
+        exprs: &ExprArena,
+    ) -> Result<(), LibraryError> {
+        let is_conditional = self
+            .expr_facts
+            .is_ref_conditional(exprs.unwrap_parens(expr));
+        let cast = match self.leftmost_erasure(ty)? {
+            Some(_) if is_conditional || self.can_lack_class(expr, exprs) => None,
+            Some(leftmost) if is_erased_subtype(self.class.classes, leftmost, owner)? => {
+                Some(leftmost)
+            }
+            Some(_) => Some(owner),
+            None => None,
+        };
+        match cast {
+            Some(cast) => self.take(expr, cast, exprs).map(|_| ()),
+            None => self.convert_receiver(expr, ty, owner, exprs),
+        }
     }
 
     /// Decide the cast of `object`, of the type `ty`, for a use that takes each object.
@@ -147,17 +209,17 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         ty: SourceType,
         exprs: &ExprArena,
     ) -> Result<(), LibraryError> {
-        if self.erasure_to_object(ty)?.is_some() {
-            self.take(object, Type::object(), exprs)?;
-        } else {
-            self.leave_unchecked(object, exprs)?;
+        if !self.leave_unchecked(object, exprs)?
+            && let Some(erasure) = self.leftmost_erasure(ty)?
+        {
+            self.take(object, erasure, exprs)?;
         }
         Ok(())
     }
 
     fn part_with_method(
         &self,
-        id: IntersectionId,
+        parts: impl IntoIterator<Item = ClassUse>,
         method: &MethodCandidate<'c>,
         name: &Name,
         access: Access<'c>,
@@ -165,7 +227,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         if method.owner() == ClassType::Object || self.is_method_of_object(method)? {
             return Ok(Part::OBJECT);
         }
-        self.part_with(id, |part| {
+        self.part_with(parts, |part| {
             let found = self.class.sources.members;
             let found = found.find_methods(part, &name.text, None, access)?;
             if let Some(reason) = found.undecided {
@@ -198,7 +260,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         name: &Name,
         access: Access<'c>,
     ) -> Result<Part, LibraryError> {
-        self.part_with(id, |part| {
+        let intersection = self.class.classes.intersection(id);
+        self.part_with(intersection.parts(), |part| {
             let found = self
                 .class
                 .sources
@@ -216,11 +279,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     /// member, and the JVM would find that one (JVMS 25 §5.4.3.2).
     fn part_with<E: From<LibraryError>>(
         &self,
-        id: IntersectionId,
+        parts: impl IntoIterator<Item = ClassUse>,
         has_member: impl Fn(ClassUse) -> Result<bool, E>,
     ) -> Result<Part, E> {
         let mut inaccessible = None;
-        for part in self.class.classes.intersection(id).parts() {
+        for part in parts {
             if !has_member(part)? {
                 continue;
             }

@@ -4,6 +4,7 @@
 use super::class_path::{library_failure, references};
 use super::library_members::refusal;
 use crate::diagnostic::DiagnosticCode::{SemanticError, UnsupportedSemantic};
+use crate::library::Library;
 use crate::test_library::class_files::class_path;
 
 const CLASSES: &str = "
@@ -333,4 +334,166 @@ fn an_array_has_the_erasure_of_the_leftmost_bound() {
             .collect();
         assert_eq!(found, expected, "{code}");
     }
+}
+
+#[test]
+fn a_call_names_the_leftmost_bound_that_has_the_method() {
+    let (_root, library) = class_path(
+        "interface Right
+           m()I
+           again()I
+         interface SubRight : - Right
+           again()I
+           own()I
+         interface Other
+           other()I
+         interface Last : - SubRight
+           last()I
+         class Box = <T:{O}>{O}
+           get(){O} = ()TT;
+           all()[{O} = ()[TT;
+         class Two : Box = <T::LRight;:LSubRight;>LBox<TT;>;
+         class Three : Box = <T:{O}:LRight;:LSubRight;>LBox<TT;>;
+         class Mixed : Box = <T::LRight;:LSubRight;:LOther;>LBox<TT;>;
+         class Steps : Box = <T::LRight;:LSubRight;:LLast;>LBox<TT;>;
+         package interface p/Hidden
+           m()I
+         interface p/Shown : - p/Hidden
+         class Veiled : Box = <T::Lp/Hidden;:Lp/Shown;>LBox<TT;>;
+         interface p/Aside : - p/Hidden
+         class Veils : Box = <T::Lp/Hidden;:Lp/Shown;:Lp/Aside;>LBox<TT;>;
+         class Use
+           static veils()LVeils; = ()LVeils<*>;
+           static two()LTwo; = ()LTwo<*>;
+           static below()LTwo; = ()LTwo<-{S}>;
+           static three()LThree; = ()LThree<*>;
+           static mixed()LMixed; = ()LMixed<*>;
+           static veiled()LVeiled; = ()LVeiled<*>;
+           static steps()LSteps; = ()LSteps<*>;",
+    );
+    for (code, expected) in [
+        (
+            "Use.two().get().m();",
+            &["checkcast Right", "interface Right.m"][..],
+        ),
+        // The later bound declares the method again.
+        (
+            "Use.two().get().again();",
+            &["checkcast SubRight", "interface SubRight.again"],
+        ),
+        (
+            "Use.two().get().toString();",
+            &["checkcast Right", "virtual java/lang/Object.toString"],
+        ),
+        (
+            "Use.two().all().clone();",
+            &["checkcast [LRight;", "virtual [LRight;.clone"],
+        ),
+        ("int n = Use.two().all().length;", &["checkcast [LRight;"]),
+        (
+            "(X.c ? Use.two().get() : null).m();",
+            &["getstatic X.c", "checkcast SubRight", "interface Right.m"],
+        ),
+        // The lower bound permits an array of another class.
+        (
+            "Use.below().get().m();",
+            &["checkcast Right", "interface Right.m"],
+        ),
+        ("int n = Use.below().all().length;", &[]),
+        (
+            "Use.three().get().m();",
+            &["checkcast Right", "interface Right.m"],
+        ),
+        (
+            "Use.mixed().get().m();",
+            &["checkcast Right", "interface Right.m"],
+        ),
+        (
+            "Use.steps().get().own();",
+            &["checkcast SubRight", "interface SubRight.own"],
+        ),
+        // The code cannot access the leftmost bound.
+        (
+            "Use.veiled().get().m();",
+            &["checkcast p/Shown", "interface p/Shown.m"],
+        ),
+        (
+            "Use.veils().get().m();",
+            &["checkcast p/Shown", "interface p/Shown.m"],
+        ),
+        (
+            "Use.veiled().all().clone();",
+            &["checkcast [Lp/Shown;", "virtual [Lp/Shown;.clone"],
+        ),
+    ] {
+        let source = format!("class X {{ static boolean c; void f() {{ {code} }} }}");
+        assert_eq!(uses(&library, &source), expected, "{code}");
+    }
+}
+
+#[test]
+fn a_class_among_the_bounds_gives_a_value_its_type() {
+    let (_root, library) = class_path(
+        "class p/Base
+           protected guard()I
+           open()I
+         interface Right
+           m()I
+         class Box = <T:{O}>{O}
+           get(){O} = ()TT;
+           all()[{O} = ()[TT;
+         class Own : Box = <T:LX;>LBox<TT;>;
+           field item LX; = TT;
+           field items [LX; = [TT;
+         class Use
+           static own()LOwn; = ()LOwn<+Lp/Base;>;
+           static right()LOwn; = ()LOwn<+LRight;>;",
+    );
+    for (code, expected) in [
+        // A `protected` method needs an object of the class of the code.
+        (
+            "Use.own().get().guard();",
+            &["checkcast X", "virtual X.guard"][..],
+        ),
+        // The class file gives the value the class, but not the leftmost bound.
+        ("Use.right().item.open();", &["virtual X.open"]),
+        (
+            "Use.right().item.toString();",
+            &["virtual java/lang/Object.toString"],
+        ),
+        (
+            "Use.right().item.m();",
+            &["checkcast Right", "interface Right.m"],
+        ),
+        ("int n = Use.right().items.length;", &[]),
+        ("Use.right().items.clone();", &["virtual [LX;.clone"]),
+        (
+            "Use.right().all().clone();",
+            &["checkcast [LX;", "virtual [LX;.clone"],
+        ),
+    ] {
+        let source = format!("class X extends p.Base {{ void f() {{ {code} }} }}");
+        assert_eq!(uses(&library, &source), expected, "{code}");
+    }
+}
+
+/// The casts and calls in `source`, without the calls that only give a value of `Use`.
+fn uses(library: &Library, source: &str) -> Vec<String> {
+    let is_source = |it: &&String| {
+        [
+            "Use.",
+            ".get:",
+            ".all:",
+            ".item:",
+            ".items:",
+            "p/Base.<init>",
+        ]
+        .iter()
+        .any(|part| it.contains(part))
+    };
+    references(library, source)
+        .iter()
+        .filter(|it| !is_source(it))
+        .map(|it| it.split(':').next().unwrap().to_owned())
+        .collect()
 }

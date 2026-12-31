@@ -80,11 +80,11 @@ pub(crate) fn nest_in(outer: &str, class: ClassSpec, flags: u16, name: &str) -> 
 /// A class path from lines such as these, where `-` is `Object`, the types after `=` are
 /// signatures, and a class with `$` in its name is a member class, which the class before it
 /// declares. Its constructor takes the enclosing instance unless it is `static`. A class or method
-/// is `public` unless it is `package`, and a method can be `private`. A method has a body unless it
-/// is `abstract`. A class can be `abstract` or `final`. `bridge` makes a method synthetic, and it
-/// calls the method with the descriptor after `>`. A field has its descriptor after its name. It is
-/// `public` unless it is `protected`, and can be `final` or `static`. `{O}`, `{C}`, `{S}`, and
-/// `{I}` stand for `Object`, `CharSequence`, `String`, and `Integer`:
+/// is `public` unless it is `package`, and a method can be `private` or `protected`. A method has a
+/// body unless it is `abstract`. A class can be `abstract` or `final`. `bridge` makes a method
+/// synthetic, and it calls the method with the descriptor after `>`. A field has its descriptor
+/// after its name. It is `public` unless it is `protected`, and can be `final` or `static`. `{O}`,
+/// `{C}`, `{S}`, and `{I}` stand for `Object`, `CharSequence`, `String`, and `Integer`:
 ///
 /// ```text
 /// class D : Outer$In I = LOuter<{S}>.In;LI;
@@ -178,11 +178,13 @@ pub(crate) fn class_path(text: &str) -> (Root, Library) {
             classes.push(spec);
         } else {
             let (method, modifiers) = words.split_last().unwrap();
-            let is_not_public = modifiers.contains(&"package") || modifiers.contains(&"private");
-            let mut flags = if is_not_public { 0 } else { PUBLIC };
+            let has_access = |it: &&str| matches!(*it, "package" | "private" | "protected");
+            let is_public = !modifiers.iter().any(has_access);
+            let mut flags = if is_public { PUBLIC } else { 0 };
             for modifier in modifiers {
                 flags |= match *modifier {
                     "private" => PRIVATE,
+                    "protected" => PROTECTED,
                     "static" => STATIC,
                     "abstract" => ABSTRACT,
                     "varargs" => VARARGS,

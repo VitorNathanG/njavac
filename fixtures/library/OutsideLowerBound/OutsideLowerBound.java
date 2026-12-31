@@ -1,4 +1,5 @@
 import outside.Bounded;
+import outside.Layered;
 
 public class OutsideLowerBound {
     public static void main(String[] args) {
@@ -37,6 +38,15 @@ public class OutsideLowerBound {
             Bounded.text().filled().value.run();
         } catch (ClassCastException e) {
             System.out.println("method of the other bound");
+        }
+        // The first bound has the method, and a later one extends it.
+        System.out.println(Layered.steps().value.step());
+        System.out.println(Layered.steps().values.clone().length);
+        System.out.println(Layered.steps().values[0].step());
+        try {
+            System.out.println(Layered.steps().value.leap());
+        } catch (ClassCastException e) {
+            System.out.println("method of the later bound");
         }
 
         try {

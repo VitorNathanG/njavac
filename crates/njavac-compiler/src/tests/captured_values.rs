@@ -756,14 +756,11 @@ fn a_value_is_cast_to_its_type() {
             "for (Right r : u.bothBox().array()) { }",
             &["[LThing;", "Right"],
         ),
-        (
-            "for (Left l : u.both().array().clone()) { }",
-            &[objects, "Left"],
-        ),
+        ("for (Left l : u.both().array().clone()) { }", &["[LLeft;"]),
         ("Left[] l = u.both().array().clone();", &["[LLeft;"]),
         (
             "Left[] l = (Left[]) u.bothAboveText().array().clone();",
-            &["[LLeft;"],
+            &["[LLeft;", "[LLeft;"],
         ),
         ("for (Right[] r : u.both().grid()) { }", &["[LRight;"]),
         (

@@ -749,7 +749,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     /// one that only a lower bound permits, or of a type variable that permits other classes. Such
     /// a value is always among the values of members. For each other one, a test finds an object
     /// without the class.
-    fn can_lack_class(&self, expr: ExprId, exprs: &ExprArena) -> bool {
+    pub(super) fn can_lack_class(&self, expr: ExprId, exprs: &ExprArena) -> bool {
         if self.expr_facts.member_values.is_empty() {
             return false;
         }
@@ -781,18 +781,19 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// Decide the cast of `array`, of the type `ty`, for a use that needs no class of its elements. A
-    /// value that can lack the class of its type is then used as any array of references, and one
-    /// whose leftmost bound is `Object` as its erasure.
+    /// value that can lack the class of its type is then used as any array of references, and one of
+    /// a type variable as its erasure.
     pub(super) fn take_array(
         &mut self,
         array: ExprId,
         ty: SourceArray,
         exprs: &ExprArena,
     ) -> Result<(), LibraryError> {
-        if let Some(erasure) = self.erasure_to_object(SourceType::Array(ty))? {
+        if ty.component_type().is_reference()
+            && !self.take_unchecked(array, Type::array_of_objects(), exprs)?
+            && let Some(erasure) = self.leftmost_erasure(SourceType::Array(ty))?
+        {
             self.take(array, erasure, exprs)?;
-        } else if ty.component_type().is_reference() {
-            self.take_unchecked(array, Type::array_of_objects(), exprs)?;
         }
         Ok(())
     }
@@ -2450,7 +2451,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
     }
 
-    fn method_access(&self, qualifier: MethodQualifier) -> SemaResult<Access<'c>> {
+    pub(super) fn method_access(&self, qualifier: MethodQualifier) -> SemaResult<Access<'c>> {
         Ok(match qualifier {
             MethodQualifier::ClassName(class) => {
                 self.class.access_through(UpperType::erased(class))?
@@ -2490,7 +2491,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// Check the method that the JVM finds in `class`, which a reference names. If `selected_from`
-    /// is present, `class` is the one that an intersection type induces instead, and the JVM
+    /// is present, `class` is the one in which the method was found instead, and the JVM
     /// selects the method in it after it has resolved a reference to that part.
     fn check_found_method(
         &self,
@@ -2681,16 +2682,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         };
         let (chosen, arguments) =
             self.select_candidate(candidates, callee, receiver, args, exprs)?;
-        let part = match self.intersection_qualifier(qualifier) {
-            Some(id) => {
-                let access = self.method_access(qualifier)?;
-                Some(self.part_for_method(id, &chosen.method, name, access)?)
-            }
-            None if self.is_named_by_leftmost_object(receiver, &chosen.method)? => {
-                Some(ClassType::Object)
-            }
-            None => None,
-        };
+        let part = self.part_for_method(qualifier, &chosen.method, name)?;
 
         let enclosing = match (qualifier, class) {
             (MethodQualifier::None, ClassType::Source(class))
@@ -3167,7 +3159,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 MethodOwner::Class(ClassType::Object) => receiver.erasure(self.class.classes),
                 owner => owner.into(),
             };
-            self.convert_receiver(qualifier, receiver, owner, exprs)?;
+            self.take_receiver(qualifier, receiver, owner, exprs)?;
         }
         self.record_method_call(expr, value, call, method_name.span, result, exprs)
     }
@@ -3185,7 +3177,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         exprs: &ExprArena,
     ) -> SemaResult<SourceType> {
         let classes = self.class.classes;
-        let owner = if let Some(owner) = self.erasure_to_object(ty)? {
+        let owner = if let Some(owner) = self.leftmost_erasure(ty)? {
             self.take(qualifier, owner, exprs)?;
             owner
         } else {
@@ -3585,8 +3577,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let expr = exprs.unwrap_parens(expr);
         if self.expr_facts.is_ref_conditional(expr) {
             self.take_unchecked(expr, target, exprs)?;
-            // The target is `Object`, an array of it or a supertype of a wrapper class, which each
-            // code can access.
+            // The code can access the target: `Object`, a supertype of a wrapper class, or an erasure
+            // for which that was checked.
             return Ok(true);
         }
         if let Some(value) = self.expr_facts.member_values.get_mut(&expr) {
@@ -3659,7 +3651,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     /// Cast the value of `expr`, of the type `ty`, to `owner`, the class or interface that a use of
     /// its member needs. A value that can lack the class of its type gets no other cast. Another
     /// one keeps its own, and only for an intersection type can that not give `owner`.
-    fn convert_receiver(
+    pub(super) fn convert_receiver(
         &mut self,
         expr: ExprId,
         ty: SourceType,

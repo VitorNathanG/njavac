@@ -4213,8 +4213,8 @@ public class Left implements Hidden, Public {}
 public class Right implements Hidden, Public {}
 ```
 
-- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0` and names `p.Hidden`, so the call throws `IllegalAccessError`. It does the same for a `public` method or field of a class with package access that `Left` and `Right` extend. It refuses a method that `Hidden` itself declares.
-- Required `njavac` behavior: name a part that is accessible, so that the program prints `open`, and refuse a member that only inaccessible parts have.
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0` and names `p.Hidden`, so the call throws `IllegalAccessError`. It does the same for a `public` method or field of a class with package access that `Left` and `Right` extend. It refuses a method that `Hidden` itself declares. For a `T[]` with `T extends Hidden & Public`, it names and casts to `Hidden[]` for `clone()`, and casts to it for `length`, an element and an enhanced `for` if the class file declares an array of another class, with the same error.
+- Required `njavac` behavior: name a part or bound that is accessible, so that the program prints `open`, and refuse a member that only inaccessible parts have.
 - Current `njavac` status: implemented (`corpus/divergences/IntersectionWithInaccessiblePart`).
 
 ### Interface Method Called Beside a `protected` Method of the Class of an Intersection Type (JLS 25 §4.9, §6.6.2.1, §8.4.8)

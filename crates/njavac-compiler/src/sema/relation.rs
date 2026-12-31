@@ -213,6 +213,21 @@ pub(super) fn bounds_of_value(
     Ok(bounds)
 }
 
+/// The erasures of the bounds of a captured type variable as they are written, with those of
+/// another type variable in its place. The first one is its own erasure (JLS 25 §4.6).
+pub(super) fn written_classes(
+    classes: &ClassTable<'_>,
+    capture: &Capture,
+    position: usize,
+) -> Result<Vec<ClassUse>, TypeError> {
+    let bounds = Question::new(classes).written_bounds(capture, position)?;
+    let class_of_bound = |bound| {
+        let class = erased(classes, bound)??.as_class();
+        class.ok_or_else(|| NoType::Unsupported.into())
+    };
+    bounds.into_iter().map(class_of_bound).collect()
+}
+
 /// The erasure of a captured type variable, or of an array of it with `dims` dimensions, for a
 /// parameter with the type `declared` in the descriptor: that of the leftmost bound (JLS 25 §4.6).
 /// If the descriptor has a class of which that is no subtype, the next bound that is one counts,
@@ -224,15 +239,12 @@ pub(super) fn erasure_of_variable(
     capture: &Capture,
     position: usize,
 ) -> Result<SourceType, TypeError> {
-    let bounds = Question::new(classes).written_bounds(capture, position)?;
+    let bounds = written_classes(classes, capture, position)?;
     // Each reference passes for one of an interface (JVMS 25 §4.10.1.2).
     let takes_all = class_of(declared).is_some_and(|it| {
         is_interface(classes, it) && UpperType::erased(it).array(dims) == Ok(declared)
     });
-    for bound in bounds {
-        let Some(class) = erased(classes, bound)??.as_class() else {
-            return Err(NoType::Unsupported.into());
-        };
+    for class in bounds {
         let erasure = UpperType::from(class).array(dims)?;
         if takes_all || is_reference_subtype(classes, erasure, declared)? {
             return Ok(erasure.ty());
