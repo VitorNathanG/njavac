@@ -212,16 +212,16 @@ impl Target {
 
 /// The block of a `try` statement.
 struct TryBlock {
-    /// The variables that the block assigns.
-    assigned: VariableSet,
+    /// The number of targets around the statement.
+    target_count: usize,
+    /// The variables that are unassigned wherever the visited part of the block can be left.
+    unassigned: VariableSet,
     /// Absent if `catch` clauses follow the block.
     finally: Option<Exits>,
 }
 
 /// The ways out of a block with a `finally` clause.
 struct Exits {
-    /// The number of targets around the statement.
-    target_count: usize,
     /// The state before the jumps to each target.
     jumps: BTreeMap<Jump, State>,
     /// The `return` statements before which not every blank `final` field is assigned.
@@ -534,11 +534,15 @@ impl<'a, 'r> Walk<'a, 'r> {
     }
 
     fn mark_assigned(&mut self, index: VariableIndex) {
+        // An exception can follow the assignment, unless it never runs: every variable from
+        // before the dead code is assigned there.
+        if !self.state.assigned.contains(index) {
+            for block in &mut self.try_blocks {
+                block.unassigned.remove(index);
+            }
+        }
         self.state.assigned.insert(index);
         self.state.unassigned.remove(index);
-        if let Some(block) = self.try_blocks.last_mut() {
-            block.assigned.insert(index);
-        }
     }
 
     /// Check the body of the local or anonymous class at `position` of the program, which is

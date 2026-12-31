@@ -1,3 +1,4 @@
+use super::exceptions::{accept_members, refuse_members};
 use super::inheritance::{accept, refuse};
 use crate::diagnostic::DiagnosticCode::{SemanticError, UnsupportedSemantic};
 use crate::test_library::class_files::jdk;
@@ -132,10 +133,58 @@ fn a_clause_assigns_no_variable_that_was_assigned_before_the_statement() {
             SemanticError,
             "variable `x` might already have been assigned",
             &[
-                "class X { void f() { final int x; x = 1; try { while (true) f(); } catch (RuntimeException e) { ¦x = 2; } } }",
+                "class X { void f() { final int x; if (false) x = 1; try { while (true) f(); } catch (RuntimeException e) { ¦x = 2; } } }",
                 "class X { void f() { final int x; x = 1; try { return; } finally { ¦x = 2; } } }",
             ],
         )],
+    );
+}
+
+#[test]
+fn a_clause_assigns_a_variable_whose_other_assignment_never_runs() {
+    let library = jdk();
+    accept_members(
+        &library,
+        &[
+            "void m() { final int a; try { if (false) { a = 1; while (true) n(); } } catch (U x) { a = 2; } }",
+            "void m() { final int a; try { if (false) { a = 1; while (true) n(); } } finally { a = 2; } }",
+            "void m() { final int a; try { if (false) a = 1; while (true) n(); } catch (U x) { a = 2; } }",
+            "int m(int z) { final int a; try { if (false) return (a = 1) / z; } catch (U x) { a = 2; } return 0; }",
+            "void m() { final int a; try { assert true : (a = 1); } catch (U x) { a = 2; } }",
+            "void m() { final int a; try { n(); } catch (U x) { if (false) { a = 1; for (;;) { } } } finally { a = 2; } }",
+            "void m() { int a; try { if (false) { a = 1; for (;;) { } } } catch (U x) { a = 2; class L { int g() { return a; } } } }",
+            "final int a; X(U u) { try { if (false) { a = 1; for (;;) { } } throw u; } catch (U x) { a = 2; } }",
+            "void m(Q q) { final int a; try { try (q) { if (false) { a = 1; for (;;) { } } } while (true) n(); } catch (U x) { a = 2; } }",
+            // Only a jump that leaves the block counts.
+            "void m() { final int a; try { l: { try { if (false) { a = 1; break l; } } finally { n(); } } while (true) n(); } catch (U x) { a = 2; } }",
+            // The block is not left at the end of a nested statement.
+            "void m() { final int a; try { try { if (false) a = 1; } catch (Error x) { n(); } while (true) n(); } catch (U x) { a = 2; } }",
+            "void m(boolean b) { final int a; try { if (b) { try { return; } finally { if (false) a = 1; } } while (true) n(); } catch (U x) { a = 2; } }",
+            "void m(boolean b) { final int a; l: try { if (b) { try { break l; } finally { if (false) a = 1; } } while (true) n(); } catch (U x) { a = 2; } }",
+        ],
+    );
+}
+
+#[test]
+fn an_assignment_that_never_runs_counts_where_the_block_is_left() {
+    let library = jdk();
+    refuse_members(
+        &library,
+        "variable `a` might already have been assigned",
+        &[
+            "U f(int i) { return null; } void m() { final int a; try { try { if (false) throw f(a = 1); } catch (U x) { } while (true) n(); } catch (U x) { ¦a = 2; } }",
+            "void m() { final int a; try { try { if (false) { a = 1; return; } } finally { n(); } while (true) n(); } catch (U x) { ¦a = 2; } }",
+            "void m() { final int a; try { if (false) a = 1; return; } catch (U x) { ¦a = 2; } }",
+            "void m(boolean b) { final int a; while (b) { try { if (false) { a = 1; continue; } } catch (U x) { ¦a = 2; return; } } }",
+            "void m() { final int a; l: try { try { if (false) { a = 1; break l; } } catch (Error x) { } while (true) n(); } catch (U x) { ¦a = 2; } }",
+            "void m() { final int a; try { if (false) { assert (a = 1) > 0; for (;;) { } } } catch (U x) { ¦a = 2; } }",
+            "void m(boolean b) { final int a; try { try { if (false) { a = 1; assert b; for (;;) { } } } catch (Error x) { } while (true) n(); } catch (U x) { ¦a = 2; } }",
+            "void m() { final int a; try { n(); } catch (U x) { if (false) a = 1; } finally { ¦a = 2; } }",
+            "void m() { final int a; try { n(); } catch (U x) { if (false) { a = 1; return; } } finally { ¦a = 2; } }",
+            "void m(Q q) { final int a; try { try { try (q) { if (false) a = 1; } } catch (Error x) { } while (true) n(); } catch (U x) { ¦a = 2; } }",
+            "void m(Q q) { final int a; try { l: { try (q) { if (false) { a = 1; break l; } } } while (true) n(); } catch (U x) { ¦a = 2; } }",
+            "void m() { final int a, b; try { if (false) { b = 1; for (;;) { } } a = 1; } catch (U x) { b = 2; ¦a = 2; } }",
+        ],
     );
 }
 

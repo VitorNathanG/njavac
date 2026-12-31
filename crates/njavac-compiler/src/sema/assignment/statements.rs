@@ -41,11 +41,13 @@ impl Walk<'_, '_> {
                 ..
             } => self.visit_constructor_call(*callee, *qualifier, args, stmt.span),
             StmtKind::Return { expr } => {
+                record_exit(&mut self.try_blocks, &self.state.unassigned, 0);
                 expr.map_or(Ok(()), |it| self.visit_expr(it))?;
                 self.visit_return(stmt.span)
             }
             StmtKind::Throw { expr } => {
                 self.visit_expr(*expr)?;
+                record_exit(&mut self.try_blocks, &self.state.unassigned, 0);
                 self.state = self.unreachable();
                 Ok(())
             }
@@ -148,7 +150,7 @@ impl Walk<'_, '_> {
     fn visit_return(&mut self, span: Span) -> SemaResult<()> {
         let mut fields = (0..self.fields.len()).map(VariableIndex);
         if fields.any(|it| !self.state.assigned.contains(it))
-            && let Some(exits) = innermost_finally(&mut self.try_blocks)
+            && let Some((_, exits)) = innermost_finally(&mut self.try_blocks)
         {
             exits.returns.push((span, self.state.clone()));
         } else {
@@ -191,22 +193,29 @@ impl Walk<'_, '_> {
         // The statement does not complete after the message, and a disabled one evaluates
         // nothing (JLS 25 §16.2.8).
         self.state = before.joined(Some(&when_true));
+        record_exit(&mut self.try_blocks, &self.state.unassigned, 0);
         Ok(())
     }
 
     /// Visit the `break` or `continue` statement at `span`.
     #[inline(never)]
     fn visit_jump(&mut self, span: Span) {
+        let jump = self.body.jumps[&span];
+        record_exit(
+            &mut self.try_blocks,
+            &self.state.unassigned,
+            jump.target + 1,
+        );
         let after = self.unreachable();
         let state = std::mem::replace(&mut self.state, after);
-        self.jump(self.body.jumps[&span], state);
+        self.jump(jump, state);
     }
 
     /// Bring a jump with `state` to its target, or to the end of the innermost block with a
     /// `finally` clause that it leaves.
     fn jump(&mut self, jump: Jump, state: State) {
         match innermost_finally(&mut self.try_blocks) {
-            Some(exits) if jump.target < exits.target_count => {
+            Some((target_count, exits)) if jump.target < target_count => {
                 let known = exits.jumps.get(&jump);
                 exits.jumps.insert(jump, state.joined(known));
             }
@@ -371,7 +380,6 @@ impl Walk<'_, '_> {
     #[inline(never)]
     fn visit_finally(&mut self, block: &[Stmt], finally: &[Stmt], span: Span) -> SemaResult<()> {
         let exits = Exits {
-            target_count: self.targets.len(),
             jumps: BTreeMap::new(),
             returns: Vec::new(),
         };
@@ -405,20 +413,21 @@ impl Walk<'_, '_> {
     ) -> SemaResult<(State, Option<Exits>)> {
         let mut before_clause = self.state.clone();
         self.try_blocks.push(TryBlock {
-            assigned: VariableSet::default(),
+            target_count: self.targets.len(),
+            unassigned: before_clause.unassigned,
             finally,
         });
         self.visit_block(block)?;
         let block = self.try_blocks.pop().expect("the block was entered");
-        // An exception can leave the block after any of its assignments.
-        before_clause.unassigned.remove_all(&block.assigned);
-        if let Some(outer) = self.try_blocks.last_mut() {
-            outer.assigned.insert_all(&block.assigned);
-        }
+        before_clause.unassigned = block.unassigned;
+        before_clause
+            .unassigned
+            .intersect_with(&self.state.unassigned);
         Ok((before_clause, block.finally))
     }
 
-    /// Closing the resource assigns nothing, so each way out of the block keeps its state.
+    /// Closing the resource assigns nothing, so each way out of the block keeps its state. An
+    /// exception that leaves the block is thrown again after that (JLS 25 §14.20.3.1).
     #[inline(never)]
     fn visit_try_resource(&mut self, statement: &TryResource) -> SemaResult<()> {
         let variable_count = self.variable_count;
@@ -433,16 +442,26 @@ impl Walk<'_, '_> {
                 }
             }
         }
-        self.visit_block(&statement.block)?;
+        let (before_throw, _) = self.visit_try_block(&statement.block, None)?;
+        record_exit(&mut self.try_blocks, &before_throw.unassigned, 0);
         self.leave_scope(variable_count);
         Ok(())
     }
 }
 
-/// The ways out of the innermost block with a `finally` clause.
-fn innermost_finally(try_blocks: &mut [TryBlock]) -> Option<&mut Exits> {
-    try_blocks
-        .iter_mut()
-        .rev()
-        .find_map(|it| it.finally.as_mut())
+/// The number of targets around the innermost block with a `finally` clause, and the ways out of
+/// the block.
+fn innermost_finally(try_blocks: &mut [TryBlock]) -> Option<(usize, &mut Exits)> {
+    let mut blocks = try_blocks.iter_mut().rev();
+    blocks.find_map(|it| Some((it.target_count, it.finally.as_mut()?)))
+}
+
+/// Record that only the variables in `unassigned` are unassigned where control can leave the
+/// blocks with at least `target_count` targets around them, which are all of them for zero (JLS 25
+/// §16.2.15).
+fn record_exit(try_blocks: &mut [TryBlock], unassigned: &VariableSet, target_count: usize) {
+    let blocks = try_blocks.iter_mut().rev();
+    for block in blocks.take_while(|it| it.target_count >= target_count) {
+        block.unassigned.intersect_with(unassigned);
+    }
 }

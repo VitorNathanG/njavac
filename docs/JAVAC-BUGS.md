@@ -1563,9 +1563,97 @@ public class ForDeadFinalDu {
 }
 ```
 
-- Observed pinned GraalVM CE `25.0.2` behavior: `javac -Xlint:all` compiles both reproducers with exit `0` and zero warnings, and `java -Xverify:all` executes both cleanly (printing `2`). Controls with `if (false) { x = 1; } x = 2;` outside a loop and `do { if (false) { x = 1; } } while (c); x = 2;` reject `x = 2;` with `error: variable x might already have been assigned`.
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac -Xlint:all` compiles both reproducers with exit `0` and zero warnings, and `java -Xverify:all` executes both cleanly (printing `2`). Controls with `if (false) { x = 1; } x = 2;` outside a loop and `do { if (false) { x = 1; } } while (c); x = 2;` reject `x = 2;` with `error: variable x might already have been assigned`. A `continue` in the loop changes nothing: `while (c) { if (false) { x = 1; if (c) continue; } } x = 2;` is accepted too.
 - Required `njavac` behavior: reject both `WhileDeadFinalDu.java` and `ForDeadFinalDu.java` with `NJS0001` (``variable `x` might already have been assigned``) per JLS 25 §16.2.7, §16.2.10, and §16.2.12.
 - Current `njavac` status: implemented and verified in `njavac` (covered by compiler unit tests in `crates/njavac-compiler/src/lib.rs`).
+
+#### Dead Assignment Is Not Seen Where a `try` Block Is Left or at the End of a `catch` Clause (JLS 25 §16.2.7, §16.2.8, §16.2.13, §16.2.15)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: by JLS 25 §16.2.15 a variable is definitely unassigned before a `catch` block only if it is so after the `try` block, before each `return`, `break` and `continue` that leaves it, after the expression of each `throw` in it, and after each `assert` in it. Before a `finally` block it must also be so after each `catch` block. After `x = 1` it is not, also below `if (false)`.
+- Minimal reproducers (`DeadAssignmentBeforeCatch.java` and `DeadAssignmentBeforeFinally.java`):
+
+```java
+public class DeadAssignmentBeforeCatch {
+    public static void main(String[] args) {
+        final int x;
+        try {
+            if (false) {
+                x = 1;
+                return;
+            }
+            throw new IllegalStateException();
+        } catch (IllegalStateException e) {
+            x = 2;
+        }
+        System.out.println(x);
+    }
+}
+```
+
+```java
+public class DeadAssignmentBeforeFinally {
+    public static void main(String[] args) {
+        final int x;
+        try {
+            System.out.println("block");
+        } catch (IllegalStateException e) {
+            if (false) {
+                x = 1;
+            }
+        } finally {
+            x = 2;
+        }
+        System.out.println(x);
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` accepts both programs, and they print `2`, and `block` and `2`. It also accepts `x = 2` in the clause after `try { if (false) { x = 1; return; } }` with `finally` in place of `catch`, with `throw`, `break`, or `assert b;` before a loop without an end in place of the `return`, and after `try { if (false) x = 1; return; }`. If the block then completes, as in `try { if (false) x = 1; } catch (RuntimeException e) { x = 2; }`, it refuses the second assignment.
+- Required `njavac` behavior: reject both with `NJS0001` (``variable `x` might already have been assigned``). No path assigns `x` twice, but the text decides by the state at these places.
+- Current `njavac` status: implemented (`corpus/divergences/DeadAssignmentBeforeCatch.java` and `DeadAssignmentBeforeFinally.java`).
+
+#### Dead Assignment in a Nested `try` Statement Counts After the Statement (JLS 25 §16.2.15)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: the conditions of JLS 25 §16.2.15 for a `catch` block name the state after the `try` block and at the statements that leave it, but not the state after a statement in the block. After a loop without an end every variable is definitely unassigned.
+- Minimal reproducer (`DeadAssignmentInNestedTry.java`):
+
+```java
+public class DeadAssignmentInNestedTry {
+    static int calls;
+
+    static void step() {
+        calls++;
+        if (calls == 3) {
+            throw new IllegalStateException();
+        }
+    }
+
+    public static void main(String[] args) {
+        final int x;
+        try {
+            try {
+                if (false) {
+                    x = 1;
+                }
+            } catch (ArithmeticException e) {
+                step();
+            }
+            while (true) {
+                step();
+            }
+        } catch (IllegalStateException e) {
+            x = 2;
+        }
+        System.out.println(x + " after " + calls);
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` refuses `x = 2` with `error: variable x might already have been assigned`. It accepts the program if `if (false) { x = 1; }` stands in the outer block without the inner `try` statement. It also refuses `try { if (b) { try { return; } finally { if (false) x = 1; } } while (true) step(); } catch (IllegalStateException e) { x = 2; }`.
+- Required `njavac` behavior: accept the program and print `2 after 3`.
+- Current `njavac` status: implemented (`corpus/divergences/DeadAssignmentInNestedTry.java`). If the inner statement has resources, both compilers refuse `x = 2`, as in `try { try (r) { if (false) x = 1; } while (true) step(); }`: the translation of JLS 25 §14.20.3.1 throws an exception of the inner block again, and `x` is not definitely unassigned before that `throw`.
 
 #### Chunked `invokedynamic` String Concatenation for `+=` on Proper Supertypes of `String` Emits `VerifyError` (JVMS 25 §4.10.1.9, JLS 25 §15.26.2, §15.18.1)
 
@@ -4071,14 +4159,14 @@ Items below are not classified as standalone JLS 25 / JVMS 25 `javac` bytecode-l
 - `--add-exports` does not expand `import module M;` while `--add-reads` does: compiler CLI-flag asymmetry outside JLS 25 §7.5.5 (`import p.*;` sees `--add-exports` packages while `import module M;` reports `cannot find symbol`); `njavac` matches `javac 25.0.2`'s CLI behavior for `--add-exports` and `--add-reads`.
 - Missing visibility bridges for `default` methods inherited from package-private interfaces (`JDK-8136614`, reported open): direct cross-package calls succeed, while reflection throws `IllegalAccessException` (visibility bridges are a `javac` convention rather than a JLS requirement; `public final` and `public static` inherited from package-private superclasses behave similarly); `njavac` matches `javac 25.0.2` by emitting visibility bridges only for inherited `public` non-`final` instance methods of package-private superclasses.
 - Precise rethrow of a subclass (JLS 25 §11.2.2 spec defect): with `class E1 extends E0` and a `try` block that throws `E0`, the text lets `catch (E1 e) { throw e; }` throw nothing, because `E0` is not assignment compatible with `E1`, so an undeclared checked `E1` could leave the method. `javac` and `njavac` count `E1` as thrown and reject the program. Both accept it if the `try` block throws a type variable of a capture whose bounds do not make `E1` a subtype, such as `X` for an `A<?>` with `class A<X extends Throwable>`.
-- Blank `final` assigned before a loop without end or in the expression of a `return` (JLS 25 §16.2.15 spec defect): the text calls `x` definitely unassigned before the clause in `final int x; try { x = 1; while (true) f(); } catch (RuntimeException e) { x = 2; }`, so `x` could be assigned twice. The same holds for `return (x = 1) / z;` in the `try` block, because the text asks for the state before the `return`. The text also names no state before the `try` statement, so an assignment `x = 1` in front of `try { while (true) f(); }` does not count for the clause either. `javac` and `njavac` reject the second assignment, as after any other assignment in or before the `try` block.
+- Blank `final` assigned before a loop without end or in the expression of a `return` (JLS 25 §16.2.15 spec defect): the text calls `x` definitely unassigned before the clause in `final int x; try { x = 1; while (true) f(); } catch (RuntimeException e) { x = 2; }`, so `x` could be assigned twice. The same holds for `return (x = 1) / z;` in the `try` block, because the text asks for the state before the `return`. The text also names no state before the `try` statement, so an assignment `x = 1` in front of `try { while (true) f(); }` does not count for the clause either. `javac` and `njavac` reject the second assignment, as after any other assignment in or before the `try` block that a path can reach. Both accept `try { if (false) { x = 1; while (true) { } } } catch (RuntimeException e) { x = 2; }`, because no path reaches the first assignment and it meets the conditions of the text. Both refuse `if (false) x = 1; try { while (true) f(); } catch (RuntimeException e) { x = 2; }`, because they count the state before the statement also here, although no path assigns `x` twice. The same holds for a statement with resources in the `try` block, as in `try { if (false) x = 1; try (r) { while (true) f(); } } catch (RuntimeException e) { x = 2; }`.
 - Jumps through `finally` (JLS 25 §16.2.5, §16.2.9 to §16.2.12 spec defect): the text takes the state of a variable before a `break` or `continue` as its state at the target, without the `finally` blocks that run in between. It would permit a second assignment in `final int x; while (true) { try { if (c) break; } finally { x = 1; } return; } x = 2;`, and it refuses the read in `int x; while (true) { try { break; } finally { x = 1; } } int y = x;`. `javac` and `njavac` add the `finally` blocks to the state, so they reject the first program and accept the second. They also reject a sound program such as `final int x; L: { try { if (c) { x = 1; } else { break L; } } finally { f(); } return; } x = 2;`, because no variable that the `try` block assigns is unassigned again after the `finally` block. This also holds for a block such as `finally { if (true) return; }`, after which the text calls every variable unassigned. A jump that `finally` discards, as in `while (b) { try { x = 1; continue; } finally { return; } }` with a blank `final int x`, repeats the assignment by the text, although no way through the program does. Both compilers accept that program.
-- Jumps in `catch` clauses with `finally` (JLS 25 §14.22, §16.2.15 wording): both sections name only the jumps of the `try` block. Read literally, a `break` in a `catch` clause reaches its target although `finally { return; }` discards it, and `final int x; try { f(); } catch (RuntimeException e) { x = 1; return; } finally { x = 2; }` is legal although both assignments run. `javac` and `njavac` treat a clause like the `try` block.
+- Jumps in `catch` clauses with `finally` (JLS 25 §14.22, §16.2.15 wording): both sections name only the jumps of the `try` block. Read literally, a `break` in a `catch` clause reaches its target although `finally { return; }` discards it, and `final int x; try { f(); } catch (RuntimeException e) { x = 1; return; } finally { x = 2; }` is legal although both assignments run. `javac` and `njavac` treat a clause like the `try` block. For an assignment that never runs they differ: `catch (RuntimeException e) { if (false) { x = 1; return; } } finally { x = 2; }` is legal by the text and accepted by `javac`, but `njavac` rejects it, as it does in the `try` block.
 - Constructor call after statements that cannot complete normally (JLS 25 §8.8.7, §14.22 wording): the call is no statement by the grammar, and §14.22 only says when the statements before and after it are reachable. `P() { while (true) {} super(); }` breaks no rule by the text. `javac` and `njavac` treat the call like a statement and reject it as unreachable.
 - Blank `final` assigned in the block of a `try` statement with resources (JLS 25 §14.20.3.1, §16.2.15 wording): by the translation the statement has a `finally` clause, so a variable is unassigned after it only if it is unassigned before each jump, `return`, and `throw` of the block. This refuses `final int x; try (r) { if (b) { x = 1; return; } } x = 2;`, although no way through it assigns `x` twice. `javac` and `njavac` keep the state of the block, because closing assigns nothing, and accept the program.
 - Effectively final variables without an initializer (JLS 25 §4.12.4 spec defect): the list of conditions asks for a variable that is not definitely assigned before an assignment, which no variable is in code that never runs. The end of the section calls a variable effectively final if `final` could be added. For `R r; if (false) r = a; else r = b;` the two disagree. They also do for `int x; if (false) x++; else x = 1;`, because the list forbids `x++` altogether. `javac` and `njavac` follow the end of the section and accept `r` as a resource, and `x` in a local class.
 - Reachable `catch` clauses (JLS 25 §14.22 wording): the text makes a clause unreachable that catches only subclasses of the exceptions of the `try` block, or whose class is a subclass of the common type of an earlier clause with several alternatives. §11.2.3, with its example, and §14.20 permit both, and `javac` and `njavac` accept them.
-- Soundness-preserving `assert false : (x = 1)` blank-`final` rejection (JLS 25 §16.2.8 spec defect): `javac` rejects `final int x; try { assert false : (x = 1); } catch (AssertionError e) { x = 2; }` (and the `finally` equivalent), preventing double-assignment under `-ea` that literal JLS 25 §16.2.8 would allow by omitting the second `assert` expression from definite-unassignment tracking, while accepting `assert true : (x = 1);`; `njavac` rejects the first program, also with `assert true`, for soundness rather than implementing the literal §16.2.8 omission (`corpus/refused/exceptions/AssertMessageAssigned.java`).
+- Soundness-preserving `assert false : (x = 1)` blank-`final` rejection (JLS 25 §16.2.8 spec defect): `javac` rejects `final int x; try { assert false : (x = 1); } catch (AssertionError e) { x = 2; }` (and the `finally` equivalent), preventing double-assignment under `-ea` that literal JLS 25 §16.2.8 would allow by omitting the second `assert` expression from definite-unassignment tracking, while accepting `assert true : (x = 1);`; `njavac` does the same, for soundness rather than implementing the literal §16.2.8 omission (`corpus/refused/exceptions/AssertMessageAssigned.java`).
 - Assertions in the static initializers of their own class (JLS 25 §14.10 and §12.4.2 wording): an `assert` that runs before the initialization of its class completes is enabled by the text, so `class C { static { assert false; } }` fails without `-ea`. `javac` and `njavac` ask for the status at the start of the initialization, and the statement does nothing. Code of the class that runs before that, called by the initializer of a superclass, does find the assertions enabled. In a `default` method of an interface that is called so, they are disabled, because the status of the interface is asked for when the assertion runs.
 - `@PolymorphicSignature` calls in the header of a `for`: for a `VarHandle v`, `for (; c; v.get(a, 0))` emits a descriptor with the result `V`, although JLS 25 §15.12.3 gives this result only to an expression statement, which a statement expression in the initializer or update is not by the grammar (§14.8, §14.14.1). The literal result is `Object`. The difference shows only on a handle with exact invocation behavior, which throws `WrongMethodTypeException` for `V`; `njavac` matches `javac 25.0.2`.
 - `@PolymorphicSignature` void-targeted expression lambda versus block lambda and method reference asymmetry: for `MethodHandle mh`, `() -> mh.invokeExact()` emits `()Ljava/lang/Object;` followed by `pop` (matching literal JLS 25 §15.12.3 "expression statement" wording), whereas block lambda `() -> { mh.invokeExact(); }` and method reference `mh::invokeExact` emit `()V` (with the same expression-vs-block split on `VarHandle` calls); `njavac` matches `javac 25.0.2` pending direct confirmation of published JLS 25 §15.13.3 and §15.27.2 (see Verification Limits).
@@ -4093,8 +4181,8 @@ Items below are not classified as standalone JLS 25 / JVMS 25 `javac` bytecode-l
 ## Verification Limits
 
 - All minimal reproducers in the first two sections are verified against the pinned GraalVM CE `25.0.2` Docker image via `javac`, `javap`, and `java -Xverify:all`; supplementary controls, variant sweeps, and paired observations in the third section were verified empirically against the same pinned image.
-- Direct verification against the published Oracle JLS 25 / JVMS 25 specification text and official OpenJDK JBS issue records remains pending across all entries except published Oracle JLS 25 §3.8 and §3.9 (covering ignorable characters), §15.29 (covering `ShortCircuitDivZero` and the §15.29 constant-expression rules in `LongUshrConst` and `BoolCastDa`), §4.9 (covering the `?:` over array types and the members of intersection types), §8.2, §8.3, §8.4.8, and §13.1 (covering these members), §8.4.8.3, §9.2, §9.4.1.2, and §15.12.3 (covering interface methods, `I.super.m()`, and signature polymorphic calls), §5.3, §15.12.2.2 to §15.12.2.5, §5.1.8, §15.25, and §15.25.3 (covering `?:` arguments, wrapper-bounded type variables in `?:`, and variable arity), and §15.8.3 (covering early-construction `this.staticField = expr`; other cited JLS/JVMS clauses and OpenJDK JBS records remain pending, and cited JBS open/closed statuses and fix versions are point-in-time summaries subject to change).
+- Direct verification against the published Oracle JLS 25 / JVMS 25 specification text and official OpenJDK JBS issue records remains pending across all entries except published Oracle JLS 25 §14.20.3.1, §16.2.7, §16.2.8, §16.2.10, §16.2.12, §16.2.13, and §16.2.15 (covering assignments to blank `final` variables in dead branches), §3.8 and §3.9 (covering ignorable characters), §15.29 (covering `ShortCircuitDivZero` and the §15.29 constant-expression rules in `LongUshrConst` and `BoolCastDa`), §4.9 (covering the `?:` over array types and the members of intersection types), §8.2, §8.3, §8.4.8, and §13.1 (covering these members), §8.4.8.3, §9.2, §9.4.1.2, and §15.12.3 (covering interface methods, `I.super.m()`, and signature polymorphic calls), §5.3, §15.12.2.2 to §15.12.2.5, §5.1.8, §15.25, and §15.25.3 (covering `?:` arguments, wrapper-bounded type variables in `?:`, and variable arity), and §15.8.3 (covering early-construction `this.staticField = expr`; other cited JLS/JVMS clauses and OpenJDK JBS records remain pending, and cited JBS open/closed statuses and fix versions are point-in-time summaries subject to change).
 - Polarity-pending clauses, javadocs, and JBS resolutions needing direct official verification:
   - JLS 25 and JVMS 25 clauses: JLS 25 §4.5.1 / §4.7 / §15.10.1 (`? extends Object` reifiability and generic array creation), §4.12.4 (dead-branch assignments and effectively-final status), §5.1.6.2 and §5.5 (narrowing reference conversion from `Object` and raw types to `G<? extends U>` matching `G`'s declared upper bound `U`), §5.3 / §15.28.1 (boxing in poly `switch` arguments of signature polymorphic calls, and `switch` arguments of the null type), §6.5.6.1 and §14.11.1 (normative three-context list versus right-hand-side gloss for simple expression-name capture conversion in standalone `?:` / `switch` operands and simple-name wildcard `switch` selectors), §7.7.2 (`package-info.java`-only `exports`), §8.9.1 / §8.9.2 (qualified static field forward references in enum constant arguments), §9.6.4.2 and JVMS 25 §4.7.20.1 (binary retention and `localvar_target` representation of unnamed pattern `LOCAL_VARIABLE` type annotations; `catch` `EXCEPTION_PARAMETER` `0x42` is unconditionally required), §15.13.3 / §15.27.2 (void-targeted `@PolymorphicSignature` method references versus expression lambdas), and §16.1.6 (`finally` updates on exiting `yield` across `switch` expression types).
   - OpenJDK JBS and JDK javadoc records: `JDK-8347912` (`package-info.java`-only `exports`), `JDK-8294461` / `JDK-8299849` (dead-branch effectively-final assignments), `JDK-8373719` (early-construction `this`/`super` field-access specification clarification), `JDK-8396674` (automatic module JAR containing an unnamed-package class), and JDK 25 `SwitchBootstraps.typeSwitch` `invocationName` javadoc (distinct from confirmed `JDK-8363917` on `SwitchBootstraps.enumSwitch`).
-- Confirmed-polarity entries awaiting verbatim wording verification: JLS 25 §4.5.1 (`Comparable<? super Number>` provably-distinct upper-bound-only wording), §14.11.1 (parenthesized qualified enum case constants), §15.10.3 (capture conversion on array access expressions), §15.11.2 (early-construction `super.Identifier` prohibition for `static` fields in `PrologueSuperStatic`), §16.2.7 / §16.2.10 / §16.2.12 (post-loop blank-`final` DU after `if (false)` inside `while` and `for`), and JVMS 25 §4.10.1.9 (`putfield` predicate wording).
+- Confirmed-polarity entries awaiting verbatim wording verification: JLS 25 §4.5.1 (`Comparable<? super Number>` provably-distinct upper-bound-only wording), §14.11.1 (parenthesized qualified enum case constants), §15.10.3 (capture conversion on array access expressions), §15.11.2 (early-construction `super.Identifier` prohibition for `static` fields in `PrologueSuperStatic`), and JVMS 25 §4.10.1.9 (`putfield` predicate wording).

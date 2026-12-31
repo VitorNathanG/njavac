@@ -261,7 +261,6 @@ Affected scope and observable limit: `njavac` follows JLS 25 in the cases below 
 - `"\u005c\\u002f"`: `javac` accepts the literal, although under §3.3 the last backslash follows one raw backslash and cannot start a Unicode escape (Impact 2, Frequency 1).
 - `i + A + i + B` with a runtime `i` and constants `A` and `B` of 33,000 characters each: `javac` merges the literals into one recipe and refuses it as too long, although each constant fits JVMS 25 §4.4.7 (Impact 2, Frequency 1).
 - `((false ? s : "") + t) == ((false ? s : "") + t)` with a runtime `boolean t = true`: `javac` prints `true`, although §15.18.1 requires newly created strings (Impact 2, Frequency 1).
-- `final int a; try { if (false) { a = 1; return; } } catch (RuntimeException e) { a = 2; }`: `javac` accepts it, although `a` is not definitely unassigned before the `return` (§16.2.15). Without the `return` it refuses the program. It is the same with a jump in a loop, as in `while (b) { if (false) { a = 1; if (b) continue; } } a = 2;`, and without a jump in a `catch` clause before a `finally` clause that assigns `a`, as in `catch (RuntimeException e) { if (false) { a = 1; } } finally { a = 2; }` (Impact 2, Frequency 1).
 - A `SUB` character (`0x1A`) that is not the last input character and not inside an identifier, where §3.8 permits it: `javac` accepts it, although §3.5 ignores it only in last position (Impact 2, Frequency 1).
 - `while (b && false) { y = 3; } y = 7;` with a blank `final int y`: `javac` accepts the second assignment. The catalog entry on dead-branch assignments in loops records only the `if (false)` form (Impact 2, Frequency 1).
 - A class that inherits a method with type parameters and a `default` method of an interface with the same erasure: `javac` accepts it if only the bounds of the type parameters differ (§8.4.8.3). It also accepts it if only the inherited method has type parameters, whether that method is `static` or not (§8.4.8.3, §8.4.8.4). `njavac` finds both only among methods of class files, because source methods have no type parameters (Impact 2, Frequency 1).
@@ -574,13 +573,13 @@ Evidence: compared with pinned GraalVM CE `25.0.2`. The harness compares the ent
 
 Mitigation: the order is deterministic and does not depend on the order of the files. Remove when a program needs the order of the reference compiler.
 
-## Assignments in code that never runs refused before a clause that assigns too
+## Assignments that never run in a `catch` clause before a `finally` clause
 
-Affected scope and observable limit: an assignment in the message of an assertion counts for the clauses of an enclosing `try` statement, because the clause runs after it if the assertion fails. This also holds for the condition `true`, whose message never runs: `final int x; try { assert true : (x = 1); } catch (Error e) { x = 2; }` returns `NJS0001`, although JLS 25 §16.2.8 and §16.2.15 permit it (Impact 4, Frequency 1). So does an assignment below `if (false)` before a loop without an end: `final int x; try { if (false) { x = 1; while (true) { } } } catch (RuntimeException e) { x = 2; }` (Impact 5, Frequency 1).
+Affected scope and observable limit: `final int x; try { f(); } catch (RuntimeException e) { if (false) { x = 1; return; } } finally { x = 2; }` returns `NJS0001`, also with `throw e`, a `break` out of the statement, or an `assert` before a loop without an end in place of the `return`. JLS 25 §16.2.15 asks only for the state after each clause, which permits the program (Impact 4, Frequency 1).
 
-Evidence: compared with pinned GraalVM CE `25.0.2`, which accepts both programs. The frequencies are estimates over supported programs.
+Evidence: compared with pinned GraalVM CE `25.0.2`, which accepts the program. The frequency is an estimate over supported programs.
 
-Mitigation: the refusals are deterministic. Remove when the state before a clause follows from the conditions of §16.2.15 and from the assignments that a path reaches.
+Mitigation: the refusal is deterministic, and no program that runs both assignments is accepted. The same literal rule would permit `x = 1; return;` without the `if`, where both run. Remove when the exits of a clause no longer count for an assignment that never runs.
 
 ## Assertion field in front of an inherited field
 
