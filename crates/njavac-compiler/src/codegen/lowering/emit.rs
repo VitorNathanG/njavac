@@ -2,7 +2,7 @@ use super::super::CodegenError;
 use super::super::stack::{StackTy, StackValue};
 use super::variable::FieldReference;
 use crate::ast::{BinOp, ExprId, ExprKind};
-use crate::desugar::{VariablePlace, boxing_call, unboxing_call, variable_place};
+use crate::desugar::{LibraryMethod, VariablePlace, variable_place};
 use crate::java_string::JavaString;
 use crate::library::JAVA_LANG_THROWABLE;
 use crate::primitive::PrimitiveType;
@@ -114,6 +114,8 @@ impl<'m> Gen<'_, 'm> {
         self.emit_ldc(idx, stack_value(Type::string()))
     }
 
+    /// Outside `gen_nonconst`, whose stack frame repeats for nested expressions.
+    #[inline(never)]
     pub(super) fn gen_class_literal(&mut self, expr: ExprId) -> Result<(), CodegenError> {
         let value = stack_value(self.analysis.expr_type(expr));
         let wrapper = match self.analysis.class_literal_type(expr) {
@@ -124,6 +126,8 @@ impl<'m> Gen<'_, 'm> {
                 return self.emit_ldc(index, value);
             }
         };
+        // The field is read when the code runs, so the library must have its class.
+        self.analysis.classes().class_type(wrapper)?;
         let cp = &mut self.lowering.cp;
         let index = cp.fieldref(wrapper, "TYPE", "Ljava/lang/Class;")?;
         self.emitter.emit(Emission::get_static(index, value))?;
@@ -154,19 +158,7 @@ impl<'m> Gen<'_, 'm> {
 
     /// Pop a reference and throw `NullPointerException` if it is null.
     pub(super) fn emit_null_check(&mut self) -> Result<(), CodegenError> {
-        let method = self.lowering.cp.methodref(
-            "java/util/Objects",
-            "requireNonNull",
-            "(Ljava/lang/Object;)Ljava/lang/Object;",
-        )?;
-        let object = StackValue::Class(ClassType::Object);
-        self.emitter.emit(Emission::invoke(
-            INVOKESTATIC,
-            method,
-            None,
-            vec![object],
-            Some(object),
-        ))?;
+        self.emit_library_call(LibraryMethod::RequireNonNull)?;
         self.emit_op(POP)
     }
 
@@ -206,13 +198,14 @@ impl<'m> Gen<'_, 'm> {
     }
 
     pub(super) fn emit_throw(&mut self) -> Result<(), CodegenError> {
-        self.emitter.emit(Emission::throw(self.throwable()))?;
+        let throwable = self.throwable()?;
+        self.emitter.emit(Emission::throw(throwable))?;
         Ok(())
     }
 
-    pub(super) fn throwable(&self) -> ClassType {
-        let throwable = self.analysis.classes().class_type(JAVA_LANG_THROWABLE);
-        throwable.expect("the analysis has found `Throwable`")
+    /// The type of the values that a handler for all exceptions catches.
+    pub(super) fn throwable(&self) -> Result<ClassType, CodegenError> {
+        Ok(self.analysis.classes().class_type(JAVA_LANG_THROWABLE)?)
     }
 
     /// Load the current object, which a constructor may not have initialized yet.
@@ -386,8 +379,8 @@ impl<'m> Gen<'_, 'm> {
     /// Intern the method or constructor that `invocation` selects. The result is its index and
     /// the values that it takes from the stack for its parameters.
     ///
-    /// Outside `emit_method_call` and `emit_constructor_call`, which can become part of functions
-    /// whose stack frame repeats for nested calls.
+    /// Outside `emit_constructor_call`, which can become part of functions whose stack frame
+    /// repeats for nested calls.
     #[inline(never)]
     fn callee(
         &mut self,
@@ -408,10 +401,23 @@ impl<'m> Gen<'_, 'm> {
     }
 
     /// Call a method whose object and arguments are on the stack.
+    ///
+    /// Outside its callers, some of whose stack frames repeat for nested expressions.
+    #[inline(never)]
     pub(super) fn emit_method_call(
         &mut self,
         invocation: &ResolvedInvocation,
     ) -> Result<(), CodegenError> {
+        let call = self.method_call(invocation)?;
+        self.emitter.emit(call)?;
+        Ok(())
+    }
+
+    /// The instruction that calls a method.
+    pub(super) fn method_call(
+        &mut self,
+        invocation: &ResolvedInvocation,
+    ) -> Result<Emission, CodegenError> {
         let (method, parameters) = self.callee(invocation)?;
         let mode = invocation.mode();
         let opcode = match mode {
@@ -422,54 +428,29 @@ impl<'m> Gen<'_, 'm> {
         };
         let receiver =
             (mode != InvocationMode::Static).then(|| stack_value(invocation.owner().into()));
-        self.emitter.emit(Emission::invoke(
+        Ok(Emission::invoke(
             opcode,
             method,
             receiver,
             parameters,
             stack_value_or_void(invocation.return_type()),
-        ))?;
+        ))
+    }
+
+    /// Call a method of the runtime library whose object and arguments are on the stack.
+    ///
+    /// Outside its callers, some of whose stack frames repeat for nested expressions.
+    #[inline(never)]
+    pub(super) fn emit_library_call(&mut self, method: LibraryMethod) -> Result<(), CodegenError> {
+        let call = self.library_call(method)?;
+        self.emitter.emit(call)?;
         Ok(())
     }
 
-    /// Box the value on top of the stack.
-    pub(super) fn emit_boxing(
-        &mut self,
-        wrapper: ClassType,
-        value: PrimitiveType,
-    ) -> Result<(), CodegenError> {
-        let call = boxing_call(self.analysis.classes(), wrapper, value);
-        self.emit_method_call(&call)
-    }
-
-    /// Unbox the reference on top of the stack.
-    pub(super) fn emit_unboxing(
-        &mut self,
-        wrapper: ClassType,
-        value: PrimitiveType,
-    ) -> Result<(), CodegenError> {
-        let call = unboxing_call(self.analysis.classes(), wrapper, value);
-        self.emit_method_call(&call)
-    }
-
-    /// Call `Throwable.addSuppressed` with an object and an argument of the type `throwable`.
-    pub(super) fn emit_add_suppressed(
-        &mut self,
-        throwable: StackValue,
-    ) -> Result<(), CodegenError> {
-        let method = self.lowering.cp.methodref(
-            JAVA_LANG_THROWABLE,
-            "addSuppressed",
-            "(Ljava/lang/Throwable;)V",
-        )?;
-        self.emitter.emit(Emission::invoke(
-            INVOKEVIRTUAL,
-            method,
-            Some(throwable),
-            vec![throwable],
-            None,
-        ))?;
-        Ok(())
+    /// The instruction that calls a method of the runtime library.
+    pub(super) fn library_call(&mut self, method: LibraryMethod) -> Result<Emission, CodegenError> {
+        let call = method.call(self.analysis.classes())?;
+        self.method_call(&call)
     }
 
     /// Cast the reference on top of the stack.

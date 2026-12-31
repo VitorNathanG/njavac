@@ -216,6 +216,7 @@ mod tests {
     mod intersection_members;
     mod intersections;
     mod library_members;
+    mod library_methods;
     mod library_reader;
     mod library_rules;
     mod lines;

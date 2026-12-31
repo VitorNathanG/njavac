@@ -1,12 +1,12 @@
 //! Lowering of `try` statements with a resource (JLS 25 §14.20.3.1).
 
 use crate::ast::{Resource, TryResource};
-use crate::diagnostic::CompileResult;
+use crate::desugar::LibraryMethod;
 use crate::types::Type;
 
-use super::super::CodegenError;
 use super::super::instruction::{IFNULL, Label};
-use super::{Cleanup, Gen, OpenResource, stack_value};
+use super::super::{ClassResult, CodegenError};
+use super::{Cleanup, Gen, OpenResource};
 
 impl<'m> Gen<'_, 'm> {
     /// Emit a `try` statement with a resource, which starts on `line`.
@@ -15,7 +15,7 @@ impl<'m> Gen<'_, 'm> {
         &mut self,
         line: u32,
         statement: &'m TryResource,
-    ) -> CompileResult<()> {
+    ) -> ClassResult<()> {
         let first_free = self.emitter.first_free_local();
         let slot = match &statement.resource {
             Resource::Declaration(decl) => {
@@ -27,7 +27,7 @@ impl<'m> Gen<'_, 'm> {
                 let ty = self.analysis.statements().closed_resource(statement.id).ty;
                 self.gen_value(*expr)
                     .and_then(|()| self.store_new_local(ty))
-                    .map_err(|err| err.into_diagnostic(statement.span))?
+                    .map_err(|err| err.at(statement.span))?
             }
         };
         let resource = OpenResource {
@@ -44,14 +44,13 @@ impl<'m> Gen<'_, 'm> {
         if !range.is_empty() {
             let end = self.new_label();
             if self.emitter.is_reachable() {
-                self.emit_goto(end)
-                    .map_err(|err| err.into_diagnostic(statement.span))?;
+                self.emit_goto(end).map_err(|err| err.at(statement.span))?;
             }
             self.mark_line(line);
-            let throwable = Type::Class(self.throwable());
-            self.start_handler(&range, None, throwable)
+            self.throwable()
+                .and_then(|it| self.start_handler(&range, None, Type::Class(it)))
                 .and_then(|exception| self.gen_close_after(exception, resource))
-                .map_err(|err| err.into_diagnostic(statement.span))?;
+                .map_err(|err| err.at(statement.span))?;
             self.place_label(end);
         }
         self.emitter.free_locals_from(first_free);
@@ -59,11 +58,11 @@ impl<'m> Gen<'_, 'm> {
     }
 
     /// Close `resource` on a way out of the block without an exception.
-    pub(super) fn gen_close(&mut self, resource: OpenResource) -> CompileResult<()> {
+    pub(super) fn gen_close(&mut self, resource: OpenResource) -> ClassResult<()> {
         let end = self.new_label();
         self.mark_line(resource.close_line);
         self.emit_close(resource, end)
-            .map_err(|err| err.into_diagnostic(resource.span))?;
+            .map_err(|err| err.at(resource.span))?;
         self.place_label(end);
         Ok(())
     }
@@ -75,7 +74,7 @@ impl<'m> Gen<'_, 'm> {
         exception: u16,
         resource: OpenResource,
     ) -> Result<(), CodegenError> {
-        let throwable = Type::Class(self.throwable());
+        let throwable = Type::Class(self.throwable()?);
         let rethrow = self.new_label();
         let mut range = self.emitter.start_try();
         self.emit_close(resource, rethrow)?;
@@ -85,7 +84,7 @@ impl<'m> Gen<'_, 'm> {
         let suppressed = self.start_handler(&range, None, throwable)?;
         self.emit_load(exception, throwable)?;
         self.emit_load(suppressed, throwable)?;
-        self.emit_add_suppressed(stack_value(throwable))?;
+        self.emit_library_call(LibraryMethod::AddSuppressed)?;
 
         self.place_label(rethrow);
         self.emit_load(exception, throwable)?;

@@ -5,7 +5,7 @@ use super::super::instruction::*;
 use super::super::stack::StackValue;
 use super::Gen;
 use super::variable::FieldReference;
-use crate::desugar::{Body, Field, GeneratedField, Operation, Value};
+use crate::desugar::{Body, Field, GeneratedField, Method, Operation, Value};
 use crate::library::{ACC_STATIC, JAVA_LANG_CLASS};
 use crate::sema::{InvocationMode, ParameterIndex};
 use crate::source_type::ClassType;
@@ -54,8 +54,7 @@ impl<'m> Gen<'_, 'm> {
             Value::Parameter(parameter) => self.emit_parameter(*parameter),
             Value::ClassLiteral(class) => {
                 let index = self.class_index(Type::Class(ClassType::Source(*class)))?;
-                let class = self.analysis.classes().class_type(JAVA_LANG_CLASS);
-                let class = class.expect("the analysis has found `Class`");
+                let class = self.analysis.classes().class_type(JAVA_LANG_CLASS)?;
                 self.emit_ldc(index, StackValue::Class(class))
             }
             Value::Not(value) => {
@@ -80,6 +79,14 @@ impl<'m> Gen<'_, 'm> {
                 method,
                 args,
             } => {
+                let library_call;
+                let method = match method {
+                    Method::Library(method) => {
+                        library_call = method.call(self.analysis.classes())?;
+                        &library_call
+                    }
+                    Method::Resolved(method) => *method,
+                };
                 assert_eq!(object.is_none(), method.mode() == InvocationMode::Static);
                 if let Some(object) = object {
                     self.gen_generated_value(object)?;

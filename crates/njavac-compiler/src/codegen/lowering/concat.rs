@@ -1,13 +1,13 @@
 use crate::ast::ExprId;
 use crate::classfile::{BootstrapArg, BootstrapMethod, ClassfileError, ReferenceKind};
-use crate::desugar::{ConcatCall, concat_calls};
+use crate::desugar::{ConcatCall, LibraryMethod, concat_calls};
 use crate::java_string::JavaString;
 use crate::primitive::PrimitiveType;
-use crate::source_type::{ClassType, JAVA_LANG_STRING};
+use crate::source_type::ClassType;
 use crate::types::Type;
 
 use super::super::CodegenError;
-use super::super::instruction::{Emission, INVOKESTATIC};
+use super::super::instruction::Emission;
 use super::super::stack::{StackTy, StackValue};
 use super::Gen;
 
@@ -55,19 +55,7 @@ impl Gen<'_, '_> {
         if !needs_string_conversion(ty) {
             return Ok(());
         }
-        let method = self.lowering.cp.methodref(
-            JAVA_LANG_STRING,
-            "valueOf",
-            "(Ljava/lang/Object;)Ljava/lang/String;",
-        )?;
-        self.emitter.emit(Emission::invoke(
-            INVOKESTATIC,
-            method,
-            None,
-            vec![StackValue::Class(ClassType::Object)],
-            Some(StackValue::Class(ClassType::String)),
-        ))?;
-        Ok(())
+        self.emit_library_call(LibraryMethod::StringValueOf)
     }
 
     fn emit_concat_call(&mut self, call: ConcatCall) -> Result<(), CodegenError> {

@@ -2,7 +2,7 @@
 
 use crate::ast::{ExprArena, ExprId, Name, Resource, TryResource};
 use crate::diagnostic::{Diagnostic, SemaResult};
-use crate::library::{JAVA_LANG_AUTO_CLOSEABLE, JAVA_LANG_THROWABLE};
+use crate::library::JAVA_LANG_AUTO_CLOSEABLE;
 use crate::span::Span;
 
 use super::super::conversion::is_below_by_path;
@@ -21,8 +21,6 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         statement: &'m TryResource,
         exprs: &ExprArena,
     ) -> SemaResult<bool> {
-        // The handler of the block names the class.
-        self.class.classes.class_type(JAVA_LANG_THROWABLE)?;
         self.enter_scope();
         let ty = match &statement.resource {
             Resource::Declaration(decl) => {

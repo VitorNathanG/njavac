@@ -112,12 +112,12 @@ fn an_assertion_assigns_no_variable_after_it() {
 
 #[test]
 fn the_message_selects_the_constructor_by_its_type() {
-    let source = "class A { void m(boolean b, byte s, char c, long j, float f, double d, Object o) { \
-        assert b; assert b : b; assert b : s; assert b : (short) s; assert b : 1; assert b : c; \
-        assert b : j; assert b : f; assert b : d; assert b : null; assert b : o; } }";
+    let source = "class A { void m(boolean b, byte s, char c, long j, float f, double d, Object o, Integer i) { \
+        assert b; assert b : b; assert b : s; assert b : (short) s; assert b : ((s)); assert b : 1; assert b : c; \
+        assert b : j; assert b : f; assert b : d; assert b : null; assert b : o; assert b : i; } }";
     let a = &accept(&jdk(), source)[0];
     let expected: Vec<_> = [
-        "", "Z", "I", "I", "I", "C", "J", "F", "D", "Object", "Object",
+        "", "Z", "I", "I", "I", "I", "C", "J", "F", "D", "Object", "Object", "Object",
     ]
     .iter()
     .flat_map(|it| {

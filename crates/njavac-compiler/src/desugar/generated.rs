@@ -4,13 +4,13 @@
 //! general form of a program: only this stage builds them, the next one emits them directly, and
 //! code of the source stays in the syntax tree.
 
+use super::LibraryMethod;
 use crate::ast::Class;
 use crate::library::{ACC_FINAL, ACC_PUBLIC, ACC_STATIC, ACC_SYNTHETIC};
 use crate::primitive::PrimitiveType;
 use crate::sema::{
-    Accessor, AccessorOperation, Analysis, AssertionStatus, Bridge, CapturedVariable,
-    ClassAnalysis, InvocationMode, ParameterIndex, ParameterRole, Parameters, ResolvedInvocation,
-    SelectedField,
+    Accessor, AccessorOperation, Analysis, Bridge, CapturedVariable, ClassAnalysis, InvocationMode,
+    ParameterIndex, ParameterRole, Parameters, ResolvedInvocation, SelectedField,
 };
 use crate::source_type::{ClassId, ClassType};
 use crate::types::Type;
@@ -50,7 +50,7 @@ pub(crate) enum Value<'a> {
     /// The call of a method of `object`, which is None exactly for a static method.
     Call {
         object: Option<Box<Value<'a>>>,
-        method: &'a ResolvedInvocation,
+        method: Method<'a>,
         args: Vec<Value<'a>>,
     },
 }
@@ -61,6 +61,12 @@ pub(crate) enum Field<'a> {
     /// A field of the source or of a class file. How the source reaches its object does not
     /// matter here.
     Resolved(SelectedField),
+}
+
+pub(crate) enum Method<'a> {
+    Library(LibraryMethod),
+    /// A method of the source or of a class file.
+    Resolved(&'a ResolvedInvocation),
 }
 
 #[derive(Clone, Copy)]
@@ -77,8 +83,8 @@ pub(super) fn generated_fields<'a>(
     analysis: &Analysis<'_>,
 ) -> Vec<GeneratedField<'a>> {
     let mut fields = Vec::new();
-    let status = info.assertion_status.as_ref();
-    fields.extend(status.map(|it| assertion_field(class, it)));
+    let assertions = info.assertion_field.as_deref();
+    fields.extend(assertions.map(|name| assertion_field(class, name)));
     let outer = analysis.classes().instance_outer(info.id);
     fields.extend(outer.and_then(|it| outer_field(info, Type::Class(ClassType::Source(it)))));
     fields.extend(captured_fields(info));
@@ -86,12 +92,12 @@ pub(super) fn generated_fields<'a>(
 }
 
 /// The field that tells whether assertions are disabled.
-fn assertion_field<'a>(class: &Class, status: &'a AssertionStatus) -> GeneratedField<'a> {
+fn assertion_field<'a>(class: &Class, name: &'a str) -> GeneratedField<'a> {
     // An interface has only public fields (JVMS 25 §4.5).
     let visibility = if class.is_interface() { ACC_PUBLIC } else { 0 };
     GeneratedField {
         flags: visibility | ACC_STATIC | ACC_FINAL | ACC_SYNTHETIC,
-        name: &status.field,
+        name,
         ty: PrimitiveType::Boolean.into(),
     }
 }
@@ -153,16 +159,16 @@ fn store_parameter(field: GeneratedField<'_>, parameter: ParameterIndex) -> Oper
 pub(super) fn determine_assertion_status<'a>(
     class: &Class,
     outermost: ClassId,
-    status: &'a AssertionStatus,
+    field: &'a str,
 ) -> Operation<'a> {
     let is_enabled = Value::Call {
         object: Some(Box::new(Value::ClassLiteral(outermost))),
-        method: &status.desired,
+        method: Method::Library(LibraryMethod::DesiredAssertionStatus),
         args: Vec::new(),
     };
     Operation::Assign {
         object: None,
-        field: Field::Generated(assertion_field(class, status)),
+        field: Field::Generated(assertion_field(class, field)),
         value: Value::Not(Box::new(is_enabled)),
     }
 }
@@ -183,7 +189,7 @@ pub(super) fn forward(bridge: &Bridge) -> Operation<'_> {
     });
     let result = Value::Call {
         object: Some(Box::new(Value::This)),
-        method: target,
+        method: Method::Resolved(target),
         args: args.collect(),
     };
     Operation::Return(if bridge.casts_result {
@@ -215,7 +221,7 @@ pub(super) fn access(accessor: &Accessor) -> Operation<'_> {
         },
         AccessorOperation::Call(method) => Operation::Return(Value::Call {
             object: object.map(Box::new),
-            method,
+            method: Method::Resolved(method),
             args: accessor_arguments(accessor).collect(),
         }),
     }

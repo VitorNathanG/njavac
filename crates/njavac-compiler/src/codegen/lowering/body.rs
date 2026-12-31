@@ -2,20 +2,20 @@ use crate::ast::{
     BinOp, ExprId, ExprKind, ForExpr, ForInit, LocalDecl, NewObjectExpr, Stmt, StmtKind,
     SwitchForm, SwitchGroup, UnaryOp, UpdateForm, UpdateOp,
 };
-use crate::diagnostic::CompileResult;
+use crate::desugar::LibraryMethod;
+use crate::java_string::JavaString;
 use crate::primitive::PrimitiveType;
 use crate::sema::{
     BooleanFlow, CallReceiver, CompileConstant, Conversion, EnclosingInstance, PrimitiveConstant,
     ResolvedCall, ResolvedInvocation, SwitchDispatch, UseConversion,
 };
-use crate::source_type::{ClassType, JAVA_LANG_STRING};
+use crate::source_type::ClassType;
 use crate::span::Span;
 use crate::types::Type;
 
-use super::super::CodegenError;
 use super::super::instruction::*;
 use super::super::ops::*;
-use super::super::stack::{StackTy, StackValue};
+use super::super::{ClassResult, CodegenError};
 use super::variable::VariableTarget;
 use super::{ControlScope, Gen, stack_value};
 
@@ -24,7 +24,7 @@ impl<'a, 'm> Gen<'a, 'm> {
     /// stack. Empty statements, blocks, uninitialized declarators, labeled empty
     /// statements, code-free `if` conditions, and zero-code loops emit no line
     /// entry of their own.
-    pub(super) fn gen_stmt(&mut self, stmt: &'m Stmt) -> CompileResult<()> {
+    pub(super) fn gen_stmt(&mut self, stmt: &'m Stmt) -> ClassResult<()> {
         self.gen_stmt_with_label(stmt, None)
     }
 
@@ -32,7 +32,7 @@ impl<'a, 'm> Gen<'a, 'm> {
         &mut self,
         stmt: &'m Stmt,
         immediate_label: Option<&'m str>,
-    ) -> CompileResult<()> {
+    ) -> ClassResult<()> {
         if !self.emitter.is_reachable() {
             // A later group of a `switch` can use a local that is declared here.
             return match &stmt.kind {
@@ -58,8 +58,7 @@ impl<'a, 'm> Gen<'a, 'm> {
             StmtKind::LocalDecl(decl) => self.gen_local_decl(decl),
             StmtKind::Expr(expr) => {
                 self.mark_line(stmt.line);
-                self.gen_expr_stmt(*expr)
-                    .map_err(|err| err.into_diagnostic(stmt.span))?;
+                self.gen_expr_stmt(*expr).map_err(|err| err.at(stmt.span))?;
                 Ok(())
             }
             StmtKind::ConstructorCall { .. } => {
@@ -71,12 +70,12 @@ impl<'a, 'm> Gen<'a, 'm> {
             }
             StmtKind::Assert { condition, message } => self
                 .gen_assert(stmt.line, *condition, *message)
-                .map_err(|err| err.into_diagnostic(stmt.span)),
+                .map_err(|err| err.at(stmt.span)),
             StmtKind::Throw { expr } => {
                 self.mark_line(stmt.line);
                 self.gen_value(*expr)
                     .and_then(|()| self.emit_throw())
-                    .map_err(|err| err.into_diagnostic(stmt.span))
+                    .map_err(|err| err.at(stmt.span))
             }
             StmtKind::Try { block, catches } => self.gen_try(stmt.span, block, catches),
             StmtKind::TryFinally { block, finally, .. } => {
@@ -125,7 +124,7 @@ impl<'a, 'm> Gen<'a, 'm> {
                         for item in exprs {
                             self.mark_line(item.line);
                             self.gen_expr_stmt(item.expr)
-                                .map_err(|err| err.into_diagnostic(item.span))?;
+                                .map_err(|err| err.at(item.span))?;
                         }
                     }
                 }
@@ -160,7 +159,7 @@ impl<'a, 'm> Gen<'a, 'm> {
     }
 
     /// Emit the statements of a scope.
-    pub(super) fn gen_block(&mut self, stmts: &'m [Stmt]) -> CompileResult<()> {
+    pub(super) fn gen_block(&mut self, stmts: &'m [Stmt]) -> ClassResult<()> {
         let first_free = self.emitter.first_free_local();
         self.gen_stmts(stmts)?;
         self.emitter.free_locals_from(first_free);
@@ -168,7 +167,7 @@ impl<'a, 'm> Gen<'a, 'm> {
     }
 
     /// Emit statements up to the last one that can be reached.
-    pub(super) fn gen_stmts(&mut self, stmts: &'m [Stmt]) -> CompileResult<()> {
+    pub(super) fn gen_stmts(&mut self, stmts: &'m [Stmt]) -> ClassResult<()> {
         for stmt in stmts {
             if !self.emitter.is_reachable() {
                 break;
@@ -178,7 +177,7 @@ impl<'a, 'm> Gen<'a, 'm> {
         Ok(())
     }
 
-    pub(super) fn gen_local_decl(&mut self, decl: &LocalDecl) -> CompileResult<()> {
+    pub(super) fn gen_local_decl(&mut self, decl: &LocalDecl) -> ClassResult<()> {
         for item in &decl.declarators {
             // The initializer can already use the local.
             let id = self.analysis.declared_local(item.id);
@@ -186,7 +185,7 @@ impl<'a, 'm> Gen<'a, 'm> {
             let slot = self
                 .emitter
                 .take_local(ty)
-                .map_err(|err| err.into_diagnostic(item.name.span))?;
+                .map_err(|err| err.at(item.name.span))?;
             self.set_slot(id, slot);
             if let Some(init) = item.init
                 && self.emitter.is_reachable()
@@ -194,7 +193,7 @@ impl<'a, 'm> Gen<'a, 'm> {
                 self.mark_line(item.line);
                 self.gen_var_init(init, ty)
                     .and_then(|()| self.emit_store(slot, ty))
-                    .map_err(|err| err.into_diagnostic(item.span))?;
+                    .map_err(|err| err.at(item.span))?;
             }
         }
         Ok(())
@@ -208,7 +207,7 @@ impl<'a, 'm> Gen<'a, 'm> {
         body: &'m Stmt,
         update: &[ForExpr],
         immediate_label: Option<&'m str>,
-    ) -> CompileResult<()> {
+    ) -> ClassResult<()> {
         let cond_flow = cond.map_or(BooleanFlow::CodeFree(true), |(c, _, _)| {
             self.analysis.boolean_flow(c)
         });
@@ -218,7 +217,7 @@ impl<'a, 'm> Gen<'a, 'm> {
                 let (c, c_line, c_span) = cond.expect("Always(false) requires condition");
                 self.mark_line(c_line);
                 self.gen_branch(c, None, true)
-                    .map_err(|err| err.into_diagnostic(c_span))?;
+                    .map_err(|err| err.at(c_span))?;
                 return Ok(());
             }
             BooleanFlow::CodeFree(true) | BooleanFlow::Always(true) | BooleanFlow::Dynamic => {}
@@ -236,7 +235,7 @@ impl<'a, 'm> Gen<'a, 'm> {
             let exit = (cond_flow == BooleanFlow::Dynamic).then_some(break_label);
             self.mark_line(c_line);
             self.gen_branch(c, exit, false)
-                .map_err(|err| err.into_diagnostic(c_span))?;
+                .map_err(|err| err.at(c_span))?;
         }
 
         self.control_stack.push(ControlScope::Loop {
@@ -255,15 +254,14 @@ impl<'a, 'm> Gen<'a, 'm> {
             for item in update {
                 self.mark_line(item.line);
                 self.gen_expr_stmt(item.expr)
-                    .map_err(|err| err.into_diagnostic(item.span))?;
+                    .map_err(|err| err.at(item.span))?;
             }
             if cond_flow == BooleanFlow::CodeFree(true)
                 && self.emitter.instruction_count() == before_body_len
             {
                 self.mark_line(loop_line);
             }
-            self.emit_goto(loop_head)
-                .map_err(|err| err.into_diagnostic(stmt_span))?;
+            self.emit_goto(loop_head).map_err(|err| err.at(stmt_span))?;
         }
         self.place_label(break_label);
         Ok(())
@@ -276,7 +274,7 @@ impl<'a, 'm> Gen<'a, 'm> {
         cond: ExprId,
         cond_line: u32,
         immediate_label: Option<&'m str>,
-    ) -> CompileResult<()> {
+    ) -> ClassResult<()> {
         let loop_head = self.new_label();
         let continue_label = self.new_label();
         let break_label = self.new_label();
@@ -299,25 +297,23 @@ impl<'a, 'm> Gen<'a, 'm> {
                     if self.emitter.instruction_count() == before_body_len {
                         self.mark_line(cond_line);
                     }
-                    self.emit_goto(loop_head)
-                        .map_err(|err| err.into_diagnostic(stmt_span))?;
+                    self.emit_goto(loop_head).map_err(|err| err.at(stmt_span))?;
                 }
                 BooleanFlow::Always(false) => {
                     self.mark_line(cond_line);
                     self.gen_branch(cond, None, true)
-                        .map_err(|err| err.into_diagnostic(stmt_span))?;
+                        .map_err(|err| err.at(stmt_span))?;
                 }
                 BooleanFlow::Always(true) => {
                     self.mark_line(cond_line);
                     self.gen_branch(cond, None, false)
-                        .map_err(|err| err.into_diagnostic(stmt_span))?;
-                    self.emit_goto(loop_head)
-                        .map_err(|err| err.into_diagnostic(stmt_span))?;
+                        .map_err(|err| err.at(stmt_span))?;
+                    self.emit_goto(loop_head).map_err(|err| err.at(stmt_span))?;
                 }
                 BooleanFlow::Dynamic => {
                     self.mark_line(cond_line);
                     self.gen_branch(cond, Some(loop_head), true)
-                        .map_err(|err| err.into_diagnostic(stmt_span))?;
+                        .map_err(|err| err.at(stmt_span))?;
                 }
             }
         }
@@ -365,13 +361,12 @@ impl<'a, 'm> Gen<'a, 'm> {
         selector: ExprId,
         form: SwitchForm,
         groups: &'m [SwitchGroup],
-    ) -> CompileResult<()> {
+    ) -> ClassResult<()> {
         let (stmt_span, line) = (stmt.span, stmt.line);
         let plan = self.analysis.statements().switch_plan(selector);
 
         self.mark_line(line);
-        self.gen_value(selector)
-            .map_err(|err| err.into_diagnostic(stmt_span))?;
+        self.gen_value(selector).map_err(|err| err.at(stmt_span))?;
 
         if !matches!(plan.dispatch, SwitchDispatch::Integral { .. }) {
             // The null check belongs to the `switch`, not to the last call or
@@ -381,8 +376,7 @@ impl<'a, 'm> Gen<'a, 'm> {
         let end_label = self.new_label();
         let first_free = self.emitter.first_free_local();
         if matches!(plan.dispatch, SwitchDispatch::StringEmpty) {
-            self.emit_null_check()
-                .map_err(|err| err.into_diagnostic(stmt_span))?;
+            self.emit_null_check().map_err(|err| err.at(stmt_span))?;
 
             self.control_stack.push(ControlScope::Switch {
                 break_label: end_label,
@@ -420,72 +414,10 @@ impl<'a, 'm> Gen<'a, 'm> {
                     .map(|&(key, group_idx)| (key, group_labels[group_idx]))
                     .collect();
                 self.emit_int_switch(default_label, entries)
-                    .map_err(|err| err.into_diagnostic(stmt_span))?;
+                    .map_err(|err| err.at(stmt_span))?;
             }
             SwitchDispatch::String { buckets } => {
-                let string_ty = Type::string();
-                let selector_slot = self
-                    .emitter
-                    .take_local(string_ty)
-                    .map_err(|err| err.into_diagnostic(stmt_span))?;
-                let string_ref = StackValue::Class(ClassType::String);
-                let object_ref = StackValue::Class(ClassType::Object);
-                let hash_code_ref = self
-                    .lowering
-                    .cp
-                    .methodref(JAVA_LANG_STRING, "hashCode", "()I")
-                    .map_err(|err| CodegenError::from(err).into_diagnostic(stmt_span))?;
-                let equals_ref = self
-                    .lowering
-                    .cp
-                    .methodref(JAVA_LANG_STRING, "equals", "(Ljava/lang/Object;)Z")
-                    .map_err(|err| CodegenError::from(err).into_diagnostic(stmt_span))?;
-
-                self.emit_op(DUP)
-                    .and_then(|()| self.emit_store(selector_slot, string_ty))
-                    .and_then(|()| {
-                        self.emitter.emit(Emission::invoke(
-                            INVOKEVIRTUAL,
-                            hash_code_ref,
-                            Some(string_ref),
-                            Vec::new(),
-                            Some(StackValue::Primitive(StackTy::Int)),
-                        ))?;
-                        Ok(())
-                    })
-                    .map_err(|err| err.into_diagnostic(stmt_span))?;
-
-                let bucket_labels: Vec<Label> =
-                    (0..buckets.len()).map(|_| self.new_label()).collect();
-                let hash_entries: Vec<(i32, Label)> = buckets
-                    .iter()
-                    .zip(&bucket_labels)
-                    .map(|((hash, _), &label)| (*hash, label))
-                    .collect();
-                self.emit_int_switch(default_label, hash_entries)
-                    .map_err(|err| err.into_diagnostic(stmt_span))?;
-
-                for ((_, entries), &bucket_label) in buckets.iter().zip(&bucket_labels) {
-                    self.place_label(bucket_label);
-                    for (case_str, group_idx) in entries {
-                        self.emit_load(selector_slot, string_ty)
-                            .and_then(|()| self.emit_string_const(case_str))
-                            .and_then(|()| {
-                                self.emitter.emit(Emission::invoke(
-                                    INVOKEVIRTUAL,
-                                    equals_ref,
-                                    Some(string_ref),
-                                    vec![object_ref],
-                                    Some(StackValue::Primitive(StackTy::Int)),
-                                ))?;
-                                Ok(())
-                            })
-                            .and_then(|()| self.emit_cond_branch(IFNE, group_labels[*group_idx]))
-                            .map_err(|err| err.into_diagnostic(stmt_span))?;
-                    }
-                    self.emit_goto(default_label)
-                        .map_err(|err| err.into_diagnostic(stmt_span))?;
-                }
+                self.gen_string_dispatch(buckets, &group_labels, default_label, stmt_span)?;
                 self.emitter.free_locals_from(first_free);
             }
             SwitchDispatch::StringEmpty => unreachable!("handled above"),
@@ -504,11 +436,60 @@ impl<'a, 'm> Gen<'a, 'm> {
             }
             let is_last = idx + 1 == groups.len();
             if form == SwitchForm::Rules && !is_last && self.emitter.is_reachable() {
-                self.emit_goto(end_label)
-                    .map_err(|err| err.into_diagnostic(stmt_span))?;
+                self.emit_goto(end_label).map_err(|err| err.at(stmt_span))?;
             }
         }
         self.finish_switch(first_free, end_label);
+        Ok(())
+    }
+
+    /// Jump to the group for the `String` on the stack, or to `default_label`.
+    ///
+    /// Outside `gen_switch`, whose stack frame repeats for nested statements.
+    #[inline(never)]
+    fn gen_string_dispatch(
+        &mut self,
+        buckets: &[(i32, Vec<(JavaString, usize)>)],
+        group_labels: &[Label],
+        default_label: Label,
+        stmt_span: Span,
+    ) -> ClassResult<()> {
+        let string_ty = Type::string();
+        let selector_slot = self
+            .emitter
+            .take_local(string_ty)
+            .map_err(|err| err.at(stmt_span))?;
+        let hash_code = self.library_call(LibraryMethod::StringHashCode);
+        let hash_code = hash_code.map_err(|err| err.at(stmt_span))?;
+        let equals = self.library_call(LibraryMethod::StringEquals);
+        let equals = equals.map_err(|err| err.at(stmt_span))?;
+
+        self.emit_op(DUP)
+            .and_then(|()| self.emit_store(selector_slot, string_ty))
+            .and_then(|()| self.emitter.emit(hash_code))
+            .map_err(|err| err.at(stmt_span))?;
+
+        let bucket_labels: Vec<Label> = (0..buckets.len()).map(|_| self.new_label()).collect();
+        let hash_entries: Vec<(i32, Label)> = buckets
+            .iter()
+            .zip(&bucket_labels)
+            .map(|((hash, _), &label)| (*hash, label))
+            .collect();
+        self.emit_int_switch(default_label, hash_entries)
+            .map_err(|err| err.at(stmt_span))?;
+
+        for ((_, entries), &bucket_label) in buckets.iter().zip(&bucket_labels) {
+            self.place_label(bucket_label);
+            for (case_str, group_idx) in entries {
+                self.emit_load(selector_slot, string_ty)
+                    .and_then(|()| self.emit_string_const(case_str))
+                    .and_then(|()| self.emitter.emit(equals.clone()))
+                    .and_then(|_| self.emit_cond_branch(IFNE, group_labels[*group_idx]))
+                    .map_err(|err| err.at(stmt_span))?;
+            }
+            self.emit_goto(default_label)
+                .map_err(|err| err.at(stmt_span))?;
+        }
         Ok(())
     }
 
@@ -885,7 +866,7 @@ impl<'a, 'm> Gen<'a, 'm> {
         line: u32,
     ) -> Result<(), CodegenError> {
         self.mark_line(line);
-        self.emit_boxing(wrapper, value)?;
+        self.emit_library_call(LibraryMethod::Boxing { wrapper, value })?;
         cast.map_or(Ok(()), |it| self.emit_check_cast(it))
     }
 
@@ -915,7 +896,10 @@ impl<'a, 'm> Gen<'a, 'm> {
                     self.emit_check_cast(Type::Class(wrapper))?;
                 }
                 self.mark_line(line);
-                self.emit_unboxing(wrapper, value.source())?;
+                self.emit_library_call(LibraryMethod::Unboxing {
+                    wrapper,
+                    value: value.source(),
+                })?;
                 self.emit_conversion(value)
             }
         }

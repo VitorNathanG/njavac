@@ -11,23 +11,23 @@ Evidence: static inspection across `crates/njavac-compiler/src/{ast.rs,parser/,s
 | Shape | Release | Debug |
 | --- | --- | --- |
 | Chain `e.new In() { }.self().new In() { }` | 1,690 | 280 |
-| Concatenation in nested call arguments `q(q("s" + 1) + 1)` | 1,820 | 240 |
-| Plain nested calls `q(q(s))` | 2,180 | 340 |
-| Nested anonymous classes `new X(new X(null) { }) { }` | 2,340 | 370 |
-| Nested object creations `new X(new X(null))` | 2,840 | 590 |
+| Concatenation in nested call arguments `q(q("s" + 1) + 1)` | 1,800 | 240 |
+| Plain nested calls `q(q(s))` | 2,200 | 340 |
+| Nested anonymous classes `new X(new X(null) { }) { }` | 2,290 | 370 |
+| Nested object creations `new X(new X(null))` | 2,850 | 590 |
 | Nested `try` statements with `catch` and `finally` | 4,110 | 260 |
-| Nested blocks | 4,180 | 540 |
-| Nested `synchronized` statements | 4,180 | 540 |
-| Nested `try` statements with `catch`, `finally`, or a resource; each resource of a list counts | 4,250 | 430 |
-| Flat `a.clone().clone()` chain | 4,420 | 650 |
-| Nested array creations `new int[]{new int[]{1}[0]}[0]` | 4,740 | 430 |
-| `else if` chain | 5,600 | 520 |
-| Nested parenthesized `(a - (a - ...))` | 6,700 | 880 |
+| Nested blocks | 4,110 | 540 |
+| Nested `synchronized` statements | 4,110 | 540 |
+| Nested `try` statements with `catch`, `finally`, or a resource; each resource of a list counts | 4,110 | 430 |
+| Flat `a.clone().clone()` chain | 4,410 | 680 |
+| Nested array creations `new int[]{new int[]{1}[0]}[0]` | 4,510 | 430 |
+| `else if` chain | 5,930 | 520 |
+| Nested parenthesized `(a - (a - ...))` | 6,370 | 880 |
 | Flat `&&` chain | 8,150 | 1,210 |
-| Chained assignments to a field `i = i = 1` | 8,280 | 1,040 |
-| Nested indexing `a[a[0]]` | 9,160 | 680 |
-| Chained `?:` | 9,840 | 1,110 |
-| Flat `a + a + ...` | 20,100 | 4,040 |
+| Chained assignments to a field `i = i = 1` | 8,150 | 1,040 |
+| Nested indexing `a[a[0]]` | 9,010 | 680 |
+| Chained `?:` | 9,670 | 1,110 |
+| Flat `a + a + ...` | 20,100 | 4,010 |
 | Flat chain of field selections `n.n.n` | 21,800 | 3,360 |
 | Nested array initializer braces `{{...}}` | 37,300 | 4,860 |
 
@@ -308,7 +308,7 @@ Mitigation: names of ordinary length cost one table lookup per segment. Remove w
 
 ## Damaged or crafted class files
 
-Affected scope and observable limit: the reader in `crates/njavac-compiler/src/library/` detects cut and malformed files, but does not check every rule on the relation between valid parts of an image or class file. It accepts a `Signature` whose supertypes or number of parameters do not match the class file, so a diagnostic can name the source instead of the file (Impact 3, Frequency 1). A `Signature` that breaks the grammar, or that has other types than a descriptor with the same number of parameters, makes the class unusable, although the JVM ignores it (Impact 5, Frequency 1). So does a member class whose own file does not list it in `InnerClasses`, as JVMS 25 §4.7.6 requires (Impact 4, Frequency 1). A method whose exceptions or result type have the binary name of a local or anonymous source class, such as `A$1`, is not refused, and neither is a value with a type argument of that name for an exception. The source class is used instead, so the exception can be reported as unhandled or not, depending on the order of the methods (Impact 4, Frequency 1). If that class is the one in `e.new In() { }` or in its body, the compilation ends with an error of the library when its supertypes are needed before the analysis reaches the expression, except that a type argument for an exception then counts as one that is not known. After it, the program is accepted (Impact 4, Frequency 1). A crafted file can also cost much time or memory: many methods with one name are compared in pairs, the time for a class grows with the cube of the length of a chain of type parameters that are the bounds of each other, and long lists of type parameters or type arguments expand to many times their size, up to about a thousand types for each argument (Impact 7, Frequency 1).
+Affected scope and observable limit: the reader in `crates/njavac-compiler/src/library/` detects cut and malformed files, but does not check every rule on the relation between valid parts of an image or class file. It accepts a `Signature` whose supertypes or number of parameters do not match the class file, so a diagnostic can name the source instead of the file (Impact 3, Frequency 1). A `Signature` that breaks the grammar, or that has other types than a descriptor with the same number of parameters, makes the class unusable, although the JVM ignores it (Impact 5, Frequency 1). So does a member class whose own file does not list it in `InnerClasses`, as JVMS 25 §4.7.6 requires (Impact 4, Frequency 1). A method whose exceptions or result type have the binary name of a local or anonymous source class, such as `A$1`, is not refused, and neither is a value with a type argument of that name for an exception. The source class is used instead, so the exception can be reported as unhandled or not, depending on the order of the methods (Impact 4, Frequency 1). If that class is the one in `e.new In() { }` or in its body, the compilation ends with an error of the library when its supertypes are needed before the analysis reaches the expression, except that a type argument for an exception then counts as one that is not known. After it, the program is accepted (Impact 4, Frequency 1). An `AssertionError` that is no subclass of `Throwable` makes the compiler abort at an `assert` statement (Impact 8, Frequency 1). A JDK without `String`, or whose classes lack a method or field that only generated code uses, such as `Objects.requireNonNull` or `Integer.TYPE`, is not refused, and the program fails with a linkage error when it runs (Impact 5, Frequency 1). A crafted file can also cost much time or memory: many methods with one name are compared in pairs, the time for a class grows with the cube of the length of a chain of type parameters that are the bounds of each other, and long lists of type parameters or type arguments expand to many times their size, up to about a thousand types for each argument (Impact 7, Frequency 1).
 
 Evidence: static trace; time and memory are estimates. Frequencies are estimates over supported compilations. All classes of `java.base` in the pinned JDK are read correctly, except `jdk/internal/module/SystemModulesMap`, whose class file has another major version and is refused.
 

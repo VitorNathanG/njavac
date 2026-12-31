@@ -23,7 +23,6 @@ use crate::desugar::{
     Body, BodyKind, ConstructorArguments, ConstructorCallStatement, ConstructorQualifier, End,
     Initializer, LoweredClass, LoweredMethod, NO_PARAMETERS, Statement,
 };
-use crate::diagnostic::CompileResult;
 use crate::fxhash::FxHashMap;
 use crate::sema::{
     Analysis, DeclaredField, EnclosingInstance, FieldAccess, FieldInfo, MethodInfo, ParameterRole,
@@ -33,10 +32,10 @@ use crate::source_type::ClassType;
 use crate::span::Span;
 use crate::types::Type;
 
-use super::CodegenError;
 use super::assembler::{Emitter, ThisClass, TryRange};
 use super::instruction::*;
 use super::stack::StackValue;
+use super::{ClassResult, CodegenError};
 
 /// Class-wide constant pool and deduplicated `BootstrapMethods` table shared
 /// deterministically across all lowered methods and `<clinit>`.
@@ -99,7 +98,7 @@ pub(super) fn gen_method(
     lowering: &mut ClassLowering,
     source: ClassSource<'_>,
     method: &LoweredMethod<'_>,
-) -> CompileResult<Option<CfMethod>> {
+) -> ClassResult<Option<CfMethod>> {
     let mut emitted = CfMethod::new(method.access, method.name, method.descriptor);
     if let Some(body) = &method.body {
         let Some(code) = gen_body(lowering, source, method.name, body)? else {
@@ -129,7 +128,7 @@ fn gen_body(
     source: ClassSource<'_>,
     name: &str,
     body: &Body<'_>,
-) -> CompileResult<Option<CodeAttribute>> {
+) -> ClassResult<Option<CodeAttribute>> {
     let this = match body.kind {
         BodyKind::Static => None,
         BodyKind::Instance => Some(StackValue::Class(source.lowered.ty)),
@@ -138,7 +137,7 @@ fn gen_body(
     let no_locals = MethodInfo::default();
     let info = body.info.unwrap_or(&no_locals);
     let mut g = Gen::new(lowering, source, info, this, body);
-    let into_diagnostic = |err: CodegenError| err.into_diagnostic(body.span);
+    let at_body = |err: CodegenError| err.at(body.span);
 
     let mut initializer_line = None;
     for statement in &body.statements {
@@ -161,11 +160,11 @@ fn gen_body(
             Statement::ConstructorCall(call) => {
                 g.mark_line(call.line);
                 g.gen_constructor_call(call, body)
-                    .map_err(|err| err.into_diagnostic(call.span))?;
+                    .map_err(|err| err.at(call.span))?;
             }
             Statement::Generated { line, operation } => {
                 g.mark_line(*line);
-                g.gen_operation(operation, body).map_err(into_diagnostic)?;
+                g.gen_operation(operation, body).map_err(at_body)?;
                 initializer_line = Some(*line);
             }
         }
@@ -187,7 +186,7 @@ fn gen_body(
         if let Some(line) = return_line {
             g.mark_line(line);
         }
-        g.emit_op(RETURN).map_err(into_diagnostic)?;
+        g.emit_op(RETURN).map_err(at_body)?;
     }
     g.finish().map(Some)
 }
@@ -310,12 +309,12 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
     }
 
     /// Assemble the body.
-    fn finish(self) -> CompileResult<CodeAttribute> {
+    fn finish(self) -> ClassResult<CodeAttribute> {
         debug_assert!(self.control_stack.is_empty());
         let assembled = self
             .emitter
             .finish()
-            .map_err(|err| CodegenError::from(err).into_diagnostic(self.span))?;
+            .map_err(|err| CodegenError::from(err).at(self.span))?;
         let mut code = CodeAttribute::new(
             assembled.max_stack,
             assembled.max_locals,
@@ -364,7 +363,7 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
 impl<'a, 'm: 'a> Gen<'a, 'm> {
     /// Emit the instance initializers of the class, which have the analysis `info`. Their locals
     /// follow the parameters of the constructor.
-    fn gen_instance_initializers(&mut self, info: &'a MethodInfo) -> CompileResult<()> {
+    fn gen_instance_initializers(&mut self, info: &'a MethodInfo) -> ClassResult<()> {
         let constructor_info = std::mem::replace(&mut self.info, info);
         let slots = vec![None; info.locals.len()];
         let constructor_slots = std::mem::replace(&mut self.slots, slots);
@@ -383,7 +382,7 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
 }
 
 impl<'m> Gen<'_, 'm> {
-    fn gen_initializer(&mut self, initializer: &Initializer<'m>) -> CompileResult<()> {
+    fn gen_initializer(&mut self, initializer: &Initializer<'m>) -> ClassResult<()> {
         match *initializer {
             Initializer::Field {
                 field,
@@ -393,7 +392,7 @@ impl<'m> Gen<'_, 'm> {
             } => {
                 self.mark_line(line);
                 self.gen_field_init(field, value)
-                    .map_err(|err| err.into_diagnostic(span))
+                    .map_err(|err| err.at(span))
             }
             Initializer::Block(block) => self.gen_block(&block.body),
         }

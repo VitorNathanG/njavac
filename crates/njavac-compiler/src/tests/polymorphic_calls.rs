@@ -22,7 +22,6 @@ static LIBRARY: LazyLock<Library> = LazyLock::new(|| {
             .method(NATIVE_VARARGS, "set", &of_objects("V"))
             .method(NATIVE_VARARGS, "compareAndSet", &of_objects("Z"))
             .method(PUBLIC | VARARGS, "plain", &of_objects("V")),
-        ClassSpec::new(PUBLIC | FINAL, "java/lang/Void"),
         ClassSpec::new(PUBLIC, "java/lang/Kept")
             .signed("<T:Ljava/lang/Object;>Ljava/lang/Object;")
             .method(PUBLIC | STATIC, "any", "()Ljava/lang/Kept;")

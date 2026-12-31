@@ -94,7 +94,7 @@ impl<'l> UsedClasses<'l> {
 
     fn get(&self, id: LibraryClassId) -> &UsedClass {
         let class = self.classes.get(id.index());
-        class.expect("the analysis has read the class")
+        class.expect("the class was read before")
     }
 
     pub(crate) fn record(&self, id: LibraryClassId) -> &ClassFileRecord {

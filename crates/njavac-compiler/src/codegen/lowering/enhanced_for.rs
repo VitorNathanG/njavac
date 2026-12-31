@@ -1,11 +1,10 @@
 //! Enhanced `for` statements.
 
-use super::super::CodegenError;
 use super::super::instruction::*;
 use super::super::ops::array_load_op;
+use super::super::{ClassResult, CodegenError};
 use super::{ControlScope, Gen};
 use crate::ast::EnhancedFor;
-use crate::diagnostic::CompileResult;
 use crate::primitive::PrimitiveType;
 use crate::span::Span;
 use crate::types::Type;
@@ -19,9 +18,9 @@ impl<'m> Gen<'_, 'm> {
         span: Span,
         statement: &'m EnhancedFor,
         immediate_label: Option<&'m str>,
-    ) -> CompileResult<()> {
-        let at_name = |err: CodegenError| err.into_diagnostic(statement.name.span);
-        let at_statement = |err: CodegenError| err.into_diagnostic(span);
+    ) -> ClassResult<()> {
+        let at_name = |err: CodegenError| err.at(statement.name.span);
+        let at_statement = |err: CodegenError| err.at(span);
         let line = self.exprs.first_line(statement.array);
         let given = self.given_array(statement.array);
         let array_type = Type::Array(given);

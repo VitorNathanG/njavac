@@ -1,6 +1,6 @@
 //! What the analysis tells about the statements of a program.
 
-use super::{ClosedResource, Jump, ResolvedInvocation, SwitchPlan, UseConversion};
+use super::{ClosedResource, Jump, SwitchPlan, UseConversion};
 use crate::ast::{ExprId, LocalDeclId, StatementId};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::source_type::ClassType;
@@ -15,8 +15,6 @@ pub(crate) struct StatementFacts {
     /// How the elements of the array of an enhanced `for` become values of its variable, if
     /// they change.
     pub(super) element_conversions: FxHashMap<LocalDeclId, UseConversion>,
-    /// The constructor that each `assert` statement calls, by its condition.
-    pub(super) assertion_errors: FxHashMap<ExprId, ResolvedInvocation>,
     /// The jumps of the `break` and `continue` statements.
     pub(super) jumps: FxHashMap<StatementId, Jump>,
     /// The `try` statements whose `finally` block cannot complete normally.
@@ -35,10 +33,6 @@ impl StatementFacts {
 
     pub(crate) fn closed_resource(&self, resource: LocalDeclId) -> &ClosedResource {
         &self.closed_resources[&resource]
-    }
-
-    pub(crate) fn assertion_error(&self, condition: ExprId) -> &ResolvedInvocation {
-        &self.assertion_errors[&condition]
     }
 
     pub(crate) fn switch_plan(&self, selector: ExprId) -> &SwitchPlan {

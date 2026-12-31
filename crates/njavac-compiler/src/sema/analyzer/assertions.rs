@@ -3,12 +3,7 @@
 use super::MethodAnalyzer;
 use crate::ast::{ExprArena, ExprId};
 use crate::diagnostic::SemaResult;
-use crate::library::{JAVA_LANG_ASSERTION_ERROR, JAVA_LANG_THROWABLE};
-use crate::primitive::PrimitiveType;
-use crate::sema::{Parameters, ResolvedInvocation};
-use crate::source_type::SourceType;
 use crate::span::Span;
-use crate::types::Type;
 
 impl MethodAnalyzer<'_, '_, '_> {
     /// Validate `assert condition : message;`.
@@ -21,38 +16,13 @@ impl MethodAnalyzer<'_, '_, '_> {
         exprs: &ExprArena,
     ) -> SemaResult<()> {
         self.validate_condition(condition, exprs, "assertion")?;
-        let mut parameters = Vec::new();
         if let Some(message) = message {
-            let ty = self.validate_expr_value(message, exprs)?;
+            self.validate_expr_value(message, exprs)?;
             self.leave_unchecked(message, exprs)?;
-            parameters.push(message_parameter(ty));
         }
-
-        let classes = self.class.classes;
-        let error = classes.class_type(JAVA_LANG_ASSERTION_ERROR)?;
-        // The code throws a value of this type.
-        classes.class_type(JAVA_LANG_THROWABLE)?;
-        let constructor =
-            ResolvedInvocation::constructor(classes, error, Parameters::declared_only(parameters));
-        self.expr_facts
-            .statements
-            .assertion_errors
-            .insert(condition, constructor);
         if !self.is_omitted && self.expr_facts.assertion_has_code(condition) {
             self.live_assertion.get_or_insert(span);
         }
         Ok(())
-    }
-}
-
-/// The parameter type of the constructor of `AssertionError` that takes a message of the type
-/// `ty`.
-fn message_parameter(ty: SourceType) -> Type {
-    match ty {
-        SourceType::Primitive(PrimitiveType::Byte | PrimitiveType::Short) => {
-            PrimitiveType::Int.into()
-        }
-        SourceType::Primitive(ty) => ty.into(),
-        _ => Type::object(),
     }
 }

@@ -27,8 +27,8 @@ use crate::classfile::{
     NestedClasses,
 };
 use crate::desugar::{EnclosingMethod, LoweredClass, LoweredField, Nest};
-use crate::diagnostic::{CompileResult, Diagnostic, UnitDiagnostic};
-use crate::library::{ACC_INTERFACE, InnerClassRecord};
+use crate::diagnostic::{CompileError, Diagnostic};
+use crate::library::{ACC_INTERFACE, InnerClassRecord, LibraryError};
 use crate::sema::{Analysis, CompileConstant, PrimitiveConstant};
 use crate::span::Span;
 use crate::types::ClassTable;
@@ -41,8 +41,8 @@ const ACC_SUPER: u16 = 0x0020;
 #[cfg(test)]
 pub(crate) use test_decoder::{DecodedInsn, decode_instructions_with_pc};
 
-/// Internal codegen failure convertible into `DiagnosticCode::CodegenError` at
-/// statement, method, or class boundaries where the source `Span` is known.
+/// Internal codegen failure, which gets its position at statement, method, or class boundaries
+/// where the source `Span` is known.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum CodegenError {
     MaxStackOverflow,
@@ -50,6 +50,32 @@ enum CodegenError {
     /// More instructions than the code of a method has bytes.
     TooManyInstructions,
     Classfile(ClassfileError),
+    /// The library lacks a class that the code needs, or cannot read it.
+    Library(Box<LibraryError>),
+}
+
+/// Why a class has no class file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ClassError {
+    Source(Diagnostic),
+    Library(Box<LibraryError>),
+}
+
+type ClassResult<T> = Result<T, ClassError>;
+
+impl ClassError {
+    fn in_unit(self, unit: usize) -> CompileError {
+        match self {
+            Self::Source(diagnostic) => CompileError::Source(diagnostic.in_unit(unit)),
+            Self::Library(error) => CompileError::Library(*error),
+        }
+    }
+}
+
+impl From<LibraryError> for CodegenError {
+    fn from(err: LibraryError) -> Self {
+        Self::Library(Box::new(err))
+    }
 }
 
 impl From<ClassfileError> for CodegenError {
@@ -65,13 +91,18 @@ impl fmt::Display for CodegenError {
             Self::TooManyLocals => write!(f, "method requires too many local slots"),
             Self::TooManyInstructions => write!(f, "method code exceeds 65535 bytes"),
             Self::Classfile(err) => err.fmt(f),
+            Self::Library(err) => err.fmt(f),
         }
     }
 }
 
 impl CodegenError {
-    fn into_diagnostic(self, span: Span) -> Diagnostic {
-        Diagnostic::codegen(span, self.to_string())
+    /// The error for the code at `span`. One of the library has no position.
+    fn at(self, span: Span) -> ClassError {
+        match self {
+            Self::Library(error) => ClassError::Library(error),
+            _ => ClassError::Source(Diagnostic::codegen(span, self.to_string())),
+        }
     }
 }
 
@@ -100,13 +131,13 @@ impl ClassPlan {
         self.unit
     }
 
-    pub fn into_class(self) -> Result<CompiledClass, UnitDiagnostic> {
+    pub fn into_class(self) -> Result<CompiledClass, CompileError> {
         let bytes = self
             .class_file
             .to_bytes(self.constant_pool)
             .map_err(|err| {
                 CodegenError::Classfile(err)
-                    .into_diagnostic(self.class_span)
+                    .at(self.class_span)
                     .in_unit(self.unit)
             })?;
         Ok(CompiledClass {
@@ -122,7 +153,7 @@ pub fn plan(
     program: &Program,
     analysis: &Analysis<'_>,
     classes: Vec<LoweredClass<'_>>,
-) -> Result<Vec<ClassPlan>, UnitDiagnostic> {
+) -> Result<Vec<ClassPlan>, CompileError> {
     assert_eq!(
         program.exprs.identity(),
         analysis.arena_identity(),
@@ -151,7 +182,7 @@ pub fn plan(
                 lowered,
             };
             plan_class(source, Rc::clone(&nested_classes))
-                .map_err(|diagnostic| diagnostic.in_unit(lowered.unit))
+                .map_err(|error| error.in_unit(lowered.unit))
         })
         .collect()
 }
@@ -159,7 +190,7 @@ pub fn plan(
 fn plan_class(
     source: ClassSource<'_>,
     nested_classes: Rc<NestedClasses>,
-) -> CompileResult<ClassPlan> {
+) -> ClassResult<ClassPlan> {
     let ClassSource {
         analysis, lowered, ..
     } = source;
@@ -1255,9 +1286,11 @@ mod tests {
     fn codegen_error_and_class_plan_map_limits_to_njc0001_with_exact_spans() {
         use crate::diagnostic::{DiagnosticCode, ErrorKind};
         use crate::span::Span;
+        use crate::test_library::source_error;
 
         let span = Span::new(10, 20);
-        let stack_diag = super::CodegenError::MaxStackOverflow.into_diagnostic(span);
+        let stack_error = super::CodegenError::MaxStackOverflow.at(span);
+        let stack_diag = source_error(stack_error.in_unit(0));
         assert_eq!(stack_diag.code, DiagnosticCode::CodegenError);
         assert_eq!(stack_diag.kind(), ErrorKind::SyntaxError);
         assert_eq!(stack_diag.span, span);
@@ -1281,7 +1314,7 @@ mod tests {
             class_plan.constant_pool.integer(val).unwrap();
             val += 1;
         }
-        let err = class_plan.into_class().unwrap_err().diagnostic;
+        let err = source_error(class_plan.into_class().unwrap_err());
         assert_eq!(err.code, DiagnosticCode::CodegenError);
         assert_eq!(err.kind(), ErrorKind::SyntaxError);
         assert_eq!(err.span, program.classes[0].name_span);

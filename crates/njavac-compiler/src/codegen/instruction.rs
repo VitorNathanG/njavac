@@ -365,11 +365,13 @@ pub(super) enum Instruction {
 /// One typed emission request. The physical `Instruction` remains compact in the
 /// assembler stream; values needed only for its stack transfer are consumed at
 /// the single emission chokepoint.
+#[derive(Clone)]
 pub(super) struct Emission {
     instruction: Instruction,
     transfer: EmissionTransfer,
 }
 
+#[derive(Clone)]
 pub(super) enum EmissionTransfer {
     Fixed,
     Push(StackValue),

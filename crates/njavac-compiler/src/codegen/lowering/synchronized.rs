@@ -1,13 +1,12 @@
 //! Lowering of `synchronized` statements (JLS 25 §14.19).
 
 use crate::ast::Synchronized;
-use crate::diagnostic::CompileResult;
 use crate::span::Span;
 use crate::types::Type;
 
-use super::super::CodegenError;
 use super::super::assembler::TryRange;
 use super::super::instruction::{DUP, Label, MONITORENTER, MONITOREXIT};
+use super::super::{ClassResult, CodegenError};
 use super::{Cleanup, Gen, stack_value};
 
 impl<'m> Gen<'_, 'm> {
@@ -18,16 +17,14 @@ impl<'m> Gen<'_, 'm> {
         span: Span,
         line: u32,
         statement: &'m Synchronized,
-    ) -> CompileResult<()> {
+    ) -> ClassResult<()> {
         let first_free = self.emitter.first_free_local();
         self.mark_line(line);
-        let lock = self
-            .gen_lock(statement)
-            .map_err(|err| err.into_diagnostic(span))?;
+        let lock = self.gen_lock(statement).map_err(|err| err.at(span))?;
         let mut range = self.gen_try_block(&statement.block, Some(Cleanup::Unlock { lock }))?;
         let end = self.new_label();
         self.gen_unlocks(&mut range, lock, statement.close_line, end)
-            .map_err(|err| err.into_diagnostic(span))?;
+            .map_err(|err| err.at(span))?;
         self.place_label(end);
         self.emitter.free_locals_from(first_free);
         Ok(())
@@ -59,7 +56,7 @@ impl<'m> Gen<'_, 'm> {
             self.emitter.pause_try(range);
             self.emit_goto(end)?;
         }
-        let throwable = Type::Class(self.throwable());
+        let throwable = Type::Class(self.throwable()?);
         let handler = self
             .emitter
             .start_handler(range, None, stack_value(throwable))?;

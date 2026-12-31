@@ -5,18 +5,19 @@
 //! has and what the methods contain: implicit constructors, instance initializers in constructors,
 //! `<clinit>`, bridge methods, and accessors. A body is a list of statements: those of the
 //! source, which stay in the syntax tree, and generated ones. The next stage also asks this
-//! one for the calls that compute a string concatenation when it reaches it, and whether code
-//! finds a local variable in its own body, in a constructor parameter or in a field. This stage
-//! knows no instructions, local slots, or reachability of bytecode, and reports no errors.
+//! one for the calls of library methods that a statement or expression needs, for those that
+//! compute a string concatenation, and whether code finds a local variable in its own body, in
+//! a constructor parameter or in a field. This stage knows no instructions, local slots, or
+//! reachability of bytecode, and reports no errors in the source.
 
-mod boxing;
 mod concat;
 mod generated;
+mod library_method;
 mod variable_place;
 
-pub(crate) use boxing::{boxing_call, unboxing_call};
 pub(crate) use concat::{ConcatCall, concat_calls};
-pub(crate) use generated::{Field, GeneratedField, Operation, Value};
+pub(crate) use generated::{Field, GeneratedField, Method, Operation, Value};
+pub(crate) use library_method::LibraryMethod;
 pub(crate) use variable_place::{VariablePlace, variable_place};
 
 use crate::ast::{
@@ -231,10 +232,10 @@ fn desugar_class<'a>(
     let mut methods = Vec::with_capacity(info.constructors.len() + info.methods.len() + 1);
     let mut instance_initializers = Vec::new();
     let mut static_initializers = Vec::new();
-    if let Some(status) = &info.assertion_status {
+    if let Some(field) = &info.assertion_field {
         let line = class.line;
         let outermost = analysis.classes().outermost(info.id);
-        let operation = generated::determine_assertion_status(class, outermost, status);
+        let operation = generated::determine_assertion_status(class, outermost, field);
         static_initializers.push(Statement::Generated { line, operation });
     }
 

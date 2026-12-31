@@ -1050,6 +1050,8 @@ pub(crate) fn standard_classes() -> Vec<ClassSpec> {
             .implements(&["java/io/Serializable"])
             .signed("<T:Ljava/lang/Object;>Ljava/lang/Object;Ljava/io/Serializable;")
             .method(PUBLIC, "getName", "()Ljava/lang/String;"),
+        ClassSpec::new(PUBLIC | FINAL, "java/util/Objects"),
+        ClassSpec::new(PUBLIC | FINAL, "java/lang/Void"),
         ClassSpec::new(PUBLIC | FINAL, "java/lang/Math")
             .field(PUBLIC | STATIC | FINAL, "PI", "D")
             .constant(Value::Double(3.5))

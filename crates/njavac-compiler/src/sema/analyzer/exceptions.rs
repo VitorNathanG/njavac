@@ -72,8 +72,6 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
             return Err(Diagnostic::semantic(exprs.span(statement.object), message).into());
         }
         self.leave_unchecked(statement.object, exprs)?;
-        // The code catches and throws values of this type.
-        self.class.classes.class_type(JAVA_LANG_THROWABLE)?;
         self.validate_block(&statement.block, exprs)
     }
 
@@ -136,8 +134,6 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         finally: &'m [Stmt],
         exprs: &ExprArena,
     ) -> SemaResult<bool> {
-        // The handler of the block names the class.
-        self.class.classes.class_type(JAVA_LANG_THROWABLE)?;
         let jumps_around = std::mem::take(&mut self.jumps);
         self.expr_facts.exceptions.begin_try_finally();
         let block_completes = self.validate_block(block, exprs)?;

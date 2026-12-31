@@ -1,14 +1,13 @@
 //! Lowering of `try` statements and of the jumps that leave them.
 
 use crate::ast::{CatchClause, ExprId, Stmt};
-use crate::diagnostic::CompileResult;
 use crate::source_type::ClassType;
 use crate::span::Span;
 use crate::types::Type;
 
-use super::super::CodegenError;
 use super::super::assembler::TryRange;
 use super::super::instruction::RETURN;
+use super::super::{ClassResult, CodegenError};
 use super::condition::block_emits_code;
 use super::{Cleanup, ControlScope, Gen, JumpTarget, stack_value};
 
@@ -21,7 +20,7 @@ impl<'m> Gen<'_, 'm> {
         span: Span,
         block: &'m [Stmt],
         catches: &'m [CatchClause],
-    ) -> CompileResult<()> {
+    ) -> ClassResult<()> {
         let range = self.gen_try_block(block, None)?;
         if range.is_empty() {
             return Ok(());
@@ -29,8 +28,7 @@ impl<'m> Gen<'_, 'm> {
         let end = self.new_label();
         for clause in catches {
             if self.emitter.is_reachable() {
-                self.emit_goto(end)
-                    .map_err(|err| err.into_diagnostic(span))?;
+                self.emit_goto(end).map_err(|err| err.at(span))?;
             }
             self.gen_catch(&range, clause)?;
         }
@@ -38,7 +36,7 @@ impl<'m> Gen<'_, 'm> {
         Ok(())
     }
 
-    fn gen_catch(&mut self, range: &TryRange, clause: &'m CatchClause) -> CompileResult<()> {
+    fn gen_catch(&mut self, range: &TryRange, clause: &'m CatchClause) -> ClassResult<()> {
         let first_free = self.emitter.first_free_local();
         let parameter = self.analysis.declared_local(clause.id);
         let ty = self.analysis.locals()[parameter].ty;
@@ -46,7 +44,7 @@ impl<'m> Gen<'_, 'm> {
         self.mark_line(clause.line);
         let slot = self
             .start_handler(range, Some(caught), ty)
-            .map_err(|err| err.into_diagnostic(clause.name.span))?;
+            .map_err(|err| err.at(clause.name.span))?;
         self.set_slot(parameter, slot);
         self.gen_stmts(&clause.block)?;
         self.emitter.free_locals_from(first_free);
@@ -61,7 +59,7 @@ impl<'m> Gen<'_, 'm> {
         span: Span,
         block: &'m [Stmt],
         finally: &'m [Stmt],
-    ) -> CompileResult<()> {
+    ) -> ClassResult<()> {
         if !block_emits_code(finally, self.analysis) {
             return self.gen_block(block);
         }
@@ -75,20 +73,19 @@ impl<'m> Gen<'_, 'm> {
         }
         let end = self.new_label();
         if self.emitter.is_reachable() {
-            self.emit_goto(end)
-                .map_err(|err| err.into_diagnostic(span))?;
+            self.emit_goto(end).map_err(|err| err.at(span))?;
         }
 
         let first_free = self.emitter.first_free_local();
-        let throwable = Type::Class(self.throwable());
+        let throwable = Type::Class(self.throwable().map_err(|err| err.at(span))?);
         let exception = self
             .start_handler(&range, None, throwable)
-            .map_err(|err| err.into_diagnostic(span))?;
+            .map_err(|err| err.at(span))?;
         self.gen_cleanup(cleanup)?;
         if self.emitter.is_reachable() {
             self.emit_load(exception, throwable)
                 .and_then(|()| self.emit_throw())
-                .map_err(|err| err.into_diagnostic(span))?;
+                .map_err(|err| err.at(span))?;
         }
         self.emitter.free_locals_from(first_free);
         self.place_label(end);
@@ -100,7 +97,7 @@ impl<'m> Gen<'_, 'm> {
         &mut self,
         block: &'m [Stmt],
         cleanup: Option<Cleanup<'m>>,
-    ) -> CompileResult<TryRange> {
+    ) -> ClassResult<TryRange> {
         let range = self.emitter.start_try();
         self.control_stack
             .push(ControlScope::Try { range, cleanup });
@@ -132,25 +129,22 @@ impl<'m> Gen<'_, 'm> {
 
     /// Emit a copy of the code for a way out. Copies of nested `finally` blocks multiply, so stop
     /// once the method is too large.
-    pub(super) fn gen_cleanup(&mut self, cleanup: Cleanup<'m>) -> CompileResult<()> {
+    pub(super) fn gen_cleanup(&mut self, cleanup: Cleanup<'m>) -> ClassResult<()> {
         if self.emitter.instruction_count() > usize::from(u16::MAX) {
-            return Err(CodegenError::TooManyInstructions.into_diagnostic(self.span));
+            return Err(CodegenError::TooManyInstructions.at(self.span));
         }
         match cleanup {
             Cleanup::Finally(finally) => self.gen_block(finally),
             Cleanup::Close(resource) => self.gen_close(resource),
-            Cleanup::Unlock { lock } => self
-                .emit_unlock(lock)
-                .map_err(|err| err.into_diagnostic(self.span)),
+            Cleanup::Unlock { lock } => self.emit_unlock(lock).map_err(|err| err.at(self.span)),
         }
     }
 
     /// Emit a `break` or `continue`.
-    pub(super) fn gen_jump(&mut self, span: Span, target: JumpTarget) -> CompileResult<()> {
+    pub(super) fn gen_jump(&mut self, span: Span, target: JumpTarget) -> ClassResult<()> {
         let left = self.leave_scopes(target.depth)?;
         if self.emitter.is_reachable() {
-            self.emit_goto(target.label)
-                .map_err(|err| err.into_diagnostic(span))?;
+            self.emit_goto(target.label).map_err(|err| err.at(span))?;
         }
         self.enter_scopes(left);
         Ok(())
@@ -162,17 +156,16 @@ impl<'m> Gen<'_, 'm> {
         span: Span,
         line: u32,
         value: Option<ExprId>,
-    ) -> CompileResult<()> {
+    ) -> ClassResult<()> {
         self.mark_line(line);
         let ty = self.return_type;
         if let Some(value) = value {
-            self.gen_value_as(value, ty)
-                .map_err(|err| err.into_diagnostic(span))?;
+            self.gen_value_as(value, ty).map_err(|err| err.at(span))?;
         }
         let first_free = self.emitter.first_free_local();
         let slot = if value.is_some() && self.runs_cleanup(0) {
             let slot = self.store_new_local(ty);
-            Some(slot.map_err(|err| err.into_diagnostic(span))?)
+            Some(slot.map_err(|err| err.at(span))?)
         } else {
             None
         };
@@ -183,7 +176,7 @@ impl<'m> Gen<'_, 'm> {
                     Some(_) => self.emit_return_value(ty),
                     None => self.emit_op(RETURN),
                 })
-                .map_err(|err| err.into_diagnostic(span))?;
+                .map_err(|err| err.at(span))?;
         }
         self.enter_scopes(left);
         self.emitter.free_locals_from(first_free);
@@ -207,7 +200,7 @@ impl<'m> Gen<'_, 'm> {
     /// Leave the control scopes from `depth` on and run their cleanups, until one cannot
     /// complete. Return the scopes that were left, from the innermost on. If there is no
     /// cleanup, leave no scope.
-    fn leave_scopes(&mut self, depth: usize) -> CompileResult<Vec<ControlScope<'m>>> {
+    fn leave_scopes(&mut self, depth: usize) -> ClassResult<Vec<ControlScope<'m>>> {
         let mut left = Vec::new();
         if !self.runs_cleanup(depth) {
             return Ok(left);

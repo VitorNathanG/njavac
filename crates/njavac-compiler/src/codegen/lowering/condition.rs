@@ -1,12 +1,11 @@
 use crate::ast::{CmpOp, ExprId, ExprKind, ForInit, LogOp, Stmt, StmtKind, UnaryOp};
-use crate::diagnostic::CompileResult;
 use crate::sema::{Analysis, BooleanFlow, PrimitiveConstant};
 use crate::span::Span;
 
-use super::super::CodegenError;
 use super::super::instruction::*;
 use super::super::ops::*;
 use super::super::stack::StackTy;
+use super::super::{ClassResult, CodegenError};
 use super::Gen;
 
 impl<'m> Gen<'_, 'm> {
@@ -23,7 +22,7 @@ impl<'m> Gen<'_, 'm> {
         cond: ExprId,
         then_stmt: &'m Stmt,
         else_stmt: Option<&'m Stmt>,
-    ) -> CompileResult<()> {
+    ) -> ClassResult<()> {
         let flow = self.analysis.boolean_flow(cond);
         if let Some(taken) = flow.code_free() {
             let arm = if taken { Some(then_stmt) } else { else_stmt };
@@ -37,12 +36,12 @@ impl<'m> Gen<'_, 'm> {
         match flow {
             BooleanFlow::Always(true) => {
                 self.gen_branch(cond, None, false)
-                    .map_err(|err| err.into_diagnostic(stmt_span))?;
+                    .map_err(|err| err.at(stmt_span))?;
                 self.gen_stmt(then_stmt)?;
             }
             BooleanFlow::Always(false) => {
                 self.gen_branch(cond, None, true)
-                    .map_err(|err| err.into_diagnostic(stmt_span))?;
+                    .map_err(|err| err.at(stmt_span))?;
                 if let Some(els) = else_stmt {
                     self.gen_stmt(els)?;
                 }
@@ -52,17 +51,16 @@ impl<'m> Gen<'_, 'm> {
                 if let Some(els) = else_stmt.filter(|arm| stmt_emits_code(arm, self.analysis)) {
                     let else_label = self.new_label();
                     self.gen_branch(cond, Some(else_label), false)
-                        .map_err(|err| err.into_diagnostic(stmt_span))?;
+                        .map_err(|err| err.at(stmt_span))?;
                     self.gen_stmt(then_stmt)?;
                     if self.emitter.is_reachable() {
-                        self.emit_goto(end_label)
-                            .map_err(|err| err.into_diagnostic(stmt_span))?;
+                        self.emit_goto(end_label).map_err(|err| err.at(stmt_span))?;
                     }
                     self.place_label(else_label);
                     self.gen_stmt(els)?;
                 } else {
                     self.gen_branch(cond, Some(end_label), false)
-                        .map_err(|err| err.into_diagnostic(stmt_span))?;
+                        .map_err(|err| err.at(stmt_span))?;
                     self.gen_stmt(then_stmt)?;
                 }
                 self.place_label(end_label);

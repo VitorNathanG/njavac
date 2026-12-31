@@ -78,8 +78,8 @@ use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::java_string::JavaString;
 use crate::library::{
     ACC_ABSTRACT, ACC_FINAL, ACC_NATIVE, ACC_STATIC, ACC_SYNCHRONIZED, ACC_TRANSIENT, ACC_VARARGS,
-    ACC_VOLATILE, Access, Body, DeclaredException, FieldRecord, JAVA_LANG_CLASS, Library,
-    LibraryError, MethodRecord, Selection,
+    ACC_VOLATILE, Access, Body, DeclaredException, FieldRecord, Library, LibraryError,
+    MethodRecord, Selection,
 };
 use crate::primitive::PrimitiveType;
 use crate::source_type::{
@@ -1012,14 +1012,6 @@ struct Jump {
     is_continue: bool,
 }
 
-/// How a class with assertions keeps whether they are disabled.
-pub(crate) struct AssertionStatus {
-    /// `Class.desiredAssertionStatus`.
-    pub(crate) desired: ResolvedInvocation,
-    /// The name of the synthetic field that is true if they are.
-    pub(crate) field: String,
-}
-
 /// How a `try` statement closes its resource.
 pub(crate) struct ClosedResource {
     pub(crate) ty: Type,
@@ -1108,7 +1100,11 @@ impl ResolvedInvocation {
     }
 
     /// The call of a constructor of `class`.
-    fn constructor(classes: &ClassTable<'_>, class: ClassType, parameters: Parameters) -> Self {
+    pub(crate) fn constructor(
+        classes: &ClassTable<'_>,
+        class: ClassType,
+        parameters: Parameters,
+    ) -> Self {
         Self {
             mode: InvocationMode::Special,
             owner: class.into(),
@@ -1359,8 +1355,9 @@ pub(crate) struct ClassAnalysis {
     /// The captured variables in the order of the constructor parameters.
     pub(crate) captured: Vec<CapturedVariable>,
     pub(crate) clinit: Option<MethodInfo>,
-    /// Present if an `assert` statement of the class can have code.
-    pub(crate) assertion_status: Option<AssertionStatus>,
+    /// The name of the synthetic field that is true if assertions are disabled. Present if an
+    /// `assert` statement of the class can have code.
+    pub(crate) assertion_field: Option<String>,
 }
 
 /// The leftmost name of a purely dotted chain such as `a.b.c`.
@@ -1570,7 +1567,7 @@ fn analyze_classes(program: &Program, classes: &ClassTable<'_>) -> Result<Analyz
                 outer_field,
                 captured,
                 clinit: bodies.clinit,
-                assertion_status: bodies.assertion_status,
+                assertion_field: bodies.assertion_field,
             }
         })
         .collect();
@@ -1849,7 +1846,7 @@ struct ClassBodies {
     /// The declared constructors in textual order, or the implicit one.
     constructors: Vec<AnalyzedConstructor>,
     methods: Vec<MethodInfo>,
-    assertion_status: Option<AssertionStatus>,
+    assertion_field: Option<String>,
 }
 
 /// Refuse an assertion in an instance method of an interface with initializers. The method can
@@ -1972,23 +1969,13 @@ fn analyze_class_bodies(
         .chain(constructors.iter().map(AnalyzedConstructor::body))
         .chain(&methods)
         .any(|body| body.live_assertion.is_some());
-    let assertion_status = if has_assertions {
-        let classes = context.classes;
-        let desired = ResolvedInvocation::new(
-            classes,
-            InvocationMode::Virtual,
-            classes.class_type(JAVA_LANG_CLASS)?,
-            "desiredAssertionStatus",
-            Vec::new(),
-            PrimitiveType::Boolean.into(),
-        );
-        let field = assertion_field(classes, id)?;
-        Some(AssertionStatus { desired, field })
+    let assertion_field = if has_assertions {
+        Some(assertion_field(context.classes, id)?)
     } else {
         None
     };
     Ok(ClassBodies {
-        assertion_status,
+        assertion_field,
         clinit,
         instance_init,
         anonymous_header: None,

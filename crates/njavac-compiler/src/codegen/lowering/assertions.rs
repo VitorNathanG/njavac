@@ -5,6 +5,7 @@ use super::super::instruction::*;
 use super::Gen;
 use super::variable::FieldReference;
 use crate::ast::ExprId;
+use crate::desugar::LibraryMethod;
 use crate::primitive::PrimitiveType;
 use crate::sema::BooleanFlow;
 use crate::source_type::ClassType;
@@ -27,11 +28,11 @@ impl Gen<'_, '_> {
             unreachable!("the emitted class is one of the source")
         };
         let class = &self.analysis.class_analyses()[class.index()];
-        let status = class.assertion_status.as_ref();
-        let status = status.expect("the class has the status, which is read");
+        let name = class.assertion_field.as_deref();
+        let name = name.expect("the class has the field, which is read");
         self.emit_get(FieldReference {
             owner: self.this_class,
-            name: &status.field,
+            name,
             ty: PrimitiveType::Boolean.into(),
             is_static: true,
         })?;
@@ -43,7 +44,10 @@ impl Gen<'_, '_> {
         }
         if flow != BooleanFlow::Always(true) {
             self.mark_line(line);
-            let constructor = self.analysis.statements().assertion_error(condition);
+            let constructor = LibraryMethod::AssertionError {
+                message: message.map(|it| self.analysis.expr_type(it)),
+            };
+            let constructor = constructor.call(self.analysis.classes())?;
             let class = constructor.constructed_class();
             let index = self.class_index(Type::Class(class))?;
             self.emitter.emit(Emission::new_object(index, class))?;
@@ -51,7 +55,7 @@ impl Gen<'_, '_> {
             if let Some(message) = message {
                 self.gen_value(message)?;
             }
-            self.emit_constructor_call(constructor)?;
+            self.emit_constructor_call(&constructor)?;
             self.emit_throw()?;
         }
         self.place_label(end);
