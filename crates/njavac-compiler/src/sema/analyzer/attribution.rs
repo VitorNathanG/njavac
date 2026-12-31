@@ -780,6 +780,17 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.take_unchecked(expr, Type::object(), exprs)
     }
 
+    /// Whether `expr`, without parentheses around it, is an array of a type variable that a call
+    /// with variable arity can have created with only the class of the leftmost bound (JLS 25
+    /// §15.12.4.2), and has a cast that needs another class.
+    fn is_cast_created_array(&self, expr: ExprId) -> Result<bool, LibraryError> {
+        let value = self.expr_facts.member_values.get(&expr);
+        let ty = self.expr_facts.expr_type(expr);
+        Ok(value.is_some_and(|it| it.cast.is_some())
+            && ty.is_array()
+            && self.leftmost_erasure(ty)?.is_some())
+    }
+
     /// Decide the cast of `array`, of the type `ty`, for a use that needs no class of its elements. A
     /// value that can lack the class of its type is then used as any array of references, and one of
     /// a type variable as its erasure.
@@ -810,6 +821,21 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         if self.expr_facts.member_values.is_empty() {
             return Ok(false);
         }
+        self.take_unchecked_operand(expr, target, None, exprs)
+    }
+
+    /// The function `take_unchecked` for `expr` or an operand in it. If `is_merged` is known, a
+    /// conditional expression gives the operand a type that does not tell the leftmost bound of a
+    /// type variable. An array with only the class of that bound can then lack the class of the
+    /// type. An element is cast to that class where a use needs it, so `is_merged` is false if the
+    /// code cannot access it.
+    fn take_unchecked_operand(
+        &mut self,
+        expr: ExprId,
+        target: Type,
+        is_merged: Option<bool>,
+        exprs: &ExprArena,
+    ) -> Result<bool, LibraryError> {
         let inner = exprs.unwrap_parens(expr);
         if let ExprKind::Conditional {
             then_expr,
@@ -818,14 +844,24 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         } = exprs[inner]
             && self.expr_facts.is_ref_conditional(inner)
         {
-            let is_left = self.take_unchecked(then_expr, target, exprs)?;
-            let is_left = self.take_unchecked(else_expr, target, exprs)? || is_left;
+            let is_merged = match is_merged {
+                None if !self.gives_operand(inner) => {
+                    let ty = self.expr_facts.expr_type(inner).erasure(self.class.classes);
+                    Some(self.class.is_accessible_erasure(ty)?)
+                }
+                outer => outer,
+            };
+            let mut is_left = false;
+            for arm in [then_expr, else_expr] {
+                is_left |= self.take_unchecked_operand(arm, target, is_merged, exprs)?;
+            }
             if is_left {
                 self.expr_facts.merged_types.insert(inner, target);
             }
             return Ok(is_left);
         }
-        let is_left = self.can_lack_class(inner, exprs);
+        let is_left = self.can_lack_class(inner, exprs)
+            || is_merged == Some(true) && self.is_cast_created_array(inner)?;
         if is_left {
             self.take(inner, target, exprs)?;
         }
@@ -3634,7 +3670,18 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let has_type =
             self.take(then_expr, target, exprs)? && self.take(else_expr, target, exprs)?;
         if has_type {
-            self.expr_facts.merged_types.insert(expr, target);
+            // An operand without a cast can give the type of the expression, a more specific one.
+            let classes = self.class.classes;
+            let own = self.expr_facts.expr_type(expr).erasure(classes);
+            let mut has_own = is_erased_subtype(classes, own, target)?;
+            for arm in [then_expr, else_expr] {
+                let arm = exprs.unwrap_parens(arm);
+                let is_null = self.expr_facts.expr_type(arm) == SourceType::Null;
+                let given = || self.expr_facts.given_type(arm, classes);
+                has_own = has_own && (is_null || is_erased_subtype(classes, given(), own)?);
+            }
+            let given = if has_own { own } else { target };
+            self.expr_facts.merged_types.insert(expr, given);
         }
         Ok(has_type)
     }

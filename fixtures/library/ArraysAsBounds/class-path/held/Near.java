@@ -8,6 +8,19 @@ public class Near<A, T extends A> {
         return value;
     }
 
+    @SafeVarargs
+    public final T[] all(T... items) {
+        return items;
+    }
+
+    public static Near<Integer, ? extends Number> integers() {
+        return new Near<Integer, Integer>();
+    }
+
+    public static Near<Integer, ? extends Comparable<Integer>> comparables() {
+        return new Near<Integer, Integer>();
+    }
+
     public static Near<Number[], ? extends Integer[]> numbers() {
         Near<Number[], Integer[]> near = new Near<>();
         near.value = new Integer[] {7, 8};

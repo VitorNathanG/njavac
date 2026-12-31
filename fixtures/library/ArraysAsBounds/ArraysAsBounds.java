@@ -75,6 +75,13 @@ public class ArraysAsBounds {
         System.out.println(Held.integers().kind(null, null));
         System.out.println(Held.grid().kind());
 
+        for (Object item : Near.integers().all(null, null)) {
+            System.out.println(item);
+        }
+        System.out.println(Near.integers().all(null, null, null).clone().length);
+        System.out.println(Near.comparables().all(null, null)[1]);
+        System.out.println((isEmpty ? Near.integers().all(null, null) : new Integer[1]).length);
+
         try {
             System.out.println(Held.wrong().get().length);
         } catch (ClassCastException e) {

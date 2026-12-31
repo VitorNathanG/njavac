@@ -98,8 +98,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         };
         let upper = self.class.classes.upper(ty);
         let intersection = upper.as_intersection();
-        // Each method of an array, apart from `clone`, is one of `Object`.
+        // A class among the bounds is the leftmost one in each declaration (JLS 25 §4.4), and gives
+        // a value its type. Each method of an array, apart from `clone`, is one of `Object`.
         let bounds = self.written_bounds(ty)?;
+        let bounds = bounds.filter(|it| !it.iter().any(|&it| self.is_below_object(it)));
         let class_of_each = |it: Vec<UpperType>| it.into_iter().map(UpperType::as_class).collect();
         let bounds: Option<Vec<ClassUse>> = bounds.and_then(class_of_each);
         let part = match (bounds, intersection) {
@@ -133,8 +135,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// The erasures of the bounds of the type variable that `ty` is or has as array element, as they
-    /// are written, if they are known and only `Object`, interfaces, or arrays. A class among the
-    /// bounds is the leftmost one in each declaration (JLS 25 §4.4), and gives a value its type.
+    /// are written, if they are known.
     fn written_bounds(&self, ty: SourceType) -> Result<Option<Vec<UpperType>>, LibraryError> {
         if !ty.is_of_type_variable() {
             return Ok(None);
@@ -143,25 +144,36 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let Some((capture, position)) = classes.types().captured_variable(ty) else {
             return Ok(None);
         };
-        let bounds = type_or_reason(written_erasures(classes, &capture, position))?.ok();
-        let is_class = |it: &UpperType| {
-            let class = it.as_class().map(|it| it.class);
-            class.is_some_and(|it| it != ClassType::Object && !is_interface(classes, it))
-        };
-        Ok(bounds.filter(|it| !it.iter().any(is_class)))
+        Ok(type_or_reason(written_erasures(classes, &capture, position))?.ok())
     }
 
-    /// The erasure of `ty`, a type variable or an array of one (JLS 25 §4.6), if not only the
-    /// leftmost bound gives a value its type, and the code can access that bound. A value of a type
-    /// variable with an array as a bound is that array. An array of such values from a call with
-    /// variable arity has only the class of the leftmost bound (§15.12.4.2).
+    /// Whether `ty` is a class other than `Object`, and no interface or array.
+    fn is_below_object(&self, ty: UpperType) -> bool {
+        ty.as_class().is_some_and(|it| {
+            it.class != ClassType::Object && !is_interface(self.class.classes, it.class)
+        })
+    }
+
+    /// The erasure of `ty`, a type variable or an array of one (JLS 25 §4.6), if another bound than
+    /// the leftmost one gives a value its type, and the code can access the leftmost one. A value
+    /// of a type variable with a class or an array among its bounds has that type.
+    ///
+    /// An array of such values from a call with variable arity has only the class of the leftmost
+    /// bound (§15.12.4.2). If that is an interface beside a class, the array can have either,
+    /// because it must fit the descriptor of the method. The type is then an array of `Object`.
     pub(super) fn leftmost_erasure(&self, ty: SourceType) -> Result<Option<Type>, LibraryError> {
-        match self.written_bounds(ty)?.as_deref() {
-            Some(bounds) if ty.is_array() || !bounds.iter().any(|it| it.is_array()) => {
-                self.leftmost_of(bounds[0], ty)
-            }
-            _ => Ok(None),
-        }
+        let Some(bounds) = self.written_bounds(ty)? else {
+            return Ok(None);
+        };
+        let has_class = bounds.iter().any(|&it| self.is_below_object(it));
+        let leftmost = if !ty.is_array() && (has_class || bounds.iter().any(|it| it.is_array())) {
+            return Ok(None);
+        } else if has_class && !self.is_below_object(bounds[0]) {
+            UpperType::object()
+        } else {
+            bounds[0]
+        };
+        self.leftmost_of(leftmost, ty)
     }
 
     /// The function `leftmost_erasure` for a type with the bound `leftmost`.

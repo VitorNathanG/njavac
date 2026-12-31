@@ -632,6 +632,10 @@ fn a_class_among_the_bounds_gives_a_value_its_type() {
         "class p/Base
            protected guard()I
            open()I
+         package class p/Hidden : p/Base
+         class p/Seen : p/Hidden
+         class Veil = <T:Lp/Hidden;>{O}
+           all()[Lp/Hidden; = ()[TT;
          interface Right
            m()I
          class Box = <T:{O}>{O}
@@ -639,8 +643,11 @@ fn a_class_among_the_bounds_gives_a_value_its_type() {
            all()[{O} = ()[TT;
          class Own : Box = <T:LX;>LBox<TT;>;
            field item LX; = TT;
-           field items [LX; = [TT;
+         class Low : Box = <T:Lp/Seen;>LBox<TT;>;
          class Use
+           static hiddens()[Lp/Hidden;
+           static low()LLow; = ()LLow<+LRight;>;
+           static veil()LVeil; = ()LVeil<+Lp/Base;>;
            static own()LOwn; = ()LOwn<+Lp/Base;>;
            static right()LOwn; = ()LOwn<+LRight;>;",
     );
@@ -665,14 +672,68 @@ fn a_class_among_the_bounds_gives_a_value_its_type() {
             "(true ? Use.right().item : null).m();",
             &["checkcast Right", "interface Right.m"],
         ),
-        ("int n = Use.right().items.length;", &[]),
-        ("Use.right().items.clone();", &["virtual [LX;.clone"]),
+        // An array from a call with variable arity can have only the class of the leftmost bound.
+        (
+            "Use.own().all().clone();",
+            &["checkcast [Lp/Base;", "virtual [Lp/Base;.clone"],
+        ),
+        // Beside an interface as that bound, it can have the class of either.
         (
             "Use.right().all().clone();",
-            &["checkcast [LX;", "virtual [LX;.clone"],
+            &["virtual [Ljava/lang/Object;.clone"],
+        ),
+        (
+            "(c ? Use.own().all() : null)[0].guard();",
+            &[
+                "getstatic X.c",
+                "checkcast [Lp/Base;",
+                "checkcast X",
+                "virtual X.guard",
+            ],
+        ),
+        // The type of the conditional expression does not tell the leftmost bound.
+        (
+            "int n = (c ? Use.right().all() : new Right[1]).length;",
+            &["getstatic X.c"],
+        ),
+        (
+            "int n = (true ? (true ? Use.own().all() : null) : new X[1]).length;",
+            &[],
+        ),
+        (
+            "(c ? Use.own().all() : Use.right().all())[0].open();",
+            &["getstatic X.c", "checkcast X", "virtual X.open"],
+        ),
+        // An element is checked by its own class.
+        (
+            "boolean is = (c ? Use.own().all() : new X[1])[0] instanceof X;",
+            &["getstatic X.c", "instanceof X"],
+        ),
+        // The class file gives the array, whose class the code cannot name. The first statement has
+        // a cast, without which no cast is decided in the method.
+        (
+            "int n = Use.own().all().length; Object o = (true ? Use.veil().all() : null)[0];",
+            &["checkcast [Lp/Base;"],
+        ),
+        (
+            "Object o = (c ? (c ? Use.low().all() : new p.Seen[1]) : Use.hiddens())[0];",
+            &["getstatic X.c", "getstatic X.c", "checkcast [Lp/Seen;"],
+        ),
+        (
+            "Object o = (c ? (c ? Use.low().all() : Use.hiddens()) : new p.Base[1])[0];",
+            &["getstatic X.c", "getstatic X.c"],
+        ),
+        (
+            "(c ? Use.own().all() : new p.Base[1]).clone();",
+            &[
+                "getstatic X.c",
+                "checkcast [Lp/Base;",
+                "virtual [Lp/Base;.clone",
+            ],
         ),
     ] {
-        let source = format!("class X extends p.Base {{ void f() {{ {code} }} }}");
+        let source =
+            format!("class X extends p.Base {{ static boolean c; void f() {{ {code} }} }}");
         assert_eq!(uses(&library, &source), expected, "{code}");
     }
 }
@@ -680,16 +741,9 @@ fn a_class_among_the_bounds_gives_a_value_its_type() {
 /// The casts and calls in `source`, without the calls that only give a value of `Use`.
 fn uses(library: &Library, source: &str) -> Vec<String> {
     let is_source = |it: &&String| {
-        [
-            "Use.",
-            ".get:",
-            ".all:",
-            ".item:",
-            ".items:",
-            "p/Base.<init>",
-        ]
-        .iter()
-        .any(|part| it.contains(part))
+        ["Use.", ".get:", ".all:", ".item:", "p/Base.<init>"]
+            .iter()
+            .any(|part| it.contains(part))
     };
     references(library, source)
         .iter()

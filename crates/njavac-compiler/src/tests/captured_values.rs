@@ -790,7 +790,7 @@ fn a_value_is_cast_to_its_type() {
         ),
         (
             "Right r = (c ? u.both().array().clone() : u.rightArray())[0];",
-            &["[LRight;"],
+            &["[Ljava/lang/Object;", "Right"],
         ),
         ("Left l = (Left) (c ? u.secrets().get() : null);", &["Left"]),
         // Each operand has the inaccessible interface.
