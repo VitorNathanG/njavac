@@ -576,17 +576,7 @@ impl<'a, 'm> Gen<'a, 'm> {
         call: &ResolvedCall,
         args: &[ExprId],
     ) -> Result<(), CodegenError> {
-        self.gen_arguments_after(0, call, args)
-    }
-
-    /// Evaluate the arguments of a call of which the first `passed` are on the stack already.
-    fn gen_arguments_after(
-        &mut self,
-        passed: usize,
-        call: &ResolvedCall,
-        args: &[ExprId],
-    ) -> Result<(), CodegenError> {
-        let mut parameters = &call.invocation().parameter_types()[passed..];
+        let mut parameters = call.invocation().parameter_types();
         let packed = call.arguments().array();
         if packed.is_some() {
             parameters = &parameters[..parameters.len() - 1];
@@ -643,9 +633,7 @@ impl<'a, 'm> Gen<'a, 'm> {
                 self.emit_op(SWAP)?;
             }
         }
-        // The constructor of an anonymous class has a parameter for the qualifier.
-        let is_argument = new_object.qualifier.is_some() && new_object.body.is_some();
-        self.gen_arguments_after(usize::from(is_argument), call, &new_object.args)?;
+        self.gen_arguments(call, &new_object.args)?;
         self.emit_constructor_call(constructor)
     }
 

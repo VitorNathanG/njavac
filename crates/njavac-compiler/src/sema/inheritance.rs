@@ -631,7 +631,7 @@ impl<'a> Inheritance<'a> {
     ) -> SemaResult<()> {
         let (name, descriptor) = (&member.method.name, &other.method.descriptor);
         let is_known =
-            |it: &Bridge| it.method.member() == name && it.method.descriptor() == descriptor;
+            |it: &Bridge| it.method.member() == name && it.method.method_descriptor() == descriptor;
         if *descriptor == member.method.descriptor
             || bridges.iter().any(is_known)
             || self.is_run_by_superclass(member, other)

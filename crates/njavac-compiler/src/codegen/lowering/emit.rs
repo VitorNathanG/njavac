@@ -15,7 +15,7 @@ use crate::types::Type;
 
 use super::super::instruction::*;
 use super::super::ops::*;
-use super::{Gen, parameter_values, stack_value, stack_value_or_void};
+use super::{Gen, stack_value, stack_value_or_void};
 
 impl<'m> Gen<'_, 'm> {
     // -------- emitters --------
@@ -397,19 +397,28 @@ impl<'m> Gen<'_, 'm> {
         Ok(())
     }
 
-    /// Intern the method or constructor that `invocation` selects.
-    pub(super) fn methodref(
+    /// Intern the method or constructor that `invocation` selects. The result is its index and
+    /// the values that it takes from the stack for its parameters.
+    ///
+    /// Outside `emit_method_call` and `emit_constructor_call`, which can become part of functions
+    /// whose stack frame repeats for nested calls.
+    #[inline(never)]
+    fn callee(
         &mut self,
         invocation: &ResolvedInvocation,
-    ) -> Result<u16, CodegenError> {
+    ) -> Result<(u16, Vec<StackValue>), CodegenError> {
+        let parameters = self.analysis.parameters(invocation);
         let owner = invocation.owner().internal_name(self.analysis.classes());
-        let (member, descriptor) = (invocation.member(), invocation.descriptor());
+        let member = invocation.member();
+        let descriptor = self.analysis.descriptor(invocation, &parameters);
         let pool = &mut self.lowering.cp;
-        Ok(if invocation.has_interface_owner() {
-            pool.interface_methodref(&owner, member, descriptor)?
+        let index = if invocation.has_interface_owner() {
+            pool.interface_methodref(&owner, member, &descriptor)?
         } else {
-            pool.methodref(&owner, member, descriptor)?
-        })
+            pool.methodref(&owner, member, &descriptor)?
+        };
+        let values = parameters.types().iter().copied().map(stack_value);
+        Ok((index, values.collect()))
     }
 
     /// Call a method whose object and arguments are on the stack.
@@ -417,7 +426,7 @@ impl<'m> Gen<'_, 'm> {
         &mut self,
         invocation: &ResolvedInvocation,
     ) -> Result<(), CodegenError> {
-        let method = self.methodref(invocation)?;
+        let (method, parameters) = self.callee(invocation)?;
         let mode = invocation.mode();
         let opcode = match mode {
             InvocationMode::Static => INVOKESTATIC,
@@ -431,7 +440,7 @@ impl<'m> Gen<'_, 'm> {
             opcode,
             method,
             receiver,
-            parameter_values(invocation),
+            parameters,
             stack_value_or_void(invocation.return_type()),
         ))?;
         Ok(())
@@ -491,8 +500,7 @@ impl<'m> Gen<'_, 'm> {
         constructor: &ResolvedInvocation,
     ) -> Result<(), CodegenError> {
         let class = constructor.constructed_class();
-        let index = self.methodref(constructor)?;
-        let parameters = parameter_values(constructor);
+        let (index, parameters) = self.callee(constructor)?;
         self.emitter
             .emit(Emission::construct(index, class, parameters))?;
         Ok(())

@@ -5,9 +5,9 @@ use super::super::instruction::*;
 use super::super::stack::StackValue;
 use super::Gen;
 use super::variable::{FieldReference, SelectedField};
-use crate::desugar::{Body, Field, GeneratedField, Operation, Parameter, Value};
+use crate::desugar::{Body, BodyKind, Field, GeneratedField, Operation, Value};
 use crate::library::{ACC_STATIC, JAVA_LANG_CLASS};
-use crate::sema::InvocationMode;
+use crate::sema::{InvocationMode, ParameterIndex};
 use crate::source_type::ClassType;
 use crate::types::Type;
 
@@ -99,21 +99,13 @@ impl<'m> Gen<'_, 'm> {
     /// Load a parameter of the method with `body`.
     pub(super) fn emit_parameter(
         &mut self,
-        parameter: Parameter,
+        parameter: ParameterIndex,
         body: &Body<'_>,
     ) -> Result<(), CodegenError> {
-        let (slot, ty) = match parameter {
-            Parameter::Outer => {
-                let outer = body.outer.map(|it| Type::Class(ClassType::Source(it)));
-                (
-                    self.outer_slot,
-                    outer.expect("the method has the parameter"),
-                )
-            }
-            Parameter::Declared(index) => (self.slots[index], body.parameters[index]),
-            Parameter::Captured(index) => (Some(self.captured_slots[index]), body.captured[index]),
-        };
-        self.emit_load(slot.expect("a parameter has a slot"), ty)
+        let this = usize::from(body.kind != BodyKind::Static);
+        let slot = this + body.parameters.slots_before(parameter);
+        let slot = u16::try_from(slot).expect("a method has at most 255 parameter slots");
+        self.emit_load(slot, body.parameters.ty(parameter))
     }
 
     fn generated_reference(&self, field: &Field<'m>) -> FieldReference<'m> {

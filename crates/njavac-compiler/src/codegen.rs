@@ -1603,7 +1603,10 @@ mod tests {
             analysis.expr_primitive_constant(init_expr),
             Some(PrimitiveConstant::Int(1))
         );
-        assert_eq!(analysis.call(call_expr).invocation().descriptor(), "(I)V");
+        assert_eq!(
+            analysis.call(call_expr).invocation().method_descriptor(),
+            "(I)V"
+        );
 
         let class_plan = single_plan(&program, &analysis);
         let code = main_code(class_plan);

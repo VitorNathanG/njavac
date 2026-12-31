@@ -14,9 +14,7 @@ mod generated;
 
 pub(crate) use boxing::{boxing_call, unboxing_call};
 pub(crate) use concat::{ConcatCall, concat_calls};
-pub(crate) use generated::{Field, GeneratedField, Operation, Parameter, Value};
-
-use std::ops::Range;
+pub(crate) use generated::{Field, GeneratedField, Operation, Value};
 
 use crate::ast::{
     Class, ClassMember, ConstructorDecl, ExprId, FieldDecl, InitializerBlock, MethodBody,
@@ -24,8 +22,9 @@ use crate::ast::{
 };
 use crate::library::{ACC_BRIDGE, ACC_FINAL, ACC_MANDATED, ACC_PRIVATE, ACC_STATIC, ACC_SYNTHETIC};
 use crate::sema::{
-    Accessor, Analysis, Bridge, ClassAnalysis, ConstructorCall, ConstructorInfo, EnclosingInstance,
-    FieldInfo, InvocationMode, MethodHeader, MethodInfo, ResolvedCall, ResolvedInvocation,
+    Accessor, Analysis, Bridge, ClassAnalysis, ConstructorCall, ConstructorInfo, FieldInfo,
+    InvocationMode, MethodHeader, MethodInfo, ParameterIndex, ParameterRole, Parameters,
+    ResolvedCall, ResolvedInvocation,
 };
 use crate::source_type::{ClassId, SourceType};
 use crate::span::Span;
@@ -66,14 +65,11 @@ pub(crate) struct LoweredMethod<'a> {
     pub(crate) body: Option<Body<'a>>,
 }
 
+static NO_PARAMETERS: Parameters = Parameters::NONE;
+
 pub(crate) struct Body<'a> {
     pub(crate) kind: BodyKind,
-    /// The class of the enclosing instance that a constructor of an inner class takes before
-    /// `parameters`.
-    pub(crate) outer: Option<ClassId>,
-    pub(crate) parameters: &'a [Type],
-    /// The types of the captured variables that a constructor takes after `parameters`.
-    pub(crate) captured: &'a [Type],
+    pub(crate) parameters: &'a Parameters,
     pub(crate) return_type: Type,
     /// The analysis of the body. None for a bridge or an accessor, and for a `<clinit>` without
     /// initializers in the source.
@@ -108,8 +104,7 @@ pub(crate) enum Statement<'a> {
 /// The call of the constructor that initializes `this`.
 pub(crate) struct ConstructorCallStatement<'a> {
     pub(crate) call: &'a ResolvedCall,
-    /// The enclosing instance in `qualifier.super(args)`.
-    pub(crate) qualifier: Option<ExprId>,
+    pub(crate) qualifier: Option<ConstructorQualifier>,
     pub(crate) args: ConstructorArguments<'a>,
     pub(crate) line: u32,
     /// The line of the opening parenthesis, if the source has the call.
@@ -118,11 +113,20 @@ pub(crate) struct ConstructorCallStatement<'a> {
     pub(crate) span: Span,
 }
 
+/// What gives the enclosing instance for the superclass.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ConstructorQualifier {
+    /// The expression in `qualifier.super(args)`.
+    Expression(ExprId),
+    /// The parameter of the constructor of an anonymous class (JLS 25 §15.9.5.1).
+    Parameter(ParameterIndex),
+}
+
 pub(crate) enum ConstructorArguments<'a> {
     Expressions(&'a [ExprId]),
-    /// The declared parameters of the constructor of an anonymous class that take the arguments
-    /// of the creation expression (JLS 25 §15.9.5.1). The captured variables follow them.
-    Parameters(Range<usize>),
+    /// The declared parameters of the constructor of an anonymous class, which take the arguments
+    /// of the creation expression (JLS 25 §15.9.5.1).
+    Parameters,
 }
 
 pub(crate) enum Initializer<'a> {
@@ -258,9 +262,7 @@ fn desugar_class<'a>(
             parameter_flags: Vec::new(),
             body: Some(Body {
                 kind: BodyKind::Static,
-                outer: None,
-                parameters: &[],
-                captured: &[],
+                parameters: &NO_PARAMETERS,
                 return_type: Type::Void,
                 info: info.clinit.as_ref(),
                 span: class.name_span,
@@ -307,14 +309,15 @@ fn implicit_constructor<'a>(
     class_info: &'a ClassAnalysis,
     info: &'a ConstructorInfo,
 ) -> LoweredMethod<'a> {
-    let call = info.call.resolved();
+    let qualifier = info
+        .header
+        .parameters
+        .first(ParameterRole::SuperclassQualifier);
     let call = ConstructorCallStatement {
-        call,
-        qualifier: None,
+        call: info.call.resolved(),
+        qualifier: qualifier.map(ConstructorQualifier::Parameter),
         args: if class.is_anonymous() {
-            // The one before them is the qualifier of the creation expression.
-            let has_qualifier = call.enclosing() == Some(EnclosingInstance::Parameter);
-            ConstructorArguments::Parameters(usize::from(has_qualifier)..info.header.params.len())
+            ConstructorArguments::Parameters
         } else {
             ConstructorArguments::Expressions(&[])
         },
@@ -349,7 +352,7 @@ fn declared_constructor<'a>(
         ] => {
             let call = ConstructorCallStatement {
                 call: resolved,
-                qualifier: *qualifier,
+                qualifier: qualifier.map(ConstructorQualifier::Expression),
                 args: ConstructorArguments::Expressions(args),
                 line: *line,
                 paren_line: Some(*paren_line),
@@ -383,18 +386,19 @@ fn constructor<'a>(
     call: ConstructorCallStatement<'a>,
     source: &'a [Stmt],
 ) -> LoweredMethod<'a> {
-    let outer = info.header.outer;
+    let parameters = &info.header.parameters;
+    let outer = parameters.first(ParameterRole::EnclosingInstance);
     let calls_superclass = matches!(info.call, ConstructorCall::Super(_));
     let mut statements = Vec::new();
     if calls_superclass {
         let line = call.line;
         let generated = |operation| Statement::Generated { line, operation };
         if let Some(outer) = outer {
-            let operations = generated::keep_outer_instance(class_info, outer);
+            let operations = generated::keep_outer_instance(class_info, parameters, outer);
             statements.extend(operations.map(generated));
         }
         // A method that overrides one which the superclass constructor calls can read them.
-        let operations = generated::keep_captured_variables(class_info);
+        let operations = generated::keep_captured_variables(class_info, parameters);
         statements.extend(operations.map(generated));
     }
     statements.push(Statement::ConstructorCall(call));
@@ -402,31 +406,14 @@ fn constructor<'a>(
         statements.push(Statement::InstanceInitializers);
     }
     statements.push(Statement::Source(source));
-    let mut parameter_flags = Vec::new();
-    if outer.is_some() {
-        // Only the constructors of an inner member class that is not private declare it
-        // implicitly (JLS 25 §8.8.1, §13.1). Local and anonymous classes get the same flag.
-        let origin = if class.visibility == Visibility::Private {
-            ACC_SYNTHETIC
-        } else {
-            ACC_MANDATED
-        };
-        parameter_flags.push(ACC_FINAL | origin);
-        match decl {
-            Some(decl) => {
-                let is_final = decl.params.iter().map(|it| it.is_final);
-                parameter_flags.extend(is_final.map(|it| if it { ACC_FINAL } else { 0 }));
-            }
-            None => parameter_flags.extend(info.header.params.iter().map(|_| 0)),
-        }
-        let captured = info.header.captured.iter();
-        parameter_flags.extend(captured.map(|_| ACC_FINAL | ACC_SYNTHETIC));
-    }
+    let parameter_flags = if outer.is_some() {
+        constructor_parameter_flags(class, decl, parameters)
+    } else {
+        Vec::new()
+    };
     let body = Body {
         kind: BodyKind::Constructor,
-        outer,
-        parameters: &info.header.params,
-        captured: &info.header.captured,
+        parameters,
         return_type: Type::Void,
         info: Some(&info.body),
         span: decl.map_or(class.name_span, |decl| decl.name_span),
@@ -437,6 +424,31 @@ fn constructor<'a>(
         parameter_flags,
         ..method(&info.header, Some(body))
     }
+}
+
+/// The flags of each parameter in the class file.
+fn constructor_parameter_flags(
+    class: &Class,
+    decl: Option<&ConstructorDecl>,
+    parameters: &Parameters,
+) -> Vec<u16> {
+    let mut declared = decl.map_or(&[][..], |decl| &decl.params).iter();
+    let flags = parameters.roles().map(|role| match role {
+        // Only the constructors of an inner member class that is not private declare it
+        // implicitly (JLS 25 §8.8.1, §13.1). Local and anonymous classes get the same flag.
+        ParameterRole::EnclosingInstance if class.visibility == Visibility::Private => {
+            ACC_FINAL | ACC_SYNTHETIC
+        }
+        ParameterRole::EnclosingInstance => ACC_FINAL | ACC_MANDATED,
+        ParameterRole::SuperclassQualifier => 0,
+        // An anonymous class has no declaration.
+        ParameterRole::Declared => match declared.next() {
+            Some(declaration) if declaration.is_final => ACC_FINAL,
+            _ => 0,
+        },
+        ParameterRole::Captured => ACC_FINAL | ACC_SYNTHETIC,
+    });
+    flags.collect()
 }
 
 fn declared_method<'a>(
@@ -453,9 +465,7 @@ fn declared_method<'a>(
             } else {
                 BodyKind::Instance
             },
-            outer: None,
-            parameters: &header.params,
-            captured: &[],
+            parameters: &header.parameters,
             return_type: header.return_type,
             info: Some(info),
             span: decl.name.span,
@@ -514,7 +524,7 @@ fn synthetic_method<'a>(
     LoweredMethod {
         access: access | ACC_SYNTHETIC,
         name: method.member(),
-        descriptor: method.descriptor(),
+        descriptor: method.method_descriptor(),
         exceptions: &[],
         parameter_flags: Vec::new(),
         body: Some(Body {
@@ -523,9 +533,7 @@ fn synthetic_method<'a>(
             } else {
                 BodyKind::Instance
             },
-            outer: None,
-            parameters: method.parameter_types(),
-            captured: &[],
+            parameters: method.method_parameters(),
             return_type: method.return_type(),
             info: None,
             span: class.name_span,

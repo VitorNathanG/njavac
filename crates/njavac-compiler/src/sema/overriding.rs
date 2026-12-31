@@ -81,9 +81,9 @@ impl Bridge {
             InvocationMode::Special => SearchStart::Superclass,
             _ => SearchStart::Object(class.to_owned()),
         };
-        let descriptor = self.target.descriptor().to_owned();
+        let descriptor = self.target.method_descriptor().to_owned();
         let call = BridgeCall { start, descriptor };
-        let (name, descriptor) = (self.method.member(), self.method.descriptor());
+        let (name, descriptor) = (self.method.member(), self.method.method_descriptor());
         let signature = erased_signature(
             classes,
             self.method.parameter_types(),
@@ -199,7 +199,9 @@ pub(super) fn check_methods(
         // A bridge also replaces an unrelated method with its descriptor (JLS 25 §8.4.8.3).
         let is_replaced = |other: &MethodRecord| {
             let mut new = bridges[first_bridge..].iter();
-            new.any(|it| parameters_of(it.method.descriptor()) == parameters_of(&other.descriptor))
+            new.any(|it| {
+                parameters_of(it.method.method_descriptor()) == parameters_of(&other.descriptor)
+            })
         };
         let replaced = overloaded.iter().filter(|(it, _)| is_replaced(it));
         if let Some(is_certain) = replaced.map(|(_, it)| *it).max() {

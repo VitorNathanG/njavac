@@ -1,9 +1,9 @@
 use crate::ast::StmtKind;
 use crate::desugar::{
-    BodyKind, ConstructorArguments, ConstructorCallStatement, End, Field, Initializer,
-    LoweredMethod, Operation, Statement, Value, desugar,
+    BodyKind, ConstructorArguments, ConstructorCallStatement, ConstructorQualifier, End, Field,
+    Initializer, LoweredMethod, Operation, Statement, Value, desugar,
 };
-use crate::sema::EnclosingInstance;
+use crate::sema::{EnclosingInstance, ParameterIndex, ParameterRole, Parameters};
 use crate::span::Span;
 use crate::test_library::standard;
 
@@ -33,7 +33,7 @@ impl Printer<'_> {
         }
     }
 
-    fn statement(&self, statement: &Statement<'_>) -> String {
+    fn statement(&self, statement: &Statement<'_>, parameters: &Parameters) -> String {
         match statement {
             Statement::ConstructorCall(ConstructorCallStatement {
                 call,
@@ -43,23 +43,29 @@ impl Printer<'_> {
                 paren_line,
                 span,
             }) => {
-                let parameters = call.invocation().parameter_types().len();
+                let count = call.invocation().parameter_types().len();
                 let arguments = match args {
                     ConstructorArguments::Expressions(args) => {
-                        assert_eq!(parameters, args.len());
+                        assert_eq!(count, args.len());
                         String::new()
                     }
-                    ConstructorArguments::Parameters(range) => {
-                        assert_eq!(parameters, range.len());
-                        format!(" with parameters {range:?}")
+                    ConstructorArguments::Parameters => {
+                        assert_eq!(count, parameters.declared().len());
+                        " with the parameters".to_owned()
                     }
                 };
                 assert_eq!(
                     call.enclosing() == Some(EnclosingInstance::Qualifier),
                     qualifier.is_some()
                 );
+                let qualifier = match *qualifier {
+                    Some(ConstructorQualifier::Parameter(it)) => {
+                        format!(" after {}", Self::parameter(it, parameters))
+                    }
+                    Some(ConstructorQualifier::Expression(_)) | None => String::new(),
+                };
                 let text = self.text(*span);
-                format!("call {text} @{line} ({paren_line:?}){arguments}")
+                format!("call {text} @{line} ({paren_line:?}){arguments}{qualifier}")
             }
             Statement::InstanceInitializers => "initializers".to_owned(),
             Statement::StaticInitializer(it) => self.initializer(it),
@@ -69,20 +75,41 @@ impl Printer<'_> {
                 format!("{} statements", stmts.len())
             }
             Statement::Generated { line, operation } => {
-                format!("{} @{line}", Self::operation(operation))
+                format!("{} @{line}", Self::operation(operation, parameters))
             }
         }
     }
 
+    /// Shows the role of a parameter, and its position among those with the role.
+    fn parameter(parameter: ParameterIndex, parameters: &Parameters) -> String {
+        let roles = [
+            ParameterRole::EnclosingInstance,
+            ParameterRole::SuperclassQualifier,
+            ParameterRole::Declared,
+            ParameterRole::Captured,
+        ];
+        let mut found = roles.iter().filter_map(|&role| {
+            let position = parameters.with_role(role).position(|it| it == parameter)?;
+            Some(format!("{role:?} {position}"))
+        });
+        found.next().expect("each parameter has a role")
+    }
+
     /// Shows the operations of constructors.
-    fn operation(operation: &Operation<'_>) -> String {
+    fn operation(operation: &Operation<'_>, parameters: &Parameters) -> String {
         match operation {
-            Operation::CheckNotNull(Value::Parameter(parameter)) => format!("check {parameter:?}"),
+            Operation::CheckNotNull(Value::Parameter(parameter)) => {
+                format!("check {}", Self::parameter(*parameter, parameters))
+            }
             Operation::Assign {
                 object: Some(Value::This),
                 field: Field::Generated(field),
                 value: Value::Parameter(parameter),
-            } => format!("{} = {parameter:?}", field.name),
+            } => format!(
+                "{} = {}",
+                field.name,
+                Self::parameter(*parameter, parameters)
+            ),
             _ => panic!("no constructor has the operation"),
         }
     }
@@ -106,7 +133,8 @@ impl Printer<'_> {
         };
         assert_eq!(body.kind == BodyKind::Constructor, *name == "<init>");
         assert_eq!(body.kind == BodyKind::Static, access & 0x0008 != 0);
-        let statements = body.statements.iter().map(|it| self.statement(it));
+        let statements = body.statements.iter();
+        let statements = statements.map(|it| self.statement(it, body.parameters));
         let statements: Vec<_> = statements.collect();
         let end = match body.end {
             End::Return(line) => format!("return {line:?}"),
@@ -242,7 +270,7 @@ fn constructors_of_an_inner_class_take_and_keep_the_enclosing_instance() {
         1,
         &[],
         &[
-            "0x0 <init>(LC;IJ)V [8010, 10, 0] at `In`:3: check Outer @3, call `In`:3 @3 (None), initializers, 0 statements; return Some(3)",
+            "0x0 <init>(LC;IJ)V [8010, 10, 0] at `In`:3: check EnclosingInstance 0 @3, call `In`:3 @3 (None), initializers, 0 statements; return Some(3)",
             "0x0 <init>(LC;)V [8010] at `In`:4: call `this(1, 2);`:4 @4 (Some(4)), 0 statements; return Some(4)",
         ],
     );
@@ -251,7 +279,7 @@ fn constructors_of_an_inner_class_take_and_keep_the_enclosing_instance() {
         2,
         &[],
         &[
-            "0x0 <init>(LC;LC;)V [1010, 0] at `Sub`:7: check Outer @8, call `c.super();`:8 @8 (Some(8)), initializers, 0 statements; return Some(8)",
+            "0x0 <init>(LC;LC;)V [1010, 0] at `Sub`:7: check EnclosingInstance 0 @8, call `c.super();`:8 @8 (Some(8)), initializers, 0 statements; return Some(8)",
         ],
     );
 }

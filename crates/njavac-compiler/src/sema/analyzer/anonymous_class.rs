@@ -6,7 +6,7 @@ use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::sema::completion::{Bodies, Group};
 use crate::sema::throws::{constructor_clause, read_exceptions};
 use crate::sema::{
-    Arguments, CallReceiver, EnclosingInstance, ResolvedCall, ResolvedInvocation,
+    Arguments, CallReceiver, EnclosingInstance, Parameters, ResolvedCall, ResolvedInvocation,
     constructor_header,
 };
 use crate::source_type::{ClassId, ClassType, SourceType};
@@ -61,7 +61,7 @@ impl MethodAnalyzer<'_, '_, '_> {
             };
             let outer = classes.enclosing_instance(superclass)?;
             let outer = outer.expect("the superclass is an inner class");
-            outer_type = Some(SourceType::erased(outer));
+            outer_type = Some(Type::Class(outer));
         }
         let caller = ConstructorCaller::AnonymousClass(class, sources.scope(class).access);
         let selected =
@@ -70,7 +70,7 @@ impl MethodAnalyzer<'_, '_, '_> {
             params,
             erased_params,
             is_variable_arity,
-            mut arguments,
+            arguments,
             exceptions,
         } = selected;
 
@@ -87,16 +87,12 @@ impl MethodAnalyzer<'_, '_, '_> {
             .analyze_local_class(&environment, sources.bodies, exprs, self.expr_facts)?;
         self.expr_facts.exceptions.end_anonymous_class();
 
-        let mut params = creation.params;
-        if let Some(ty) = outer_type {
-            params.insert(0, ty);
-            arguments.count += 1;
-        }
         let header = constructor_header(
             classes,
             Visibility::PackagePrivate,
             classes.instance_outer(class),
-            params,
+            outer_type,
+            creation.params,
             is_variable_arity,
             constructor_clause(classes, exceptions)?,
         );
@@ -106,8 +102,7 @@ impl MethodAnalyzer<'_, '_, '_> {
         let invocation = ResolvedInvocation::constructor(
             classes,
             ClassType::Source(class),
-            header.outer.map(ClassType::Source),
-            header.params.clone(),
+            header.parameters.clone(),
         );
         let call = ResolvedCall::new(CallReceiver::NewObject, invocation, arguments);
         let call = call.with_enclosing(enclosing);
@@ -178,16 +173,13 @@ impl MethodAnalyzer<'_, '_, '_> {
         let classes = self.class.classes;
         let class = self.class.this_class();
         let superclass = classes.superclass(class);
-        let invocation = ResolvedInvocation::constructor(
-            classes,
-            superclass,
-            classes.enclosing_instance(superclass)?,
-            creation.super_params.clone(),
-        );
+        let enclosing = classes.enclosing_instance(superclass)?.map(Type::Class);
+        let parameters = Parameters::of_constructor(enclosing, None, creation.super_params.clone());
+        let invocation = ResolvedInvocation::constructor(classes, superclass, parameters);
         let arguments = Arguments::fixed(creation.params.len());
         let call = ResolvedCall::new(CallReceiver::This, invocation, arguments);
         let enclosing = match creation.has_qualifier {
-            true => Some(EnclosingInstance::Parameter),
+            true => Some(EnclosingInstance::Qualifier),
             false => {
                 let around = self.scope.around().skip(1);
                 self.implicit_instance(superclass, around, creation.name)?

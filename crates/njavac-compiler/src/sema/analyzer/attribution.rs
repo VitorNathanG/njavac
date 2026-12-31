@@ -45,9 +45,9 @@ use super::super::throws::{Thrown, exceptions_of_call};
 use super::super::{
     Arguments, ArrayType, CONSTRUCTOR_NAME, CallReceiver, ConditionalKind, Conversion,
     DeclaredField, DirectAttribution, EnclosingInstance, ExprFacts, FieldAccess, InvocationMode,
-    MemberValue, MethodOwner, ResolvedCall, ResolvedInvocation, ResolvedVar, UseConversion,
-    binary_promote, conditional_numeric_type, erasures, is_integral, is_numeric, resolve_type,
-    select_chain_root, unary_promote,
+    MemberValue, MethodOwner, Parameters, ResolvedCall, ResolvedInvocation, ResolvedVar,
+    UseConversion, binary_promote, conditional_numeric_type, erasures, is_integral, is_numeric,
+    resolve_type, select_chain_root, unary_promote,
 };
 use super::type_variables::{MemberKind, kind_of_variable, require_no_type_variable};
 use super::{
@@ -2999,12 +2999,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             let captures = &mut self.expr_facts.captures;
             captures.add_creation(classes, user, class, callee.name.span);
         }
-        let invocation = ResolvedInvocation::constructor(
-            classes,
-            class,
-            classes.enclosing_instance(class)?,
-            parameters,
-        );
+        let enclosing = classes.enclosing_instance(class)?.map(Type::Class);
+        let parameters = Parameters::of_constructor(enclosing, None, parameters);
+        let invocation = ResolvedInvocation::constructor(classes, class, parameters);
         Ok(ResolvedCall::new(caller.receiver(), invocation, arguments))
     }
 

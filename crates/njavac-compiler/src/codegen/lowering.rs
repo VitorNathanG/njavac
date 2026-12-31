@@ -20,14 +20,14 @@ use crate::classfile::{
     TableKind,
 };
 use crate::desugar::{
-    Body, BodyKind, ConstructorArguments, ConstructorCallStatement, End, GeneratedField,
-    Initializer, LoweredClass, LoweredMethod, Parameter, Statement,
+    Body, BodyKind, ConstructorArguments, ConstructorCallStatement, ConstructorQualifier, End,
+    GeneratedField, Initializer, LoweredClass, LoweredMethod, Statement,
 };
 use crate::diagnostic::CompileResult;
 use crate::fxhash::FxHashMap;
 use crate::sema::{
-    Analysis, DeclaredField, EnclosingInstance, FieldInfo, MethodInfo, ResolvedInvocation,
-    all_parameter_types, exception_name,
+    Analysis, DeclaredField, EnclosingInstance, FieldInfo, MethodInfo, ParameterRole,
+    exception_name,
 };
 use crate::source_type::ClassType;
 use crate::span::Span;
@@ -95,10 +95,6 @@ impl ClassSource<'_> {
 
 fn stack_value(ty: Type) -> StackValue {
     StackValue::from_type(ty).expect("void used as an operand-stack value")
-}
-
-fn parameter_values(invocation: &ResolvedInvocation) -> Vec<StackValue> {
-    invocation.all_parameter_types().map(stack_value).collect()
 }
 
 fn stack_value_or_void(ty: Type) -> Option<StackValue> {
@@ -294,17 +290,19 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
             source.analysis.classes(),
             source.this_class(),
             this,
-            all_parameter_types(
-                body.outer.map(ClassType::Source),
-                body.parameters,
-                body.captured,
-            ),
+            body.parameters.types().iter().copied(),
         );
-        let mut parameter_slots = parameter_slots.into_iter();
-        let outer_slot = body.outer.and_then(|_| parameter_slots.next());
-        let declared = parameter_slots.by_ref().take(body.parameters.len());
-        let mut slots: Vec<Option<u16>> = declared.map(Some).collect();
-        let captured_slots = parameter_slots.collect();
+        let mut outer_slot = None;
+        let mut slots = Vec::with_capacity(info.locals.len());
+        let mut captured_slots = Vec::new();
+        for (role, slot) in body.parameters.roles().zip(parameter_slots) {
+            match role {
+                ParameterRole::EnclosingInstance => outer_slot = Some(slot),
+                ParameterRole::SuperclassQualifier => {}
+                ParameterRole::Declared => slots.push(Some(slot)),
+                ParameterRole::Captured => captured_slots.push(slot),
+            }
+        }
         slots.resize(slots.len().max(info.locals.len()), None);
         Self {
             lowering,
@@ -355,19 +353,18 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
         match call.enclosing() {
             Some(EnclosingInstance::Current(class)) => self.emit_instance(class)?,
             Some(EnclosingInstance::Qualifier) => {
-                let qualifier = statement.qualifier;
-                self.gen_enclosing_qualifier(qualifier.expect("the call has a qualifier"))?
-            }
-            Some(EnclosingInstance::Parameter) => {
-                self.emit_parameter(Parameter::Declared(0), body)?
+                match statement.qualifier.expect("the call has a qualifier") {
+                    ConstructorQualifier::Expression(expr) => self.gen_enclosing_qualifier(expr)?,
+                    ConstructorQualifier::Parameter(index) => self.emit_parameter(index, body)?,
+                }
             }
             None => {}
         }
         match &statement.args {
             ConstructorArguments::Expressions(args) => self.gen_arguments(call, args)?,
-            ConstructorArguments::Parameters(range) => {
-                for index in range.clone() {
-                    self.emit_parameter(Parameter::Declared(index), body)?;
+            ConstructorArguments::Parameters => {
+                for index in body.parameters.with_role(ParameterRole::Declared) {
+                    self.emit_parameter(index, body)?;
                 }
                 self.emit_captured_arguments(call.invocation())?;
             }

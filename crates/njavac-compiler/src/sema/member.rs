@@ -130,7 +130,7 @@ impl<'a> FoundMethod<'a> {
         let TypeSource::Header(header) = self.types else {
             return invocation(classes, mode, owner, self.record());
         };
-        let (name, params) = (header.name.clone(), header.params.clone());
+        let (name, params) = (header.name.clone(), header.parameters.declared().to_vec());
         Ok(ResolvedInvocation::new(
             classes,
             mode,

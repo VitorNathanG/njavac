@@ -9,7 +9,7 @@ use crate::library::{ACC_FINAL, ACC_PUBLIC, ACC_STATIC, ACC_SYNTHETIC};
 use crate::primitive::PrimitiveType;
 use crate::sema::{
     ASSERTIONS_DISABLED, Accessor, AccessorOperation, Analysis, Bridge, ClassAnalysis,
-    InvocationMode, ResolvedInvocation, ResolvedVar,
+    InvocationMode, ParameterIndex, ParameterRole, Parameters, ResolvedInvocation, ResolvedVar,
 };
 use crate::source_type::{ClassId, ClassType};
 use crate::types::Type;
@@ -30,7 +30,8 @@ pub(crate) enum Operation<'a> {
 
 pub(crate) enum Value<'a> {
     This,
-    Parameter(Parameter),
+    /// The value of a parameter of the method.
+    Parameter(ParameterIndex),
     /// The `Class` object of a class of the source.
     ClassLiteral(ClassId),
     /// The other `boolean`, computed without a jump.
@@ -51,15 +52,6 @@ pub(crate) enum Value<'a> {
         method: &'a ResolvedInvocation,
         args: Vec<Value<'a>>,
     },
-}
-
-/// A parameter of the method, whose type the body has.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Parameter {
-    /// The enclosing instance.
-    Outer,
-    Declared(usize),
-    Captured(usize),
 }
 
 pub(crate) enum Field<'a> {
@@ -88,7 +80,7 @@ pub(super) fn generated_fields<'a>(
         fields.push(assertion_field(class));
     }
     let outer = analysis.classes().instance_outer(info.id);
-    fields.extend(outer.and_then(|outer| outer_field(info, outer)));
+    fields.extend(outer.and_then(|it| outer_field(info, Type::Class(ClassType::Source(it)))));
     fields.extend(captured_fields(info));
     fields
 }
@@ -104,12 +96,12 @@ fn assertion_field(class: &Class) -> GeneratedField<'static> {
     }
 }
 
-/// The field for the enclosing instance, which has the class `outer`, if the class has it.
-fn outer_field(info: &ClassAnalysis, outer: ClassId) -> Option<GeneratedField<'_>> {
+/// The field for the enclosing instance, which has the type `outer`, if the class has it.
+fn outer_field(info: &ClassAnalysis, outer: Type) -> Option<GeneratedField<'_>> {
     Some(GeneratedField {
         flags: ACC_FINAL | ACC_SYNTHETIC,
         name: info.outer_field.as_deref()?,
-        ty: Type::Class(ClassType::Source(outer)),
+        ty: outer,
     })
 }
 
@@ -122,26 +114,28 @@ fn captured_fields(info: &ClassAnalysis) -> impl Iterator<Item = GeneratedField<
     })
 }
 
-/// Check that the enclosing instance, which has the class `outer`, is not null, and store it in
-/// the field for it, if the class has one.
+/// Check that the enclosing instance, which the parameter `outer` has, is not null, and store it
+/// in the field for it, if the class has one.
 pub(super) fn keep_outer_instance<'a>(
     info: &'a ClassAnalysis,
-    outer: ClassId,
+    parameters: &Parameters,
+    outer: ParameterIndex,
 ) -> impl Iterator<Item = Operation<'a>> {
-    let check = Operation::CheckNotNull(Value::Parameter(Parameter::Outer));
-    let store = outer_field(info, outer).map(|field| store_parameter(field, Parameter::Outer));
-    std::iter::once(check).chain(store)
+    let check = Operation::CheckNotNull(Value::Parameter(outer));
+    let field = outer_field(info, parameters.ty(outer));
+    std::iter::once(check).chain(field.map(|field| store_parameter(field, outer)))
 }
 
 /// Store the captured variables in the fields for them.
 pub(super) fn keep_captured_variables<'a>(
     info: &'a ClassAnalysis,
+    parameters: &'a Parameters,
 ) -> impl Iterator<Item = Operation<'a>> {
-    let fields = captured_fields(info).enumerate();
-    fields.map(|(position, field)| store_parameter(field, Parameter::Captured(position)))
+    let fields = captured_fields(info).zip(parameters.with_role(ParameterRole::Captured));
+    fields.map(|(field, parameter)| store_parameter(field, parameter))
 }
 
-fn store_parameter(field: GeneratedField<'_>, parameter: Parameter) -> Operation<'_> {
+fn store_parameter(field: GeneratedField<'_>, parameter: ParameterIndex) -> Operation<'_> {
     Operation::Assign {
         object: Some(Value::This),
         field: Field::Generated(field),
@@ -172,11 +166,12 @@ pub(super) fn determine_assertion_status<'a>(
 /// Call the target of `bridge` with the parameters, and return its result.
 pub(super) fn forward(bridge: &Bridge) -> Operation<'_> {
     let Bridge { method, target, .. } = bridge;
-    let types = method.parameter_types().iter();
-    let args = types.zip(target.parameter_types()).enumerate();
-    let args = args.map(|(index, (ty, expected))| {
-        let parameter = Value::Parameter(Parameter::Declared(index));
-        if ty == expected {
+    let parameters = method.method_parameters();
+    let args = parameters.with_role(ParameterRole::Declared);
+    let args = args.zip(target.parameter_types());
+    let args = args.map(|(index, expected)| {
+        let parameter = Value::Parameter(index);
+        if parameters.ty(index) == *expected {
             parameter
         } else {
             cast(parameter, *expected)
@@ -210,18 +205,22 @@ pub(super) fn access(accessor: &Accessor) -> Operation<'_> {
         AccessorOperation::Write(variable) => Operation::Assign {
             object,
             field: Field::Resolved(*variable),
-            value: Value::Parameter(Parameter::Declared(0)),
+            value: accessor_arguments(accessor)
+                .next()
+                .expect("the accessor takes the value"),
         },
-        AccessorOperation::Call(method) => {
-            let parameters = 0..method.parameter_types().len();
-            let args = parameters.map(|index| Value::Parameter(Parameter::Declared(index)));
-            Operation::Return(Value::Call {
-                object: object.map(Box::new),
-                method,
-                args: args.collect(),
-            })
-        }
+        AccessorOperation::Call(method) => Operation::Return(Value::Call {
+            object: object.map(Box::new),
+            method,
+            args: accessor_arguments(accessor).collect(),
+        }),
     }
+}
+
+fn accessor_arguments(accessor: &Accessor) -> impl Iterator<Item = Value<'_>> {
+    let parameters = accessor.method.method_parameters();
+    let parameters = parameters.with_role(ParameterRole::Declared);
+    parameters.map(Value::Parameter)
 }
 
 fn cast(value: Value<'_>, target: Type) -> Value<'_> {

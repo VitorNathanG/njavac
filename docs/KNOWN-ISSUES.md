@@ -13,9 +13,9 @@ Evidence: static inspection across `crates/njavac-compiler/src/{ast.rs,parser/,s
 | Chain `e.new In() { }.self().new In() { }` | 1,690 | 280 |
 | Concatenation in nested call arguments `q(q("s" + 1) + 1)` | 1,820 | 240 |
 | Plain nested calls `q(q(s))` | 2,180 | 340 |
-| Nested anonymous classes `new X(new X(null) { }) { }` | 2,180 | 370 |
+| Nested anonymous classes `new X(new X(null) { }) { }` | 2,340 | 370 |
 | Nested `try` statements with `catch` and `finally` | 2,610 | 260 |
-| Nested object creations `new X(new X(null))` | 2,880 | 590 |
+| Nested object creations `new X(new X(null))` | 2,840 | 590 |
 | Nested `try` statements with `catch`, `finally`, or a resource; each resource of a list counts | 4,110 | 430 |
 | Nested blocks | 4,180 | 540 |
 | Nested `synchronized` statements | 4,180 | 540 |
@@ -702,13 +702,21 @@ Evidence: compared class files with pinned GraalVM CE `25.0.2`. The frequency is
 
 Mitigation: the result is that of the reference compiler. Remove when the parameter is marked.
 
+## Hidden parameters missing in reflection
+
+Affected scope and observable limit: for `new T() { }` with an inner class `T` as the superclass, JLS 25 §15.9.5.1 declares a first parameter of the anonymous constructor for the enclosing instance of `T`. `njavac` has only the parameter for the instance around the anonymous class, from which the constructor gets that of `T`, so `Constructor.getParameterTypes()` can differ from the specification. The constructor of a local or anonymous class in a static context has no `MethodParameters`, so `Parameter.isSynthetic()` returns `false` for captured variables, which §13.1 asks to mark (Impact 1, Frequency 1).
+
+Evidence: compared class files with pinned GraalVM CE `25.0.2`, which has the same parameters and no attribute either. The frequency is an estimate over supported programs, which must inspect such a constructor by reflection.
+
+Mitigation: the result is that of the reference compiler. Remove when both constructors are as the specification says.
+
 ## Enclosing instance of a local class marked as mandated
 
 Affected scope and observable limit: the constructor of a local or anonymous class has a parameter for the enclosing instance with the flag `mandated`. JLS 25 §13.1 asks for that flag only for an inner member class that is not `private`. An anonymous class whose superclass is an inner class declares only the instance for that superclass (§15.9.5.1). The parameter for the enclosing instance of a local or anonymous class should therefore be `synthetic`. `Parameter.isImplicit()` returns `true` (Impact 1, Frequency 1).
 
 Evidence: executed program with a local class; pinned GraalVM CE `25.0.2` gives the same answer. The frequency is an estimate over supported programs, which must inspect that constructor by reflection.
 
-Mitigation: the result is that of the reference compiler. Remove when the flags follow the kind of the parameter.
+Mitigation: the result is that of the reference compiler. Remove when the parameter is marked as synthetic.
 
 ## Captured value that the code does not have
 

@@ -186,7 +186,7 @@ impl Accessors {
             kind: OperationKind::Call(method.mode()),
             owner,
             member: method.member().to_owned(),
-            descriptor: method.descriptor().to_owned(),
+            descriptor: method.method_descriptor().to_owned(),
         };
         let params = method.parameter_types().to_vec();
         let operation = AccessorOperation::Call(method.clone());

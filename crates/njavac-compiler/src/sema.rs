@@ -39,6 +39,7 @@ mod inheritance;
 mod library_member;
 mod member;
 mod overriding;
+mod parameters;
 mod relation;
 mod schubfach;
 mod scope;
@@ -53,6 +54,7 @@ pub(crate) use constants::{
     BooleanFlow, CompileConstant, PrimitiveConstant, compile_constant_to_utf16,
 };
 pub(crate) use overriding::Bridge;
+pub(crate) use parameters::{ParameterIndex, ParameterRole, Parameters};
 pub(crate) use throws::exception_name;
 
 use assignment::AnalyzedProgram;
@@ -307,16 +309,11 @@ pub struct MethodHeader {
     pub(crate) is_synchronized: bool,
     pub(crate) implementation: Implementation,
     pub(crate) is_variable_arity: bool,
-    /// The class of the enclosing instance that a constructor of an inner class takes before
-    /// its declared parameters (JLS 25 §13.1).
-    pub(crate) outer: Option<ClassId>,
-    /// The erasures of the declared parameters.
-    pub(crate) params: Vec<Type>,
+    /// The erased parameters. Those of a constructor for the variables that its class captures
+    /// are known after the bodies.
+    pub(crate) parameters: Parameters,
     /// The declared parameters.
     source_params: Vec<Parameter>,
-    /// The parameters of a constructor for the captured variables of its class, which follow the
-    /// declared ones. They are known after the bodies.
-    pub(crate) captured: Vec<Type>,
     /// The erasure of the declared result.
     pub(crate) return_type: Type,
     source_return_type: SourceType,
@@ -328,12 +325,19 @@ pub struct MethodHeader {
 }
 
 impl MethodHeader {
-    /// Add the parameters for the captured variables of the class of a constructor.
-    fn add_captured(&mut self, classes: &ClassTable<'_>, captured: &[CapturedVariable]) {
-        self.captured = captured.iter().map(|it| it.ty).collect();
-        let (outer, declared) = (self.outer.map(ClassType::Source), &self.params);
-        self.descriptor =
-            method_descriptor(classes, outer, declared, &self.captured, self.return_type);
+    /// This header of a constructor, whose class captures `captured`.
+    fn with_captured(self, classes: &ClassTable<'_>, captured: &[CapturedVariable]) -> Self {
+        if captured.is_empty() {
+            return self;
+        }
+        let parameters = self
+            .parameters
+            .with_captured(captured.iter().map(|it| it.ty));
+        Self {
+            descriptor: parameters.descriptor(classes, self.return_type),
+            parameters,
+            ..self
+        }
     }
 
     /// The access flags in the class file.
@@ -1096,12 +1100,11 @@ pub(crate) struct ResolvedInvocation {
     mode: InvocationMode,
     owner: MethodOwner,
     member: Cow<'static, str>,
+    /// The descriptor for `parameters`.
     descriptor: String,
-    /// The class of the enclosing instance that a constructor takes before `parameter_types`.
-    outer: Option<ClassType>,
-    parameter_types: Vec<Type>,
-    /// The parameters of a constructor for captured variables, after `parameter_types`.
-    captured: Vec<Type>,
+    /// Without those for the variables that the class of a constructor captures, which are not
+    /// known while the bodies are analyzed.
+    parameters: Parameters,
     return_type: Type,
     /// Whether the owner is an interface, which the class file states for each method.
     has_interface_owner: bool,
@@ -1117,34 +1120,26 @@ impl ResolvedInvocation {
         parameter_types: Vec<Type>,
         return_type: Type,
     ) -> Self {
+        let parameters = Parameters::declared_only(parameter_types);
         Self {
             mode,
             owner: owner.into(),
             member: member.into(),
-            descriptor: method_descriptor(classes, None, &parameter_types, &[], return_type),
-            outer: None,
-            parameter_types,
-            captured: Vec::new(),
+            descriptor: parameters.descriptor(classes, return_type),
+            parameters,
             return_type,
             has_interface_owner: is_interface(classes, owner),
         }
     }
 
-    /// The call of a constructor of `class`, whose enclosing instance has the class `outer`.
-    fn constructor(
-        classes: &ClassTable<'_>,
-        class: ClassType,
-        outer: Option<ClassType>,
-        parameter_types: Vec<Type>,
-    ) -> Self {
+    /// The call of a constructor of `class`.
+    fn constructor(classes: &ClassTable<'_>, class: ClassType, parameters: Parameters) -> Self {
         Self {
             mode: InvocationMode::Special,
             owner: class.into(),
             member: CONSTRUCTOR_NAME.into(),
-            descriptor: method_descriptor(classes, outer, &parameter_types, &[], Type::Void),
-            outer,
-            parameter_types,
-            captured: Vec::new(),
+            descriptor: parameters.descriptor(classes, Type::Void),
+            parameters,
             return_type: Type::Void,
             has_interface_owner: false,
         }
@@ -1157,27 +1152,16 @@ impl ResolvedInvocation {
             mode: InvocationMode::Virtual,
             owner: MethodOwner::Array(array),
             member: "clone".into(),
-            descriptor: method_descriptor(classes, None, &[], &[], Type::object()),
-            outer: None,
-            parameter_types: Vec::new(),
-            captured: Vec::new(),
+            descriptor: Parameters::NONE.descriptor(classes, Type::object()),
+            parameters: Parameters::NONE,
             return_type: Type::object(),
             has_interface_owner: false,
         }
     }
 
-    /// Add the parameters for the captured variables of the class of a constructor.
-    fn add_captured(&mut self, classes: &ClassTable<'_>, captured: &[CapturedVariable]) {
-        assert_eq!(self.member, CONSTRUCTOR_NAME);
-        self.captured = captured.iter().map(|it| it.ty).collect();
-        let (outer, declared) = (self.outer, &self.parameter_types);
-        self.descriptor =
-            method_descriptor(classes, outer, declared, &self.captured, self.return_type);
-    }
-
     /// The constructor of `java.lang.Object`.
     fn object_constructor(classes: &ClassTable<'_>) -> Self {
-        Self::constructor(classes, ClassType::Object, None, Vec::new())
+        Self::constructor(classes, ClassType::Object, Parameters::NONE)
     }
 
     pub(crate) fn mode(&self) -> InvocationMode {
@@ -1205,35 +1189,32 @@ impl ResolvedInvocation {
         &self.member
     }
 
-    pub(crate) fn descriptor(&self) -> &str {
+    /// The descriptor of a method.
+    pub(crate) fn method_descriptor(&self) -> &str {
+        assert_ne!(
+            self.member, CONSTRUCTOR_NAME,
+            "the class can capture variables"
+        );
         &self.descriptor
+    }
+
+    /// The parameters of a method.
+    pub(crate) fn method_parameters(&self) -> &Parameters {
+        assert_ne!(
+            self.member, CONSTRUCTOR_NAME,
+            "the class can capture variables"
+        );
+        &self.parameters
     }
 
     /// The declared parameters, which the arguments in the source match.
     pub(crate) fn parameter_types(&self) -> &[Type] {
-        &self.parameter_types
-    }
-
-    /// The parameters of the descriptor.
-    pub(crate) fn all_parameter_types(&self) -> impl Iterator<Item = Type> {
-        all_parameter_types(self.outer, &self.parameter_types, &self.captured)
+        self.parameters.declared()
     }
 
     pub(crate) fn return_type(&self) -> Type {
         self.return_type
     }
-}
-
-/// The parameters of a method or constructor in its descriptor: that for the enclosing
-/// instance, which has the class `outer`, the declared ones, and those for captured variables.
-pub(crate) fn all_parameter_types<'a>(
-    outer: Option<ClassType>,
-    declared: &'a [Type],
-    captured: &'a [Type],
-) -> impl Iterator<Item = Type> + 'a {
-    let outer = outer.map(Type::Class);
-    let others = declared.iter().chain(captured).copied();
-    outer.into_iter().chain(others)
 }
 
 /// The enclosing instance that an invocation of a constructor passes.
@@ -1242,11 +1223,9 @@ pub(crate) enum EnclosingInstance {
     /// The instance of this class that the code has, which is that of its own class or of one
     /// that encloses it.
     Current(ClassId),
-    /// The value of the qualifier expression, which must not be null.
+    /// The value of the qualifier expression, which must not be null. The constructor of an
+    /// anonymous class has a parameter for it (JLS 25 §15.9.5.1).
     Qualifier,
-    /// The first parameter of the constructor of an anonymous class, which passes it to that of
-    /// the superclass (JLS 25 §15.9.5.1).
-    Parameter,
 }
 
 /// What an invocation puts on the stack below its arguments.
@@ -1306,7 +1285,7 @@ pub(crate) struct ResolvedCall {
 
 impl ResolvedCall {
     fn new(receiver: CallReceiver, invocation: ResolvedInvocation, arguments: Arguments) -> Self {
-        let parameter_count = invocation.parameter_types.len();
+        let parameter_count = invocation.parameter_types().len();
         if arguments.array.is_some() {
             assert!(arguments.count + 1 >= parameter_count);
         } else {
@@ -1323,7 +1302,9 @@ impl ResolvedCall {
 
     /// The call of a constructor that passes `enclosing`, which an inner class needs.
     fn with_enclosing(self, enclosing: Option<EnclosingInstance>) -> Self {
-        assert_eq!(self.invocation.outer.is_some(), enclosing.is_some());
+        let parameters = &self.invocation.parameters;
+        let is_inner = parameters.has(ParameterRole::EnclosingInstance);
+        assert_eq!(is_inner, enclosing.is_some());
         Self { enclosing, ..self }
     }
 
@@ -1640,40 +1621,14 @@ fn analyze_classes(program: &Program, classes: &ClassTable<'_>) -> Result<Analyz
         outer_fields.push(outer_field(classes, members.id, own_fields, is_read)?);
     }
     let accessors = name_accessors(classes, members, &mut facts.accessors)?;
-    let add_captured = |call: &mut ResolvedCall| {
-        if let MethodOwner::Class(ClassType::Source(class)) = call.invocation.owner
-            && !captured[class.index()].is_empty()
-            && call.invocation.member == CONSTRUCTOR_NAME
-        {
-            let captured = &captured[class.index()];
-            call.invocation.add_captured(classes, captured);
-        }
-    };
-    facts.calls.iter_mut().for_each(add_captured);
     let known = |it: OnceCell<ClassMembers>| it.into_inner().expect("each class has its members");
-    let mut all_members: Vec<ClassMembers> = all_members.into_iter().map(known).collect();
-    let mut all_bodies = Vec::with_capacity(all_members.len());
-    for (position, bodies) in std::mem::take(&mut facts.class_bodies)
-        .into_iter()
-        .enumerate()
-    {
-        let mut bodies = bodies.expect("the analysis reaches each class");
-        for constructor in &mut bodies.constructors {
-            add_captured(constructor.call_mut());
-        }
-        let captured = &captured[position];
-        if !captured.is_empty() {
-            for header in all_members[position].headers.constructors_mut() {
-                header.add_captured(classes, captured);
-            }
-        }
-        all_bodies.push(bodies);
-    }
+    let all_members = all_members.into_iter().map(known);
+    let bodies = std::mem::take(&mut facts.class_bodies).into_iter();
+    let bodies = bodies.map(|it| it.expect("the analysis reaches each class"));
     let bridges = std::mem::take(&mut facts.bridges).into_iter();
     let bridges = bridges.map(|it| it.expect("the methods of each class are checked"));
     let class_analyses = all_members
-        .into_iter()
-        .zip(all_bodies)
+        .zip(bodies)
         .zip(bridges)
         .zip(outer_fields)
         .zip(captured)
@@ -1686,6 +1641,7 @@ fn analyze_classes(program: &Program, classes: &ClassTable<'_>) -> Result<Analyz
                     fields: members.fields,
                     constructors: constructor_headers
                         .into_iter()
+                        .map(|header| header.with_captured(classes, &captured))
                         .zip(bodies.constructors)
                         .map(|(header, analyzed)| analyzed.into_info(header))
                         .collect(),
@@ -1825,10 +1781,8 @@ fn check_hidden_slots(
     });
     let spans = declared.chain([class.name_span]);
     for (header, span) in members.headers.constructors().iter().zip(spans) {
-        let captured = captured.iter().map(|it| it.ty);
-        let types = all_parameter_types(header.outer.map(ClassType::Source), &header.params, &[])
-            .chain(captured);
-        if 1 + types.map(|it| usize::from(it.width())).sum::<usize>() > MAX_PARAMETER_SLOTS {
+        let captured = captured.iter().map(|it| usize::from(it.ty.width()));
+        if 1 + header.parameters.slots() + captured.sum::<usize>() > MAX_PARAMETER_SLOTS {
             return Err(SemaError::from(too_many_parameters(span)).in_unit(class.unit));
         }
     }
@@ -1845,7 +1799,7 @@ fn record_members(classes: &ClassTable<'_>, members: &ClassMembers, fields: &Fie
     });
     let methods = members.headers.all().iter().map(|header| {
         let (name, descriptor) = (header.name.clone(), header.descriptor.clone());
-        let signature = erased_signature(classes, &header.params, header.return_type);
+        let signature = erased_signature(classes, header.parameters.declared(), header.return_type);
         let names = header
             .exceptions
             .iter()
@@ -1853,7 +1807,7 @@ fn record_members(classes: &ClassTable<'_>, members: &ClassMembers, fields: &Fie
         let exceptions = names.map(|it| DeclaredException::of_class(it.to_owned()));
         let exceptions = exceptions.collect();
         MethodRecord {
-            takes_enclosing: header.outer.is_some(),
+            takes_enclosing: header.parameters.has(ParameterRole::EnclosingInstance),
             ..MethodRecord::declared(header.flags(), name, descriptor, signature, exceptions)
         }
     });
@@ -2395,10 +2349,6 @@ impl Headers {
         &self.all[self.method_count..]
     }
 
-    fn constructors_mut(&mut self) -> &mut [MethodHeader] {
-        &mut self.all[self.method_count..]
-    }
-
     /// The method or constructor at `position` in the record of the class.
     fn at(&self, position: usize) -> &MethodHeader {
         &self.all[position]
@@ -2510,33 +2460,19 @@ fn erasures(classes: &ClassTable<'_>, types: &[SourceType]) -> Vec<Type> {
     types.iter().map(|it| it.erasure(classes)).collect()
 }
 
-fn method_descriptor(
-    classes: &ClassTable<'_>,
-    outer: Option<ClassType>,
-    params: &[Type],
-    captured: &[Type],
-    return_type: Type,
-) -> String {
-    // Long enough for most descriptors.
-    let mut descriptor = String::with_capacity(48);
-    descriptor.push('(');
-    for param in all_parameter_types(outer, params, captured) {
-        param.write_descriptor(classes, &mut descriptor);
-    }
-    descriptor.push(')');
-    return_type.write_descriptor(classes, &mut descriptor);
-    descriptor
-}
-
+/// The header of a constructor before the captured variables of its class are known. `outer` is
+/// the class of its enclosing instance, and `qualifier` the type of the superclass qualifier.
 fn constructor_header(
     classes: &ClassTable<'_>,
     visibility: Visibility,
     outer: Option<ClassId>,
+    qualifier: Option<Type>,
     params: Vec<SourceType>,
     is_variable_arity: bool,
     exceptions: Vec<SourceType>,
 ) -> MethodHeader {
-    let erased = erasures(classes, &params);
+    let outer = outer.map(|it| Type::Class(ClassType::Source(it)));
+    let parameters = Parameters::of_constructor(outer, qualifier, erasures(classes, &params));
     MethodHeader {
         name: CONSTRUCTOR_NAME.to_owned(),
         visibility,
@@ -2545,17 +2481,9 @@ fn constructor_header(
         is_synchronized: false,
         implementation: Implementation::Code,
         is_variable_arity,
-        descriptor: method_descriptor(
-            classes,
-            outer.map(ClassType::Source),
-            &erased,
-            &[],
-            Type::Void,
-        ),
-        outer,
-        params: erased,
+        descriptor: parameters.descriptor(classes, Type::Void),
+        parameters,
         source_params: params.into_iter().map(Parameter::from).collect(),
-        captured: Vec::new(),
         return_type: Type::Void,
         source_return_type: SourceType::Void,
         exceptions,
@@ -2674,6 +2602,7 @@ fn collect_class_headers(
                     classes,
                     constructor.visibility,
                     outer,
+                    None,
                     params,
                     has_variable_arity(&constructor.params),
                     resolve_clause(&constructor.throws, scope)?,
@@ -2704,9 +2633,9 @@ fn collect_class_headers(
                 };
 
                 let params = resolve_params(&method.params, scope)?;
-                let erased = erasures(classes, &params);
+                let parameters = Parameters::declared_only(erasures(classes, &params));
                 let result = return_type.erasure(classes);
-                let descriptor = method_descriptor(classes, None, &erased, &[], result);
+                let descriptor = parameters.descriptor(classes, result);
 
                 method_headers.push(MethodHeader {
                     name: method.name.text.clone().into_string(),
@@ -2716,10 +2645,8 @@ fn collect_class_headers(
                     is_synchronized: method.modifiers.is_synchronized(),
                     implementation,
                     is_variable_arity: has_variable_arity(&method.params),
-                    outer: None,
-                    params: erased,
+                    parameters,
                     source_params: params.into_iter().map(Parameter::from).collect(),
-                    captured: Vec::new(),
                     return_type: result,
                     source_return_type: return_type,
                     descriptor,
@@ -2742,6 +2669,7 @@ fn collect_class_headers(
             classes,
             class.visibility,
             outer,
+            None,
             Vec::new(),
             false,
             Vec::new(),
@@ -2774,7 +2702,7 @@ fn check_signatures(
         match member {
             ClassMember::Constructor(constructor) => {
                 let header = constructors.next().expect("each constructor has a header");
-                if !seen_constructors.insert(&header.params) {
+                if !seen_constructors.insert(header.parameters.declared()) {
                     return Err(Diagnostic::semantic(
                         constructor.name_span,
                         "duplicate constructor signature",
@@ -2784,7 +2712,7 @@ fn check_signatures(
             }
             ClassMember::Method(method) => {
                 let header = methods.next().expect("each method has a header");
-                if !seen_methods.insert((&header.name, &header.params)) {
+                if !seen_methods.insert((&header.name, header.parameters.declared())) {
                     return Err(Diagnostic::semantic(
                         method.name.span,
                         format!("duplicate method signature `{}`", header.name),
@@ -2885,10 +2813,34 @@ impl<'l> Analysis<'l> {
     /// The variables whose values the called constructor takes after the declared arguments.
     pub(crate) fn captured_arguments(&self, call: &ResolvedInvocation) -> &[CapturedVariable] {
         match call.owner {
-            MethodOwner::Class(ClassType::Source(class)) if !call.captured.is_empty() => {
+            MethodOwner::Class(ClassType::Source(class)) if call.member == CONSTRUCTOR_NAME => {
                 &self.class_analyses[class.index()].captured
             }
             _ => &[],
+        }
+    }
+
+    /// All parameters of the called method or constructor.
+    pub(crate) fn parameters<'c>(&self, call: &'c ResolvedInvocation) -> Cow<'c, Parameters> {
+        match self.captured_arguments(call) {
+            [] => Cow::Borrowed(&call.parameters),
+            captured => {
+                let captured = captured.iter().map(|it| it.ty);
+                Cow::Owned(call.parameters.with_captured(captured))
+            }
+        }
+    }
+
+    /// The descriptor of the called method or constructor, whose parameters are `parameters`.
+    pub(crate) fn descriptor<'c>(
+        &self,
+        call: &'c ResolvedInvocation,
+        parameters: &Parameters,
+    ) -> Cow<'c, str> {
+        if parameters.captured().is_empty() {
+            Cow::Borrowed(&call.descriptor)
+        } else {
+            Cow::Owned(parameters.descriptor(self.classes(), call.return_type))
         }
     }
 
@@ -3545,7 +3497,7 @@ mod tests {
             "java/io/PrintStream"
         );
         assert_eq!(invocation.member(), "println");
-        assert_eq!(invocation.descriptor(), "(I)V");
+        assert_eq!(invocation.descriptor, "(I)V");
         assert_eq!(
             invocation.parameter_types(),
             &[Type::Primitive(PrimitiveType::Int)]
@@ -3560,10 +3512,7 @@ mod tests {
             panic!("expected string call statement");
         };
         let string_call = analysis.call(*string_call_expr);
-        assert_eq!(
-            string_call.invocation().descriptor(),
-            "(Ljava/lang/String;)V"
-        );
+        assert_eq!(string_call.invocation().descriptor, "(Ljava/lang/String;)V");
         let ExprKind::Call { args, .. } = &program.exprs[*string_call_expr] else {
             panic!("expected a call");
         };
@@ -3576,7 +3525,7 @@ mod tests {
         let super_constructor = call.invocation();
         assert_eq!(super_constructor.constructed_class(), ClassType::Object);
         assert_eq!(super_constructor.member(), "<init>");
-        assert_eq!(super_constructor.descriptor(), "()V");
+        assert_eq!(super_constructor.descriptor, "()V");
         assert!(super_constructor.parameter_types().is_empty());
         assert_eq!(super_constructor.return_type(), Type::Void);
     }
@@ -3629,7 +3578,7 @@ mod tests {
             );
             let resolved = analysis.call(call_expr);
             assert!(std::ptr::eq(resolved, &analysis.expr_facts.calls[i]));
-            assert_eq!(resolved.invocation().descriptor(), expected_descs[i]);
+            assert_eq!(resolved.invocation().descriptor, expected_descs[i]);
         }
     }
 
@@ -3735,10 +3684,8 @@ mod tests {
                 is_synchronized: false,
                 implementation: Implementation::Code,
                 is_variable_arity: false,
-                outer: None,
-                params: Vec::new(),
+                parameters: super::Parameters::NONE,
                 source_params: Vec::new(),
-                captured: Vec::new(),
                 return_type: Type::Void,
                 source_return_type: SourceType::Void,
                 descriptor: "()V".into(),
@@ -3819,8 +3766,8 @@ mod tests {
             SourceType::Primitive(PrimitiveType::Int)
         );
         assert_eq!(shared_facts.calls.len(), 2);
-        assert_eq!(shared_facts.call(m1_call).invocation().descriptor(), "(Z)V");
-        assert_eq!(shared_facts.call(m2_call).invocation().descriptor(), "(D)V");
+        assert_eq!(shared_facts.call(m1_call).invocation().descriptor, "(Z)V");
+        assert_eq!(shared_facts.call(m2_call).invocation().descriptor, "(D)V");
     }
 
     /// A call with one argument that needs no conversion.
@@ -3871,7 +3818,7 @@ mod tests {
             );
         }
         assert_eq!(facts.calls.len(), 1);
-        assert_eq!(facts.call(call_expr).invocation().descriptor(), "(I)V");
+        assert_eq!(facts.call(call_expr).invocation().descriptor, "(I)V");
         assert_eq!(facts.expr_type(leaf_expr), PrimitiveType::Int.into());
         assert_eq!(
             facts.expr_primitive_constant(leaf_expr),

@@ -161,11 +161,6 @@ impl AnalyzedConstructor {
         &self.body
     }
 
-    pub(super) fn call_mut(&mut self) -> &mut ResolvedCall {
-        let (ConstructorCall::Super(call) | ConstructorCall::This(call)) = &mut self.call;
-        call
-    }
-
     pub(super) fn into_info(self, header: MethodHeader) -> ConstructorInfo {
         ConstructorInfo {
             header,

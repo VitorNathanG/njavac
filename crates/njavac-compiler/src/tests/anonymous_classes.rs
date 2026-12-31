@@ -121,8 +121,19 @@ fn the_constructor_passes_its_parameters_to_the_superclass() {
         1,
         &[],
         &[
-            "0x0 <init>(LC;IJI)V [8010, 0, 0, 1010] at `C`:4: check Outer @4, val$q = Captured(0) @4, call `C`:4 @4 (None) with parameters 0..2, initializers, 0 statements; return None",
+            "0x0 <init>(LC;IJI)V [8010, 0, 0, 1010] at `C`:4: check EnclosingInstance 0 @4, val$q = Captured 0 @4, call `C`:4 @4 (None) with the parameters, initializers, 0 statements; return None",
             "0x0 g()I at `g`:4: 1 statements; unreachable",
+        ],
+    );
+    assert_class_lowered(
+        "class C { class In { In(C a) {} }
+ Object f(C c) { return c.new In(null) { C g() { return c; } }; }
+}",
+        2,
+        &[],
+        &[
+            "0x0 <init>(LC;LC;LC;LC;)V [8010, 0, 0, 1010] at `In`:2: check EnclosingInstance 0 @2, val$c = Captured 0 @2, call `In`:2 @2 (None) with the parameters after SuperclassQualifier 0, initializers, 0 statements; return None",
+            "0x0 g()LC; at `g`:2: 1 statements; unreachable",
         ],
     );
 }
