@@ -593,13 +593,10 @@ impl<'a, 'm> Gen<'a, 'm> {
         let call = self.analysis.call(expr);
         let constructor = call.invocation();
         let class = constructor.constructed_class();
-        let index = self
-            .lowering
-            .cp
-            .class(class.internal_name(self.analysis.classes()))?;
         if let Some(qualifier) = new_object.qualifier {
             self.gen_enclosing_qualifier(qualifier)?;
         }
+        let index = self.class_index(Type::Class(class))?;
         self.emitter.emit(Emission::new_object(index, class))?;
         if new_object.qualifier.is_some() {
             self.emit_op(DUP_X1)?;
