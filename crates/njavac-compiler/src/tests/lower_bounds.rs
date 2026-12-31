@@ -1114,7 +1114,6 @@ fn a_lower_bound_makes_a_value_a_subtype() {
         ("u.rawNamed().over(u.named())", "LList;"),
         // The raw type is a supertype of a bound with a wildcard, too.
         ("u.belowAny().over(ints)", "LList;"),
-        ("u.ofNum().get().own(\"x\")", "LNum;"),
         // The lower bound is a type variable.
         ("u.hold().raws().over(\"x\")", "LList;"),
         // A missing class file leaves it open whether the argument is a subtype.

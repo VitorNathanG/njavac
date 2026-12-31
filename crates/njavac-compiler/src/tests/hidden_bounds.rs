@@ -211,13 +211,22 @@ fn an_unknown_type_without_a_lower_bound_changes_no_call() {
             "(c ? u.ofText() : u.ofInteger()).over(u.anyList())",
             "Holder.over:(Ljava/lang/Object;)V",
         ),
-        // Both parts of the intersection type have one supertype, whose type arguments are known.
-        (
-            "Take.text((c ? u.ends().get() : u.ends().get()).last())",
-            "text:(Ljava/lang/String;)V",
-        ),
     ];
     select(&library, &calls);
+}
+
+/// The type of the `?:` does not tell the lower bounds of its operands.
+#[test]
+fn a_lower_bound_that_is_not_known_can_lead_to_another_class() {
+    let (_root, library) = library();
+    let value = "(c ? u.ends().get() : u.ends().get())";
+    refuse(
+        &library,
+        &[&format!("{value}.last()")],
+        "can give the members of another class",
+    );
+    let text = format!("Take.text({value}.toString())");
+    select(&library, &[(&text, "text:(Ljava/lang/String;)V")]);
 }
 
 /// `Lines<T>` and `Lines<U>` look the same if neither type argument is known, but the raw `Lines` is

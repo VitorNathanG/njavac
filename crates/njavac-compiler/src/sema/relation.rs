@@ -3,7 +3,7 @@
 mod call_types;
 
 pub(super) use self::call_types::{
-    CallTypes, can_be_below_lower_bound, hidden_in, permits_other_classes,
+    CallTypes, can_be_below_lower_bound, can_reach_other_class, hidden_in, permits_other_classes,
 };
 use self::call_types::{Mark, Pairs, Search, can_convert_unchecked, known_erasure};
 use super::library_member::{NoType, TypeError};

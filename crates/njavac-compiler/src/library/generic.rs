@@ -236,7 +236,7 @@ impl Substitution {
     ) -> Result<SourceType, Unknown> {
         if is_outer && ty.has_type_parameter() {
             take_work(left)?;
-            return Ok(SourceType::Unknown(Hidden::LowerBound));
+            return Ok(SourceType::Unknown(Hidden::Enclosing));
         }
         if let GenericElement::Named(name) = &ty.element {
             let position = self.parameters().position(|it| it.name == *name);

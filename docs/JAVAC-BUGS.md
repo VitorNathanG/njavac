@@ -1257,7 +1257,8 @@ public class LowerBoundMembers {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and the program prints `Object...`.
 - Required `njavac` behavior: print `String`.
-- Current `njavac` status: with classes from class files, selects `over(Object...)`, too, as described in [Known Issues](KNOWN-ISSUES.md#values-whose-type-is-a-type-variable-of-a-capture).
+- Same cause, observed in the same way: `equals("x")` with a method `equals(String)` in `Base` runs `Object.equals`. A field that `Base` and `Own` both declare is read from `Own`, although it is ambiguous (§15.11.1), and one that only `Base` has is refused. With `String arr(String[])` in `Base`, and `arr(String...)` and `arr(Object...)` in `Own`, `arr("x", "y")` selects `arr(String...)`, which the value does not inherit (§8.4.8). With `class Trio<T extends S, U extends D, V extends S>` and the unrelated classes `S` and `D`, `over("x")` on the value of a `Trio<? extends Own, ? super Own, ? super D>` runs `S.over(Object)`, although `D` is the most specific class and has no such method.
+- Current `njavac` status: with classes from class files, returns `NJS1001` for each of these uses, verified by executed comparisons, by compiler tests for the calls of `over` and `equals`, and by `ClassThroughLowerBound` in `corpus/unsupported/`. A capture that the statement makes only after the use does not count, as described in [Known Issues](KNOWN-ISSUES.md#values-whose-type-is-a-type-variable-of-a-capture).
 
 #### Members of a Bound Taken Instead of Those of the Class That Extends It (JLS 25 §4.4, §4.9, §8.4.8)
 

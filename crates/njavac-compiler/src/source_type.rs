@@ -101,10 +101,14 @@ impl TypeArguments {
 }
 
 /// What can be behind a type or type arguments that are not known.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub(crate) enum Hidden {
     /// No type variable with a lower bound that could change an answer.
     Nothing,
+    /// Inside the type arguments, a type argument of an enclosing class that a class file does not
+    /// tell completely. It can mention the type variables of the value from which the member with
+    /// this type was selected, whose own capture the statement has, but brings no other ones.
+    Enclosing,
     /// Perhaps the type variable of a capture with a lower bound (JLS 25 §5.1.10), which decides
     /// what is a subtype of the type (§4.10.2).
     LowerBound,
@@ -295,8 +299,8 @@ pub(crate) struct TypeTable {
 pub(crate) struct LowerCapture {
     /// The number of the capture after it.
     number: u32,
-    /// None if its type arguments are not known, or not all parts of them.
-    pub(crate) known: Option<Capture>,
+    /// What its type arguments hide if they are not known, or not all parts of them.
+    pub(crate) known: Result<Capture, Hidden>,
 }
 
 /// The numbers with which the code around a statement goes on.
@@ -547,7 +551,7 @@ impl TypeTable {
             return;
         }
         if arguments_of(&levels).any(|it| matches!(it, TypeArgument::Super(_))) {
-            self.push_lower_capture(Some(capture));
+            self.push_lower_capture(Ok(capture));
         }
         for mentioned in self.captures_in(capture.arguments) {
             let mut recorded = self.later_captures.borrow_mut();
@@ -558,16 +562,14 @@ impl TypeTable {
     /// Remember the capture of a value with these type arguments if it has a lower bound, and
     /// also if they can hide one.
     pub(crate) fn record_value(&self, class: ClassType, arguments: ArgumentsId) {
-        if self.has_hidden_bound(arguments) {
-            self.record_hidden_bound();
-        }
+        self.record_hidden(self.hidden_in_arguments(arguments));
         let levels = self.arguments(arguments);
         let is_same = |it: &Capture| (it.class, it.arguments) == (class, arguments);
-        let is_recorded = |it: &LowerCapture| it.known.as_ref().is_some_and(is_same);
+        let is_recorded = |it: &LowerCapture| it.known.as_ref().is_ok_and(is_same);
         if arguments_of(&levels).any(|it| matches!(it, TypeArgument::Super(_)))
             && !self.captures_with_lower_bound().iter().any(is_recorded)
         {
-            self.push_lower_capture(Some(Capture {
+            self.push_lower_capture(Ok(Capture {
                 id: CaptureId::Selection(self.take_capture_number()),
                 class,
                 arguments,
@@ -576,15 +578,15 @@ impl TypeTable {
     }
 
     /// Remember that a value of the statement can hide a type variable with a lower bound.
-    pub(crate) fn record_hidden_bound(&self) {
-        let is_recorded = |it: &LowerCapture| it.known.is_none();
-        if !self.captures_with_lower_bound().iter().any(is_recorded) {
+    pub(crate) fn record_hidden(&self, hidden: Hidden) {
+        let is_recorded = |it: &LowerCapture| it.known.is_err_and(|it| it >= hidden);
+        if hidden != Hidden::Nothing && !self.captures_with_lower_bound().iter().any(is_recorded) {
             self.take_capture_number();
-            self.push_lower_capture(None);
+            self.push_lower_capture(Err(hidden));
         }
     }
 
-    fn push_lower_capture(&self, known: Option<Capture>) {
+    fn push_lower_capture(&self, known: Result<Capture, Hidden>) {
         let number = self.next_capture.get();
         let recorded = LowerCapture { number, known };
         self.lower_captures.borrow_mut().push(recorded);

@@ -4,7 +4,8 @@
 use super::MethodAnalyzer;
 use crate::ast::{ExprArena, ExprId, Name, Visibility};
 use crate::diagnostic::{Diagnostic, SemaResult};
-use crate::library::ACC_PRIVATE;
+use crate::library::{ACC_PRIVATE, LibraryError};
+use crate::sema::relation::can_reach_other_class;
 use crate::sema::subtyping::boxed_value;
 use crate::source_type::{ClassType, SourceType};
 use crate::span::Span;
@@ -69,6 +70,33 @@ impl MethodAnalyzer<'_, '_, '_> {
             }
         }
         Ok(())
+    }
+
+    /// Refuse the selection of `name` from a value of the type `ty`, if this is a type variable or
+    /// an intersection type and a lower bound can lead from it to another class. The value then has
+    /// the members of that class, too (JLS 25 §4.9, §4.10.2).
+    pub(super) fn require_known_class(&self, ty: SourceType, name: &Name) -> SemaResult<()> {
+        if !can_reach_other_class(self.class.classes, ty) {
+            return Ok(());
+        }
+        let message = format!(
+            "the member `{}` of a value to which a lower bound of a type variable can give the \
+             members of another class is unsupported",
+            name.text
+        );
+        Err(Diagnostic::unsupported_semantic(name.span, message).into())
+    }
+
+    /// Whether `Object` has a `public` method `name` without parameters. A call without arguments
+    /// selects it, or a method that overrides it, for each value (JLS 25 §15.12.2.2).
+    pub(super) fn is_object_method_without_parameters(
+        &self,
+        name: &Name,
+    ) -> Result<bool, LibraryError> {
+        let object = self.class.classes.record(ClassType::Object)?;
+        let mut methods = object.methods().iter();
+        Ok(methods
+            .any(|it| *it.name == *name.text && it.is_public() && it.descriptor.starts_with("()")))
     }
 
     /// Refuse the selection of `name` from a value of the type `ty`, if this is a type variable

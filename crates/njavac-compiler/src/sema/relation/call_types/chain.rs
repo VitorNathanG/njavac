@@ -177,7 +177,7 @@ impl Search<'_, '_> {
         if self.can_convert || !self.is_below_target {
             return self.can_convert;
         }
-        let is_unknown = |it: &Pair| matches!(it, Pair::Unknown);
+        let is_unknown = |it: &Pair| matches!(it, Pair::Unknown(_));
         let mut lower_bounds: Vec<_> = self.pairs().lower_bounds().collect();
         // The type variables of one type often have equal ones.
         lower_bounds.dedup();

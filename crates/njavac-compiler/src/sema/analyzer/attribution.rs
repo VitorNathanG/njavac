@@ -245,6 +245,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let upper = self.class.classes.upper(receiver);
         self.require_accessible_type(upper, name)?;
         self.require_no_private_member(receiver, name, MemberKind::Field)?;
+        self.require_known_class(receiver, name)?;
         if upper.is_class_or_intersection() {
             let access = FieldAccess::Expression;
             let mut target =
@@ -1121,6 +1122,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             if let ExprKind::Select { name, .. } = &exprs[step] {
                 self.require_accessible_type(upper, name)?;
                 self.require_no_private_member(ty, name, MemberKind::Field)?;
+                self.require_known_class(ty, name)?;
             }
             ty = match &exprs[step] {
                 ExprKind::Select { qualifier, name } if upper.is_class_or_intersection() => {
@@ -2153,6 +2155,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 return Err(undecided_call(callee, reason).into());
             }
         }
+        if let (Some(ty), false) = (receiver, args.is_empty()) {
+            // The captures of the arguments count, too.
+            self.require_known_class(ty, callee.name)?;
+        }
         let mut operands = Vec::with_capacity(args.len());
         for (position, &arg) in args.iter().enumerate() {
             self.add_operands(position, arg, exprs, &mut operands);
@@ -3178,6 +3184,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let receiver = self.validate_expr_value(qualifier, exprs)?;
         self.require_accessible_type(self.class.classes.upper(receiver), method_name)?;
         self.require_no_private_member(receiver, method_name, MemberKind::Method)?;
+        if !args.is_empty() || !self.is_object_method_without_parameters(method_name)? {
+            self.require_known_class(receiver, method_name)?;
+        }
         if *method_name.text == *"clone"
             && args.is_empty()
             && let Some(array) = self.array_with_members(receiver)

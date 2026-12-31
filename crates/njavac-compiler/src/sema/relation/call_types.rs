@@ -16,17 +16,17 @@ use self::chain::raw_type;
 use super::{
     MAX_WORK, Paths, Question, Relation, Start, can_be_named, can_have_own_wildcard, captured_form,
     class_use, erased, has_lower_bound, has_variable_bound, known_class, relation, upper_bounds,
-    written_bounds_of,
+    wildcard, written_bounds_of,
 };
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::library::{
     LibraryError, View, arguments_in_scope, bounds_with_types, types_of_parameters,
 };
 use crate::sema::library_member::record_lower_bound;
-use crate::sema::subtyping::{class_of, is_reference_subtype, parts};
+use crate::sema::subtyping::{class_of, is_interface, is_reference_subtype, parts};
 use crate::source_type::{
     ArgumentsId, Capture, CaptureId, Certain, Hidden, SourceElement, SourceType, TypeArgument,
-    TypeArguments, Unknown, UpperType, any_holds,
+    TypeArguments, Unknown, UpperType, any_holds, take_work,
 };
 use crate::types::ClassTable;
 
@@ -377,7 +377,7 @@ impl<'c, 'l> Search<'c, 'l> {
 
     /// Whether a path can lead to `to`, after no certain one was found.
     fn can_be_subtype(&mut self, to: SourceType) -> bool {
-        let is_unknown = |pair: &Pair| matches!(pair, Pair::Unknown);
+        let is_unknown = |pair: &Pair| matches!(pair, Pair::Unknown(_));
         self.pairs().found.iter().any(is_unknown)
             // Else this finds what the search for a certain path has found.
             || (self.has_open_step || self.pairs().has_unconnected())
@@ -622,7 +622,7 @@ impl<'c, 'l> Search<'c, 'l> {
     fn is_within_limit(&self, upper: SourceType, depth: u8, more_dims: u8, to: SourceType) -> bool {
         let dims = self.pairs().found.iter().map(|pair| match pair {
             Pair::Known { lower, upper, .. } => lower.dims().max(upper.dims()),
-            Pair::Unknown => 0,
+            Pair::Unknown(_) => 0,
         });
         let most = dims.fold(to.dims(), u8::max);
         let most = most.saturating_add(more_dims).saturating_add(1);
@@ -634,7 +634,7 @@ impl<'c, 'l> Search<'c, 'l> {
     fn has_array_before(&self, to: SourceType) -> bool {
         let is_array = |pair: &Pair| match pair {
             Pair::Known { lower, upper, .. } => lower.is_array() || upper.is_array(),
-            Pair::Unknown => false,
+            Pair::Unknown(_) => false,
         };
         to.has_arguments()
             && (self.from.ty.is_array() || to.is_array() || self.pairs().found.iter().any(is_array))
@@ -681,8 +681,8 @@ enum Pair {
         /// whether another one in the expression counts, so a step through it is open.
         is_connected: bool,
     },
-    /// Stands for all pairs that the search does not find.
-    Unknown,
+    /// Stands for all pairs that the search does not find, because of types that hide this.
+    Unknown(Hidden),
 }
 
 impl Pair {
@@ -703,7 +703,7 @@ impl Pair {
     fn lower(self, classes: &ClassTable<'_>) -> Option<UpperType> {
         match self {
             Pair::Known { lower, .. } => known_erasure(classes, lower),
-            Pair::Unknown => None,
+            Pair::Unknown(_) => None,
         }
     }
 }
@@ -906,9 +906,9 @@ impl Pairs {
         self.is_connected = false;
         for recorded in &*classes.types().captures_with_lower_bound() {
             match recorded.known {
-                Some(capture) if self.visited.iter().any(|it| is_same_type(it, &capture)) => {}
-                Some(capture) => self.add_open(classes, vec![Open::Capture(capture)]),
-                None => self.add_unknown(),
+                Ok(capture) if self.visited.iter().any(|it| is_same_type(it, &capture)) => {}
+                Ok(capture) => self.add_open(classes, vec![Open::Capture(capture)]),
+                Err(hidden) => self.add_hidden(hidden),
             }
         }
         self.is_connected = true;
@@ -940,8 +940,75 @@ impl Pairs {
     fn lower_bounds(&self) -> impl Iterator<Item = SourceType> {
         self.found.iter().filter_map(|pair| match *pair {
             Pair::Known { lower, .. } => Some(lower),
-            Pair::Unknown => None,
+            Pair::Unknown(_) => None,
         })
+    }
+
+    /// Whether these pairs can lead from `ty` to a class or array type that its bounds or parts do
+    /// not tell.
+    fn lead_to_other_class(
+        &self,
+        classes: &ClassTable<'_>,
+        ty: SourceType,
+    ) -> Result<bool, Unknown> {
+        let mut left = MAX_WORK;
+        let mut starts = vec![ty];
+        add_bounds(classes, &mut starts, 0, &mut left)?;
+        for &start in &starts {
+            if self.lead_from(classes, start, &starts, &mut left)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether these pairs can lead from `start` to a class or array type that `starts` do not
+    /// tell: none of them is certainly a subtype of it by its class, and the class of `start` is
+    /// not a proper subclass, which stays the most specific one (JLS 25 §4.9).
+    fn lead_from(
+        &self,
+        classes: &ClassTable<'_>,
+        start: SourceType,
+        starts: &[SourceType],
+        left: &mut usize,
+    ) -> Result<bool, Unknown> {
+        let mut reached = vec![start];
+        let mut next = 0;
+        while let Some(&from) = reached.get(next) {
+            next += 1;
+            for pair in &self.found {
+                let (lower, upper) = match *pair {
+                    Pair::Known { lower, upper, .. } => (lower, upper),
+                    Pair::Unknown(Hidden::Nothing | Hidden::Enclosing) => continue,
+                    Pair::Unknown(Hidden::LowerBound) => return Err(Unknown::LowerBound),
+                };
+                take_work(left)?;
+                // Between arrays the step is that of their components (JLS 25 §4.10.3).
+                for dims in 0..=from.dims() {
+                    let (lower, upper) = (lower.array(dims)?, upper.array(dims)?);
+                    if !can_be_below(classes, from, lower) || reached.contains(&upper) {
+                        continue;
+                    }
+                    let first = reached.len();
+                    reached.push(upper);
+                    add_bounds(classes, &mut reached, first, left)?;
+                    for ty in without_bounds(classes, &reached[first..]) {
+                        let erasure = known_erasure(classes, ty).ok_or(Unknown::ClassFile)?;
+                        let is_interface = !erasure.is_array()
+                            && class_of(erasure).is_some_and(|it| is_interface(classes, it));
+                        // The class can be the same with other type arguments.
+                        let mut told = without_bounds(classes, starts).into_iter();
+                        if !is_interface
+                            && !is_proper_subclass(classes, start, erasure)
+                            && !told.any(|it| is_certain_subtype(classes, it, ty))
+                        {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Whether a path can lead away from a type with the erasure `from`. If none does, the pairs
@@ -999,9 +1066,7 @@ impl Pairs {
                 Open::Capture(capture) => capture,
                 Open::Type(ty) => match (UpperType::of(ty).and_then(class_of), ty.arguments()) {
                     (Some(_), TypeArguments::Given(hidden) | TypeArguments::Perhaps(hidden)) => {
-                        if hidden == Hidden::LowerBound {
-                            self.add_unknown();
-                        }
+                        self.add_hidden(hidden);
                         continue;
                     }
                     (Some(class), TypeArguments::Known(arguments)) => {
@@ -1061,16 +1126,21 @@ impl Pairs {
     /// unknown types is added for it.
     fn mentioned_in(&mut self, classes: &ClassTable<'_>, arguments: ArgumentsId) -> Vec<Open> {
         let table = classes.types();
-        if table.has_hidden_bound(arguments) {
-            self.add_unknown();
-        }
+        self.add_hidden(table.hidden_in_arguments(arguments));
         let captures = table.captures_in(arguments).into_iter();
         captures.map(Open::Capture).collect()
     }
 
     /// Add a pair of unknown types, which stands for all that the search does not find.
     fn add_unknown(&mut self) {
-        self.found.push(Pair::Unknown);
+        self.add_hidden(Hidden::LowerBound);
+    }
+
+    /// Add a pair of unknown types for types that hide `hidden`.
+    fn add_hidden(&mut self, hidden: Hidden) {
+        if hidden != Hidden::Nothing {
+            self.found.push(Pair::Unknown(hidden));
+        }
     }
 
     /// Add the pairs of `capture`, which has a lower bound, and to `open` the bounds in them if
@@ -1195,11 +1265,12 @@ pub(in crate::sema) fn hidden_in(
     classes: &ClassTable<'_>,
     types: impl IntoIterator<Item = SourceType>,
 ) -> Hidden {
-    if Pairs::of_types(classes, types).is_empty() {
-        Hidden::Nothing
-    } else {
-        Hidden::LowerBound
-    }
+    let pairs = Pairs::of_types(classes, types);
+    let hidden = pairs.found.iter().map(|it| match *it {
+        Pair::Known { .. } => Hidden::LowerBound,
+        Pair::Unknown(hidden) => hidden,
+    });
+    hidden.max().unwrap_or(Hidden::Nothing)
 }
 
 /// Whether one of `types` can be a subtype of the lower bound of a type variable of their captures
@@ -1218,6 +1289,18 @@ pub(in crate::sema) fn can_be_below_lower_bound(
     pairs.add_unconnected(classes);
     let is_below = |ty| pairs.can_have_path(classes, Some(classes.upper(ty)), false);
     types.into_iter().any(is_below)
+}
+
+/// Whether a lower bound can lead from `ty`, a type variable of a capture or an intersection type,
+/// to a class or array type that its bounds or parts do not tell. The value then has the members of
+/// that type (JLS 25 §4.9, §4.10.2). The captures of the statement so far count.
+pub(in crate::sema) fn can_reach_other_class(classes: &ClassTable<'_>, ty: SourceType) -> bool {
+    if !ty.is_type_variable() && !matches!(ty, SourceType::Intersection(_)) {
+        return false;
+    }
+    let mut pairs = Pairs::of_types(classes, [ty]);
+    pairs.add_unconnected(classes);
+    !pairs.is_empty() && pairs.lead_to_other_class(classes, ty).unwrap_or(true)
 }
 
 /// Whether an object that is no instance of the erasure of `ty` can have this type, because `ty` is
@@ -1263,23 +1346,82 @@ pub(in crate::sema) fn permits_other_classes(classes: &ClassTable<'_>, ty: Sourc
     })
 }
 
-/// `ty`, a type variable of a capture or an array of one, and those that are above it because one
-/// has the next one as its upper bound.
-fn variables_from(classes: &ClassTable<'_>, ty: SourceType) -> Result<Vec<SourceType>, Unknown> {
-    let mut left = MAX_WORK;
-    let mut found = vec![ty];
-    let mut next = 0;
-    while let Some(&variable) = found.get(next) {
+/// Add to `types` the bounds and parts of those from `first` on, and of these in turn.
+fn add_bounds(
+    classes: &ClassTable<'_>,
+    types: &mut Vec<SourceType>,
+    first: usize,
+    left: &mut usize,
+) -> Result<(), Unknown> {
+    let mut next = first;
+    while let Some(&ty) = types.get(next) {
         next += 1;
-        let captured = classes.types().captured_variable(variable);
-        let (capture, position) = captured.expect("each type is a captured type variable");
-        for bound in upper_bounds(classes, &capture, position, &mut left) {
-            let bound = bound?.array(variable.dims())?;
-            if classes.types().captured_variable(bound).is_some() && !found.contains(&bound) {
-                found.push(bound);
+        let element = SourceType::with_dims(ty.element().0, 0);
+        for bound in written_bounds_of(classes, element, left) {
+            let bound = bound?.array(ty.dims())?;
+            if !types.contains(&bound) {
+                types.push(bound);
             }
         }
     }
+    Ok(())
+}
+
+/// Those of `types` that are neither type variables nor intersection types, nor arrays of them.
+fn without_bounds(classes: &ClassTable<'_>, types: &[SourceType]) -> Vec<SourceType> {
+    let has_bounds = |it: SourceType| {
+        classes.types().captured_variable(it).is_some()
+            || UpperType::of(it).is_some_and(|it| it.intersection().is_some())
+    };
+    types
+        .iter()
+        .copied()
+        .filter(|&it| !has_bounds(it))
+        .collect()
+}
+
+/// Whether `ty`, which is no type variable, has another class than `erasure`, and one that is
+/// certainly a subclass of it.
+fn is_proper_subclass(classes: &ClassTable<'_>, ty: SourceType, erasure: UpperType) -> bool {
+    known_erasure(classes, ty)
+        .is_some_and(|it| it != erasure && is_reference_subtype(classes, it, erasure) == Ok(true))
+}
+
+fn is_certain_subtype(classes: &ClassTable<'_>, ty: SourceType, other: SourceType) -> bool {
+    let (Some(from), Some(to)) = (UpperType::of(ty), UpperType::of(other)) else {
+        return false;
+    };
+    relation(classes, from, to).is_ok_and(|it| it.is_subtype() == Ok(true))
+}
+
+/// Whether `ty` can be a subtype of the lower bound `lower` by its class. Only the variable itself
+/// is below a type variable that has no lower bound.
+fn can_be_below(classes: &ClassTable<'_>, ty: SourceType, lower: SourceType) -> bool {
+    let variable = classes.types().captured_variable(lower);
+    if let Some((capture, position)) = variable
+        && !matches!(
+            wildcard(classes, &capture, position),
+            Ok(TypeArgument::Super(_)) | Err(_)
+        )
+    {
+        return ty == lower;
+    }
+    if classes.types().captured_variable(ty).is_some() {
+        return false;
+    }
+    fits(
+        classes,
+        known_erasure(classes, ty),
+        known_erasure(classes, lower),
+    )
+}
+
+/// `ty`, a type variable of a capture or an array of one, and those that are above it because one
+/// has the next one as its upper bound.
+fn variables_from(classes: &ClassTable<'_>, ty: SourceType) -> Result<Vec<SourceType>, Unknown> {
+    let mut found = vec![ty];
+    add_bounds(classes, &mut found, 0, &mut { MAX_WORK })?;
+    found.retain(|&it| classes.types().captured_variable(it).is_some());
     Ok(found)
 }
 

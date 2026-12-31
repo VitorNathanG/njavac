@@ -248,8 +248,6 @@ fn a_call_with_variable_arity_creates_an_array_of_arrays() {
 #[test]
 fn a_lower_bound_outside_the_array_keeps_its_paths() {
     let (_root, library) = library();
-    let lengths = uses(&library, "int n = u.sup().get().length;");
-    assert_eq!(lengths, ["checkcast [Ljava/lang/Object;"]);
     let lengths = uses(&library, "int n = u.supInts().get().length;");
     assert_eq!(lengths, ["checkcast [I"]);
     let hash = uses(&library, "u.sup().get().hashCode();");
@@ -290,6 +288,8 @@ fn unsupported_uses_are_refused() {
             "Object o = u.hidden().get();",
             "inaccessible type `p.Hidden[]`",
         ),
+        // By the path of the lower bound, the value has the members of another array type.
+        ("int n = u.sup().get().length;", "members of another class"),
         // By the path of the lower bound, the array can be an `Iterable`.
         ("for (Object o : u.sup().get()) { }", "over an `Iterable`"),
     ] {

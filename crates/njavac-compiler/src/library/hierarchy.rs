@@ -386,8 +386,8 @@ impl InducedTypes {
             };
             let has_none =
                 part.arguments == TypeArguments::None && !matches!(part.view, View::Undecided(_));
-            if !has_none && part.arguments.hidden() == Hidden::LowerBound {
-                induced.hidden = Hidden::LowerBound;
+            if !has_none {
+                induced.hidden = induced.hidden.max(part.arguments.hidden());
             }
             induced.links.push(link);
         }

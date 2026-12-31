@@ -103,8 +103,8 @@ impl TypeArgument {
 pub(super) struct Facts {
     /// Whether a part or the type arguments of one are not known.
     pub(super) has_unknown: bool,
-    /// Whether one of these parts can hide a type variable with a lower bound.
-    pub(super) has_hidden_bound: bool,
+    /// What these parts can hide.
+    pub(super) hidden: Hidden,
     pub(super) has_type_parameter: bool,
     pub(super) has_captured_variable: bool,
     /// The number of types and wildcards, with those in the type arguments of captures. It ends at
@@ -115,7 +115,7 @@ pub(super) struct Facts {
 impl Facts {
     pub(super) const NONE: Self = Self {
         has_unknown: false,
-        has_hidden_bound: false,
+        hidden: Hidden::Nothing,
         has_type_parameter: false,
         has_captured_variable: false,
         count: 0,
@@ -129,7 +129,7 @@ impl Facts {
     fn and(self, other: Self) -> Self {
         Self {
             has_unknown: self.has_unknown || other.has_unknown,
-            has_hidden_bound: self.has_hidden_bound || other.has_hidden_bound,
+            hidden: self.hidden.max(other.hidden),
             has_type_parameter: self.has_type_parameter || other.has_type_parameter,
             has_captured_variable: self.has_captured_variable || other.has_captured_variable,
             count: self.count.saturating_add(other.count).min(MAX_COUNT),
@@ -252,16 +252,15 @@ impl TypeTable {
         self.facts(ty).has_type_parameter
     }
 
-    /// Whether a part of the type arguments that is not known can hide a type variable with a lower
-    /// bound.
-    pub(crate) fn has_hidden_bound(&self, arguments: ArgumentsId) -> bool {
-        self.facts_of_arguments(arguments).has_hidden_bound
+    /// What the parts of the type arguments that are not known can hide.
+    pub(crate) fn hidden_in_arguments(&self, arguments: ArgumentsId) -> Hidden {
+        self.facts_of_arguments(arguments).hidden
     }
 
     /// Whether a type variable of a capture is in `arguments`, or can be hidden there.
     pub(crate) fn can_mention_captures(&self, arguments: ArgumentsId) -> bool {
         let facts = self.facts_of_arguments(arguments);
-        facts.has_captured_variable || facts.has_hidden_bound
+        facts.has_captured_variable || facts.hidden != Hidden::Nothing
     }
 
     /// The captures whose type variables are in the type arguments, but not those that they mention
@@ -327,14 +326,14 @@ impl TypeTable {
             SourceElement::Primitive(_) | SourceElement::Intersection(_) => Facts::ONE,
             SourceElement::Unknown(hidden) => Facts {
                 has_unknown: true,
-                has_hidden_bound: hidden == Hidden::LowerBound,
+                hidden,
                 ..Facts::ONE
             },
             SourceElement::Class(ClassUse { arguments, .. }) => match arguments {
                 TypeArguments::None => Facts::ONE,
                 TypeArguments::Given(hidden) | TypeArguments::Perhaps(hidden) => Facts {
                     has_unknown: true,
-                    has_hidden_bound: hidden == Hidden::LowerBound,
+                    hidden,
                     ..Facts::ONE
                 },
                 TypeArguments::Known(id) => Facts::ONE.and(self.facts_of_arguments(id)),

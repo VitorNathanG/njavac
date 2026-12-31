@@ -76,6 +76,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         };
         self.require_accessible_type(upper, &name)?;
         self.require_no_private_member(ty, &name, MemberKind::Method)?;
+        self.require_known_class(ty, &name)?;
         let (call, _) = self.resolve_method_call(
             MethodQualifier::Expression(ty),
             &name,

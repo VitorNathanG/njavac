@@ -12,7 +12,7 @@ use crate::library::{
     Supertype, TypeParameter, UsedClasses, View,
 };
 use crate::source_type::{
-    Capture, CaptureId, ClassId, ClassType, ClassUse, Hidden, Intersection, IntersectionId,
+    Capture, CaptureId, ClassId, ClassType, ClassUse, Intersection, IntersectionId,
     JAVA_LANG_STRING, LevelArguments, SourceType, TypeArgument, TypeArguments, TypeTable, Unknown,
     UpperType,
 };
@@ -352,11 +352,9 @@ impl<'l> ClassTable<'l> {
             SourceType::Class(class, TypeArguments::Known(arguments)) => {
                 self.types.record_value(class, arguments);
             }
-            SourceType::Class(
-                _,
-                TypeArguments::Given(Hidden::LowerBound)
-                | TypeArguments::Perhaps(Hidden::LowerBound),
-            ) => self.types.record_hidden_bound(),
+            SourceType::Class(_, TypeArguments::Given(hidden) | TypeArguments::Perhaps(hidden)) => {
+                self.types.record_hidden(hidden);
+            }
             _ => {}
         }
     }
@@ -1107,6 +1105,7 @@ impl<'l> ClassTable<'l> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::source_type::Hidden;
     use crate::test_library::class_files::class_path;
 
     #[test]
