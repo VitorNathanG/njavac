@@ -24,7 +24,7 @@ impl<'m> Gen<'_, 'm> {
             }
             Resource::Variable(expr) => {
                 self.mark_line(line);
-                let ty = self.info.closed_resource(statement.id).ty;
+                let ty = self.analysis.statements().closed_resource(statement.id).ty;
                 self.gen_value(*expr)
                     .and_then(|()| self.store_new_local(ty))
                     .map_err(|err| err.into_diagnostic(statement.span))?
@@ -94,7 +94,7 @@ impl<'m> Gen<'_, 'm> {
 
     /// Call `close()` on `resource`, or jump to `if_null`.
     fn emit_close(&mut self, resource: OpenResource, if_null: Label) -> Result<(), CodegenError> {
-        let closed = self.info.closed_resource(resource.id);
+        let closed = self.analysis.statements().closed_resource(resource.id);
         let close = closed.call.invocation();
         self.emit_load(resource.slot, closed.ty)?;
         self.emit_cond_branch(IFNULL, if_null)?;

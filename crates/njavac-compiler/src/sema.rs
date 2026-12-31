@@ -44,6 +44,7 @@ mod parameters;
 mod relation;
 mod schubfach;
 mod scope;
+mod statement_facts;
 mod static_import;
 pub(crate) mod subtyping;
 mod throws;
@@ -102,6 +103,7 @@ pub(crate) use locals::{LocalId, Locals};
 use member::{FoundField, Members};
 use relation::is_known_subtype;
 use scope::{Scope, UnitScope};
+use statement_facts::StatementFacts;
 use subtyping::is_interface;
 use throws::{constructor_clause, resolve_clause};
 
@@ -529,7 +531,7 @@ enum DirectAttribution {
 /// Expression facts of a program indexed directly by `ExprId`, paired with a dense
 /// append-only side table for calls, array initializer types indexed by `ArrayInitId`,
 /// declared locals and exception parameters indexed by `LocalDeclId`, and what the analysis
-/// of the bodies tells about fields and classes.
+/// of the bodies tells about statements, fields, and classes.
 struct ExprFacts {
     /// Empty for an expression that is not analyzed yet or waits for the type from its context.
     types: Vec<Option<SourceType>>,
@@ -555,6 +557,7 @@ struct ExprFacts {
     variables: Vec<Option<ResolvedVar>>,
     locals: Locals,
     declared_locals: Vec<Option<LocalId>>,
+    statements: StatementFacts,
     calls: Vec<ResolvedCall>,
     array_inits: Vec<Option<ArrayType>>,
     library_fields: Vec<LibraryField>,
@@ -591,6 +594,7 @@ impl ExprFacts {
             variables: vec![None; expr_count],
             locals: Locals::default(),
             declared_locals: vec![None; local_decl_count as usize],
+            statements: StatementFacts::default(),
             calls: Vec::new(),
             array_inits: std::iter::repeat_with(|| None)
                 .take(array_init_count)
@@ -991,28 +995,14 @@ pub(super) fn java_string_hash(value: &JavaString) -> i32 {
 }
 
 /// Analysis result for one body (a method, a constructor, the instance
-/// initializers, or `<clinit>`): ordered locals and the cases of each `switch`.
+/// initializers, or `<clinit>`).
 #[derive(Default)]
 pub struct MethodInfo {
     /// Parameters followed by locals in declaration order.
     pub(crate) locals: Vec<LocalId>,
-    /// By the selector.
-    switch_plans: FxHashMap<ExprId, SwitchPlan>,
-    /// The classes that each `catch` clause catches, by its parameter.
-    caught_classes: FxHashMap<LocalDeclId, Vec<ClassType>>,
-    closed_resources: FxHashMap<LocalDeclId, ClosedResource>,
-    /// How the elements of the array of an enhanced `for` become values of its variable, if
-    /// they change.
-    element_conversions: FxHashMap<LocalDeclId, UseConversion>,
-    /// The constructor that each `assert` statement calls, by its condition.
-    assertion_errors: FxHashMap<ExprId, ResolvedInvocation>,
     /// The first `assert` statement that can have code: its condition is not `true`, and no
     /// `if` statement excludes it.
     live_assertion: Option<Span>,
-    /// The jumps of the `break` and `continue` statements.
-    jumps: FxHashMap<Span, Jump>,
-    /// The `try` statements whose `finally` block cannot complete normally.
-    abrupt_finally: FxHashSet<Span>,
 }
 
 /// A `break` or `continue`.
@@ -1310,31 +1300,6 @@ impl ResolvedCall {
     }
 }
 
-impl MethodInfo {
-    /// The classes that the `catch` clause with `parameter` catches.
-    pub(crate) fn caught_classes(&self, parameter: LocalDeclId) -> &[ClassType] {
-        &self.caught_classes[&parameter]
-    }
-
-    pub(crate) fn element_conversion(&self, variable: LocalDeclId) -> Option<UseConversion> {
-        self.element_conversions.get(&variable).copied()
-    }
-
-    pub(crate) fn closed_resource(&self, resource: LocalDeclId) -> &ClosedResource {
-        &self.closed_resources[&resource]
-    }
-
-    pub(crate) fn assertion_error(&self, condition: ExprId) -> &ResolvedInvocation {
-        &self.assertion_errors[&condition]
-    }
-
-    pub(crate) fn switch_plan(&self, selector: ExprId) -> &SwitchPlan {
-        self.switch_plans
-            .get(&selector)
-            .unwrap_or_else(|| panic!("sema did not record the switch plan of {selector:?}"))
-    }
-}
-
 /// Analysis result for one constructor.
 pub(crate) struct ConstructorInfo {
     pub(crate) header: MethodHeader,
@@ -1358,8 +1323,8 @@ impl ConstructorCall {
 }
 
 /// Analysis of a program: the validated basename of each source unit, the class
-/// table, the facts of all expressions, the fields of all classes, and one analysis per
-/// class.
+/// table, the facts of all expressions and statements, the fields of all classes, and one
+/// analysis per class.
 pub struct Analysis<'l> {
     arena_identity: (usize, usize),
     source_files: Vec<String>,
@@ -2773,6 +2738,10 @@ impl<'l> Analysis<'l> {
 
     pub(crate) fn locals(&self) -> &Locals {
         &self.expr_facts.locals
+    }
+
+    pub(crate) fn statements(&self) -> &StatementFacts {
+        &self.expr_facts.statements
     }
 
     /// The variables whose values the called constructor takes after the declared arguments.

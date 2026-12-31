@@ -348,3 +348,14 @@ fn the_bytes_of_a_class_do_not_depend_on_the_order_of_the_units() {
         }
     }
 }
+
+#[test]
+fn try_statements_at_the_same_place_of_two_units_are_distinct() {
+    // Only the first `finally` block cannot complete normally. If the second one seemed to be like
+    // it, `x` would have no value after the statement.
+    let abrupt = "class A { int f() { int x; try { x = 1; } finally { return 2; } } }";
+    let normal = "class B { int f() { int x; try { x = 1; } finally { f(     ); } return x; } }";
+    assert_eq!(abrupt.find("try"), normal.find("try"));
+    assert_eq!(abrupt.find("; } } }"), normal.find("; } return x"));
+    compile(&[("A.java", abrupt), ("B.java", normal)]).unwrap();
+}

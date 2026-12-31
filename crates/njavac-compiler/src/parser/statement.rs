@@ -2,8 +2,8 @@ use super::type_lookahead::TypeLookahead;
 use super::{Parser, member_modifier_kind};
 use crate::ast::{
     CatchClause, ClassPlace, ConstructorCallee, EnhancedFor, ExprId, ExprKind, ForCond, ForExpr,
-    ForInit, ForStmt, LocalDecl, LocalDeclId, LocalDeclarator, Name, Resource, Stmt, StmtKind,
-    SwitchForm, SwitchGroup, SwitchLabel, Synchronized, TryResource, TypeSyntax,
+    ForInit, ForStmt, LocalDecl, LocalDeclId, LocalDeclarator, Name, Resource, StatementId, Stmt,
+    StmtKind, SwitchForm, SwitchGroup, SwitchLabel, Synchronized, TryResource, TypeSyntax,
 };
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::lexer::{ContextualKeyword, TokenKind};
@@ -53,12 +53,14 @@ impl Parser {
             TokenKind::Break => {
                 self.bump();
                 StmtKind::Break {
+                    id: self.next_statement_id(),
                     label: self.optional_jump_label()?,
                 }
             }
             TokenKind::Continue => {
                 self.bump();
                 StmtKind::Continue {
+                    id: self.next_statement_id(),
                     label: self.optional_jump_label()?,
                 }
             }
@@ -259,7 +261,11 @@ impl Parser {
             };
             self.bump();
             let (finally, _) = self.parse_braced_body()?;
-            return Ok(StmtKind::TryFinally { block, finally });
+            return Ok(StmtKind::TryFinally {
+                id: self.next_statement_id(),
+                block,
+                finally,
+            });
         }
         if catches.is_empty() {
             return match block.pop() {
@@ -614,6 +620,12 @@ impl Parser {
     fn next_local_decl_id(&mut self) -> LocalDeclId {
         let id = LocalDeclId(self.local_decl_count);
         self.local_decl_count += 1;
+        id
+    }
+
+    fn next_statement_id(&mut self) -> StatementId {
+        let id = StatementId(self.statement_count);
+        self.statement_count += 1;
         id
     }
 

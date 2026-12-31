@@ -79,7 +79,7 @@ impl<'a, 'm> Gen<'a, 'm> {
                     .map_err(|err| err.into_diagnostic(stmt.span))
             }
             StmtKind::Try { block, catches } => self.gen_try(stmt.span, block, catches),
-            StmtKind::TryFinally { block, finally } => {
+            StmtKind::TryFinally { block, finally, .. } => {
                 self.gen_try_finally(stmt.span, block, finally)
             }
             StmtKind::TryResource(statement) => self.gen_try_resource(stmt.line, statement),
@@ -94,12 +94,12 @@ impl<'a, 'm> Gen<'a, 'm> {
                 self.place_label(break_label);
                 Ok(())
             }
-            StmtKind::Break { label } => {
+            StmtKind::Break { label, .. } => {
                 self.mark_line(stmt.line);
                 let target = self.break_target(label.as_ref().map(|n| &*n.text));
                 self.gen_jump(stmt.span, target)
             }
-            StmtKind::Continue { label } => {
+            StmtKind::Continue { label, .. } => {
                 self.mark_line(stmt.line);
                 let target = self.continue_target(label.as_ref().map(|n| &*n.text));
                 self.gen_jump(stmt.span, target)
@@ -367,8 +367,7 @@ impl<'a, 'm> Gen<'a, 'm> {
         groups: &'m [SwitchGroup],
     ) -> CompileResult<()> {
         let (stmt_span, line) = (stmt.span, stmt.line);
-        let info = self.info;
-        let plan = info.switch_plan(selector);
+        let plan = self.analysis.statements().switch_plan(selector);
 
         self.mark_line(line);
         self.gen_value(selector)

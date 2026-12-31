@@ -48,6 +48,7 @@ pub fn parse(units: Vec<Vec<Token>>) -> Result<Program, UnitDiagnostic> {
         exprs: ExprArena::default(),
         array_inits: ArrayInitArena::default(),
         local_decl_count: 0,
+        statement_count: 0,
         classes: Vec::new(),
         member: None,
     };
@@ -76,6 +77,8 @@ struct Parser {
     exprs: ExprArena,
     array_inits: ArrayInitArena,
     local_decl_count: u32,
+    /// The number of `break`, `continue`, and `try`-`finally` statements so far.
+    statement_count: u32,
     classes: Vec<Class>,
     /// The class member that is being parsed.
     member: Option<MemberPlace>,

@@ -89,7 +89,10 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
             ty: ty.erasure(self.class.classes),
             call,
         };
-        self.closed_resources.insert(statement.id, closed);
+        self.expr_facts
+            .statements
+            .closed_resources
+            .insert(statement.id, closed);
         Ok(())
     }
 

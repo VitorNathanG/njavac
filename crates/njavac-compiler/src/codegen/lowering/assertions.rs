@@ -32,7 +32,7 @@ impl Gen<'_, '_> {
         }
         if flow != BooleanFlow::Always(true) {
             self.mark_line(line);
-            let constructor = self.info.assertion_error(condition);
+            let constructor = self.analysis.statements().assertion_error(condition);
             let class = constructor.constructed_class();
             let index = self.class_index(Type::Class(class))?;
             self.emitter.emit(Emission::new_object(index, class))?;

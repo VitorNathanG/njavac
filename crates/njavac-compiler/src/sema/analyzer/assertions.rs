@@ -44,7 +44,10 @@ impl MethodAnalyzer<'_, '_, '_> {
         classes.class_type(JAVA_LANG_THROWABLE)?;
         let constructor =
             ResolvedInvocation::constructor(classes, error, Parameters::declared_only(parameters));
-        self.assertion_errors.insert(condition, constructor);
+        self.expr_facts
+            .statements
+            .assertion_errors
+            .insert(condition, constructor);
         if !self.is_omitted && self.expr_facts.assertion_has_code(condition) {
             self.live_assertion.get_or_insert(span);
         }

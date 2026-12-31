@@ -952,6 +952,11 @@ pub struct LocalDeclarator {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct LocalDeclId(pub u32);
 
+/// Parser-assigned identity of a `break` or `continue` statement or a `try` statement with a
+/// `finally` clause.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct StatementId(pub(crate) u32);
+
 /// `[final] <ty> name []* [= init], ...` in a block, the header of a basic `for`, or a resource.
 #[derive(Debug)]
 pub struct LocalDecl {
@@ -1117,9 +1122,15 @@ pub enum StmtKind {
     /// `label: <body>`
     Labeled { label: Name, body: Box<Stmt> },
     /// `break [label];`
-    Break { label: Option<Name> },
+    Break {
+        id: StatementId,
+        label: Option<Name>,
+    },
     /// `continue [label];`
-    Continue { label: Option<Name> },
+    Continue {
+        id: StatementId,
+        label: Option<Name>,
+    },
     /// `throw expr;`
     Throw { expr: ExprId },
     /// `try { stmt* } <catches>`
@@ -1130,6 +1141,7 @@ pub enum StmtKind {
     /// `try { stmt* } finally { stmt* }`. If the source also has `catch` clauses, the block holds
     /// a `Try` with them.
     TryFinally {
+        id: StatementId,
         block: Vec<Stmt>,
         finally: Vec<Stmt>,
     },

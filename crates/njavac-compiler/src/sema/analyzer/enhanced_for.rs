@@ -111,7 +111,10 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
             step => step,
         };
         if let Some(step) = step.filter(|it| !it.is_identity()) {
-            self.element_conversions.insert(variable, step);
+            self.expr_facts
+                .statements
+                .element_conversions
+                .insert(variable, step);
         }
         Ok(())
     }

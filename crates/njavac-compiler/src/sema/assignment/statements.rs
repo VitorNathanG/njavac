@@ -6,8 +6,8 @@ use super::super::{Jump, ResolvedVar};
 use super::variable_set::{VariableIndex, VariableSet};
 use super::{Branches, Exits, FinalUse, State, Target, TryBlock, Walk};
 use crate::ast::{
-    CatchClause, ConstructorCallee, ExprId, ForInit, LocalDecl, Resource, Stmt, StmtKind,
-    SwitchForm, SwitchGroup, SwitchLabel, TryResource,
+    CatchClause, ConstructorCallee, ExprId, ForInit, LocalDecl, Resource, StatementId, Stmt,
+    StmtKind, SwitchForm, SwitchGroup, SwitchLabel, TryResource,
 };
 use crate::diagnostic::SemaResult;
 use crate::span::Span;
@@ -52,9 +52,7 @@ impl Walk<'_, '_> {
                 Ok(())
             }
             StmtKind::Try { block, catches } => self.visit_try(block, catches),
-            StmtKind::TryFinally { block, finally } => {
-                self.visit_finally(block, finally, stmt.span)
-            }
+            StmtKind::TryFinally { id, block, finally } => self.visit_finally(*id, block, finally),
             StmtKind::TryResource(statement) => self.visit_try_resource(statement),
             StmtKind::Synchronized(statement) => {
                 self.visit_expr(statement.object)?;
@@ -72,8 +70,8 @@ impl Walk<'_, '_> {
                 self.leave_target();
                 Ok(())
             }
-            StmtKind::Break { .. } | StmtKind::Continue { .. } => {
-                self.visit_jump(stmt.span);
+            StmtKind::Break { id, .. } | StmtKind::Continue { id, .. } => {
+                self.visit_jump(*id);
                 Ok(())
             }
             StmtKind::While { .. } | StmtKind::Do { .. } => self.visit_loop(stmt),
@@ -197,10 +195,10 @@ impl Walk<'_, '_> {
         Ok(())
     }
 
-    /// Visit the `break` or `continue` statement at `span`.
+    /// Visit a `break` or `continue` statement.
     #[inline(never)]
-    fn visit_jump(&mut self, span: Span) {
-        let jump = self.body.jumps[&span];
+    fn visit_jump(&mut self, statement: StatementId) {
+        let jump = self.program.facts.statements.jumps[&statement];
         record_exit(
             &mut self.try_blocks,
             &self.state.unassigned,
@@ -354,7 +352,14 @@ impl Walk<'_, '_> {
         }
         self.state = exit;
         self.leave_scope(variable_count);
-        if self.body.switch_plan(selector).default_group.is_none() {
+        if self
+            .program
+            .facts
+            .statements
+            .switch_plan(selector)
+            .default_group
+            .is_none()
+        {
             self.state.join(&after_selector);
         }
         self.leave_target();
@@ -376,9 +381,14 @@ impl Walk<'_, '_> {
         Ok(())
     }
 
-    /// Visit the statement at `span`, which has a `finally` clause.
+    /// Visit a `try` statement with a `finally` clause.
     #[inline(never)]
-    fn visit_finally(&mut self, block: &[Stmt], finally: &[Stmt], span: Span) -> SemaResult<()> {
+    fn visit_finally(
+        &mut self,
+        statement: StatementId,
+        block: &[Stmt],
+        finally: &[Stmt],
+    ) -> SemaResult<()> {
         let exits = Exits {
             jumps: BTreeMap::new(),
             returns: Vec::new(),
@@ -386,7 +396,13 @@ impl Walk<'_, '_> {
         let (before_finally, exits) = self.visit_try_block(block, Some(exits))?;
         let after_block = std::mem::replace(&mut self.state, before_finally);
         self.visit_block(finally)?;
-        if self.body.abrupt_finally.contains(&span) {
+        if self
+            .program
+            .facts
+            .statements
+            .abrupt_finally
+            .contains(&statement)
+        {
             return Ok(());
         }
 

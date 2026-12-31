@@ -1,6 +1,6 @@
 //! Exceptions that the analyzed code throws and catches (JLS 25 §11.2, §14.18, §14.20).
 
-use crate::ast::{CatchClause, ExprArena, ExprId, Stmt, Synchronized};
+use crate::ast::{CatchClause, ExprArena, ExprId, StatementId, Stmt, Synchronized};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::JAVA_LANG_THROWABLE;
 use crate::source_type::{ClassType, SourceType, UpperType};
@@ -127,14 +127,13 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         Ok(completes)
     }
 
-    /// Validate the `try` statement at `span`, which has a `finally` clause. Return whether it can
-    /// complete normally.
+    /// Validate a `try` statement with a `finally` clause. Return whether it can complete normally.
     #[inline(never)]
     pub(super) fn validate_finally(
         &mut self,
+        statement: StatementId,
         block: &'m [Stmt],
         finally: &'m [Stmt],
-        span: Span,
         exprs: &ExprArena,
     ) -> SemaResult<bool> {
         // The handler of the block names the class.
@@ -147,7 +146,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         let completes = self.validate_block(finally, exprs)?;
         self.expr_facts.exceptions.end_finally(completes);
         if !completes {
-            self.abrupt_finally.insert(span);
+            self.expr_facts.statements.abrupt_finally.insert(statement);
             return Ok(false);
         }
 
@@ -172,7 +171,10 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         self.enter_scope();
         let parameter = self.declare(&clause.name, ty, finality)?;
         self.expr_facts.record_local(clause.id, parameter);
-        self.caught_classes.insert(clause.id, caught);
+        self.expr_facts
+            .statements
+            .caught_classes
+            .insert(clause.id, caught);
         self.expr_facts.locals[parameter].handler = Some(handler);
         let completes = self.validate_block(&clause.block, exprs)?;
         self.exit_scope();

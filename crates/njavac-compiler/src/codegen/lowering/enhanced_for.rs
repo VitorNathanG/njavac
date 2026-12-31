@@ -58,7 +58,7 @@ impl<'m> Gen<'_, 'm> {
         self.emit_load(index, int).map_err(at_statement)?;
         self.emit_op(array_load_op(given.component_type()))
             .map_err(at_statement)?;
-        if let Some(conversion) = self.info.element_conversion(statement.id) {
+        if let Some(conversion) = self.analysis.statements().element_conversion(statement.id) {
             self.emit_use_conversion(conversion, line)
                 .map_err(at_statement)?;
         }

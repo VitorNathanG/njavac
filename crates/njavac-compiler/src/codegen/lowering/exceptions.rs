@@ -42,7 +42,7 @@ impl<'m> Gen<'_, 'm> {
         let first_free = self.emitter.first_free_local();
         let parameter = self.analysis.declared_local(clause.id);
         let ty = self.analysis.locals()[parameter].ty;
-        let caught = self.info.caught_classes(clause.id);
+        let caught = self.analysis.statements().caught_classes(clause.id);
         self.mark_line(clause.line);
         let slot = self
             .start_handler(range, Some(caught), ty)

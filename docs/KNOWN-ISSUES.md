@@ -14,11 +14,11 @@ Evidence: static inspection across `crates/njavac-compiler/src/{ast.rs,parser/,s
 | Concatenation in nested call arguments `q(q("s" + 1) + 1)` | 1,820 | 240 |
 | Plain nested calls `q(q(s))` | 2,180 | 340 |
 | Nested anonymous classes `new X(new X(null) { }) { }` | 2,340 | 370 |
-| Nested `try` statements with `catch` and `finally` | 2,610 | 260 |
 | Nested object creations `new X(new X(null))` | 2,840 | 590 |
-| Nested `try` statements with `catch`, `finally`, or a resource; each resource of a list counts | 4,080 | 430 |
+| Nested `try` statements with `catch` and `finally` | 4,110 | 260 |
 | Nested blocks | 4,180 | 540 |
 | Nested `synchronized` statements | 4,180 | 540 |
+| Nested `try` statements with `catch`, `finally`, or a resource; each resource of a list counts | 4,250 | 430 |
 | Flat `a.clone().clone()` chain | 4,420 | 650 |
 | Nested array creations `new int[]{new int[]{1}[0]}[0]` | 4,740 | 430 |
 | `else if` chain | 5,600 | 520 |
@@ -31,7 +31,7 @@ Evidence: static inspection across `crates/njavac-compiler/src/{ast.rs,parser/,s
 | Flat `a + a + ...` | 20,100 | 4,040 |
 | Nested array initializer braces `{{...}}` | 37,300 | 4,860 |
 
-A `finally` block whose jump runs the next outer `finally` block adds up the depth of all of them. `try` statements whose `finally` blocks hold a `return` in 20 nested blocks abort from about 980 nested statements on in a release build, and from about 116 in a debug build.
+A `finally` block whose jump runs the next outer `finally` block adds up the depth of all of them. `try` statements whose `finally` blocks hold a `return` in 20 nested blocks abort from about 950 nested statements on in a release build, and from about 105 in a debug build.
 
 The binary names of member classes inside each other grow with the depth: 1,500 of them ran out of memory, and 400 took 155 ms. File systems with names of up to 255 bytes cannot hold the class files of such depths.
 

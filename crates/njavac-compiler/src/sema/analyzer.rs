@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 
 use crate::ast::{
     ArrayInitId, Class, ClassMember, ConstructorCallee, ConstructorDecl, ExprArena, ExprId,
-    ExprKind, ForInit, LocalDecl, LocalDeclId, MethodBody, MethodDecl, Name, Param, Stmt, StmtKind,
+    ExprKind, ForInit, LocalDecl, MethodBody, MethodDecl, Name, Param, StatementId, Stmt, StmtKind,
     SwitchForm, SwitchGroup, SwitchLabel, VarInit,
 };
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
@@ -42,11 +42,11 @@ use super::member::{FoundField, NamedField, NamedVariable};
 use super::scope;
 use super::subtyping::{boxed_value, uses_library};
 use super::{
-    ASSERTIONS_DISABLED, Arguments, CallReceiver, ClassContext, ClosedResource, ConstructorCall,
-    ConstructorId, ConstructorInfo, DeclaredField, EnclosingInstance, ExprFacts, FieldAccess,
-    FieldFacts, FieldId, FieldInfo, Finality, Jump, LocalId, LocalInfo, MemberOrder, MethodHeader,
-    MethodInfo, ResolvedCall, ResolvedInvocation, ResolvedVar, SwitchDispatch, SwitchPlan,
-    UseConversion, java_string_hash, resolve_declared_type,
+    ASSERTIONS_DISABLED, Arguments, CallReceiver, ClassContext, ConstructorCall, ConstructorId,
+    ConstructorInfo, DeclaredField, EnclosingInstance, ExprFacts, FieldAccess, FieldFacts, FieldId,
+    FieldInfo, Finality, Jump, LocalId, LocalInfo, MemberOrder, MethodHeader, MethodInfo,
+    ResolvedCall, ResolvedInvocation, ResolvedVar, SwitchDispatch, SwitchPlan, java_string_hash,
+    resolve_declared_type,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -370,7 +370,6 @@ struct MethodAnalyzer<'a, 'c, 'm> {
     is_omitted: bool,
     /// The parameters and locals of the body so far.
     locals: Vec<LocalId>,
-    switch_plans: FxHashMap<ExprId, SwitchPlan>,
     /// The locals of each scope by their names.
     scopes: Vec<FxHashMap<String, LocalId>>,
     assignable_fields: AssignableFields,
@@ -378,15 +377,6 @@ struct MethodAnalyzer<'a, 'c, 'm> {
     /// Those of the code before this point. The block of a `try` statement with a `finally` clause
     /// has its own.
     jumps: Jumps,
-    /// The jumps of the `break` and `continue` statements so far.
-    recorded_jumps: FxHashMap<Span, Jump>,
-    /// The `try` statements whose `finally` block cannot complete normally.
-    abrupt_finally: FxHashSet<Span>,
-    caught_classes: FxHashMap<LocalDeclId, Vec<ClassType>>,
-    closed_resources: FxHashMap<LocalDeclId, ClosedResource>,
-    element_conversions: FxHashMap<LocalDeclId, UseConversion>,
-    /// By the condition.
-    assertion_errors: FxHashMap<ExprId, ResolvedInvocation>,
     live_assertion: Option<Span>,
     expr_facts: &'a mut ExprFacts,
 }
@@ -406,17 +396,10 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             has_outer_parameter: false,
             is_omitted: false,
             locals: Vec::new(),
-            switch_plans: FxHashMap::default(),
             scopes: vec![FxHashMap::default()],
             assignable_fields: AssignableFields::None,
             control_stack: Vec::new(),
             jumps: Jumps::default(),
-            recorded_jumps: FxHashMap::default(),
-            abrupt_finally: FxHashSet::default(),
-            caught_classes: FxHashMap::default(),
-            closed_resources: FxHashMap::default(),
-            element_conversions: FxHashMap::default(),
-            assertion_errors: FxHashMap::default(),
             live_assertion: None,
             expr_facts,
         }
@@ -426,14 +409,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         debug_assert!(self.control_stack.is_empty());
         MethodInfo {
             locals: self.locals,
-            switch_plans: self.switch_plans,
-            caught_classes: self.caught_classes,
-            closed_resources: self.closed_resources,
-            element_conversions: self.element_conversions,
-            assertion_errors: self.assertion_errors,
             live_assertion: self.live_assertion,
-            jumps: self.recorded_jumps,
-            abrupt_finally: self.abrupt_finally,
         }
     }
 
@@ -1059,10 +1035,9 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         }
     }
 
-    /// Record the jump of the statement at `span`.
-    fn record_jump(&mut self, span: Span, jump: Jump) {
+    fn record_jump(&mut self, statement: StatementId, jump: Jump) {
         self.jumps.add(jump);
-        self.recorded_jumps.insert(span, jump);
+        self.expr_facts.statements.jumps.insert(statement, jump);
     }
 
     /// End the innermost statement that is the target of jumps. Return which of them reach it.
@@ -1213,8 +1188,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 Ok(false)
             }
             StmtKind::Try { block, catches } => self.validate_try(block, catches, exprs),
-            StmtKind::TryFinally { block, finally } => {
-                self.validate_finally(block, finally, stmt.span, exprs)
+            StmtKind::TryFinally { id, block, finally } => {
+                self.validate_finally(*id, block, finally, exprs)
             }
             StmtKind::TryResource(statement) => self.validate_try_resource(statement, exprs),
             StmtKind::Synchronized(statement) => self.validate_synchronized(statement, exprs),
@@ -1264,7 +1239,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 let arrivals = self.end_target();
                 Ok(body_completes || arrivals.has_break)
             }
-            StmtKind::Break { label } => {
+            StmtKind::Break { id, label } => {
                 let target = match label {
                     None => self
                         .control_stack
@@ -1297,7 +1272,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                         })?,
                 };
                 self.record_jump(
-                    stmt.span,
+                    *id,
                     Jump {
                         target,
                         is_continue: false,
@@ -1305,7 +1280,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 );
                 Ok(false)
             }
-            StmtKind::Continue { label } => {
+            StmtKind::Continue { id, label } => {
                 let target = match label {
                     None => self
                         .control_stack
@@ -1346,7 +1321,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     }
                 };
                 self.record_jump(
-                    stmt.span,
+                    *id,
                     Jump {
                         target,
                         is_continue: true,
@@ -1638,7 +1613,11 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     dispatch,
                     default_group,
                 };
-                let previous = self.switch_plans.insert(*selector, plan);
+                let previous = self
+                    .expr_facts
+                    .statements
+                    .switch_plans
+                    .insert(*selector, plan);
                 assert!(
                     previous.is_none(),
                     "duplicate switch plan at {:?}",
