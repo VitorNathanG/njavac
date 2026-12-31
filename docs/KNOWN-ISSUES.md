@@ -41,9 +41,9 @@ Mitigation: normal Java inputs and all current fixtures stay well below host sta
 
 ## Quadratic memory for verifier locals of many distinct branch targets
 
-Affected scope and observable limit: `codegen` keeps the types of all local slots once for each distinct state that a branch, a `switch`, or a label needs, and converts each state that a frame needs to its own list of verification types. A method whose branch targets each see one more local, such as thousands of `int vN = 0; L: { break L; }` pairs, therefore uses memory proportional to the number of states times the number of locals.
+Affected scope and observable limit: `codegen` keeps the types of all local slots once for each distinct state that a branch, a `switch`, or a label needs, and converts each state that a frame needs to its own list of verification types. A method whose branch targets each see one more local, such as thousands of `int vN = 0; if (c) { }` pairs, therefore uses memory proportional to the number of states times the number of locals.
 
-Evidence: executed measurement of one method with 8,200 such pairs: 1.4 GB peak. Impact 7: high memory consumption or out-of-memory failure on extreme valid methods. Frequency 1 (estimate over supported compilations): requires thousands of branch targets with different locals in one method.
+Evidence: executed measurement of one method with 7,200 such pairs: 1.2 GB peak. Impact 7: high memory consumption or out-of-memory failure on extreme valid methods. Frequency 1 (estimate over supported compilations): requires thousands of branch targets with different locals in one method.
 
 Mitigation: equal states are stored once, and locals without a value at the end of a state take no space. Revisit after language completeness when refactoring verifier-frame representation. Remove when states that extend each other share their common part, verified by a scaled entry-count test.
 
@@ -70,6 +70,14 @@ Affected scope and observable limit: `relax_branches` in `crates/njavac-compiler
 Evidence: static layout derivations on `relax_branches` in `crates/njavac-compiler/src/codegen/assembler.rs` (65,535 -> 65,539 forward-only witness and 65,527 -> 65,537 cascading back-edge witness). Impact 5: avoidable compile-time refusal with structured `NJC0001` diagnostic. Frequency 1 (estimate over supported compilations): requires simultaneous borderline branches spanning alignment-sensitive switch padding within 10 bytes of the 65,535-byte JVMS method ceiling.
 
 Mitigation: deterministic refusal via `NJC0001`; all accepted layouts remain strictly valid and verified. Revisit after language completeness when refining branch relaxation. Remove when borderline switch-spanning displacements are re-evaluated after forced preceding widenings and both exact-limit witnesses pass Docker boundary verification.
+
+## Limits that count jumps without code
+
+Affected scope and observable limit: a jump to the code that follows it has no code, but this is known only when the method is complete. Two checks before that count such jumps: `gen_cleanup` refuses a copy of a `finally` block behind more than 65,535 instructions, and `add_handler_rows` counts rows whose range has only such jumps. A method with 65,536 statements `L: { break L; }` before a `return` in a `try` statement with a `finally` block is refused with `NJC0001`, although its code is small.
+
+Evidence: execution trace of both checks. Impact 4: a valid method is refused. Frequency 1 (estimate over supported compilations): requires tens of thousands of jumps to the next statement in one method.
+
+Mitigation: the refusal is a structured diagnostic. The check in `gen_cleanup` also limits the work for nested `finally` blocks, whose copies multiply, so it cannot go. Remove when both checks count only instructions with code.
 
 ## Bare-CR line and column displacement in rendered diagnostics
 

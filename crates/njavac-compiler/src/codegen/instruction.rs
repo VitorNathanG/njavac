@@ -358,6 +358,11 @@ pub(super) enum Instruction {
         opcode: u8,
         target: Label,
     },
+    /// A `goto` whose target follows it. It has no code, but a frame at that offset is the
+    /// one of the target.
+    JumpToNext {
+        target: Label,
+    },
     TableSwitch(TableSwitchId),
     LookupSwitch(LookupSwitchId),
 }
@@ -765,7 +770,9 @@ impl Instruction {
             | Instruction::Class { .. } => true,
             Instruction::MultiANewArray { dimensions, .. } => dimensions >= 1,
             Instruction::Branch { opcode, .. } => opcode == GOTO || is_cond_branch_opcode(opcode),
-            Instruction::TableSwitch(_) | Instruction::LookupSwitch(_) => false,
+            Instruction::JumpToNext { .. }
+            | Instruction::TableSwitch(_)
+            | Instruction::LookupSwitch(_) => false,
         };
         assert!(valid, "opcode is incompatible with its instruction form");
     }
@@ -788,6 +795,7 @@ impl Instruction {
             | Instruction::InvokeDynamic { .. }
             | Instruction::Class { .. }
             | Instruction::MultiANewArray { .. }
+            | Instruction::JumpToNext { .. }
             | Instruction::TableSwitch(_)
             | Instruction::LookupSwitch(_) => None,
             Instruction::Branch { opcode, .. } if (IF_ICMPEQ..=IF_ICMPLE).contains(&opcode) => {

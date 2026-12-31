@@ -231,7 +231,13 @@ fn a_handler_protects_no_copy_of_its_finally_block() {
         ),
         (
             "while (true) { try { break; } finally { a++; } } return a;",
-            " / 1 3 / same",
+            " / 1 3 / ",
+        ),
+        // The only instruction of the block is a jump to the next one, which has no code. The
+        // handler stays as unreachable code with a frame.
+        (
+            "try { L: { break L; } } catch (U x) { a = 3; } return a;",
+            " / 1 4 / stack U, same",
         ),
     ] {
         assert_eq!(handlers_of(body), expected, "{body}");

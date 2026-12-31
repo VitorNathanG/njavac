@@ -227,6 +227,11 @@ fn loop_conditions_and_switch_selectors_have_their_own_lines() {
         ),
         ("do { } while ( true ) ;", "4:( a7"),
         ("while ( true ) ;", "0:while a7"),
+        // The jump back has no line of its own, and the `break` before it no code.
+        (
+            "while ( d ) { f ++ ; L : break L ; }",
+            "1:( 1d 99 | 5:f b2 04 60 b3 | 10:break a7 | 14:} b1",
+        ),
         (
             "for ( ; i < j ; ) f ++ ;",
             "4:< 1a 1b a2 | 8:f b2 04 60 b3 a7 | 11:} b1",

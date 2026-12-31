@@ -12,8 +12,8 @@ use super::condition::block_emits_code;
 use super::{Cleanup, ControlScope, Gen, JumpTarget, stack_value};
 
 impl<'m> Gen<'_, 'm> {
-    /// Emit a `try` statement with `catch` clauses. If no code of its block is protected, the
-    /// clauses have no code.
+    /// Emit a `try` statement with `catch` clauses. If its block has no protected
+    /// instructions, the clauses have no code.
     #[inline(never)]
     pub(super) fn gen_try(
         &mut self,

@@ -48,6 +48,8 @@ struct ActiveFrame {
     stack: StackId,
     /// Whether a label requests the frame, not a widened branch.
     is_label: bool,
+    /// Whether a path reaches the frame other than from the code before it.
+    is_needed: bool,
 }
 
 struct LabelFrameReq {
@@ -588,7 +590,7 @@ impl OperandStack {
 pub(super) struct TryRange {
     /// The types of the local slots before the code.
     locals: LocalTypesId,
-    /// The start and end of each part. No part is empty.
+    /// The start and end of each part. Each has an instruction, but perhaps no code.
     parts: Vec<(CodePosition, CodePosition)>,
     /// The start of the current part. None if the current code is not protected.
     start: Option<CodePosition>,
@@ -1149,11 +1151,30 @@ impl<'c> Emitter<'c> {
             .unwrap_or_else(|| panic!("unplaced branch label {}", label.0))
     }
 
+    /// Replace each `goto` to the code that follows it anyway.
+    fn omit_jumps_to_next(&mut self) {
+        // The first instruction with code behind the current one.
+        let mut next = self.instructions.len();
+        for index in (0..self.instructions.len()).rev() {
+            if let Instruction::Branch {
+                opcode: GOTO,
+                target,
+            } = self.instructions[index]
+                && (index + 1..=next).contains(&self.label_position(target).0)
+            {
+                self.instructions[index] = Instruction::JumpToNext { target };
+            } else {
+                next = index;
+            }
+        }
+    }
+
     fn encoded_len(&self, instruction: Instruction, pc: usize, widened: bool) -> usize {
         match (widened, instruction) {
             (true, Instruction::Branch { opcode: GOTO, .. }) => 5,
             (true, Instruction::Branch { opcode, .. }) if is_cond_branch_opcode(opcode) => 8,
             (true, _) => unreachable!("non-branch instruction marked widened"),
+            (false, Instruction::JumpToNext { .. }) => 0,
             (false, Instruction::Simple(_)) => 1,
             (false, Instruction::U8 { .. } | Instruction::NewArray(_)) => 2,
             (
@@ -1207,7 +1228,7 @@ impl<'c> Emitter<'c> {
 
     fn for_each_target(&self, instruction: Instruction, mut f: impl FnMut(Label)) {
         match instruction {
-            Instruction::Branch { target, .. } => f(target),
+            Instruction::Branch { target, .. } | Instruction::JumpToNext { target } => f(target),
             Instruction::TableSwitch(id) => {
                 let data = &self.table_switches[id.0 as usize];
                 f(data.default);
@@ -1276,16 +1297,22 @@ impl<'c> Emitter<'c> {
         }
     }
 
+    /// The line at each offset that has an event. The last event at an offset counts.
     fn resolve_lines(&self, pcs: &[u16]) -> Vec<(u16, u16)> {
-        self.line_events
-            .iter()
-            .map(|event| (pcs[event.instruction.0], event.line))
-            .collect()
+        let mut lines: Vec<(u16, u16)> = Vec::with_capacity(self.line_events.len());
+        for event in &self.line_events {
+            let pc = pcs[event.instruction.0];
+            lines.pop_if(|last| last.0 == pc);
+            lines.push((pc, event.line));
+        }
+        lines
     }
 
+    /// The exception table, without the rows for a range that has no code.
     fn resolve_handlers(&self, pcs: &[u16]) -> Vec<ExceptionHandler> {
         self.handlers
             .iter()
+            .filter(|entry| pcs[entry.start.0] != pcs[entry.end.0])
             .map(|entry| ExceptionHandler {
                 start_pc: pcs[entry.start.0],
                 end_pc: pcs[entry.end.0],
@@ -1299,24 +1326,27 @@ impl<'c> Emitter<'c> {
 
     fn resolve_frames(&self, pcs: &[u16], widened: &[bool]) -> Option<StackMapTable> {
         let classes = self.classes;
-        let mut referenced_labels = vec![false; self.labels.len()];
+        // For each label that is the target of something, whether it needs a frame.
+        let mut targets: Vec<Option<bool>> = vec![None; self.labels.len()];
         for &instruction in &self.instructions {
+            let has_code = !matches!(instruction, Instruction::JumpToNext { .. });
             self.for_each_target(instruction, |target| {
-                referenced_labels[target.0] = true;
+                *targets[target.0].get_or_insert(false) |= has_code;
             });
         }
         for entry in &self.handlers {
-            referenced_labels[entry.handler.0] = true;
+            targets[entry.handler.0] = Some(true);
         }
 
         let mut active = Vec::with_capacity(self.label_frames.len());
         for req in &self.label_frames {
-            if referenced_labels[req.label.0] {
+            if let Some(is_needed) = targets[req.label.0] {
                 active.push(ActiveFrame {
                     pc: pcs[self.label_position(req.label).0],
                     locals: req.locals,
                     stack: req.stack,
                     is_label: true,
+                    is_needed,
                 });
             }
         }
@@ -1332,15 +1362,18 @@ impl<'c> Emitter<'c> {
                         locals: req.locals,
                         stack: req.stack,
                         is_label: false,
+                        is_needed: true,
                     });
                 }
             }
         }
-        if active.is_empty() {
+        if !active.iter().any(|frame| frame.is_needed) {
             return None;
         }
 
-        active.sort_by_key(|entry| entry.pc);
+        // The code behind a widened branch comes before a label at the same offset. The labels
+        // stay in the order of their placement.
+        active.sort_by_key(|entry| (entry.pc, entry.is_label));
 
         let mut locals_table = Vec::new();
         let mut table_ids: FxHashMap<LocalTypesId, LocalsId> = FxHashMap::default();
@@ -1360,20 +1393,18 @@ impl<'c> Emitter<'c> {
             )
             .collect();
 
-        let mut frames: Vec<StackFrame> = Vec::new();
-        let mut active = active.into_iter().peekable();
-        while let Some(mut entry) = active.next() {
-            // The labels at one offset are in the order of their placement, and a widened
-            // branch before them comes last.
-            while let Some(next) = active.next_if(|next| next.pc == entry.pc) {
-                entry = self.merge_frames(entry, next);
-            }
-            frames.push(StackFrame {
-                offset: entry.pc,
-                locals: table_id(entry.locals),
-                stack: entry.stack,
-            });
-        }
+        let frames = active
+            .chunk_by(|first, second| first.pc == second.pc)
+            .filter(|group| group.iter().any(|frame| frame.is_needed))
+            .map(|group| {
+                let frame = self.last_frame(group);
+                StackFrame {
+                    offset: frame.pc,
+                    locals: table_id(frame.locals),
+                    stack: frame.stack,
+                }
+            })
+            .collect();
         Some(StackMapTable {
             locals_table,
             entry_locals,
@@ -1382,26 +1413,23 @@ impl<'c> Emitter<'c> {
         })
     }
 
-    /// The frame for two that are requested at one offset. Code that reaches it through
-    /// several labels only widens the stack and drops locals from label to label, so the
-    /// last label has the final types.
-    fn merge_frames(&self, first: ActiveFrame, second: ActiveFrame) -> ActiveFrame {
-        let (from, to) = if second.is_label {
-            (first, second)
-        } else {
-            (second, first)
-        };
-        assert!(
-            self.is_stack_assignable(from.stack, to.stack),
-            "conflicting operand stacks requested at pc {}",
-            to.pc
-        );
-        assert!(
-            self.locals.is_part_of(to.locals, from.locals),
-            "conflicting locals requested at pc {}",
-            to.pc
-        );
-        to
+    /// The frame for all that are requested at one offset. Each path through one of them reaches
+    /// the last one, on the way to which code only widens the stack and drops locals.
+    fn last_frame<'f>(&self, group: &'f [ActiveFrame]) -> &'f ActiveFrame {
+        let (last, earlier) = group.split_last().expect("a group has a frame");
+        for frame in earlier {
+            assert!(
+                self.is_stack_assignable(frame.stack, last.stack),
+                "conflicting operand stacks requested at pc {}",
+                last.pc
+            );
+            assert!(
+                self.locals.is_part_of(last.locals, frame.locals),
+                "conflicting locals requested at pc {}",
+                last.pc
+            );
+        }
+        last
     }
 
     fn is_stack_assignable(&self, from: StackId, to: StackId) -> bool {
@@ -1426,6 +1454,7 @@ impl<'c> Emitter<'c> {
             let before = code.len();
             let is_widened = widened.get(index).copied().unwrap_or(false);
             match instruction {
+                Instruction::JumpToNext { .. } => {}
                 Instruction::Simple(opcode) => code.push(opcode),
                 Instruction::U8 { opcode, operand } => {
                     code.push(opcode);
@@ -1551,7 +1580,7 @@ impl<'c> Emitter<'c> {
         code
     }
 
-    pub(super) fn finish(self) -> Result<AssembledCode, ClassfileError> {
+    pub(super) fn finish(mut self) -> Result<AssembledCode, ClassfileError> {
         self.assert_stack_empty();
         assert!(
             !self.instructions.is_empty(),
@@ -1561,6 +1590,7 @@ impl<'c> Emitter<'c> {
             self.labels.iter().all(|binding| binding.position.is_some()),
             "allocated branch label was never placed"
         );
+        self.omit_jumps_to_next();
         let (widened, pcs) = self.relax_branches()?;
         let line_numbers = self.resolve_lines(&pcs);
         let exception_table = self.resolve_handlers(&pcs);
@@ -1748,11 +1778,42 @@ mod tests {
         emitter.emit(Instruction::Simple(RETURN)).unwrap();
 
         let assembled = emitter.finish().unwrap();
+        assert_eq!(assembled.code, [ICONST_1, ICONST_1, IADD, POP, RETURN]);
+        assert_eq!(assembled.line_numbers, [(0, 1)]);
+        assert!(assembled.stack_map.is_none());
+    }
+
+    #[test]
+    fn a_jump_to_the_code_behind_it_is_omitted() {
+        let int = StackValue::Primitive(StackTy::Int);
+        let mut emitter = new_emitter();
+        let slot = emitter.locals.take(1).unwrap();
+        let [other, end] = [(); 2].map(|()| emitter.new_label());
+        emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
+        emitter.emit(Instruction::Simple(ICONST_1)).unwrap();
+        emitter
+            .emit_store(Instruction::Simple(ISTORE_0), slot, int)
+            .unwrap();
+        emitter.emit_cond_branch(IFEQ, other).unwrap();
+        emitter.locals.set(slot, StackValue::Null);
+        // Between the first jump and its target there is only the second one.
+        emitter.set_pending_line(1);
+        emitter.emit_goto(end).unwrap();
+        emitter.place_label(other);
+        assert_eq!(emitter.locals.get(slot), Some(int));
+        emitter.set_pending_line(2);
+        emitter.emit_goto(end).unwrap();
+        emitter.place_label(end);
+        emitter.set_pending_line(3);
+        emitter.emit(Instruction::Simple(RETURN)).unwrap();
+
+        let assembled = emitter.finish().unwrap();
         assert_eq!(
             assembled.code,
-            [ICONST_1, ICONST_1, GOTO, 0, 3, IADD, POP, RETURN]
+            [ICONST_0, ICONST_1, ISTORE_0, IFEQ, 0, 3, RETURN]
         );
-        assert_eq!(assembled.line_numbers, [(0, 1)]);
+        assert_eq!(assembled.line_numbers, [(6, 3)]);
+        // The first path does not have the local variable of the label `other`.
         let stack_map = assembled.stack_map.expect("expected stack map");
         assert_eq!(stack_map.frames.len(), 1);
         assert!(stack_map.locals_table[stack_map.frames[0].locals.0].is_empty());

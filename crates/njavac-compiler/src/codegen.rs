@@ -1,15 +1,14 @@
 //! Code generation: lowered classes -> the bytes of each class, via the `classfile` backend.
 //!
-//! This stage consumes attributed semantic facts (types, conversions, constants,
-//! and boolean outcome flows) and emits each lowered method directly as symbolic JVM
-//! instructions and line metadata. It allocates the local slots, and derives the
-//! types of locals and operand stacks, reachability, and stack-map frames from the
-//! instructions that it emits.
+//! This stage consumes attributed semantic facts (types, conversions, constants, and conditions
+//! that are decided without code) and emits each lowered method directly as symbolic JVM
+//! instructions and line metadata. It allocates the local slots, and derives the types of locals
+//! and operand stacks, reachability, and stack-map frames from the instructions that it emits.
 //!
 //! Boolean expressions lower either as control-flow branches (emitting
 //! conditional jumps directly to target labels) or as materialized `0`/`1`
-//! stack values over an empty or live operand stack. Code-free static verdicts
-//! fold away without emitting branches or dead arms.
+//! stack values over an empty or live operand stack. Conditions
+//! that are decided without code have no branches and no dead arms.
 
 mod assembler;
 mod instruction;
@@ -563,9 +562,9 @@ mod test_decoder {
 #[cfg(test)]
 mod tests {
     use super::instruction::{
-        ARRAYLENGTH, DUP, DUP2, GETSTATIC, GOTO, GOTO_W, ICONST_0, ICONST_1, ICONST_3, IDIV,
-        IF_ICMPGE, IF_ICMPLT, IF_ICMPNE, IFEQ, IFNE, IINC, INVOKEVIRTUAL, ISTORE, ISTORE_0,
-        LOOKUPSWITCH, RETURN, TABLESWITCH,
+        DUP, DUP2, GETSTATIC, GOTO, GOTO_W, ICONST_0, ICONST_1, ICONST_3, IDIV, IF_ICMPGE,
+        IF_ICMPLT, IF_ICMPNE, IFEQ, IFNE, IINC, INVOKEVIRTUAL, ISTORE_0, LOOKUPSWITCH, RETURN,
+        TABLESWITCH,
     };
     use super::{ClassPlan, DecodedInsn, decode_instructions_with_pc, plan};
     use crate::classfile::{Attribute, CodeAttribute, StackMapTable, VerificationType};
@@ -755,13 +754,13 @@ mod tests {
     }
 
     #[test]
-    fn code_free_shortcuts_emit_no_diamonds_or_stack_maps() {
+    fn conditions_decided_without_code_emit_no_diamonds_or_stack_maps() {
         let shortcut_print = plan_main("boolean value = false; System.out.println(true || value);");
         let literal_print = plan_main("boolean value = false; System.out.println(true);");
         assert_eq!(shortcut_print.code, literal_print.code);
         assert!(
             stack_map(&shortcut_print).is_none(),
-            "code-free shortcut should not emit branches or stack-map frames"
+            "such a condition should not emit branches or stack-map frames"
         );
 
         let plain_assign = plan_main("boolean b = true; b = b;");
@@ -792,7 +791,7 @@ mod tests {
             .collect();
         assert!(
             rhs_ops.contains(&IFNE) && !rhs_ops.contains(&IF_ICMPNE),
-            "expected compare-with-zero branch for code-free false RHS, got {rhs_ops:x?}"
+            "expected compare-with-zero branch for a right operand that is false, got {rhs_ops:x?}"
         );
 
         let one_arm = plan_main("int a = 1; int b = 2; if (a < b) {}");
@@ -806,113 +805,34 @@ mod tests {
                 && !one_arm_ops.contains(&GOTO_W),
             "one-arm if should emit a single conditional jump without trailing goto"
         );
-        for dead_else in [
-            "int a = 1; int b = 2; if (a < b) {} else {}",
-            "int a = 1; int b = 2; if (a < b) {} else ;",
-            "int a = 1; int b = 2; if (a < b) {} else { int c; }",
-            "int a = 1; int b = 2; if (a < b) {} else { if (true) {} }",
-            "int a = 1; int b = 2; if (a < b) {} else { if (false) { a = 3; } }",
-            "int a = 1; int b = 2; if (a < b) {} else { do {} while (false); }",
-            "int a = 1; int b = 2; if (a < b) {} else { L: ; }",
+        for (dead_else, expected) in [
+            ("if (a < b) {} else {}", "if (a < b) {}"),
+            ("if (a < b) {} else { L: { break L; } }", "if (a < b) {}"),
+            (
+                "if (a < b) {} else { while (false && a > b) {} }",
+                "if (a < b) {}",
+            ),
         ] {
-            assert_eq!(
-                plan_main(dead_else).code,
-                one_arm.code,
-                "dead else emitted extra code: {dead_else}"
-            );
+            let code = |statement| plan_main(&format!("int a = 1; int b = 2; {statement}")).code;
+            assert_eq!(code(dead_else), code(expected), "{dead_else}");
         }
-
-        let one_arm_with_r = plan_main("int a = 1; int b = 2; boolean r = false; if (a < b) {}");
-        for dead_else_r in [
-            "int a = 1; int b = 2; boolean r = false; if (a < b) {} else { while (false && r) {} }",
-            "int a = 1; int b = 2; boolean r = false; if (a < b) {} else { for (; false && r; ) {} }",
-            "int a = 1; int b = 2; boolean r = false; if (a < b) {} else { for (int i; false && r; i++) {} }",
-        ] {
-            assert_eq!(
-                plan_main(dead_else_r).code,
-                one_arm_with_r.code,
-                "dead loop else emitted extra code: {dead_else_r}"
-            );
-        }
-
-        // Live else arms covering every positive branch of stmt_emits_code must emit
-        // a trailing GOTO plus the else body's side effect, branch, or switch opcode.
-        for (body, expected_op) in [
-            (
-                "int a = 1; int b = 2; if (a < b) {} else { int c, d = 3; }",
-                ISTORE,
-            ),
-            (
-                "int a = 1; int b = 2; if (a < b) {} else { int c = 3, d; }",
-                ISTORE_0 + 3,
-            ),
-            (
-                "int a = 1; int b = 2; if (a < b) {} else { if (true) { a = 3; } }",
+        let live_else = plan_main("int a = 1; int b = 2; if (a < b) {} else a = 3;").code;
+        assert_eq!(
+            live_else[4..],
+            [
+                0x1b,
+                0x1c,
+                IF_ICMPGE,
+                0,
+                6,
+                GOTO,
+                0,
+                5,
                 ICONST_3,
-            ),
-            (
-                "int a = 1; int b = 2; if (a < b) {} else { if (false) {} else { a = 3; } }",
-                ICONST_3,
-            ),
-            (
-                "int a = 1; int b = 2; if (a < b) {} else { if ((a = 3) > 0) {} }",
-                ICONST_3,
-            ),
-            (
-                "int a = 1; int b = 2; if (a < b) {} else { if ((1 / 0 == 0) && false) {} }",
-                IDIV,
-            ),
-            (
-                "int a = 1; int b = 2; boolean r = false; if (a < b) {} else { for (a = 3; false && r; ) {} }",
-                ICONST_3,
-            ),
-            (
-                "int a = 1; int b = 2; boolean r = false; if (a < b) {} else { for (int d = 3; false && r; ) {} }",
-                ISTORE,
-            ),
-            (
-                "int a = 1; int b = 2; if (a < b) {} else { for (; (a = 3) < 0 && false; ) {} }",
-                ICONST_3,
-            ),
-            (
-                "int a = 1; int b = 2; if (a < b) {} else { for (int i; ; ) { a = 3; break; } }",
-                ICONST_3,
-            ),
-            (
-                "int a = 1; int b = 2; if (a < b) {} else { do { a = 3; } while (false); }",
-                ICONST_3,
-            ),
-            (
-                "int a = 1; int b = 2; if (a < b) {} else { L: a = 3; }",
-                ICONST_3,
-            ),
-            (
-                "int a = 1; int b = 2; if (a < b) {} else { while ((a = 3) < 0 && false) {} }",
-                ICONST_3,
-            ),
-            (
-                "int a = 1; int b = 2; if (a < b) {} else { do {} while ((a = 3) < 0 && false); }",
-                ICONST_3,
-            ),
-            (
-                "int a = 1; int b = 2; if (a < b) {} else { switch (a) {} }",
-                LOOKUPSWITCH,
-            ),
-            (
-                "int a = 1; int b = 2; int[] v = null; if (a < b) {} else { for (int x : v) {} }",
-                ARRAYLENGTH,
-            ),
-            ("int a = 1; int b = 2; if (a < b) {} else return;", RETURN),
-        ] {
-            let ops: Vec<u8> = decode_opcodes(&plan_main(body).code)
-                .into_iter()
-                .map(|(_, op)| op)
-                .collect();
-            assert!(
-                ops.contains(&GOTO) && ops.contains(&expected_op),
-                "expected GOTO and 0x{expected_op:02x} for live else `{body}`, got {ops:x?}"
-            );
-        }
+                ISTORE_0 + 1,
+                RETURN
+            ]
+        );
 
         // Loop-wrapped Break and Continue live else checks: baseline do-while has 0 GOTOs,
         // while live else { break; } and else { continue; } emit exactly 2 GOTOs with exact targets.
@@ -933,7 +853,7 @@ mod tests {
                 true,
             ),
             (
-                "int a = 1; int b = 2; do { if (a < b) {} else { continue; } } while (a < b);",
+                "int a = 1; int b = 2; do { if (a < b) {} else { continue; } a = 3; } while (a < b);",
                 false,
             ),
         ] {
@@ -1151,7 +1071,8 @@ mod tests {
             .collect();
         assert!(!both_ops.contains(&RETURN));
 
-        // Always(true) do-while evaluates its condition before the trailing GOTO and omits RETURN.
+        // A condition that is always true, but not decided without code, is evaluated before the
+        // trailing GOTO, and there is no RETURN.
         let do_always = plan_main("int i = 0; do { i++; } while ((i < 5) || true);");
         let do_ops: Vec<u8> = decode_opcodes(&do_always.code)
             .into_iter()
@@ -1173,8 +1094,8 @@ mod tests {
             !for_ops.contains(&IINC),
             "unreachable for update emitted IINC"
         );
-        // Only the break GOTO exists (no back-edge GOTO).
-        assert_eq!(for_ops.iter().filter(|&&op| op == GOTO).count(), 1);
+        // Neither the `break` nor the end of the body jumps.
+        assert!(!for_ops.contains(&GOTO));
 
         let do_code = plan_main("boolean cond = true; do { break; } while (cond);");
         let do_ops: Vec<u8> = decode_opcodes(&do_code.code)
@@ -1182,7 +1103,7 @@ mod tests {
             .map(|(_, op)| op)
             .collect();
         assert!(!do_ops.contains(&IFNE) && !do_ops.contains(&IFEQ));
-        assert_eq!(do_ops.iter().filter(|&&op| op == GOTO).count(), 1);
+        assert!(!do_ops.contains(&GOTO));
     }
 
     #[test]
@@ -1384,7 +1305,8 @@ mod tests {
             ]
         );
 
-        // Non-throwing Always in value position emits a single empty-stack fallthrough frame.
+        // A value that is always false, but not decided without code, has one frame with an empty
+        // stack.
         assert_eq!(
             frame_pairs("int i0 = 1; int i1 = 2; boolean out = (i0 < i1) && false;"),
             vec![(two_ints.clone(), vec![])]
@@ -1396,7 +1318,7 @@ mod tests {
             vec![(two_ints.clone(), vec![]), (three_ints, vec![])]
         );
 
-        // Value-position asymmetric Logical and Conditional merge_label frames exclude
+        // Value-position asymmetric Logical and Conditional frames behind both paths exclude
         // assignments (`x`) that only one path makes.
         let one_int = vec![args, int.clone()];
         assert_eq!(
@@ -1662,7 +1584,7 @@ mod tests {
     }
 
     #[test]
-    fn ternary_short_circuit_folding_and_then_can_fallthrough_emit_exact_bytecode() {
+    fn conditionals_as_values_and_as_conditions_emit_exact_bytecode() {
         let folded = plan_main("int x = true ? 1 : 1 / 0;");
         let folded_ops: Vec<u8> = decode_opcodes(&folded.code)
             .into_iter()

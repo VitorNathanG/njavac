@@ -397,7 +397,7 @@ mod tests {
             "int x; if ((boolean) (1 < 2)) { x = 1; } System.out.println(x);",
             "int x; if ((boolean) (true || 1 / 0 == 0)) { x = 1; } System.out.println(x);",
             "int x; if (!((boolean) (false && 1L % 0L == 0L))) { x = 1; } System.out.println(x);",
-            // Dead outer short-circuit context stays dead even when inner non-constant cast is Dynamic.
+            // Dead outer short-circuit context stays dead even when an inner cast is not constant.
             "boolean r = true; boolean v; if (false && ((boolean) (r && false) && v)) { System.out.println(1); }",
         ] {
             assert!(
@@ -552,7 +552,8 @@ mod tests {
             format!("public class X {{ public static void main(String[] args) {{ {body} }} }}")
         };
 
-        // Accepted JLS 25 15.29 constant folding, implicit narrowing, and parenthesized CodeFree DA.
+        // Accepted JLS 25 15.29 constant folding, implicit narrowing, and DA after parenthesized
+        // conditions that are decided without code.
         for body in [
             "byte b0 = (int) (1L >>> 1L); byte b1 = (int) (-9223372036854775808L >>> 63L); byte b2 = (int) (-1L >>> 57L); byte b3 = (int) (-1L >>> 122L); byte b4 = (int) (-1L >>> -5L); byte b5 = (int) (1L >>> 64L); byte b6 = (int) (-1L >>> 4294967356L); short s = (int) (-1L >>> 56L); char c = (int) (-1L >>> 56L); System.out.println(b0 + b1 + b2 + b3 + b4 + b5 + b6 + s + c);",
             "int x; if ((1L >>> 1L) == 0L) { x = 1; } System.out.println(x);",
@@ -1752,7 +1753,7 @@ mod tests {
     }
 
     #[test]
-    fn line_number_table_tracks_declarators_and_omits_code_free_leaks_before_goto() {
+    fn line_number_table_tracks_declarators_and_omits_leaks_before_goto() {
         // Each zero-code statement (`;`, `{}`, standalone `int r2;`, trailing
         // uninitialized declarator `q`, folded empty `if`, zero-code loops, and `L: ;`)
         // sits immediately before `emit_goto(end_label)` at the end of a dynamic
@@ -1862,7 +1863,7 @@ public class Lines {
         }
 
         // Verify multi-line reachable loops, switch selector and explicit continue lines,
-        // non-empty CodeFree(true) back-edge GOTO non-leak, and omitted unreachable clauses.
+        // back-edge GOTO non-leak of `while (true)`, and omitted unreachable clauses.
         let loop_src = "\
 public class LoopLines {
     public static void main(String[] args) {
@@ -1933,12 +1934,13 @@ public class LoopLines {
         let loop_recorded: Vec<u16> = loop_lines.iter().map(|&(_, line)| line).collect();
         // Unreachable `u++` (line 45), unreachable `while (acc < 100);` (line 54), and empty-body
         // dynamic `for` keyword (line 55) must be omitted, and `while (true)` / `while (true);`
-        // must not leak onto non-empty loop back-edges.
+        // must not leak onto non-empty loop back-edges. A `break` to the code that follows it
+        // (lines 23, 48 and 52) has no code.
         assert_eq!(
             loop_recorded,
             vec![
-                3, 6, 7, 10, 11, 13, 8, 15, 19, 20, 22, 23, 26, 28, 30, 31, 32, 36, 37, 38, 43, 44,
-                47, 48, 51, 52, 56, 57, 59
+                3, 6, 7, 10, 11, 13, 8, 15, 19, 20, 22, 26, 28, 30, 31, 32, 36, 37, 38, 43, 44, 47,
+                51, 56, 57, 59
             ]
         );
         let loop_insns =
@@ -2625,7 +2627,7 @@ public class LoopLines {
         // NJC0001 end-to-end check when a switch pushes method code_length past 65,535 bytes.
         let mut big_switch = String::with_capacity(160_000);
         big_switch.push_str("int sel = 0; switch (sel) {");
-        for i in 0..6_200usize {
+        for i in 0..8_200usize {
             use std::fmt::Write as _;
             let _ = write!(big_switch, " case {}: break;", i * 10);
         }
