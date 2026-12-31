@@ -14,11 +14,11 @@ Evidence: static inspection across `crates/njavac-compiler/src/{ast.rs,parser/,s
 | Concatenation in nested call arguments `q(q("s" + 1) + 1)` | 1,820 | 240 |
 | Plain nested calls `q(q(s))` | 2,180 | 340 |
 | Nested anonymous classes `new X(new X(null) { }) { }` | 2,180 | 370 |
-| Nested `try` statements with `catch` and `finally` | 2,460 | 240 |
+| Nested `try` statements with `catch` and `finally` | 2,610 | 260 |
 | Nested object creations `new X(new X(null))` | 2,880 | 590 |
-| Nested `try` statements with `catch`, `finally`, or a resource; each resource of a list counts | 3,870 | 420 |
-| Nested blocks | 3,980 | 540 |
-| Nested `synchronized` statements | 3,980 | 540 |
+| Nested `try` statements with `catch`, `finally`, or a resource; each resource of a list counts | 4,110 | 430 |
+| Nested blocks | 4,180 | 540 |
+| Nested `synchronized` statements | 4,180 | 540 |
 | Flat `a.clone().clone()` chain | 4,420 | 650 |
 | Nested array creations `new int[]{new int[]{1}[0]}[0]` | 4,740 | 430 |
 | `else if` chain | 5,600 | 520 |

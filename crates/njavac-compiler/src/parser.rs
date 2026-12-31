@@ -406,7 +406,6 @@ impl Parser {
             line,
             members: Vec::new(),
             has_assertion: false,
-            exprs: self.exprs.range_from(self.exprs.len()),
         })
     }
 
@@ -443,7 +442,6 @@ impl Parser {
             line: self.line(),
             members: Vec::new(),
             has_assertion: false,
-            exprs: self.exprs.range_from(self.exprs.len()),
         })
     }
 
@@ -455,7 +453,6 @@ impl Parser {
         // The classes in the body follow the class, which gets its members at the end.
         let position = self.classes.len();
         let enclosing = self.member;
-        let first_expr = self.exprs.len();
         let start = class.span;
         self.classes.push(class);
         let mut members = Vec::new();
@@ -476,7 +473,6 @@ impl Parser {
         let class = &mut self.classes[position];
         class.span = span;
         class.members = members;
-        class.exprs = self.exprs.range_from(first_expr);
         Ok(position)
     }
 

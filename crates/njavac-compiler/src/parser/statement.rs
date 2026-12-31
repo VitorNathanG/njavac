@@ -348,7 +348,6 @@ impl Parser {
         let name = self.expect_name()?;
         self.expect(&TokenKind::RParen)?;
         let id = self.next_local_decl_id();
-        let (first_expr, first_class) = (self.exprs.len(), self.classes.len());
         let (block, _) = self.parse_braced_body()?;
         Ok(CatchClause {
             id,
@@ -357,10 +356,6 @@ impl Parser {
             classes,
             name,
             block,
-            block_exprs: self.exprs.ranges_from(
-                first_expr,
-                self.classes[first_class..].iter().map(|it| &it.exprs),
-            ),
         })
     }
 

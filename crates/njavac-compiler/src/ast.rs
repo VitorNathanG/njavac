@@ -742,8 +742,6 @@ pub struct Class {
     pub members: Vec<ClassMember>,
     /// Whether its code contains an `assert` statement, outside the classes in its body.
     pub has_assertion: bool,
-    /// The expressions of its body.
-    pub exprs: ExprRange,
 }
 
 impl Class {
@@ -1051,8 +1049,6 @@ pub struct CatchClause {
     pub classes: Vec<QualifiedName>,
     pub name: Name,
     pub block: Vec<Stmt>,
-    /// The expressions of the block, without those in local classes.
-    pub block_exprs: Vec<ExprRange>,
 }
 
 #[derive(Debug)]
@@ -1169,10 +1165,6 @@ impl ExprId {
     }
 }
 
-/// The expressions of one part of a program.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct ExprRange(std::ops::Range<usize>);
-
 /// Append-only storage for every expression payload of one program.
 /// Parser allocation order is child-before-parent, preserving the exact tree
 /// shape while allowing semantic facts to use `ExprId` as a dense table index.
@@ -1206,44 +1198,6 @@ impl ExprArena {
 
     pub(crate) fn len(&self) -> usize {
         self.nodes.len()
-    }
-
-    /// The expressions that were added from `start` on, which is an earlier `len`.
-    pub(crate) fn range_from(&self, start: usize) -> ExprRange {
-        ExprRange(start..self.len())
-    }
-
-    /// The expressions that were added from `start` on, without those of `excluded`, which are
-    /// in order and can contain each other.
-    pub(crate) fn ranges_from<'r>(
-        &self,
-        start: usize,
-        excluded: impl Iterator<Item = &'r ExprRange>,
-    ) -> Vec<ExprRange> {
-        let mut ranges = Vec::with_capacity(1);
-        let mut next = start;
-        for ExprRange(excluded) in excluded {
-            if excluded.start >= next {
-                ranges.push(ExprRange(next..excluded.start));
-                next = excluded.end;
-            }
-        }
-        ranges.push(self.range_from(next));
-        ranges
-    }
-
-    /// Whether an expression of `ranges` assigns the variable that the simple name `variable`
-    /// denotes.
-    pub(crate) fn assigns(&self, ranges: &[ExprRange], variable: &str) -> bool {
-        let mut exprs = ranges.iter().flat_map(|it| &self.nodes[it.0.clone()]);
-        exprs.any(|expr| match expr {
-            ExprKind::Assign { target, .. }
-            | ExprKind::CompoundAssign { target, .. }
-            | ExprKind::Update { target, .. } => {
-                matches!(&self[self.unwrap_parens(*target)], ExprKind::Name(name) if name.text == variable)
-            }
-            _ => false,
-        })
     }
 
     /// The line of the first token of an expression.

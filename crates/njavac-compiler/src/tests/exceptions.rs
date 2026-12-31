@@ -684,6 +684,17 @@ fn a_parameter_that_is_never_assigned_throws_what_the_block_throws() {
             "void m() throws E { try { e(); } catch (Exception x) { try { n(); } catch (U y) { throw x; } } }",
             // It assigns a field.
             "Exception x; void m() throws E { try { e(); } catch (Exception x) { this.x = null; throw x; } }",
+            // Only an unchecked exception arrives at the first clause.
+            "void m() { try { throw new Exception(); } catch (RuntimeException x) { throw x; } catch (Exception x) { } }",
+            // It assigns another variable with the name or another parameter.
+            "void m() throws E { try { e(); } catch (Exception x) { class L { void h(Exception x) { x = null; } } throw x; } }",
+            "void m() throws E { try { e(); } catch (Exception x) { try { n(); } catch (U y) { y = null; } throw x; } }",
+            "void m() throws E { try { e(); } catch (F x) { x = null; } catch (Exception x) { throw x; } }",
+            "void m() throws E { try { e(); } catch (Exception x) { try { throw x; } catch (Exception y) { throw y; } } }",
+            // Code of a class throws it.
+            "void m() { try { e(); } catch (Exception x) { class L { void h() throws E { throw x; } } } }",
+            "void m() { try { e(); } catch (Exception x) { class L { void h() { new Object() { void i() throws E { throw x; } }; } } } }",
+            "void m() throws E { try { e(); } catch (Exception x) { new Object() { { if (hashCode() > 1) throw x; } }; } }",
         ],
     );
     refuse_members(
@@ -699,12 +710,71 @@ fn a_parameter_that_is_never_assigned_throws_what_the_block_throws() {
             "void m() throws E { try { e(); } catch (Exception x) { Exception y = x; ¦throw y; } }",
             "void m() throws E { try { e(); } catch (Exception x) { ¦throw true ? x : x; } }",
             "void m(Throwable t) { try { throw t; } catch (Throwable x) { ¦throw x; } }",
+            "void m(boolean b) throws E { try { e(); } catch (Exception x) { for (; b; x = null) ¦throw x; } }",
+            "void m() { try { e(); } catch (Exception x) { class L { void h() throws F { ¦throw x; } } } }",
+            // What the inner statement throws and catches depends on the last assignment.
+            "void m(boolean b) throws E { try { e(); } catch (Exception x) { try { throw x; } catch (Exception y) { if (b) ¦throw y; } x = null; } }",
+            "void m() throws E { try { e(); } catch (Exception x) { try { ¦throw x; } catch (G y) { } x = null; } }",
         ],
     );
     refuse_members(
         &library,
         "the `try` block never throws `E`",
         &["void m() { try { n(); } catch (Exception x) { try { throw x; } catch (¦E y) { } } }"],
+    );
+}
+
+#[test]
+fn exceptions_are_checked_after_types_and_assignments() {
+    let library = jdk();
+    refuse_all(
+        &library,
+        "cannot assign `boolean` to `int`",
+        &[
+            "class X { void f() { throw new E(); } void g() { int y = ¦true; } }",
+            "class X { void f() { class L { void g() { throw new E(); } } int y = ¦true; } }",
+            "class X { void f() { new Object() { void g() { throw new E(); } }; int y = ¦true; } }",
+            "class X { void f() { throw new E(); } static class In { int y = ¦true; } }",
+            "class X { void f() { try { } catch (E x) { } int y = ¦true; } }",
+        ],
+    );
+    refuse_all(
+        &library,
+        "local `x` might not have been initialized",
+        &[
+            "class X { void f() { throw new E(); } void g() { int x; ¦x++; } }",
+            "class X { int a = g(); int g() throws E { int x; ¦x++; return 1; } }",
+            "class X { void f() { new Object() { int y = g(); }; int x; ¦x++; } static int g() throws E { return 1; } }",
+            "class X { void f() { try { } catch (E y) { } int x; ¦x++; } }",
+        ],
+    );
+    refuse_all(
+        &library,
+        "unreported checked exception thrown by `throw`",
+        &[
+            "class X { void f() { ¦throw new E(); } } class Y { int y = true; }",
+            "class X { void f() { ¦throw new E(); } void g() { throw new G(); } }",
+            // The other error is returned last.
+            "class X { void f() { int x = 1; class L { int g() { return x; } } x = 2; ¦throw new E(); } }",
+            "class X { void f(Q q) { q = null; try (q) { } ¦throw new E(); } }",
+            "class X { X() { int a = 1; super(); ¦throw new E(); } }",
+            "class X extends Y { final int b; X() { super(b = 1); ¦throw new E(); } } class Y { Y(int a) { } }",
+        ],
+    );
+    refuse_all(
+        &library,
+        "the `try` block never throws `G`",
+        &[
+            "class X { void f() { try { throw new E(); } catch (E x) { throw new E(); } catch (¦G y) { } } }",
+        ],
+    );
+    refuse_all(
+        &library,
+        "the local `x`, which a class in its scope uses, is neither `final` nor effectively final",
+        &[
+            "class X { X() { int a = 1; super(); } void f() { int x = 1; class L { int g() { return ¦x; } } x = 2; } }",
+            "class X { void f() { int x = 1; class L { L() { int a = 1; super(); } int g() { return ¦x; } } x = 2; } }",
+        ],
     );
 }
 

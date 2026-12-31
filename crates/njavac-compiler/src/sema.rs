@@ -32,6 +32,7 @@ mod completion;
 mod constant_fields;
 mod constants;
 mod conversion;
+mod exceptions;
 mod fields;
 mod header;
 mod inheritance;
@@ -57,6 +58,7 @@ pub(crate) use throws::exception_name;
 use assignment::AnalyzedProgram;
 use constant_fields::{InitialValue, find_constant_fields};
 use constants::ConstantFact;
+use exceptions::{Code, ExceptionEvents};
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
@@ -96,7 +98,7 @@ use member::{FoundField, Members};
 use relation::is_known_subtype;
 use scope::{Scope, UnitScope};
 use subtyping::is_interface;
-use throws::resolve_clause;
+use throws::{constructor_clause, resolve_clause};
 
 /// Internal name of every constructor.
 const CONSTRUCTOR_NAME: &str = "<init>";
@@ -578,6 +580,8 @@ struct ExprFacts {
     /// For each class, whether code reads the field with its enclosing instance.
     reads_outer_field: Vec<bool>,
     captures: Captures,
+    /// Those of the current top-level class.
+    exceptions: ExceptionEvents,
     /// The analyzed bodies of each class.
     class_bodies: Vec<Option<ClassBodies>>,
     /// The bridges of each class whose methods are checked.
@@ -611,6 +615,7 @@ impl ExprFacts {
             accessors: Accessors::default(),
             reads_outer_field: vec![false; class_count],
             captures: Captures::default(),
+            exceptions: ExceptionEvents::default(),
             class_bodies: std::iter::repeat_with(|| None).take(class_count).collect(),
             bridges: std::iter::repeat_with(|| None).take(class_count).collect(),
         }
@@ -773,6 +778,19 @@ impl ExprFacts {
     fn set_anonymous_constructor(&mut self, class: ClassId, header: MethodHeader) {
         let bodies = self.class_bodies[class.index()].as_mut();
         bodies.expect("the class is analyzed").anonymous_header = Some(header);
+    }
+
+    /// Check the exceptions of the analyzed top-level class. Complete the headers of the
+    /// constructors of its anonymous classes, which declare what the initializers throw.
+    fn check_exceptions(&mut self, members: Members<'_>) -> SemaResult<()> {
+        for (class, thrown) in self.exceptions.check(members)? {
+            let bodies = self.class_bodies[class.index()].as_mut();
+            let header = bodies.and_then(|it| it.anonymous_header.as_mut());
+            let clause = &mut header.expect("the class has a constructor").exceptions;
+            let thrown = thrown.iter().map(|it| it.class);
+            *clause = constructor_clause(members.classes, clause.iter().copied().chain(thrown))?;
+        }
+        Ok(())
     }
 
     /// Give `expr`, which was recorded without a type, the type `ty`.
@@ -1519,6 +1537,7 @@ fn analyze_classes(program: &Program, classes: &ClassTable<'_>) -> Result<Analyz
                 facts: &facts,
             };
             let late = analyzed.check_assignments(context.this_class())?;
+            facts.check_exceptions(members)?;
             late.into_result()
         });
         checked.map_err(|error| error.in_unit(context.source_class().unit))?;
@@ -1997,12 +2016,23 @@ fn analyze_class_bodies(
             .members
             .iter()
             .any(|member| matches!(member, ClassMember::StaticInit(_)));
+    let id = members.id;
+    let (static_code, instance_code) = if context.anonymous_creation().is_some() {
+        (Code::AnonymousInitializers, Code::AnonymousInitializers)
+    } else {
+        (Code::StaticInitializers, Code::InstanceInitializers)
+    };
     let clinit = if needs_clinit_analysis {
-        Some(analyzer::analyze_clinit(class, context, exprs, expr_facts)?)
+        expr_facts.exceptions.begin(id, static_code);
+        let clinit = analyzer::analyze_clinit(class, context, exprs, expr_facts)?;
+        expr_facts.exceptions.end();
+        Some(clinit)
     } else {
         None
     };
+    expr_facts.exceptions.begin(id, instance_code);
     let instance_init = analyzer::analyze_instance_init(class, context, exprs, expr_facts)?;
+    expr_facts.exceptions.end();
 
     let (method_headers, constructor_headers) =
         (members.headers.methods(), members.headers.constructors());
@@ -2011,7 +2041,10 @@ fn analyze_class_bodies(
     for member in &class.members {
         match member {
             ClassMember::Constructor(constructor) => {
-                let header = &constructor_headers[constructors.len()];
+                let position = constructors.len();
+                let header = &constructor_headers[position];
+                let code = Code::Constructor(ConstructorId(position));
+                expr_facts.exceptions.begin(id, code);
                 constructors.push(analyzer::analyze_constructor(
                     Some(constructor),
                     constructor.name_span,
@@ -2020,12 +2053,15 @@ fn analyze_class_bodies(
                     exprs,
                     expr_facts,
                 )?);
+                expr_facts.exceptions.end();
             }
             ClassMember::Method(method) => {
                 let header = &method_headers[methods.len()];
+                expr_facts.exceptions.begin(id, Code::Method(methods.len()));
                 methods.push(analyzer::analyze_method(
                     method, header, context, exprs, expr_facts,
                 )?);
+                expr_facts.exceptions.end();
             }
             ClassMember::Field(_) | ClassMember::StaticInit(_) | ClassMember::InstanceInit(_) => {}
         }
@@ -2035,6 +2071,8 @@ fn analyze_class_bodies(
             creation, context, expr_facts,
         )?);
     } else if constructors.is_empty() && !class.is_interface() {
+        let code = Code::Constructor(ConstructorId(0));
+        expr_facts.exceptions.begin(id, code);
         constructors.push(analyzer::analyze_constructor(
             None,
             class.name_span,
@@ -2043,6 +2081,7 @@ fn analyze_class_bodies(
             exprs,
             expr_facts,
         )?);
+        expr_facts.exceptions.end();
     }
     analyzer::check_constructor_cycles(&constructors)?;
     let initializers = clinit.iter().chain([&instance_init]);

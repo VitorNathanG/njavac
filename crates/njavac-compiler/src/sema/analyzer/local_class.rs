@@ -68,13 +68,12 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         added.sort_unstable();
         for id in added {
             let local = &self.locals[id.0];
-            let handler = self.handlers.iter().find(|it| it.is_for(id));
             let variable = OuterVariable {
                 name: local.name.clone(),
                 ty: local.source_type,
                 constant: local.constant.clone(),
                 class: self.class.this_class(),
-                rethrown: handler.map(|it| it.rethrown().to_vec()),
+                handler: self.handlers.get(&id).copied(),
             };
             let variable = self.expr_facts.captures.add_variable(variable);
             self.outer_variables.push((variable, id));

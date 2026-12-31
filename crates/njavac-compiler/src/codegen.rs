@@ -1499,7 +1499,6 @@ mod tests {
                 span: Span::new(0, 90),
                 outer: None,
                 local: None,
-                exprs: ExprArena::default().range_from(0),
                 is_static: false,
                 visibility: crate::ast::Visibility::Public,
                 kind: crate::ast::ClassKind::Open,

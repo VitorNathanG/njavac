@@ -13,11 +13,9 @@ mod resources;
 mod type_variables;
 
 use attribution::ResultUse;
-use exceptions::{Clauses, Handler};
 use jumps::{Arrivals, Jumps};
 use type_variables::require_no_type_variable;
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use crate::ast::{
@@ -39,11 +37,11 @@ use super::capture::{AnonymousCreation, Environment, OuterVariable, VariableId};
 use super::constant_fields::InitialValue;
 use super::constants::{CompileConstant, PrimitiveConstant};
 use super::conversion::{Context, Holder, conversion};
+use super::exceptions::HandlerId;
 use super::library_member::{Parameter, field_type};
 use super::member::{FoundField, NamedField, NamedVariable};
 use super::scope;
 use super::subtyping::{boxed_value, uses_library};
-use super::throws::Thrown;
 use super::{
     ASSERTIONS_DISABLED, Arguments, CallReceiver, ClassContext, ClosedResource, ConstructorCall,
     ConstructorId, ConstructorInfo, DeclaredField, EnclosingInstance, ExprFacts, FieldAccess,
@@ -150,17 +148,6 @@ impl ConstructorCaller<'_> {
     }
 }
 
-/// The checked exceptions that a body may throw (JLS 25 §11.2.3).
-#[derive(Clone, Copy)]
-enum Permitted<'c> {
-    /// Subclasses of the types of this clause.
-    Clause(&'c [SourceType]),
-    /// What the clause of each of these constructors permits.
-    Constructors(&'c [MethodHeader]),
-    /// All of them, which are added here: in the initializers of an anonymous class.
-    All(&'c RefCell<Vec<Thrown>>),
-}
-
 /// The analysis of one constructor, before it is joined with its header.
 pub(super) struct AnalyzedConstructor {
     body: MethodInfo,
@@ -201,7 +188,7 @@ pub(super) fn analyze_constructor(
     let (params, stmts) = decl.map_or((&[][..], &[][..]), |decl| {
         (decl.params.as_slice(), decl.body.as_slice())
     });
-    let mut analyzer = MethodAnalyzer::new_constructor(class, &header.exceptions, expr_facts);
+    let mut analyzer = MethodAnalyzer::new_constructor(class, expr_facts);
     analyzer.declare_params(params, &header.source_params)?;
 
     let call = decl.and_then(|decl| decl.call);
@@ -274,7 +261,7 @@ pub(super) fn analyze_anonymous_constructor(
     class: &ClassContext<'_>,
     expr_facts: &mut ExprFacts,
 ) -> SemaResult<AnalyzedConstructor> {
-    let mut analyzer = MethodAnalyzer::new_constructor(class, &[], expr_facts);
+    let mut analyzer = MethodAnalyzer::new_constructor(class, expr_facts);
     let call = analyzer.anonymous_super_call(creation)?;
     analyzer.finish_early_construction();
     Ok(AnalyzedConstructor {
@@ -344,7 +331,6 @@ pub(super) fn analyze_method(
     let mut analyzer = MethodAnalyzer::new_method(
         class,
         header.source_return_type,
-        Permitted::Clause(&header.exceptions),
         CodeContext::of_member(header.is_static),
         expr_facts,
     );
@@ -380,7 +366,6 @@ struct MethodAnalyzer<'a, 'c, 'm> {
     /// The current position in the code.
     scope: scope::Scope<'c>,
     mode: AnalyzerMode,
-    permitted: Permitted<'c>,
     /// The number of the first capture in a statement. The body of a class that is inside an
     /// expression has other numbers than the captures before it in that expression.
     first_capture: u32,
@@ -404,10 +389,8 @@ struct MethodAnalyzer<'a, 'c, 'm> {
     recorded_jumps: FxHashMap<Span, Jump>,
     /// The `try` statements whose `finally` block cannot complete normally.
     abrupt_finally: FxHashSet<Span>,
-    /// Those of the `try` blocks around the current position, from the outermost on.
-    try_clauses: Vec<Clauses>,
-    /// The `catch` clauses around the current position.
-    handlers: Vec<Handler<'m>>,
+    /// The clause of each exception parameter.
+    handlers: FxHashMap<LocalId, HandlerId>,
     caught_classes: FxHashMap<LocalDeclId, Vec<ClassType>>,
     closed_resources: FxHashMap<LocalDeclId, ClosedResource>,
     element_conversions: FxHashMap<LocalDeclId, UseConversion>,
@@ -421,7 +404,6 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     fn new_method(
         class: &'c ClassContext<'c>,
         return_type: SourceType,
-        permitted: Permitted<'c>,
         context: CodeContext,
         expr_facts: &'a mut ExprFacts,
     ) -> Self {
@@ -429,7 +411,6 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             class,
             scope: class.scope.in_member(context),
             mode: AnalyzerMode::Method { return_type },
-            permitted,
             first_capture: class.classes.types().next_capture(),
             has_outer_parameter: false,
             is_omitted: false,
@@ -442,8 +423,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             jumps: Jumps::default(),
             recorded_jumps: FxHashMap::default(),
             abrupt_finally: FxHashSet::default(),
-            try_clauses: Vec::new(),
-            handlers: Vec::new(),
+            handlers: FxHashMap::default(),
             caught_classes: FxHashMap::default(),
             closed_resources: FxHashMap::default(),
             element_conversions: FxHashMap::default(),
@@ -489,16 +469,10 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             .into()
     }
 
-    /// An analyzer for a constructor with this `throws` clause, before the constructor call.
-    fn new_constructor(
-        class: &'c ClassContext<'c>,
-        clause: &'c [SourceType],
-        expr_facts: &'a mut ExprFacts,
-    ) -> Self {
-        let permitted = Permitted::Clause(clause);
+    /// An analyzer for a constructor, before the constructor call.
+    fn new_constructor(class: &'c ClassContext<'c>, expr_facts: &'a mut ExprFacts) -> Self {
         let context = CodeContext::EarlyConstruction;
-        let mut analyzer =
-            Self::new_method(class, SourceType::Void, permitted, context, expr_facts);
+        let mut analyzer = Self::new_method(class, SourceType::Void, context, expr_facts);
         analyzer.assignable_fields = AssignableFields::Instance;
         analyzer.has_outer_parameter = true;
         analyzer
@@ -510,14 +484,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         is_static: bool,
         expr_facts: &'a mut ExprFacts,
     ) -> Self {
-        let permitted = match class.anonymous_creation() {
-            Some(creation) => Permitted::All(&creation.thrown),
-            None if is_static => Permitted::Clause(&[]),
-            None => Permitted::Constructors(class.members.headers.constructors()),
-        };
         let context = CodeContext::of_member(is_static);
-        let mut analyzer =
-            Self::new_method(class, SourceType::Void, permitted, context, expr_facts);
+        let mut analyzer = Self::new_method(class, SourceType::Void, context, expr_facts);
         analyzer.assignable_fields = if is_static {
             AssignableFields::Static
         } else {
@@ -977,7 +945,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         self.locals[id.0].source_type
     }
 
-    fn require_target_writable(&self, target: &ActiveTarget, span: Span) -> SemaResult<()> {
+    fn require_target_writable(&mut self, target: &ActiveTarget, span: Span) -> SemaResult<()> {
         match *target {
             ActiveTarget::Local(local) => {
                 if self.locals[local.0].finality == Finality::NonBlankFinal {
@@ -989,6 +957,9 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                         ),
                     )
                     .into());
+                }
+                if let Some(&handler) = self.handlers.get(&local) {
+                    self.expr_facts.exceptions.assign_parameter(handler);
                 }
                 Ok(())
             }

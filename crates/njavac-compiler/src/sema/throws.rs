@@ -369,6 +369,32 @@ fn given_exception(
     Ok(is_exception.then_some(exception))
 }
 
+/// The clause of the constructor of an anonymous class whose code throws `thrown`: the checked
+/// exceptions without those that others include.
+pub(super) fn constructor_clause(
+    classes: &ClassTable<'_>,
+    thrown: impl IntoIterator<Item = SourceType>,
+) -> SemaResult<Vec<SourceType>> {
+    let mut clause: Vec<SourceType> = Vec::new();
+    'thrown: for exception in thrown {
+        if !is_checked(classes, exception)? {
+            continue;
+        }
+        let mut others = Vec::with_capacity(clause.len() + 1);
+        for other in clause.iter().copied() {
+            if is_subclass(classes, exception, other)? {
+                continue 'thrown;
+            }
+            if !is_subclass(classes, other, exception)? {
+                others.push(other);
+            }
+        }
+        others.push(exception);
+        clause = others;
+    }
+    Ok(clause)
+}
+
 /// Whether the class of `ty` is that of `other` or a subclass.
 pub(super) fn is_subclass(
     classes: &ClassTable<'_>,

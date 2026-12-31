@@ -721,15 +721,16 @@ fn members_that_cannot_be_selected_are_refused() {
         (
             SemanticError,
             "unreported checked exception thrown by constructor `Maker`",
-            &[
-                "void f() { new ¦Maker(1); }",
-                "void f() { new ¦Maker(true); }",
-            ],
+            &["void f() { new ¦Maker(1); }"],
         ),
         (
             UnsupportedSemantic,
             "the preview constructor `Maker` is unsupported",
-            &["void f() { new ¦Maker(\"a\"); }"],
+            &[
+                "void f() { new ¦Maker(\"a\"); }",
+                // It throws a checked exception, too.
+                "void f() { new ¦Maker(true); }",
+            ],
         ),
         (
             SemanticError,

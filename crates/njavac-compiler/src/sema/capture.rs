@@ -1,11 +1,10 @@
 //! The local variables around local and anonymous classes: those that the code of a class can
 //! name, and those whose values its objects keep (JLS 25 §6.5.6.1, §8.1.3).
 
-use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 use super::constants::CompileConstant;
-use super::throws::Thrown;
+use super::exceptions::HandlerId;
 use crate::ast::{Class, Name};
 use crate::diagnostic::{CompileError, Diagnostic, SemaError};
 use crate::fxhash::FxHashMap;
@@ -26,8 +25,8 @@ pub(super) struct OuterVariable {
     pub(super) constant: Option<CompileConstant>,
     /// The class in whose member it is declared.
     pub(super) class: ClassId,
-    /// What `throw` with an exception parameter can throw (JLS 25 §11.2.2).
-    pub(super) rethrown: Option<Vec<Thrown>>,
+    /// The clause of an exception parameter.
+    pub(super) handler: Option<HandlerId>,
 }
 
 /// The variables of the enclosing code that are in scope at a local or anonymous class.
@@ -51,8 +50,6 @@ pub(super) struct AnonymousCreation<'a> {
     pub(super) super_params: Vec<Type>,
     /// Whether the constructor takes the enclosing instance for the superclass before `params`.
     pub(super) has_qualifier: bool,
-    /// The checked exceptions that the initializers can throw.
-    pub(super) thrown: RefCell<Vec<Thrown>>,
 }
 
 /// A use of a variable in the body of `class`, which is inside the class of the variable.

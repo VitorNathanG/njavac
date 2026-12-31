@@ -1,56 +1,18 @@
 //! Exceptions that the analyzed code throws and catches (JLS 25 §11.2, §14.18, §14.20).
 
-use crate::ast::{CatchClause, ExprArena, ExprId, ExprKind, Stmt, Synchronized};
+use crate::ast::{CatchClause, ExprArena, ExprId, Stmt, Synchronized};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::JAVA_LANG_THROWABLE;
-use crate::source_type::{ClassType, SourceType, UpperType, any_holds, known_if};
+use crate::source_type::{ClassType, SourceType, UpperType};
 use crate::span::Span;
 use crate::types::Type;
 
 use super::super::conversion::{Context, Holder};
+use super::super::exceptions::{Handler, HandlerId, Throw};
 use super::super::subtyping::{is_class_subtype, least_upper_bound};
-use super::super::throws::{
-    Knowledge, Thrown, is_checked, is_permitted, is_subclass, is_throwable, resolve_exception,
-};
-use super::super::{Finality, LocalId, ResolvedVar, UseConversion};
-use super::{MethodAnalyzer, Permitted};
-
-/// What follows a `try` block.
-pub(super) enum Clauses {
-    Catch {
-        /// The classes that the clauses catch.
-        caught: Vec<ClassType>,
-        /// The types of the checked exceptions that the block can throw.
-        thrown: Vec<Thrown>,
-    },
-    Finally {
-        /// The checked exceptions of the block, each with the first expression that throws it and
-        /// its name. They only leave the statement if the `finally` block can complete normally.
-        exceptions: Vec<(Thrown, Span, String)>,
-    },
-}
-
-/// A `catch` clause whose block is being analyzed.
-pub(super) struct Handler<'m> {
-    clause: &'m CatchClause,
-    parameter: LocalId,
-    /// Whether the clause assigns the parameter, once that is known.
-    is_assigned: Option<bool>,
-    /// The types of the checked exceptions that `throw` throws, if its operand is the parameter and
-    /// that is `final` or effectively final.
-    rethrown: Vec<Thrown>,
-}
-
-impl Handler<'_> {
-    /// Whether `local` is the parameter of the clause.
-    pub(super) fn is_for(&self, local: LocalId) -> bool {
-        self.parameter == local
-    }
-
-    pub(super) fn rethrown(&self) -> &[Thrown] {
-        &self.rethrown
-    }
-}
+use super::super::throws::{Thrown, is_checked, is_throwable, resolve_exception};
+use super::super::{Finality, ResolvedVar, UseConversion};
+use super::MethodAnalyzer;
 
 impl<'m> MethodAnalyzer<'_, '_, 'm> {
     /// Outside `validate_stmt_with_label`, whose stack frame repeats for nested statements.
@@ -82,17 +44,17 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
             let cast = UseConversion::Cast(throwable.erasure(classes));
             self.expr_facts.record_use_conversion(expr, cast);
         }
-        let thrown = if !has_class {
+        if !has_class {
             // Only a path through a lower bound makes it a `Throwable`. The bound on that path is
             // not looked up, so the value counts as any `Throwable`.
-            vec![Thrown::exact(throwable)]
-        } else if let Some(rethrown) = self.rethrown(expr, exprs) {
-            rethrown
-        } else {
-            Vec::from_iter(Thrown::of_value(self.class.classes, value))
-        };
-        for exception in thrown {
-            self.check_exception(exception, statement, &"`throw`")?;
+            self.record_throw(Thrown::exact(throwable), statement, &"`throw`")?;
+        } else if let Some(exception) = Thrown::of_value(classes, value) {
+            if let Some(handler) = self.rethrown_handler(expr, exprs) {
+                let events = &mut self.expr_facts.exceptions;
+                events.rethrow(handler, exception, statement);
+            } else {
+                self.record_throw(exception, statement, &"`throw`")?;
+            }
         }
         Ok(())
     }
@@ -115,91 +77,31 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         self.validate_block(&statement.block, exprs)
     }
 
-    /// The checked exceptions of `throw expr`, if `expr` is an exception parameter that is
-    /// `final` or effectively final (JLS 25 §11.2.2).
-    fn rethrown(&mut self, expr: ExprId, exprs: &ExprArena) -> Option<Vec<Thrown>> {
-        let inner = exprs.unwrap_parens(expr);
-        let ExprKind::Name(name) = &exprs[inner] else {
-            return None;
-        };
-        let local = match self.expr_facts.variables[inner.index()]? {
-            ResolvedVar::Local(local) => local,
-            // A local class can only use it if it is `final` or effectively final.
-            ResolvedVar::Outer(id) => {
-                return self.expr_facts.captures.variable(id).rethrown.clone();
-            }
-            ResolvedVar::Field { .. } | ResolvedVar::Accessed(_) => return None,
-        };
-        let handler = self.handlers.iter_mut().find(|it| it.parameter == local)?;
-        let is_final = self.locals[local.0].finality != Finality::Mutable
-            || !*handler
-                .is_assigned
-                .get_or_insert_with(|| exprs.assigns(&handler.clause.block_exprs, &name.text));
-        is_final.then(|| handler.rethrown.clone())
+    /// The clause whose exception parameter `expr` names. If the clause does not assign the
+    /// parameter, `throw expr` throws what the clause catches (JLS 25 §11.2.2).
+    fn rethrown_handler(&self, expr: ExprId, exprs: &ExprArena) -> Option<HandlerId> {
+        match self.expr_facts.variables[exprs.unwrap_parens(expr).index()]? {
+            ResolvedVar::Local(local) => self.handlers.get(&local).copied(),
+            ResolvedVar::Outer(id) => self.expr_facts.captures.variable(id).handler,
+            ResolvedVar::Field { .. } | ResolvedVar::Accessed(_) => None,
+        }
     }
 
-    /// Record that the analyzed code can throw `exception`, and check that a `try` statement
-    /// catches it or a `throws` clause permits it (JLS 25 §11.2.3).
-    pub(super) fn check_exception(
+    /// Record that the analyzed code can throw `exception`, if that is checked.
+    pub(super) fn record_throw(
         &mut self,
-        mut exception: Thrown,
+        exception: Thrown,
         span: Span,
         thrower: &dyn std::fmt::Display,
     ) -> SemaResult<()> {
-        let classes = self.class.classes;
-        if !is_checked(classes, exception.class)? {
-            return Ok(());
+        if is_checked(self.class.classes, exception.class)? {
+            self.expr_facts.exceptions.throw(Throw {
+                exception,
+                span,
+                thrower: thrower.to_string().into(),
+            });
         }
-        for clauses in self.try_clauses.iter_mut().rev() {
-            match clauses {
-                Clauses::Catch { caught, thrown } => {
-                    if !thrown.contains(&exception) {
-                        thrown.push(exception);
-                    }
-                    for &caught in &*caught {
-                        let caught = SourceType::erased(caught);
-                        if is_subclass(classes, exception.class, caught)? {
-                            return Ok(());
-                        }
-                        if is_subclass(classes, caught, exception.class)? {
-                            exception = exception.after_subclass();
-                        }
-                    }
-                }
-                Clauses::Finally { exceptions } => {
-                    if !exceptions.iter().any(|it| it.0 == exception) {
-                        let thrower = thrower.to_string();
-                        exceptions.push((exception, span, thrower));
-                    }
-                    return Ok(());
-                }
-            }
-        }
-        let is_reported = match self.permitted {
-            Permitted::Clause(clause) => is_permitted(classes, exception.class, clause)?,
-            Permitted::Constructors(headers) => {
-                let mut is_reported = true;
-                for header in headers {
-                    is_reported &= is_permitted(classes, exception.class, &header.exceptions)?;
-                }
-                is_reported
-            }
-            // The constructor declares the exceptions, so each must be known.
-            Permitted::All(thrown) => {
-                thrown.borrow_mut().push(exception);
-                exception.is_exact()
-            }
-        };
-        if is_reported {
-            return Ok(());
-        }
-        if !exception.is_exact() {
-            let message =
-                format!("an exception of an unknown type thrown by {thrower} is unsupported");
-            return Err(Diagnostic::unsupported_semantic(span, message).into());
-        }
-        let message = format!("unreported checked exception thrown by {thrower}");
-        Err(Diagnostic::semantic(span, message).into())
+        Ok(())
     }
 
     /// Validate a `try` statement with `catch` clauses. Return whether it can complete normally.
@@ -210,21 +112,18 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         catches: &'m [CatchClause],
         exprs: &ExprArena,
     ) -> SemaResult<bool> {
-        let clauses = self.resolve_caught(catches)?;
-        let entered = Clauses::Catch {
-            caught: clauses.concat(),
-            thrown: Vec::new(),
-        };
-        let (mut completes, left) = self.validate_try_block(block, entered, exprs)?;
-        let Clauses::Catch { thrown, .. } = left else {
-            unreachable!("the block has `catch` clauses");
-        };
+        let classes = self.class.classes;
+        let caught = self.resolve_caught(catches)?;
+        let mut clauses = Vec::with_capacity(catches.len());
+        for (clause, caught) in catches.iter().zip(&caught) {
+            clauses.push(Handler::new(classes, clause, caught.clone())?);
+        }
+        let handlers = self.expr_facts.exceptions.begin_try(clauses);
+        let mut completes = self.validate_block(block, exprs)?;
+        self.expr_facts.exceptions.end_try();
 
-        let mut uncaught = thrown.clone();
-        for (clause, caught) in catches.iter().zip(clauses) {
-            self.require_thrown(clause, &caught, &thrown)?;
-            let rethrown = self.take_caught(&mut uncaught, &caught)?;
-            completes |= self.validate_catch(clause, caught, rethrown, exprs)?;
+        for ((clause, caught), handler) in catches.iter().zip(caught).zip(handlers) {
+            completes |= self.validate_catch(clause, caught, handler, exprs)?;
         }
         Ok(completes)
     }
@@ -241,40 +140,20 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
     ) -> SemaResult<bool> {
         // The handler of the block names the class.
         self.class.classes.class_type(JAVA_LANG_THROWABLE)?;
-        let entered = Clauses::Finally {
-            exceptions: Vec::new(),
-        };
         let jumps_around = std::mem::take(&mut self.jumps);
-        let (block_completes, left) = self.validate_try_block(block, entered, exprs)?;
+        self.expr_facts.exceptions.begin_try_finally();
+        let block_completes = self.validate_block(block, exprs)?;
         let jumps_of_block = std::mem::replace(&mut self.jumps, jumps_around);
-        let Clauses::Finally { exceptions } = left else {
-            unreachable!("the block has a `finally` clause");
-        };
-        if !self.validate_block(finally, exprs)? {
+        self.expr_facts.exceptions.begin_finally();
+        let completes = self.validate_block(finally, exprs)?;
+        self.expr_facts.exceptions.end_finally(completes);
+        if !completes {
             self.abrupt_finally.insert(span);
             return Ok(false);
         }
 
         self.jumps.add_all(jumps_of_block);
-        for (exception, span, thrower) in exceptions {
-            self.check_exception(exception, span, &thrower)?;
-        }
         Ok(block_completes)
-    }
-
-    /// Validate the block of a `try` statement. Return whether it can complete normally, and the
-    /// clauses with what the block can throw.
-    #[inline] // Its stack frame would repeat for nested statements.
-    fn validate_try_block(
-        &mut self,
-        block: &'m [Stmt],
-        clauses: Clauses,
-        exprs: &ExprArena,
-    ) -> SemaResult<(bool, Clauses)> {
-        self.try_clauses.push(clauses);
-        let completes = self.validate_block(block, exprs)?;
-        let clauses = self.try_clauses.pop().expect("the block was entered");
-        Ok((completes, clauses))
     }
 
     /// Validate the block of a `catch` clause for the classes `caught`.
@@ -282,7 +161,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         &mut self,
         clause: &'m CatchClause,
         caught: Vec<ClassType>,
-        rethrown: Vec<Thrown>,
+        handler: HandlerId,
         exprs: &ExprArena,
     ) -> SemaResult<bool> {
         let ty = self.exception_parameter_type(clause, &caught)?;
@@ -295,14 +174,8 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         let parameter = self.declare(&clause.name, ty, finality)?;
         self.expr_facts.record_local(clause.id, parameter);
         self.caught_classes.insert(clause.id, caught);
-        self.handlers.push(Handler {
-            clause,
-            parameter,
-            is_assigned: None,
-            rethrown,
-        });
+        self.handlers.insert(parameter, handler);
         let completes = self.validate_block(&clause.block, exprs)?;
-        self.handlers.pop();
         self.exit_scope();
         Ok(completes)
     }
@@ -338,84 +211,6 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
             clauses.push(caught);
         }
         Ok(clauses)
-    }
-
-    /// Require that a `try` block, which can throw the checked exceptions `thrown`, can throw
-    /// what `clause` catches (JLS 25 §11.2.3).
-    fn require_thrown(
-        &self,
-        clause: &CatchClause,
-        caught: &[ClassType],
-        thrown: &[Thrown],
-    ) -> SemaResult<()> {
-        let classes = self.class.classes;
-        for (name, &class) in clause.classes.iter().zip(caught) {
-            let is_common = matches!(
-                class.internal_name(classes),
-                "java/lang/Exception" | "java/lang/Throwable"
-            );
-            let class = SourceType::erased(class);
-            if is_common || !is_checked(classes, class)? {
-                continue;
-            }
-            let mut is_thrown = Ok(false);
-            for &exception in thrown {
-                let is_related = if is_subclass(classes, exception.class, class)? {
-                    known_if(exception.knowledge != Knowledge::Perhaps, true)
-                } else {
-                    exception.is_above(classes, class)?
-                };
-                is_thrown = any_holds([is_thrown, is_related]);
-            }
-            if is_thrown.is_err() {
-                let (name, span) = (&name.name.text, name.span());
-                let message = format!(
-                    "a `catch` clause for `{name}` is unsupported here, because a thrown type is not known"
-                );
-                return Err(Diagnostic::unsupported_semantic(span, message).into());
-            }
-            if is_thrown == Ok(false) {
-                let message = format!("the `try` block never throws `{}`", name.name.text);
-                return Err(Diagnostic::semantic(name.span(), message).into());
-            }
-        }
-        Ok(())
-    }
-
-    /// The checked exceptions of `uncaught` that arrive at a clause for the classes `caught`.
-    /// Remove those that no later clause can catch.
-    fn take_caught(
-        &self,
-        uncaught: &mut Vec<Thrown>,
-        caught: &[ClassType],
-    ) -> SemaResult<Vec<Thrown>> {
-        let classes = self.class.classes;
-        let mut arriving = Vec::new();
-        let mut remaining = Vec::with_capacity(uncaught.len());
-        for mut exception in uncaught.iter().copied() {
-            let mut is_caught = false;
-            for class in caught.iter().map(|&it| SourceType::erased(it)) {
-                if is_subclass(classes, exception.class, class)? {
-                    arriving.push(exception);
-                    is_caught = true;
-                } else {
-                    match exception.is_above(classes, class)? {
-                        Ok(true) => arriving.push(Thrown::exact(class)),
-                        Ok(false) => {}
-                        // Another subclass can be the one that is thrown.
-                        Err(_) => {
-                            arriving.push(Thrown::perhaps(class));
-                            exception = exception.after_subclass();
-                        }
-                    }
-                }
-            }
-            if !is_caught {
-                remaining.push(exception);
-            }
-        }
-        *uncaught = remaining;
-        Ok(arriving)
     }
 
     /// The least upper bound of the classes of a clause (JLS 25 §14.20).

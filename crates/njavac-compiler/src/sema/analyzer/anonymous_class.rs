@@ -1,12 +1,10 @@
 //! Anonymous classes and their constructors (JLS 25 §15.9.5).
 
-use std::cell::RefCell;
-
 use super::{AnonymousCreation, ConstructorCaller, MethodAnalyzer, object_takes_no_arguments};
 use crate::ast::{ExprArena, ExprId, Name, NewObjectExpr, Visibility};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::sema::completion::{Bodies, Group};
-use crate::sema::throws::{is_checked, is_subclass, read_exceptions};
+use crate::sema::throws::{constructor_clause, read_exceptions};
 use crate::sema::{
     Arguments, CONSTRUCTOR_NAME, CallReceiver, EnclosingInstance, ResolvedCall, ResolvedInvocation,
     constructor_header,
@@ -73,7 +71,7 @@ impl MethodAnalyzer<'_, '_, '_> {
             erased_params,
             is_variable_arity,
             mut arguments,
-            exceptions: mut thrown,
+            exceptions,
         } = selected;
 
         let creation = AnonymousCreation {
@@ -81,15 +79,13 @@ impl MethodAnalyzer<'_, '_, '_> {
             params,
             super_params: erased_params,
             has_qualifier: qualifier_type.is_some(),
-            thrown: RefCell::default(),
         };
         let environment = self.environment(class, Some(&creation));
+        let events = &mut self.expr_facts.exceptions;
+        events.begin_anonymous_class(class, name.span);
         self.class
             .analyze_local_class(&environment, sources.bodies, exprs, self.expr_facts)?;
-        for exception in creation.thrown.into_inner() {
-            self.check_exception(exception, name.span, &"an initializer of the class body")?;
-            thrown.push(exception.class);
-        }
+        self.expr_facts.exceptions.end_anonymous_class();
 
         let mut params = creation.params;
         if let Some(ty) = outer_type {
@@ -102,7 +98,7 @@ impl MethodAnalyzer<'_, '_, '_> {
             classes.instance_outer(class),
             params,
             is_variable_arity,
-            self.throws_clause(thrown)?,
+            constructor_clause(classes, exceptions)?,
         );
         let this_class = self.class.this_class();
         let enclosing =
@@ -174,29 +170,6 @@ impl MethodAnalyzer<'_, '_, '_> {
             arguments: call.arguments,
             exceptions,
         })
-    }
-
-    /// The checked exceptions among `thrown` without those that others include.
-    fn throws_clause(&self, thrown: Vec<SourceType>) -> SemaResult<Vec<SourceType>> {
-        let classes = self.class.classes;
-        let mut clause: Vec<SourceType> = Vec::new();
-        'thrown: for exception in thrown {
-            if !is_checked(classes, exception)? {
-                continue;
-            }
-            let mut others = Vec::with_capacity(clause.len() + 1);
-            for other in clause.iter().copied() {
-                if is_subclass(classes, exception, other)? {
-                    continue 'thrown;
-                }
-                if !is_subclass(classes, other, exception)? {
-                    others.push(other);
-                }
-            }
-            others.push(exception);
-            clause = others;
-        }
-        Ok(clause)
     }
 
     /// The call of the superclass constructor in that of an anonymous class.

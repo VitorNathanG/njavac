@@ -2805,7 +2805,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
         let classes = self.class.classes;
         self.check_resolution(qualifier, name, &chosen, part)?;
-        self.check_exceptions(&chosen, searched, callee)?;
+        self.record_exceptions(&chosen, searched, callee)?;
         let is_polymorphic = chosen.method.is_signature_polymorphic(classes)?;
         let call_type = chosen.result;
         let conversion = chosen.conversion;
@@ -2910,17 +2910,17 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Err(Diagnostic::semantic(callee.name.span, message).into())
     }
 
-    /// Check that the analyzed code may throw the exceptions of a call (JLS 25 §11.2.1).
+    /// Record the exceptions that a call can throw (JLS 25 §11.2.1).
     /// Outside `resolve_method_call`, whose stack frame repeats for nested calls.
     #[inline(never)]
-    fn check_exceptions(
+    fn record_exceptions(
         &mut self,
         chosen: &Chosen<'_>,
         receiver: ClassUse,
         callee: Callee<'_>,
     ) -> SemaResult<()> {
         for exception in chosen.exceptions(self.class.classes, receiver)? {
-            self.check_exception(exception, callee.name.span, &callee)?;
+            self.record_throw(exception, callee.name.span, &callee)?;
         }
         Ok(())
     }
@@ -2959,7 +2959,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         };
         let (chosen, arguments) =
             self.select_candidate(candidates, callee, qualifier, args, exprs)?;
-        self.check_exceptions(&chosen, ty, callee)?;
+        self.record_exceptions(&chosen, ty, callee)?;
         let call = self.constructor_call(&chosen.method, callee, caller, arguments)?;
         Ok((chosen.method, call))
     }
