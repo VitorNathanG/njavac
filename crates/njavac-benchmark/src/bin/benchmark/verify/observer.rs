@@ -1172,7 +1172,7 @@ fn verify_trace_line_probes(
     Ok(())
 }
 
-/// Check that the number in the name of an accessor does not count, but its flags, its frame,
+/// Check that the name of an accessor does not count, but its flags, its frame,
 /// and the line of the frame do.
 fn verify_accessor_probes(
     observer: &mut LazyObserver<'_>,
@@ -1184,7 +1184,7 @@ fn verify_accessor_probes(
             .windows(10)
             .position(|bytes| bytes == b"access$001")
             .ok_or("the reference has no accessor")?;
-        class[name + 9] = b'0';
+        class[name..name + 10].copy_from_slice(b"access-000");
         Ok::<_, String>(class)
     };
     let trace = |frame: &str| {
@@ -1198,7 +1198,7 @@ fn verify_accessor_probes(
     require(
         same.is_conclusive_match()
             && same.candidate.detail == trace("\nAccessor.access$(Accessor.java:1)"),
-        || format!("the number of an accessor counts: {same:?}"),
+        || format!("the name of an accessor counts: {same:?}"),
     )?;
     let missing =
         observer.observe_class_pair(ACCESSOR_NAME, probes.accessor, probes.accessor_missing)?;
@@ -1226,8 +1226,8 @@ fn verify_accessor_probes(
             && beside
                 .candidate
                 .detail
-                .contains("Accessor.access$000(Accessor.java:1)"),
-        || format!("the number counts beside a declared method: {beside:?}"),
+                .contains("Accessor.access-000(Accessor.java:1)"),
+        || format!("the name of an accessor does not count beside a declared method: {beside:?}"),
     )?;
     let package_access =
         mutate_member_flags(probes.accessor, "access$001", "(LAccessor;J)V", |flags| {

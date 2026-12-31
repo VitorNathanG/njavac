@@ -500,8 +500,8 @@ public final class Observe {
     }
 
     /**
-     * The classes whose methods with the name of an accessor are all accessors. The numbers in
-     * these names are left to the compiler.
+     * The classes whose methods with the name of an accessor are all accessors. These names are
+     * left to the compiler.
      */
     private static Set<String> accessorHosts(TreeMap<String, byte[]> classes) {
         TreeSet<String> hosts = new TreeSet<>();
@@ -517,7 +517,7 @@ public final class Observe {
     }
 
     private static boolean hasAccessorName(String method) {
-        return method.matches("access\\$[0-9]+");
+        return method.matches("access[$-][0-9]+");
     }
 
     /**
@@ -1295,8 +1295,8 @@ public final class Observe {
      * Append {@code Class.method(file:line)} for each frame of an observed class, innermost
      * first. A {@link VirtualMachineError} gets none: the depth of a stack overflow varies
      * between runs, and the JVM records traces only for the first few
-     * {@link OutOfMemoryError}s of a process. A frame of an accessor has no number if all methods
-     * of its class with such a name are accessors.
+     * {@link OutOfMemoryError}s of a process. A frame of an accessor has the same name for both
+     * compilers if all methods of its class with such a name are accessors.
      */
     private static void appendObservedFrames(
             StringBuilder detail, Throwable t, FrameNames frameNames) {
@@ -1473,8 +1473,8 @@ public final class Observe {
     private record Outcome(int status, String detail) {}
 
     /**
-     * What the description of an exception needs: the classes whose accessors have no number in
-     * a frame, and the names of renumbered anonymous classes.
+     * What the description of an exception needs: the classes whose accessors have the same
+     * name in each frame, and the names of renumbered anonymous classes.
      */
     private record FrameNames(Set<String> accessorHosts, TreeMap<String, String> renumbered) {}
 

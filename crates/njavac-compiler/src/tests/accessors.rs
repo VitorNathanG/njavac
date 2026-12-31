@@ -44,6 +44,14 @@ fn class_files() -> (Root, Library) {
         open("l/Open")
             .field(PROTECTED, "v", "I")
             .constant(Value::Int(4)),
+        ClassSpec::new(0, "l/Odd")
+            .extends("l/Base")
+            .implements(&["l/OddDefault"])
+            .method(PUBLIC, "<init>", "()V")
+            .method(PUBLIC, "access-0", "()I"),
+        interface("l/OddDefault")
+            .method(PUBLIC, "access-1", "()V")
+            .method(PUBLIC, "access-1-", "()V"),
         interface("l/Default").method(PUBLIC, "d", "()V"),
         interface("l/Static").method(PUBLIC | STATIC, "s", "()V"),
     ]);
@@ -92,40 +100,40 @@ fn one_accessor_performs_one_operation_on_one_member() {
             (
                 "class X extends l.Base { static class N { int f(X x) { (x.f) = 1; x.f = x.f; return x.f; } } }",
                 &[
-                    "private access$0(I)V putfield X.f:I",
-                    "private access$1()I getfield X.f:I",
+                    "private access-0(I)V putfield X.f:I",
+                    "private access-1()I getfield X.f:I",
                 ],
                 &[
-                    "virtual X.access$0:(I)V",
-                    "virtual X.access$1:()I",
-                    "virtual X.access$0:(I)V",
-                    "virtual X.access$1:()I",
+                    "virtual X.access-0:(I)V",
+                    "virtual X.access-1:()I",
+                    "virtual X.access-0:(I)V",
+                    "virtual X.access-1:()I",
                 ],
             ),
             (
                 "class X extends l.Base { static class N { long f(X x) { return x.w += (x.f)++; } } }",
                 &[
-                    "private access$0()J getfield X.w:J",
-                    "private access$1(J)V putfield X.w:J",
-                    "private access$2()I getfield X.f:I",
-                    "private access$3(I)V putfield X.f:I",
+                    "private access-0()J getfield X.w:J",
+                    "private access-1(J)V putfield X.w:J",
+                    "private access-2()I getfield X.f:I",
+                    "private access-3(I)V putfield X.f:I",
                 ],
                 &[
-                    "virtual X.access$0:()J",
-                    "virtual X.access$2:()I",
-                    "virtual X.access$3:(I)V",
-                    "virtual X.access$1:(J)V",
+                    "virtual X.access-0:()J",
+                    "virtual X.access-2:()I",
+                    "virtual X.access-3:(I)V",
+                    "virtual X.access-1:(J)V",
                 ],
             ),
             (
                 "class X extends l.Base { static class N { void f(X x) throws java.io.IOException { x.m(1); x.m(2L, 3D); x.o(); x.open = 1; } } }",
                 &[
-                    "private access$0(I)J virtual X.m:(I)J",
-                    "private access$1(JD)V virtual X.m:(JD)V",
+                    "private access-0(I)J virtual X.m:(I)J",
+                    "private access-1(JD)V virtual X.m:(JD)V",
                 ],
                 &[
-                    "virtual X.access$0:(I)J",
-                    "virtual X.access$1:(JD)V",
+                    "virtual X.access-0:(I)J",
+                    "virtual X.access-1:(JD)V",
                     "virtual X.o:()I",
                     "putfield X.open:I",
                 ],
@@ -133,15 +141,15 @@ fn one_accessor_performs_one_operation_on_one_member() {
             (
                 "class X extends l.Base { static class N { int f() { return sm(s) + X.s++; } } }",
                 &[
-                    "static access$0()I getstatic X.s:I",
-                    "static access$1(I)I static X.sm:(I)I",
-                    "static access$2(I)V putstatic X.s:I",
+                    "static access-0()I getstatic X.s:I",
+                    "static access-1(I)I static X.sm:(I)I",
+                    "static access-2(I)V putstatic X.s:I",
                 ],
                 &[
-                    "static X.access$0:()I",
-                    "static X.access$1:(I)I",
-                    "static X.access$0:()I",
-                    "static X.access$2:(I)V",
+                    "static X.access-0:()I",
+                    "static X.access-1:(I)I",
+                    "static X.access-0:()I",
+                    "static X.access-2:(I)V",
                 ],
             ),
             // The value of a constant needs no access, which could run the initializer of `X`.
@@ -152,28 +160,28 @@ fn one_accessor_performs_one_operation_on_one_member() {
             ),
             (
                 "class X extends l.Open { static class N { int f(X x) { return x.v; } } }",
-                &["private access$0()I getfield X.v:I"],
-                &["virtual X.access$0:()I"],
+                &["private access-0()I getfield X.v:I"],
+                &["virtual X.access-0:()I"],
             ),
             (
                 "class X { static class N { Object f(X x) throws Throwable { x.finalize(); return x.clone(); } } }",
                 &[
-                    "private access$0()V virtual java/lang/Object.finalize:()V",
-                    "private access$1()Ljava/lang/Object; virtual java/lang/Object.clone:()Ljava/lang/Object;",
+                    "private access-0()V virtual java/lang/Object.finalize:()V",
+                    "private access-1()Ljava/lang/Object; virtual java/lang/Object.clone:()Ljava/lang/Object;",
                 ],
                 &[
-                    "virtual X.access$0:()V",
-                    "virtual X.access$1:()Ljava/lang/Object;",
+                    "virtual X.access-0:()V",
+                    "virtual X.access-1:()Ljava/lang/Object;",
                 ],
             ),
             // The reference names the class of the object.
             (
                 "class X extends l.Base { static class N { int f(X x, Y y) { return y.f + x.f; } } } class Y extends X {}",
                 &[
-                    "private access$0()I checkcast Y getfield Y.f:I",
-                    "private access$1()I getfield X.f:I",
+                    "private access-0()I checkcast Y getfield Y.f:I",
+                    "private access-1()I getfield X.f:I",
                 ],
-                &["virtual X.access$0:()I", "virtual X.access$1:()I"],
+                &["virtual X.access-0:()I", "virtual X.access-1:()I"],
             ),
         ],
     );
@@ -188,25 +196,25 @@ fn super_with_the_name_of_a_class_calls_the_method_of_its_superclass() {
             (
                 "class X extends l.Base { class N { int f() { return X.super.o() + X.super.open + X.super.f + X.super.k; } } public int o() { return 1; } }",
                 &[
-                    "private access$0()I special l/Base.o:()I",
-                    "private access$1()I getfield l/Base.f:I",
+                    "private access-0()I special l/Base.o:()I",
+                    "private access-1()I getfield l/Base.f:I",
                 ],
                 &[
                     "getfield X$N.this$0:LX;",
-                    "virtual X.access$0:()I",
+                    "virtual X.access-0:()I",
                     "getfield X$N.this$0:LX;",
                     "getfield l/Base.open:I",
                     "getfield X$N.this$0:LX;",
-                    "virtual X.access$1:()I",
+                    "virtual X.access-1:()I",
                 ],
             ),
             // The object is no instance of `N`, which has the same access itself.
             (
                 "class X extends l.Base { class N extends l.Base { int f() { return X.super.f + N.super.f + N.super.o(); } } }",
-                &["private access$0()I getfield l/Base.f:I"],
+                &["private access-0()I getfield l/Base.f:I"],
                 &[
                     "getfield X$N.this$0:LX;",
-                    "virtual X.access$0:()I",
+                    "virtual X.access-0:()I",
                     "getfield l/Base.f:I",
                     "special l/Base.o:()I",
                 ],
@@ -214,32 +222,32 @@ fn super_with_the_name_of_a_class_calls_the_method_of_its_superclass() {
             (
                 "class X { class N { String f() { return X.super.toString(); } } }",
                 &[
-                    "private access$0()Ljava/lang/String; special java/lang/Object.toString:()Ljava/lang/String;",
+                    "private access-0()Ljava/lang/String; special java/lang/Object.toString:()Ljava/lang/String;",
                 ],
                 &[
                     "getfield X$N.this$0:LX;",
-                    "virtual X.access$0:()Ljava/lang/String;",
+                    "virtual X.access-0:()Ljava/lang/String;",
                 ],
             ),
             (
                 "class X { class N { Object f(X x) throws Throwable { x.clone(); return X.super.clone(); } } }",
                 &[
-                    "private access$0()Ljava/lang/Object; virtual java/lang/Object.clone:()Ljava/lang/Object;",
-                    "private access$1()Ljava/lang/Object; special java/lang/Object.clone:()Ljava/lang/Object;",
+                    "private access-0()Ljava/lang/Object; virtual java/lang/Object.clone:()Ljava/lang/Object;",
+                    "private access-1()Ljava/lang/Object; special java/lang/Object.clone:()Ljava/lang/Object;",
                 ],
                 &[
-                    "virtual X.access$0:()Ljava/lang/Object;",
+                    "virtual X.access-0:()Ljava/lang/Object;",
                     "getfield X$N.this$0:LX;",
-                    "virtual X.access$1:()Ljava/lang/Object;",
+                    "virtual X.access-1:()Ljava/lang/Object;",
                 ],
             ),
             (
                 "class X extends l.Base { class N { int f() { return X.super.sm(X.super.s); } } }",
                 &[
-                    "static access$0()I getstatic l/Base.s:I",
-                    "static access$1(I)I static l/Base.sm:(I)I",
+                    "static access-0()I getstatic l/Base.s:I",
+                    "static access-1(I)I static l/Base.sm:(I)I",
                 ],
-                &["static X.access$0:()I", "static X.access$1:(I)I"],
+                &["static X.access-0:()I", "static X.access-1:(I)I"],
             ),
         ],
     );
@@ -328,7 +336,7 @@ fn a_final_field_behind_an_accessor_can_be_a_resource() {
     let classes = accept(&library, program);
     assert_eq!(
         accessors(class(&classes, "X")),
-        ["private access$0()Ll/Res; getfield X.r:Ll/Res;"]
+        ["private access-0()Ll/Res; getfield X.r:Ll/Res;"]
     );
     refuse(
         &library,
@@ -341,17 +349,14 @@ fn a_final_field_behind_an_accessor_can_be_a_resource() {
 }
 
 #[test]
-fn names_of_accessors_are_free() {
+fn an_accessor_has_another_name_than_a_method_of_a_class_file() {
     let (_root, library) = class_files();
-    let program = "class X extends Y { void access$0() {} static class N { int f(X x) { x.f = 1; return x.f; } } } class Y extends l.Base { static int access$2(int a) { return a; } }";
+    // `X` is `public` and gets a bridge for the method of `Odd`, which is not.
+    let program = "package l; public class X extends Odd { class N { int m() { return X.super.o(); } void s() { X.super.m(); } } }";
     let classes = accept(&library, program);
-    assert_eq!(
-        accessors(class(&classes, "X")),
-        [
-            "private access$1(I)V putfield X.f:I",
-            "private access$3()I getfield X.f:I"
-        ]
-    );
+    let class = class(&classes, "l/X");
+    let names: Vec<&str> = class.methods.iter().map(|it| &*it.name).collect();
+    assert_eq!(names, ["<init>", "access-0", "access-0-", "access-1--"]);
 }
 
 #[test]

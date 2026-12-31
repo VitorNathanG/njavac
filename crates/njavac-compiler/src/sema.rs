@@ -90,7 +90,7 @@ use crate::types::{
     ArrayType, ClassTable, ClassTableError, CodeContext, InducedClass, LocalScope, Type,
     erased_type, join_package,
 };
-use accessor::{Accessors, NAME_PREFIX};
+use accessor::Accessors;
 use added_fields::{assertion_field, captured_field, outer_field};
 use analyzer::AnalyzedConstructor;
 pub(crate) use capture::CapturedVariable;
@@ -1352,7 +1352,7 @@ pub(crate) struct ClassAnalysis {
     pub(crate) method_headers: Vec<MethodHeader>,
     pub(crate) methods: Vec<MethodInfo>,
     pub(crate) bridges: Vec<Bridge>,
-    /// The accessors that the class hosts, in the order of their names.
+    /// The accessors that the class hosts, in the order of their first use.
     pub(crate) accessors: Vec<AccessorId>,
     /// The name of the synthetic field with the enclosing instance, if the class file has it.
     pub(crate) outer_field: Option<String>,
@@ -1361,30 +1361,6 @@ pub(crate) struct ClassAnalysis {
     pub(crate) clinit: Option<MethodInfo>,
     /// Present if an `assert` statement of the class can have code.
     pub(crate) assertion_status: Option<AssertionStatus>,
-}
-
-/// Name the accessors, and return those of each class. No source class has or inherits a method
-/// with the name of one.
-fn name_accessors(
-    classes: &ClassTable<'_>,
-    members: Members<'_>,
-    accessors: &mut Accessors,
-) -> Result<Vec<Vec<AccessorId>>, LibraryError> {
-    let mut taken = FxHashSet::default();
-    if !accessors.is_empty() {
-        for position in 0..members.declared.len() {
-            for ty in classes.supertypes(ClassType::Source(classes.at(position)))? {
-                let methods = ty
-                    .record
-                    .methods()
-                    .iter()
-                    .chain(&ty.record.synthetic_methods);
-                let names = methods.map(|it| &it.name);
-                taken.extend(names.filter(|it| it.starts_with(NAME_PREFIX)).cloned());
-            }
-        }
-    }
-    Ok(accessors.name_methods(members.declared.len(), &taken))
 }
 
 /// The leftmost name of a purely dotted chain such as `a.b.c`.
@@ -1564,7 +1540,6 @@ fn analyze_classes(program: &Program, classes: &ClassTable<'_>) -> Result<Analyz
         let own_fields = fields.at(members.fields.clone());
         outer_fields.push(outer_field(classes, members.id, own_fields, is_read)?);
     }
-    let accessors = name_accessors(classes, members, &mut facts.accessors)?;
     let known = |it: OnceCell<ClassMembers>| it.into_inner().expect("each class has its members");
     let all_members = all_members.into_iter().map(known);
     let bodies = std::mem::take(&mut facts.class_bodies).into_iter();
@@ -1576,31 +1551,28 @@ fn analyze_classes(program: &Program, classes: &ClassTable<'_>) -> Result<Analyz
         .zip(bridges)
         .zip(outer_fields)
         .zip(captured)
-        .zip(accessors)
-        .map(
-            |(((((members, bodies), bridges), outer_field), captured), accessors)| {
-                let (method_headers, constructor_headers) = members.headers.into_parts();
-                ClassAnalysis {
-                    id: members.id,
-                    fields: members.fields,
-                    constructors: constructor_headers
-                        .into_iter()
-                        .map(|header| header.with_captured(classes, &captured))
-                        .zip(bodies.constructors)
-                        .map(|(header, analyzed)| analyzed.into_info(header))
-                        .collect(),
-                    instance_init: bodies.instance_init,
-                    method_headers,
-                    methods: bodies.methods,
-                    bridges,
-                    accessors,
-                    outer_field,
-                    captured,
-                    clinit: bodies.clinit,
-                    assertion_status: bodies.assertion_status,
-                }
-            },
-        )
+        .map(|((((members, bodies), bridges), outer_field), captured)| {
+            let (method_headers, constructor_headers) = members.headers.into_parts();
+            ClassAnalysis {
+                id: members.id,
+                fields: members.fields,
+                constructors: constructor_headers
+                    .into_iter()
+                    .map(|header| header.with_captured(classes, &captured))
+                    .zip(bodies.constructors)
+                    .map(|(header, analyzed)| analyzed.into_info(header))
+                    .collect(),
+                instance_init: bodies.instance_init,
+                method_headers,
+                methods: bodies.methods,
+                bridges,
+                accessors: facts.accessors.take_hosted(members.id),
+                outer_field,
+                captured,
+                clinit: bodies.clinit,
+                assertion_status: bodies.assertion_status,
+            }
+        })
         .collect();
 
     Ok(Analyzed {

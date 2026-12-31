@@ -657,7 +657,7 @@ fn a_subclass_uses_protected_members_of_the_class() {
     let inner = classes.iter().find(|it| it.this_class == "q/X$In");
     assert_eq!(
         references_of(inner.expect("the class is written")),
-        ["virtual q/X.access$0:()V", "virtual q/X.access$1:(I)V"]
+        ["virtual q/X.access-0:()V", "virtual q/X.access-1:(I)V"]
     );
     let use_of = |call: &str| program("Z", &format!("void f(boolean c, A a, B b) {{ {call} }}"));
     let message = |member: &str| format!("{member} has protected access in `p.S`");

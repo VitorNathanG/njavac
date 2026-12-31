@@ -2084,6 +2084,50 @@ public class ProtectedOfHidingClass extends l.Base {
 - Required `njavac` behavior: accept the program and print `1`.
 - Current `njavac` status: implemented (`corpus/divergences/ProtectedOfHidingClass`).
 
+#### Accessor Found Before a Declared `default` Method (JLS 25 §15.12.4.4, JVMS 25 §5.4.3.3)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: JLS 25 §15.12.4.4 runs the `default` method of `Named`, since no class declares a method with this signature. JVMS 25 §5.4.3.3 searches the superclasses before the superinterfaces and does not skip synthetic methods, so an added method must not have the name and descriptor of a declared one.
+- Minimal reproducer (`l/Base.java` and `AccessorBeforeDefaultMethod.java`):
+
+```java
+package l;
+
+public class Base {
+    protected int twice(int value) {
+        return 2 * value;
+    }
+}
+```
+
+```java
+interface Named {
+    default int access$000(Host host, int value) {
+        return value;
+    }
+}
+
+class Host extends l.Base {
+    class Inner {
+        int twice() {
+            return Host.this.twice(4);
+        }
+    }
+}
+
+public class AccessorBeforeDefaultMethod extends Host implements Named {
+    public static void main(String[] args) {
+        AccessorBeforeDefaultMethod host = new AccessorBeforeDefaultMethod();
+        System.out.println(host.access$000(host, 1));
+        System.out.println(host.new Inner().twice());
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0` and gives `Host` a synthetic method `static int access$000(Host, int)`. The call in `main` finds it and throws `IncompatibleClassChangeError: Expecting non-static method 'int Host.access$000(Host, int)'`.
+- Required `njavac` behavior: print `1` and `8`.
+- Current `njavac` status: implemented (`corpus/divergences/AccessorBeforeDefaultMethod`).
+
 #### Accessor Reads the Hiding Field of Its Own Class (JLS 25 §13.1, §15.11.1)
 
 - OpenJDK JBS: None confirmed.

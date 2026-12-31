@@ -5,15 +5,12 @@ use super::{
     FieldAccess, FieldFacts, InvocationMode, MethodOwner, ResolvedCall, ResolvedInvocation,
     SelectedField,
 };
-use crate::fxhash::{FxHashMap, FxHashSet};
+use crate::fxhash::FxHashMap;
 use crate::library::LibraryError;
 use crate::source_type::{ClassId, ClassType};
 use crate::types::{ClassTable, Type};
 
 use super::subtyping::is_class_subtype;
-
-/// The start of the name of each accessor. A number follows.
-pub(super) const NAME_PREFIX: &str = "access$";
 
 /// Index of an accessor in [`Accessors`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -21,7 +18,6 @@ pub(crate) struct AccessorId(u32);
 
 /// A method of a class that performs one operation on one member, for the classes in its body.
 pub(crate) struct Accessor {
-    host: ClassId,
     /// The accessor itself, a method of its host.
     pub(crate) method: ResolvedInvocation,
     /// The subclass of the host to which `this` is cast, because the use names the member as
@@ -88,11 +84,14 @@ struct Key {
 pub(super) struct Accessors {
     accessors: Vec<Accessor>,
     by_key: FxHashMap<Key, AccessorId>,
+    /// Those of each host, in the order of their first use.
+    by_host: FxHashMap<ClassId, Vec<AccessorId>>,
 }
 
 impl Accessors {
-    pub(super) fn is_empty(&self) -> bool {
-        self.accessors.is_empty()
+    /// Remove and return the list of the accessors of `host`, in the order of their first use.
+    pub(super) fn take_hosted(&mut self, host: ClassId) -> Vec<AccessorId> {
+        self.by_host.remove(&host).unwrap_or_default()
     }
 
     pub(super) fn accessor(&self, id: AccessorId) -> &Accessor {
@@ -200,38 +199,27 @@ impl Accessors {
         } else {
             InvocationMode::Virtual
         };
+        let hosted = self.by_host.entry(key.host).or_default();
+        // The JVM also finds an accessor when it searches for a method from a class below the
+        // host. No method of the Java language can have this name, but the JVM permits it (JVMS
+        // 25 §4.2.2), so a class file of another language can have it.
+        let supertypes = classes.supertypes(host)?;
+        let is_declared = |name: &str| {
+            let mut records = supertypes.iter().map(|it| &it.record);
+            records.any(|it| it.methods_named(name).next().is_some())
+        };
+        let mut name = format!("access-{}", hosted.len());
+        while is_declared(&name) {
+            name.push('-');
+        }
+        hosted.push(id);
         self.accessors.push(Accessor {
-            host: key.host,
-            method: ResolvedInvocation::new(classes, mode, host, NAME_PREFIX, params, result),
+            method: ResolvedInvocation::new(classes, mode, host, name, params, result),
             cast: is_cast.then_some(owner),
             operation,
         });
         self.by_key.insert(key, id);
         Ok(id)
-    }
-
-    /// Number the accessors of each class in the order of their first use, without the names in
-    /// `taken`. Return those of each of the `class_count` classes.
-    pub(super) fn name_methods(
-        &mut self,
-        class_count: usize,
-        taken: &FxHashSet<String>,
-    ) -> Vec<Vec<AccessorId>> {
-        let mut by_host = vec![Vec::new(); class_count];
-        let mut next = vec![0_u32; class_count];
-        for (position, accessor) in self.accessors.iter_mut().enumerate() {
-            let host = accessor.host.index();
-            let name = loop {
-                let name = format!("{NAME_PREFIX}{}", next[host]);
-                next[host] += 1;
-                if !taken.contains(&name) {
-                    break name;
-                }
-            };
-            accessor.method.member = name.into();
-            by_host[host].push(AccessorId(index(position)));
-        }
-        by_host
     }
 }
 

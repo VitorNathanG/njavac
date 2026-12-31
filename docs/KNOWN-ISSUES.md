@@ -637,16 +637,16 @@ Mitigation: the order is deterministic, and JLS 25 §13.1 leaves it open. Remove
 
 ## Accessors visible in reflection and stack traces
 
-Affected scope and observable limit: `njavac` and the reference compiler give the synthetic methods `access$n` other numbers, and those for instance members are `private` instance methods instead of `static` ones. `Class.getDeclaredMethods()` differs, and so does the default `serialVersionUID` of a `Serializable` class that has one, so an object that the classes of one compiler serialized cannot be read with those of the other (Impact 3, Frequency 1).
+Affected scope and observable limit: the synthetic methods that the reference compiler names `access$000` and so on have the names `access-0`, `access-1` and so on in `njavac`, and those for instance members are `private` instance methods instead of `static` ones. `Class.getDeclaredMethods()` differs, and so does the default `serialVersionUID` of a `Serializable` class that has one, so an object that the classes of one compiler serialized cannot be read with those of the other (Impact 3, Frequency 1).
 
 A stack trace differs in these cases (Impact 3, Frequency 1):
-- the number in the name of the method;
+- the name of the method;
 - a null object, for which `njavac` has no frame of the method, and the text of the `NullPointerException` names it;
 - an operator that throws in a compound assignment, such as a division by zero, and `C.super.m()` in `C` itself or for a `static` method, where only the reference compiler calls such a method.
 
-A class file that extends the class with the accessor and inherits a `default` method such as `access$0(int)`, and was compiled before the class had the accessor, then finds the `private` accessor. Its call throws an `IllegalAccessError` (Impact 5, Frequency 1), as executed with one such class file; the reference compiler names its accessor `access$000`.
+No Java source can declare a method with the name of an accessor, but a class file of another language can. If a class below the one with the accessor inherits a `default` method with the same name and descriptor from such an interface, a call that names the class finds the `private` accessor and throws an `IllegalAccessError` (Impact 5, Frequency 1), as executed with class files whose method was renamed.
 
-Evidence: compared about 120 programs and the traces of the cases above with pinned GraalVM CE `25.0.2`. The harness does not compare these methods, and ignores the number in a frame. The frequencies are estimates over supported programs.
+Evidence: compared about 120 programs and the traces of the cases above with pinned GraalVM CE `25.0.2`. The harness does not compare these methods, and ignores what follows `access` in the name of a frame. The frequencies are estimates over supported programs.
 
 Mitigation: JLS 25 §13.1 leaves synthetic methods open, and the other frames and lines are the same. Remove when a program needs the methods of the reference compiler.
 
@@ -888,7 +888,7 @@ Affected scope and observable limit: the following targeted test and harness gua
 - Constructor and initializer rows in `crates/njavac-compiler/src/tests/objects.rs`: accept `final int x; C() { x = 1; return; }`, accept `this(o.f())` for an instance method of another object, accept `this(1); if (false) x = 2;` for a blank `final` field, and refuse the forward references `final int A = B; final int B = 1;` and `final int A = A + 1;` (Impact 4, Frequency 0).
 - Error position of a class-file limit exceeded inside `this(...)` arguments, which must be the call statement, in `crates/njavac-compiler/src/tests/objects.rs` (Impact 2, Frequency 0).
 - Refusals and constants of library classes in `crates/njavac-compiler/src/tests/library_rules.rs`: `s -= i` with a `StringBuilder` and an `Integer`, a `protected` superclass method that removes an interface method, and `byte` and `short` constants outside the range of their type (Impact 2 to 3, Frequency 0).
-- Methods of class files in `crates/njavac-compiler/src/tests/`: a bridge with an exception handler that only passes a call on, code of a bridge that ends within an instruction, a damaged class file of an enclosing class, a synthetic `static` method of a superclass with the name of an accessor, a cycle of bounds of class type parameters, a parameter with another erasure than its descriptor, two ways with different types that give one answer, a `static` method that a class inherits from a raw supertype, and whether a supertype with a wrong number of type arguments is raw (Impact 2 to 3, Frequency 0).
+- Methods of class files in `crates/njavac-compiler/src/tests/`: a bridge with an exception handler that only passes a call on, code of a bridge that ends within an instruction, a damaged class file of an enclosing class, a cycle of bounds of class type parameters, a parameter with another erasure than its descriptor, two ways with different types that give one answer, a `static` method that a class inherits from a raw supertype, and whether a supertype with a wrong number of type arguments is raw (Impact 2 to 3, Frequency 0).
 - Damaged class files in `crates/njavac-compiler/src/tests/library_reader.rs`: surplus bytes in an attribute, a `long` in the last constant-pool slot, malformed Modified UTF-8, and a module descriptor with members or another module name (Impact 2 to 4, Frequency 0).
 - Accessors in `crates/njavac-compiler/src/tests/accessors.rs`: the line of a field access behind an accessor and of an accessor in an anonymous class, and for the refusal of `static` members a declaring class from source, a local host with a constant field, and an interface that another one or a superclass adds (Impact 3 to 5, Frequency 0).
 - The class file path of a class in a package in the performance report and `make speed`, in `crates/njavac-benchmark/src/bin/benchmark/measurement.rs`, which no gate reaches (Impact 2, Frequency 0).

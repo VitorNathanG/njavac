@@ -110,7 +110,7 @@ fn accessors_do_not_depend_on_the_order_of_the_units() {
         let methods = user.methods.into_iter().map(|it| it.name + &it.descriptor);
         assert_eq!(
             methods.collect::<Vec<_>>(),
-            ["<init>()V", "access$0()I", "access$1()J"],
+            ["<init>()V", "access-0()I", "access-1()J"],
             "{files:?}"
         );
     }
