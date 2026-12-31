@@ -763,10 +763,7 @@ fn a_value_is_cast_to_its_type() {
             &["[LLeft;", "[LLeft;"],
         ),
         ("for (Right[] r : u.both().grid()) { }", &["[LRight;"]),
-        (
-            "for (Left l : (c ? u.both().array() : null)) { }",
-            &["Left"],
-        ),
+        ("for (Left l : (c ? u.both().array() : null)) { }", &[]),
         // The lower bound is not within the upper one.
         ("u.numAboveText().v = \"a\";", &[number]),
         ("u.numAboveText().v = null;", &[]),

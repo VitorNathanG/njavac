@@ -48,6 +48,16 @@ public class OutsideLowerBound {
         } catch (ClassCastException e) {
             System.out.println("method of the later bound");
         }
+        // Beside `null`, the operand is used like the `?:`.
+        System.out.println((isEmpty ? Layered.steps().value : null).step());
+        System.out.println((!isEmpty ? null : !isEmpty ? null : Layered.steps().values) == null);
+        System.out.println((isEmpty ? Layered.steps().values : null).length);
+        System.out.println((isEmpty ? (isEmpty ? Layered.steps().values : null) : null)[0].step());
+        try {
+            System.out.println((isEmpty ? Layered.steps().value : null).leap());
+        } catch (ClassCastException e) {
+            System.out.println("operand without the later bound");
+        }
 
         try {
             Bounded.text().quantity().all("a");

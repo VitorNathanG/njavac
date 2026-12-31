@@ -3563,8 +3563,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// Decide the cast of the value of `expr` for a use that takes each object of the type `target`.
-    /// Returns whether the value has that type then, as `set_cast` does. The operands of a
-    /// conditional expression keep their casts, but not those that can lack the class of their type.
+    /// Returns whether the value has that type then, as `set_cast` does. The use takes the operand
+    /// of a conditional expression beside `null`. The operands of another one keep their casts, but
+    /// not those that can lack the class of their type.
     pub(super) fn take(
         &mut self,
         expr: ExprId,
@@ -3576,6 +3577,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
         let expr = exprs.unwrap_parens(expr);
         if self.expr_facts.is_ref_conditional(expr) {
+            if self.gives_operand(expr) {
+                return self.take_operands(expr, target, exprs);
+            }
             self.take_unchecked(expr, target, exprs)?;
             // The code can access the target: `Object`, a supertype of a wrapper class, or an erasure
             // for which that was checked.
@@ -3589,6 +3593,37 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             );
         }
         self.set_cast(expr, target)
+    }
+
+    /// Whether `expr`, without parentheses around it, is a conditional expression that has a type
+    /// variable or an array of one as its type. Unless the target of an assignment or an argument
+    /// gives it that type, the other operand is `null`.
+    fn gives_operand(&self, expr: ExprId) -> bool {
+        self.expr_facts.is_ref_conditional(expr)
+            && self.expr_facts.expr_type(expr).is_of_type_variable()
+    }
+
+    /// Decide the casts of the operands of the conditional expression `expr` as `take` does.
+    fn take_operands(
+        &mut self,
+        expr: ExprId,
+        target: Type,
+        exprs: &ExprArena,
+    ) -> Result<bool, LibraryError> {
+        let ExprKind::Conditional {
+            then_expr,
+            else_expr,
+            ..
+        } = exprs[expr]
+        else {
+            unreachable!("the expression is a conditional one")
+        };
+        let has_type =
+            self.take(then_expr, target, exprs)? && self.take(else_expr, target, exprs)?;
+        if has_type {
+            self.expr_facts.merged_types.insert(expr, target);
+        }
+        Ok(has_type)
     }
 
     /// Cast the value of `expr`, which has no parentheses around it, to `target` unless it has that
@@ -3662,15 +3697,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             return Ok(());
         }
         let classes = self.class.classes;
-        let Some(value) = self
-            .expr_facts
-            .member_values
-            .get(&exprs.unwrap_parens(expr))
-        else {
-            return Ok(());
+        let inner = exprs.unwrap_parens(expr);
+        let declared = match self.expr_facts.member_values.get(&inner) {
+            Some(value) => value.declared,
+            None if self.gives_operand(inner) => ty.erasure(classes),
+            None => return Ok(()),
         };
         if !is_erased_subtype(classes, ty.erasure(classes), owner)?
-            && !is_erased_subtype(classes, value.declared, owner)?
+            && !is_erased_subtype(classes, declared, owner)?
         {
             let cast = UseConversion::Cast(owner);
             self.expr_facts.record_use_conversion(expr, cast);

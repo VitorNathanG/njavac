@@ -392,7 +392,24 @@ fn a_call_names_the_leftmost_bound_that_has_the_method() {
         ("int n = Use.two().all().length;", &["checkcast [LRight;"]),
         (
             "(X.c ? Use.two().get() : null).m();",
-            &["getstatic X.c", "checkcast SubRight", "interface Right.m"],
+            &["getstatic X.c", "checkcast Right", "interface Right.m"],
+        ),
+        (
+            "(X.c ? null : (X.c ? Use.two().get() : null)).m();",
+            &[
+                "getstatic X.c",
+                "getstatic X.c",
+                "checkcast Right",
+                "interface Right.m",
+            ],
+        ),
+        (
+            "int n = (X.c ? Use.two().all() : null).length;",
+            &["getstatic X.c", "checkcast [LRight;"],
+        ),
+        (
+            "(X.c ? Use.three().get() : null).toString();",
+            &["getstatic X.c", "virtual java/lang/Object.toString"],
         ),
         // The lower bound permits an array of another class.
         (
@@ -420,6 +437,10 @@ fn a_call_names_the_leftmost_bound_that_has_the_method() {
         (
             "Use.veils().get().m();",
             &["checkcast p/Shown", "interface p/Shown.m"],
+        ),
+        (
+            "(X.c ? Use.veils().get() : null).m();",
+            &["getstatic X.c", "checkcast p/Shown", "interface p/Shown.m"],
         ),
         (
             "Use.veiled().all().clone();",
@@ -463,6 +484,11 @@ fn a_class_among_the_bounds_gives_a_value_its_type() {
         ),
         (
             "Use.right().item.m();",
+            &["checkcast Right", "interface Right.m"],
+        ),
+        // Beside `null`, the conditional expression is cast like its operand.
+        (
+            "(true ? Use.right().item : null).m();",
             &["checkcast Right", "interface Right.m"],
         ),
         ("int n = Use.right().items.length;", &[]),

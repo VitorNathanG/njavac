@@ -171,9 +171,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// Cast the value of `expr`, of the type `ty`, for a call that names `owner`: to the leftmost
-    /// bound if that is a subtype of `owner`, or to `owner`. For a conditional expression, for a
-    /// value that can lack the class of its type, and for each other type, `convert_receiver`
-    /// decides.
+    /// bound if that is a subtype of `owner`, or to `owner`. For a value that can lack the class of
+    /// its type, and for each other type, `convert_receiver` decides.
     /// Outside `validate_call`, whose stack frame repeats for nested calls.
     #[inline(never)]
     pub(super) fn take_receiver(
@@ -183,11 +182,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         owner: Type,
         exprs: &ExprArena,
     ) -> Result<(), LibraryError> {
-        let is_conditional = self
-            .expr_facts
-            .is_ref_conditional(exprs.unwrap_parens(expr));
         let cast = match self.leftmost_erasure(ty)? {
-            Some(_) if is_conditional || self.can_lack_class(expr, exprs) => None,
+            Some(_) if self.can_lack_class(expr, exprs) => None,
             Some(leftmost) if is_erased_subtype(self.class.classes, leftmost, owner)? => {
                 Some(leftmost)
             }

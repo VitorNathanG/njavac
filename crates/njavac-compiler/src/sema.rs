@@ -547,8 +547,8 @@ struct ExprFacts {
     /// conditional expression.
     member_values: FxHashMap<ExprId, MemberValue>,
     /// The erased type that a reference conditional expression gives, by the expression without
-    /// parentheses, if that is not its type: an operand need not have the class, or the operands
-    /// are cast for the expression around it.
+    /// parentheses, if that can be another one than its own: an operand need not have the class, or
+    /// the operands are cast for the expression around it or for the use.
     merged_types: FxHashMap<ExprId, Type>,
     /// The conversion of each value that does not stay as it is, by the expression.
     use_conversions: FxHashMap<ExprId, UseConversion>,
