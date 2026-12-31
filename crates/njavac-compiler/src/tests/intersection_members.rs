@@ -184,6 +184,10 @@ fn a_bound_that_names_its_own_variable_adds_no_members() {
            get()LCmp; = ()TT;
          class Keeper = <S:{O}U::LItems<{S}>;>{O}
            kept()LBeside; = ()LBeside<+TS;*>;
+         class Later = <T::LCmp<TT;>;S:{O}>{O}
+           link()LLink; = ()LLink<TT;-TS;>;
+         class Link = <X:{O}U::LRuns;>{O}
+           get(){O} = ()TX;
          class Host = <S::LItems<*>;>{O}
            held()LSelf; = ()LSelf<+TS;>;
          class WithRaw = <T::LCmp<TT;>;:LItems;>{O}
@@ -213,6 +217,7 @@ fn a_bound_that_names_its_own_variable_adds_no_members() {
            fix()LSelf; = ()LSelf<+LFix<*>;>;
            withExact()LWithExact; = ()LWithExact<+LListed;>;
            withAny()LWithAny; = ()LWithAny<+LListed;>;
+           later()LLater; = ()LLater<+LOwn;LOwn;>;
            beside()LBeside; = ()LBeside<+LOwn;-LOwn;>;
            withItems()LWithItems; = ()LWithItems<+LListed;-LListed;>;
            keeper()LKeeper; = ()LKeeper<+LOwn;-LOwn;>;
@@ -367,6 +372,12 @@ fn a_bound_that_names_its_own_variable_adds_no_members() {
         // The lower bound is in the capture of the type that has the method.
         (
             "u.keeper().kept().get();",
+            UnsupportedSemantic,
+            "a type without support",
+        ),
+        // The type variable with the lower bound is that of a later selection.
+        (
+            "u.later().link().get();",
             UnsupportedSemantic,
             "a type without support",
         ),

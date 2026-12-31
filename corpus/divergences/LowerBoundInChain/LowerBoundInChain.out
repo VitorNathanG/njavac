@@ -1,0 +1,11 @@
+put(T)
+put(T)
+put(T)
+all(List)
+take(List)
+5
+6
+put(T)
+put(Object...)
+put(Object...)
+take(Object)

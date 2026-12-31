@@ -61,6 +61,8 @@ const CLASSES: &str = "
     class Deep : Holds = <A:{O}B:TA;T:{N}>LHolds<[TT;>;
     class Next : Holds = <T:{N}>LHolds<TT;>;
       next()LNext; = ()LNext<-TT;>;
+    class Step = <A:{N}S:{O}>{O}
+      dual()LDual; = ()LDual<TA;-TS;>;
     class Duo = <A:{O}B:{I}>{O}
       a(){O} = ()TA;
     class Two = <A:{I}B:Ljava/lang/Short;>{O}
@@ -87,6 +89,7 @@ const CLASSES: &str = "
       lib()LLib;
       field libs LNums; = LNums<-LLib;>;
       field outer LOuter; = LOuter<-{O}>;
+      step()LStep; = ()LStep<*{S}>;
       duo()LDuo; = ()LDuo<*-{O}>;
       two()LTwo; = ()LTwo<-{O}-{O}>;
       extending()LNums; = ()LNums<+{I}>;
@@ -344,6 +347,11 @@ fn instanceof_is_true_for_each_object_whose_cast_checks_nothing() {
         ),
         (
             "b = u.texts.v instanceof Number;",
+            "instanceof java/lang/Object",
+        ),
+        // The lower bound is in the capture of a later selection.
+        (
+            "b = u.step().dual().v instanceof Number;",
             "instanceof java/lang/Object",
         ),
         // A field of an interface type can have each object.

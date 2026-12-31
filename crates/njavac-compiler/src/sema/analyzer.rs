@@ -1075,9 +1075,9 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     }
 
     /// Start the numbers of the captures again for a statement, or for an expression outside of
-    /// one. Only the types that it throws get into another one, where they are compared with
-    /// classes alone. The types with a number stay few this way. Return the number with which the
-    /// code around goes on.
+    /// one. Only the types that it throws get into another one, where they are compared without
+    /// the captures of later selections. The types with a number stay few this way. Return the
+    /// number with which the code around goes on.
     fn start_captures(&self) -> u32 {
         self.class
             .classes

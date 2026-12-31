@@ -279,6 +279,10 @@ pub(crate) struct TypeTable {
     lacks_arguments: Cell<bool>,
     /// The number of the next capture of an expression.
     next_capture: Cell<u32>,
+    /// For a capture, those of the statement whose type arguments mention one of its type
+    /// variables. They have wildcards, and can give this variable more subtypes and supertypes
+    /// (JLS 25 §4.10.2).
+    later_captures: RefCell<FxHashMap<Capture, Vec<Capture>>>,
 }
 
 impl TypeTable {
@@ -504,9 +508,39 @@ impl TypeTable {
         self.next_capture.get()
     }
 
+    /// The number of a new capture. The next one has the number after it.
+    pub(crate) fn take_capture_number(&self) -> u32 {
+        let number = self.next_capture.get();
+        self.next_capture.set(number + 1);
+        number
+    }
+
+    /// Remember `capture`, which an expression has made, for the captures that it mentions.
+    /// Without a wildcard it has no type variables.
+    pub(crate) fn record_capture(&self, capture: Capture) {
+        let levels = self.arguments(capture.arguments);
+        if arguments_of(&levels).all(|it| matches!(it, TypeArgument::Exact(_))) {
+            return;
+        }
+        for mentioned in self.captures_in(capture.arguments) {
+            let mut recorded = self.later_captures.borrow_mut();
+            recorded.entry(mentioned).or_default().push(capture);
+        }
+    }
+
+    /// The captures of the statement that mention a type variable of `capture`.
+    pub(crate) fn captures_that_mention(&self, capture: &Capture) -> Vec<Capture> {
+        let recorded = self.later_captures.borrow();
+        recorded.get(capture).cloned().unwrap_or_default()
+    }
+
     /// Make `number` that of the next capture of an expression, and return the one that it
-    /// replaces.
+    /// replaces. The captures from this number on are forgotten.
     pub(crate) fn replace_next_capture(&self, number: u32) -> u32 {
+        self.later_captures.borrow_mut().retain(|_, later| {
+            later.retain(|it| matches!(it.id, CaptureId::Selection(own) if own < number));
+            !later.is_empty()
+        });
         self.next_capture.replace(number)
     }
 }

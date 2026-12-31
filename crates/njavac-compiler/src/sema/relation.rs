@@ -194,9 +194,8 @@ pub(super) fn bounds_of_value(
         // The result `T` of a method has all written bounds, and can be below the lower bound of
         // another type variable. If one of these leads to more types than the class alone does, the
         // class does not stand for the type variable.
-        let captured = SourceType::Class(capture.class, TypeArguments::Known(capture.arguments));
         let has_more_types = written.iter().any(|&it| can_convert_unchecked(classes, it))
-            || hidden_in(classes, [captured]) != Hidden::Nothing;
+            || !Pairs::of_capture(classes, *capture).is_empty();
         if !has_more_types {
             for &own in &bounds {
                 if question.replaces_others(own, &bounds, (*capture, position))? {

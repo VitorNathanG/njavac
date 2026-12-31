@@ -161,10 +161,25 @@ const CLASSES: &str = "
       field v Ljava/lang/Number; = TA;
     class IntPar = <A:{I}B:TA;>{O}
       field v {I} = TA;
+    interface Owner = <T:{O}>{O}
+      twin()LTwin; = ()LTwin<TT;-{S}>;
+      owners()LList; = ()LList<LOwner<TT;>;>;
+    class Twin = <A:{O}B::LOwner<TA;>;>{O}
+      par()LPar; = ()LPar<TB;-{I}>;
+      open()LPar; = ()LPar<TB;*>;
+      owners()LList; = ()LList<LOwner<TA;>;>;
     class Foo = <T:{O}>{O}
+      pick({O})LPar; = (TT;)LPar<TT;-{I}>;
+      varargs pick([{O})LPar; = ([{O})LPar<TT;-{I}>;
+      list()LList; = ()LList<TT;>;
+      mid()LTwin; = ()LTwin<TT;*>;
+      twin()LTwin; = ()LTwin<TT;-{S}>;
       par()LPar; = ()LPar<TT;-{I}>;
       array()LBox; = ()LBox<+[TT;>;
       four()LFour; = ()LFour<TT;-TT;>;
+      five()LFive; = ()LFive<TT;-TT;>;
+    class Five = <A:{O}B:LNum<-{S}>;>{O}
+      firsts()LList; = ()LList<TA;>;
     class Four = <A:{O}B:Ljava/lang/Number;>{O}
       firsts()LList; = ()LList<TA;>;
       others()LList; = ()LList<{S}>;
@@ -512,17 +527,63 @@ fn type_arguments_with_a_type_variable_are_compared_by_its_bounds() {
 }
 
 #[test]
+fn a_capture_counts_in_its_expression_after_its_selection() {
+    let mut classes = CLASSES.to_owned();
+    classes += "\n static low(LList;)V = (LList<-{I}>;)V\n static low({O})V\
+        \n static two(LList;{O})V = (LList<-{I}>;{O})V\n static two({O}{O})V\
+        \n static three({O}LList;)V = ({O}LList<-{I}>;)V\n static three({O}{O})V";
+    let (_root, library) = class_path(&classes);
+    let code = "Take.low(u.foo().par().firsts()); Take.low(u.foo().list()); \
+                Take.low(u.foo().par().firsts() == null ? null : u.foo().list()); \
+                Take.two(u.foo().par().firsts(), new Object() { void g() { u.foo(); } }); \
+                Take.three(new Object() { void g() { u.foo().par().firsts(); } }, u.foo().list()); \
+                u.foo().pick(5).firsts();";
+    let found = references(&library, &in_method(code));
+    let calls: Vec<_> = found.iter().filter(|it| it.contains("Take.low")).collect();
+    assert!(calls[0].ends_with("(LList;)V"), "{calls:?}");
+    assert!(calls[1].ends_with("(Ljava/lang/Object;)V"), "{calls:?}");
+    // Another occurrence of an expression has another capture.
+    assert!(calls[2].ends_with("(Ljava/lang/Object;)V"), "{calls:?}");
+    // The statements of a class body are in the expression.
+    let call_with_body = found.iter().find(|it| it.contains("Take.two")).unwrap();
+    assert!(call_with_body.contains("(LList;"), "{call_with_body}");
+    // Its captures are not, and later ones of the expression have the same numbers.
+    let call_after_body = found.iter().find(|it| it.contains("Take.three")).unwrap();
+    assert!(
+        call_after_body.contains(";Ljava/lang/Object;)"),
+        "{call_after_body}"
+    );
+    // The selection of `pick` comes before the capture of its result.
+    let pick = found.iter().find(|it| it.contains("Foo.pick")).unwrap();
+    assert!(pick.contains("([Ljava/lang/Object;)"), "{pick}");
+}
+
+#[test]
 fn a_type_variable_brings_those_of_its_capture() {
     check(&[
         // `Integer` is below the second variable, and this one below the first one.
         ("u.parSup().firsts()", "LList<-{I}>;", Yes),
         ("u.foo().par().seconds()", "LList<-{I}>;", Yes),
         ("u.parObject().seconds()", "LList<-{I}>;", Yes),
-        // The type names only the variable of another capture, which was there before. The one that
-        // gives it another subtype or supertype is not in the type.
-        ("u.foo().par().firsts()", "LList<-{I}>;", No),
-        ("u.foo().four().firsts()", "LList<+Ljava/lang/Number;>;", No),
+        // The type names only the variable of another capture. That of a later selection in the
+        // same expression gives it another subtype or supertype.
+        ("u.foo().par().firsts()", "LList<-{I}>;", Yes),
+        (
+            "u.foo().four().firsts()",
+            "LList<+Ljava/lang/Number;>;",
+            Yes,
+        ),
         ("u.foo().four().others()", "LList<{S}>;", Yes),
+        ("u.foo().five().firsts()", "LList<+{S}>;", No),
+        // The variable of a capture without a lower bound is between the two.
+        ("u.foo().mid().par().first().owners()", "LList<-{I}>;", Yes),
+        ("u.foo().mid().open().first().owners()", "LList<-{I}>;", No),
+        // The last selection has the type of the first one again.
+        (
+            "u.foo().twin().par().first().twin().owners()",
+            "LList<-{I}>;",
+            Yes,
+        ),
         // The lower bound for the enclosing class is a type variable.
         (
             "u.outer().in()",

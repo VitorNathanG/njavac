@@ -39,10 +39,10 @@ pub(in crate::sema) struct CallTypes<'c, 'l> {
     receiver: Option<SourceType>,
     /// The captures of the receiver whose type variables the types of the methods name.
     of_receiver: Vec<Capture>,
-    /// The pairs of the captures of these types, and of those that they mention. For the receiver,
-    /// those of its bounds are among them. Those of the declared bounds in the pairs count only
-    /// once a path has reached the bound. Beside them, the receiver and each class type among these
-    /// types with its captured form.
+    /// The pairs of the captures of these types, of those that they mention, and of those that
+    /// mention one of these. For the receiver, those of its bounds are among them. Those of the
+    /// declared bounds in the pairs count only once a path has reached the bound. Beside them, the
+    /// receiver and each class type among these types with its captured form.
     pairs: OnceCell<(Pairs, Vec<(SourceType, SourceType)>)>,
 }
 
@@ -757,6 +757,17 @@ impl Pairs {
         pairs
     }
 
+    /// The pairs of `capture`, of those that it mentions, and of those that mention it.
+    pub(super) fn of_capture(classes: &ClassTable<'_>, capture: Capture) -> Self {
+        let mut pairs = Self::new(Extent::All);
+        pairs.add_open(classes, vec![Open::Capture(capture)]);
+        pairs
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.found.is_empty()
+    }
+
     fn new(extent: Extent) -> Self {
         Self {
             extent,
@@ -921,10 +932,10 @@ impl Pairs {
         self.add_open(classes, mentioned);
     }
 
-    /// Add the pairs of a type whose supertypes count: of its capture, of those that this mentions,
-    /// of the bounds of a type variable, and of the bounds in the pairs if `extent` includes them.
-    /// The bounds can have ever larger types. If that is too much work, a pair of unknown types
-    /// stands for the others.
+    /// Add the pairs of a type whose supertypes count: of its capture, of those that this mentions
+    /// or that mention it, of the bounds of a type variable, and of the bounds in the pairs if
+    /// `extent` includes them. The bounds can have ever larger types. If that is too much work, a
+    /// pair of unknown types stands for the others.
     pub(super) fn add(&mut self, classes: &ClassTable<'_>, ty: SourceType) {
         self.add_open(classes, vec![Open::Type(ty)]);
     }
@@ -987,6 +998,12 @@ impl Pairs {
             };
             self.work = work;
             open.extend(self.mentioned_in(classes, capture.arguments));
+            // The comparison of a lower bound with a declared one asks what holds without the
+            // variable that has both. Captures that mention this one can lead through it.
+            if self.extent != Extent::OfBound {
+                let above = table.captures_that_mention(&capture).into_iter();
+                open.extend(above.map(Open::Capture));
+            }
             let levels = table.arguments(capture.arguments);
             if has_lower_bound(&levels) {
                 self.add_capture(classes, &capture, &mut open);
@@ -1132,7 +1149,7 @@ pub(in crate::sema) fn hidden_in(
     classes: &ClassTable<'_>,
     types: impl IntoIterator<Item = SourceType>,
 ) -> Hidden {
-    if Pairs::of_types(classes, types).found.is_empty() {
+    if Pairs::of_types(classes, types).is_empty() {
         Hidden::Nothing
     } else {
         Hidden::LowerBound

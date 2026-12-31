@@ -12,8 +12,9 @@ use crate::library::{
     Supertype, TypeParameter, UsedClasses, View,
 };
 use crate::source_type::{
-    CaptureId, ClassId, ClassType, ClassUse, Intersection, IntersectionId, JAVA_LANG_STRING,
-    LevelArguments, SourceType, TypeArgument, TypeArguments, TypeTable, Unknown, UpperType,
+    Capture, CaptureId, ClassId, ClassType, ClassUse, Intersection, IntersectionId,
+    JAVA_LANG_STRING, LevelArguments, SourceType, TypeArgument, TypeArguments, TypeTable, Unknown,
+    UpperType,
 };
 
 /// The classes of one compilation: those declared in source, in the order of the
@@ -331,11 +332,16 @@ impl<'l> ClassTable<'l> {
     /// The identity of the capture of `ty`, a type in which an expression selects members. Without
     /// known type arguments it has no type variables, and any identity will do.
     pub(crate) fn new_capture(&self, ty: ClassUse) -> CaptureId {
-        let number = self.types.next_capture();
-        if let TypeArguments::Known(_) = ty.arguments {
-            self.types.replace_next_capture(number + 1);
-        }
-        CaptureId::Selection(number)
+        let TypeArguments::Known(arguments) = ty.arguments else {
+            return CaptureId::Selection(self.types.next_capture());
+        };
+        let id = CaptureId::Selection(self.types.take_capture_number());
+        self.types.record_capture(Capture {
+            id,
+            class: ty.class,
+            arguments,
+        });
+        id
     }
 
     /// Whether a type of `class` can be raw or have type arguments (JLS 25 §4.8). Its supertypes
