@@ -612,7 +612,7 @@ fn a_value_without_one_type_is_refused() {
         &library,
         "a type without support in the result of method",
         &[
-            // The bounds are two classes, disagree, or are an array.
+            // The bounds are two classes, one interface with different type arguments, or an array.
             "u.numText().get();",
             "u.recInt().get();",
             "u.arrays().get();",

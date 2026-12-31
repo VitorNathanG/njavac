@@ -54,15 +54,23 @@ const CLASSES: &str = "
     class Odd = <X:Ljava/lang/Exception;:LI;>{O}
       m()V throws java/lang/Exception = ()V^TX;
     interface Cmp = <T:{O}>{O}
-    class E : java/io/IOException Cmp = Ljava/io/IOException;LCmp<LE;>;
-    class Odder = <X:Ljava/lang/Exception;:LCmp<TX;>;>{O}
+    interface Near : - Cmp = <T:{O}>{O}LCmp<TT;>;
+    interface Far : - Cmp = <T:{O}>{O}LCmp<TT;>;
+    class E : java/io/IOException Near = Ljava/io/IOException;LNear<LE;>;
+    class Own = <X:Ljava/lang/Exception;:LCmp<TX;>;>{O}
+      m()V throws java/lang/Exception = ()V^TX;
+    class Lack = <X:Ljava/lang/Exception;:LGone;>{O}
+      m()V throws java/lang/Exception = ()V^TX;
+    class Odder = <X:Ljava/lang/Exception;:LFar<TX;>;>{O}
       m()V throws java/lang/Exception = ()V^TX;
     class Low = <X:Ljava/lang/Exception;Y:TX;>{O}
       m()V throws java/lang/Exception = ()V^TX;
     class V
       lower()LLow; = ()LLow<+Ljava/io/IOException;-Ljava/io/FileNotFoundException;>;
       odd()LOdd; = ()LOdd<+Ljava/io/IOException;>;
+      own()LOwn; = ()LOwn<+LE;>;
       odder()LOdder; = ()LOdder<+LE;>;
+      lack()LLack; = ()LLack<+Ljava/io/IOException;>;
       runs()[LA; = ()[LA<Ljava/lang/RuntimeException;>;
       io()LA; = ()LA<Ljava/io/IOException;>;
       run()LA; = ()LA<Ljava/lang/RuntimeException;>;
@@ -184,6 +192,8 @@ fn a_value_throws_what_its_type_arguments_give() {
         ("v.wild().m()", io, None),
         ("v.wild().m()", "", Some(UNREPORTED)),
         ("v.odd().m()", io, None),
+        ("v.own().m()", io, None),
+        ("v.own().m()", "", Some(UNREPORTED)),
         // Another type parameter with a lower bound has this one as its bound.
         ("v.lower().m()", io, None),
         ("v.any().m()", io, Some(UNREPORTED)),
@@ -214,8 +224,14 @@ fn an_exception_that_is_not_known_is_no_language_error() {
     let rethrown = "an exception of an unknown type thrown by `throw` is unsupported";
     let caught = "a `catch` clause for `IOException` is unsupported here, because a thrown type is \
                   not known";
-    for class in ["Missing", "Array", "Count", "Other", "Twice", "Odder"] {
-        let value = if class == "Odder" { "v.odder()" } else { "a" };
+    for class in [
+        "Missing", "Array", "Count", "Other", "Twice", "Odder", "Lack",
+    ] {
+        let value = match class {
+            "Odder" => "v.odder()",
+            "Lack" => "v.lack()",
+            _ => "a",
+        };
         let program = |code: &str| {
             let code = code.replace("CALL", &format!("{value}.m()"));
             format!("class X {{ void f({class} a, V v) {{ {code} }} }}")

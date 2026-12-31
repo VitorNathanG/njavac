@@ -178,10 +178,10 @@ pub(super) fn converts_unchecked(
     question.converts_unchecked(own, other)
 }
 
-/// The bounds that give a value the type of a captured type variable (JLS 25 §4.4, §4.9): one, or
-/// several that an intersection type has. No intersection type can have two classes, or bounds that
-/// give one supertype different type arguments. If one of several is a wrapper class, the value
-/// would be unboxed, which is unsupported.
+/// The bounds that give a value the type of a captured type variable (JLS 25 §4.4, §4.9): one that
+/// has the members of all, or several that an intersection type has. No intersection type can have
+/// two classes, or bounds that give one supertype different type arguments. If one of several is a
+/// wrapper class, the value would be unboxed, which is unsupported.
 pub(super) fn bounds_of_value(
     classes: &ClassTable<'_>,
     capture: &Capture,
@@ -190,6 +190,11 @@ pub(super) fn bounds_of_value(
     let mut question = Question::new(classes);
     let bounds = question.least_bounds(capture, position)?;
     if bounds.len() > 1 {
+        for &own in &bounds {
+            if question.replaces_others(own, &bounds, (*capture, position))? {
+                return Ok(vec![own]);
+            }
+        }
         let mut classes_among = 0;
         for &bound in &bounds {
             let ty = erased(classes, bound)??;
@@ -947,6 +952,56 @@ impl<'c, 'l> Question<'c, 'l> {
             }
         }
         Ok(least)
+    }
+
+    /// Whether a value of the bound `own` has the members of all `bounds` of the type variable.
+    /// Each other one is then a supertype of `own`, except that it has the type variable as a type
+    /// argument where `own` has itself. For `T extends Comparable<T>` and `? extends Integer`, the
+    /// bounds are `Comparable<T>` and `Integer`, a subclass of `Comparable<Integer>`. A value of
+    /// the type `T` has the members of `Integer`, because its class has one parameterization of
+    /// `Comparable` (JLS 25 §4.4, §8.1.5).
+    fn replaces_others(
+        &mut self,
+        own: SourceType,
+        bounds: &[SourceType],
+        variable: (Capture, usize),
+    ) -> Result<bool, LibraryError> {
+        let classes = self.classes;
+        let Ok(own_type) = erased(classes, own)? else {
+            return Ok(false);
+        };
+        let Some(ClassUse {
+            class: own_class, ..
+        }) = own_type.as_class()
+        else {
+            return Ok(false);
+        };
+        for &other in bounds.iter().filter(|it| **it != own) {
+            let Ok(other_type) = erased(classes, other)? else {
+                return Ok(false);
+            };
+            let Some(ClassUse { class, .. }) = other_type.as_class() else {
+                return Ok(false);
+            };
+            let name = &classes.record(class)?.name;
+            let mut supertypes = classes.supertypes(own_class)?.iter();
+            let Some(at) = supertypes.position(|it| it.record.name == *name) else {
+                return Ok(false);
+            };
+            let given = self.types_for_supertype(class_use(own_class, own), at)?;
+            let named = self.types_for_supertype(class_use(class, other), 0)?;
+            let Ok((given, named)) = both(given, named) else {
+                return Ok(false);
+            };
+            for (given, named) in given.types().zip(named.types()) {
+                let is_variable = !named.is_array() && self.variable(named) == Some(variable);
+                let expected = if is_variable { own } else { named };
+                if self.are_equal(given, expected) != Ok(true) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// Whether no generic class or interface is a supertype of both types with different type

@@ -152,6 +152,180 @@ fn a_method_of_the_class_replaces_one_with_the_same_erased_signature() {
 }
 
 #[test]
+fn a_bound_that_names_its_own_variable_adds_no_members() {
+    let (_root, library) = class_path(
+        "interface Cmp = <T:{O}>{O}
+           over({O}){S} = (TT;){S}
+           me(){O} = ()TT;
+         class Own : - Cmp = {O}LCmp<LOwn;>;
+           over(LOwn;){S}
+           own()I
+         class Raw : - Cmp
+           raw()I
+         interface Mine : - Cmp = {O}LCmp<LMine;>;
+           mine(){S}
+         class Gen : - Cmp = <X:{O}>{O}LCmp<LGen<TX;>;>;
+           item(){O} = ()TX;
+         interface Text : - Cmp = {O}LCmp<{S}>;
+         interface Runs
+         class Late = <T::LCmp<TT;>;:LMine;>{O}
+           get()LCmp; = ()TT;
+         class Self = <T::LCmp<TT;>;>{O}
+           get()LCmp; = ()TT;
+           all()[LCmp; = ()[TT;
+         class Also = <T::LCmp<TT;>;:LRuns;>{O}
+           get()LCmp; = ()TT;
+         class OfArray = <T::LCmp<[TT;>;>{O}
+           get()LCmp; = ()TT;
+         class Texts = <T::LText;>{O}
+           get()LText; = ()TT;
+         class Compared = <T::Ljava/lang/Comparable<TT;>;>{O}
+           get()Ljava/lang/Comparable; = ()TT;
+         class Two = <A:LOwn;:LRuns;T::LCmp<TA;>;>{O}
+           get()LCmp; = ()TT;
+         interface Duo = <A:{O}B:{O}>{O}
+           other(){O} = ()TB;
+         class Both : - Cmp Duo = {O}LCmp<LBoth;>;LDuo<LBoth;{S}>;
+         class Three = <T::LCmp<TT;>;:LDuo<TT;{S}>;>{O}
+           get()LCmp; = ()TT;
+         class Wrong = <T::LCmp<TT;>;:LDuo<TT;{I}>;>{O}
+           get()LCmp; = ()TT;
+         class Use
+           own()LSelf; = ()LSelf<+LOwn;>;
+           raw()LSelf; = ()LSelf<+LRaw;>;
+           late()LLate; = ()LLate<*>;
+           generic()LSelf; = ()LSelf<+LGen<{S}>;>;
+           also()LAlso; = ()LAlso<+LOwn;>;
+           ofArray()LOfArray; = ()LOfArray<+LOwn;>;
+           array()LTexts; = ()LTexts<+[LCmp<{S}>;>;
+           integer()LCompared; = ()LCompared<+{I}>;
+           two()LTwo; = ()LTwo<*+LOwn;>;
+           three()LThree; = ()LThree<+LBoth;>;
+           wrong()LWrong; = ()LWrong<+LBoth;>;",
+    );
+    let program = |code: &str| format!("class X {{ void f(Use u) {{ {code} }} }}");
+    for (code, expected) in [
+        (
+            "u.own().get().over(null);",
+            &[
+                "checkcast Own",
+                "virtual Own.over:(LOwn;)Ljava/lang/String;",
+            ][..],
+        ),
+        // The result has the type argument that the subclass gives.
+        (
+            "u.own().get().me().own();",
+            &[
+                "checkcast Own",
+                "virtual Own.me:()Ljava/lang/Object;",
+                "checkcast Own",
+                "virtual Own.own:()I",
+            ],
+        ),
+        (
+            "u.own().all()[0].own();",
+            &["checkcast [LOwn;", "virtual Own.own:()I"],
+        ),
+        (
+            "u.generic().get().me().item().length();",
+            &[
+                "checkcast Gen",
+                "virtual Gen.me:()Ljava/lang/Object;",
+                "checkcast Gen",
+                "virtual Gen.item:()Ljava/lang/Object;",
+                "checkcast java/lang/String",
+                "virtual java/lang/String.length:()I",
+            ],
+        ),
+        // The bound with the members is the last one, which only a class file can declare.
+        (
+            "u.late().get().me().mine();",
+            &[
+                "interface Cmp.me:()Ljava/lang/Object;",
+                "checkcast Mine",
+                "interface Mine.mine:()Ljava/lang/String;",
+            ],
+        ),
+        // The value has the wrapper class, so it is unboxed.
+        (
+            "int i = u.integer().get();",
+            &[
+                "checkcast java/lang/Integer",
+                "virtual java/lang/Integer.intValue:()I",
+            ],
+        ),
+        // Two other bounds name the type variable, one with a second type argument.
+        (
+            "u.three().get().other().length();",
+            &[
+                "checkcast Both",
+                "virtual Both.other:()Ljava/lang/Object;",
+                "checkcast java/lang/String",
+                "virtual java/lang/String.length:()I",
+            ],
+        ),
+    ] {
+        let found = references(&library, &program(code));
+        let found: Vec<_> = found
+            .iter()
+            .filter(|it| {
+                !["virtual Use.", ".get:", ".all:"]
+                    .iter()
+                    .any(|part| it.contains(part))
+            })
+            .collect();
+        assert_eq!(found, expected, "{code}");
+    }
+    for (code, expected, message) in [
+        (
+            "u.own().get().over(\"\");",
+            SemanticError,
+            "no suitable overload",
+        ),
+        // The type variables of both type parameters are different, so `me()` has two types.
+        (
+            "u.two().get();",
+            UnsupportedSemantic,
+            "a type without support",
+        ),
+        // `Raw` has no type arguments there.
+        (
+            "u.raw().get();",
+            UnsupportedSemantic,
+            "a type argument whose effect is not known",
+        ),
+        // The second type argument is another class.
+        (
+            "u.wrong().get();",
+            UnsupportedSemantic,
+            "a type without support",
+        ),
+        // `Runs` is one more bound.
+        (
+            "u.also().get();",
+            UnsupportedSemantic,
+            "a type without support",
+        ),
+        // `me()` gives an array of the type variable there.
+        (
+            "u.ofArray().get();",
+            UnsupportedSemantic,
+            "a type without support",
+        ),
+        // One bound is an array of a supertype of the other one.
+        (
+            "u.array().get();",
+            UnsupportedSemantic,
+            "a type without support",
+        ),
+    ] {
+        let (found, text) = refusal(&library, &program(code));
+        assert_eq!(found, expected, "{code}: {text}");
+        assert!(text.contains(message), "{code}: {text}");
+    }
+}
+
+#[test]
 fn an_intersection_can_have_a_final_class() {
     let (_root, library) = class_path(
         "interface Right

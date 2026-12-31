@@ -366,8 +366,8 @@ pub(super) fn record_bounds(
     Ok(upper)
 }
 
-/// The upper bounds of a captured type variable, first that of its wildcard, without those of which
-/// another one is a subtype. A member with the declared type `declared` has the variable, or an
+/// The upper bounds of a captured type variable, first that of its wildcard, without those that add
+/// no members to another one. A member with the declared type `declared` has the variable, or an
 /// array of it with `dims` dimensions, as its type. With one bound at least, that is within the
 /// declared type if the class files are of one version.
 fn bounds_of_variable(
