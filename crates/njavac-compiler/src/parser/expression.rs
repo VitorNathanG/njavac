@@ -185,11 +185,9 @@ impl Parser {
         Ok(expr)
     }
 
-    /// Whether the `(` at the current position begins a cast. A name in parentheses is
-    /// a type only if an operand without a sign follows (JLS 25 §15.16).
+    /// Whether the `(` at the current position begins a cast.
     fn is_cast(&self) -> bool {
-        is_primitive_type(self.peek_kind(1)) && matches!(self.peek_kind(2), TokenKind::RParen)
-            || TypeLookahead::new(&self.tokens, self.pos + 1).match_reference_cast()
+        TypeLookahead::new(&self.tokens, self.pos + 1).match_cast()
     }
 
     // primary -> literal | '(' expression ')' | name [args] | 'this' | 'super' | creation

@@ -1,8 +1,8 @@
 use super::{is_primitive_type, is_valid_type_ident};
 use crate::lexer::{Token, TokenKind};
 
-/// Linear-time, zero-allocation single-pass lookahead cursor shared by the detection of
-/// enhanced `for` headers, `switch` pattern labels, and casts.
+/// Cursor that reads types without a syntax tree, in one pass, to tell a declaration, a pattern
+/// or a cast from an expression.
 pub(super) struct TypeLookahead<'a> {
     tokens: &'a [Token],
     pos: usize,
@@ -10,6 +10,20 @@ pub(super) struct TypeLookahead<'a> {
     /// nested generic `TypeArguments`. While non-zero, `peek()` returns `None`
     /// so over-closing shifts fail immediately when a non-`>` token is expected.
     pending_gt: u8,
+}
+
+/// The properties of a type that decide which places in a program can have it.
+struct TypeShape {
+    is_primitive: bool,
+    /// Whether each identifier for a class or interface can name one (JLS 25 §3.8).
+    has_valid_names: bool,
+    dims: usize,
+}
+
+impl TypeShape {
+    fn is_reference(&self) -> bool {
+        !self.is_primitive || self.dims > 0
+    }
 }
 
 impl<'a> TypeLookahead<'a> {
@@ -64,45 +78,57 @@ impl<'a> TypeLookahead<'a> {
         }
     }
 
-    fn match_array_dims(&mut self) -> Option<usize> {
-        let mut dims = 0;
-        while matches!(self.peek(), Some(TokenKind::LBracket)) {
+    /// Match a type (JLS 25 §4.1).
+    fn match_type(&mut self) -> Option<TypeShape> {
+        let is_primitive = self.peek().is_some_and(is_primitive_type);
+        let has_valid_names = if is_primitive {
             self.bump();
-            if !matches!(self.peek(), Some(TokenKind::RBracket)) {
-                return None;
-            }
+            true
+        } else {
+            self.match_class_type()?
+        };
+        Some(TypeShape {
+            is_primitive,
+            has_valid_names,
+            dims: self.match_array_dims(),
+        })
+    }
+
+    /// Match `[]` pairs and return their number.
+    fn match_array_dims(&mut self) -> usize {
+        let mut dims = 0;
+        while matches!(self.peek(), Some(TokenKind::LBracket))
+            && matches!(self.peek_next_raw(), Some(TokenKind::RBracket))
+        {
+            self.bump();
             self.bump();
             dims += 1;
         }
-        Some(dims)
+        dims
     }
 
-    fn match_class_type(&mut self) -> bool {
-        let mut saw_type_args = false;
-        let mut last_seg_valid_type;
+    /// Match a class or interface type. Return whether its identifiers can name types.
+    fn match_class_type(&mut self) -> Option<bool> {
+        let mut has_valid_names = true;
+        let mut has_arguments = false;
         loop {
-            let Some(TokenKind::Ident(seg)) = self.peek() else {
-                return false;
+            let Some(TokenKind::Ident(name)) = self.peek() else {
+                return None;
             };
-            let valid_type = is_valid_type_ident(seg);
-            if saw_type_args && !valid_type {
-                return false;
+            self.bump();
+            let can_be_package = !has_arguments && matches!(self.peek(), Some(TokenKind::Dot));
+            has_valid_names &= can_be_package || is_valid_type_ident(name);
+            if matches!(self.peek(), Some(TokenKind::Lt)) {
+                if !self.match_type_arguments() {
+                    return None;
+                }
+                has_arguments = true;
+            }
+            if !matches!(self.peek(), Some(TokenKind::Dot)) {
+                return Some(has_valid_names);
             }
             self.bump();
-            if matches!(self.peek(), Some(TokenKind::Lt)) {
-                if !valid_type || !self.match_type_arguments() {
-                    return false;
-                }
-                saw_type_args = true;
-            }
-            last_seg_valid_type = valid_type;
-            if matches!(self.peek(), Some(TokenKind::Dot)) {
-                self.bump();
-            } else {
-                break;
-            }
         }
-        last_seg_valid_type
     }
 
     fn match_type_arguments(&mut self) -> bool {
@@ -125,40 +151,52 @@ impl<'a> TypeLookahead<'a> {
             self.bump();
             if matches!(self.peek(), Some(TokenKind::Extends | TokenKind::Super)) {
                 self.bump();
-                return self.match_reference_type();
+            } else {
+                return true;
             }
+        }
+        self.match_type()
+            .is_some_and(|it| it.is_reference() && it.has_valid_names)
+    }
+
+    /// Whether a local variable declaration starts here. Its type can have a name that is not
+    /// valid, which is an error of the declaration.
+    pub(super) fn match_local_declaration(&mut self) -> bool {
+        if matches!(self.peek(), Some(TokenKind::Final)) {
             return true;
         }
-        self.match_reference_type()
-    }
-
-    fn match_reference_type(&mut self) -> bool {
-        if self.peek().is_some_and(is_primitive_type) {
-            self.bump();
-            return self.match_array_dims().is_some_and(|dims| dims >= 1);
-        }
-        if !self.match_class_type() {
+        let Some(ty) = self.match_type() else {
             return false;
+        };
+        let next = self.peek();
+        if ty.is_primitive {
+            // Only a class literal has a `.` there.
+            !matches!(next, Some(TokenKind::Dot))
+        } else {
+            matches!(next, Some(TokenKind::Ident(_) | TokenKind::Underscore))
         }
-        self.match_array_dims().is_some()
     }
 
-    /// Match the type and the `)` of a cast to a class, interface, or array type, and
-    /// the start of its operand (JLS 25 §15.16). Only the operand tells a name in
-    /// parentheses from an expression.
-    pub(super) fn match_reference_cast(&mut self) -> bool {
-        if !self.match_reference_type() || !matches!(self.peek(), Some(TokenKind::RParen)) {
+    /// Match the type and the `)` of a cast. Only an operand without a sign after them tells a
+    /// name in parentheses from an expression (JLS 25 §15.16).
+    pub(super) fn match_cast(&mut self) -> bool {
+        let Some(ty) = self.match_type() else {
+            return false;
+        };
+        if !ty.has_valid_names || !matches!(self.peek(), Some(TokenKind::RParen)) {
             return false;
         }
         self.bump();
-        self.peek().is_some_and(|token| match token {
-            TokenKind::Plus | TokenKind::Minus | TokenKind::PlusPlus | TokenKind::MinusMinus => {
-                false
-            }
-            // An operand too, whose own error is that it has no `-`.
-            TokenKind::IntMinMag | TokenKind::LongMinMag => true,
-            _ => can_start_java_expr(token),
-        })
+        !ty.is_reference()
+            || self.peek().is_some_and(|token| match token {
+                TokenKind::Plus
+                | TokenKind::Minus
+                | TokenKind::PlusPlus
+                | TokenKind::MinusMinus => false,
+                // An operand too, whose own error is that it has no `-`.
+                TokenKind::IntMinMag | TokenKind::LongMinMag => true,
+                _ => can_start_java_expr(token),
+            })
     }
 
     fn consume_var_ident(&mut self) -> Option<bool> {
@@ -182,20 +220,13 @@ impl<'a> TypeLookahead<'a> {
             return self.consume_var_ident().is_some()
                 && matches!(self.peek(), Some(TokenKind::Colon));
         }
-        if self.peek().is_some_and(is_primitive_type) {
-            self.bump();
-        } else if !self.match_class_type() {
-            return false;
-        }
-        if self.match_array_dims().is_none() {
+        if !self.match_type().is_some_and(|it| it.has_valid_names) {
             return false;
         }
         let Some(is_unnamed) = self.consume_var_ident() else {
             return false;
         };
-        let Some(trailing_dims) = self.match_array_dims() else {
-            return false;
-        };
+        let trailing_dims = self.match_array_dims();
         if is_unnamed && trailing_dims > 0 {
             return false;
         }
@@ -265,19 +296,18 @@ impl<'a> TypeLookahead<'a> {
             self.bump();
             return self.consume_var_ident().is_some();
         }
-        if self.peek().is_some_and(is_primitive_type) {
-            self.bump();
-            let min_dims = usize::from(context == PatternContext::Case);
-            return self.match_array_dims().is_some_and(|dims| dims >= min_dims)
-                && self.consume_var_ident().is_some();
-        }
-        if !self.match_class_type() {
+        let Some(ty) = self.match_type().filter(|it| it.has_valid_names) else {
             return false;
-        }
-        if !has_final && matches!(self.peek(), Some(TokenKind::LParen)) {
+        };
+        if !has_final
+            && !ty.is_primitive
+            && ty.dims == 0
+            && matches!(self.peek(), Some(TokenKind::LParen))
+        {
             return self.match_record_pattern_args();
         }
-        self.match_array_dims().is_some() && self.consume_var_ident().is_some()
+        (context == PatternContext::Component || ty.is_reference())
+            && self.consume_var_ident().is_some()
     }
 }
 

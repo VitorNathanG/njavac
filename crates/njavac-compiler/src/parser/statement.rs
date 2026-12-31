@@ -1,5 +1,5 @@
 use super::type_lookahead::TypeLookahead;
-use super::{Parser, is_primitive_type, member_modifier_kind};
+use super::{Parser, member_modifier_kind};
 use crate::ast::{
     CatchClause, ClassPlace, ConstructorCallee, EnhancedFor, ExprId, ExprKind, ForCond, ForExpr,
     ForInit, ForStmt, LocalDecl, LocalDeclId, LocalDeclarator, Name, Resource, Stmt, StmtKind,
@@ -634,36 +634,7 @@ impl Parser {
     }
 
     fn starts_local_decl(&self) -> bool {
-        match self.peek() {
-            TokenKind::Final => true,
-            // Only a class literal has `.` after a primitive type or its brackets.
-            kind if is_primitive_type(kind) => {
-                !matches!(self.peek_kind(self.after_brackets(1)), TokenKind::Dot)
-            }
-            TokenKind::Ident(_) => {
-                let mut offset = 1;
-                while matches!(self.peek_kind(offset), TokenKind::Dot)
-                    && matches!(self.peek_kind(offset + 1), TokenKind::Ident(_))
-                {
-                    offset += 2;
-                }
-                matches!(
-                    self.peek_kind(self.after_brackets(offset)),
-                    TokenKind::Ident(_) | TokenKind::Underscore
-                )
-            }
-            _ => false,
-        }
-    }
-
-    /// The offset of the first token after the `[]` pairs at `offset`.
-    fn after_brackets(&self, mut offset: usize) -> usize {
-        while matches!(self.peek_kind(offset), TokenKind::LBracket)
-            && matches!(self.peek_kind(offset + 1), TokenKind::RBracket)
-        {
-            offset += 2;
-        }
-        offset
+        TypeLookahead::new(&self.tokens, self.pos).match_local_declaration()
     }
 
     fn next_local_decl_id(&mut self) -> LocalDeclId {
