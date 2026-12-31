@@ -20,6 +20,7 @@
 //!   < access and call suffixes (`[index]`, `.name`, `.name(args)`)
 mod expression;
 mod statement;
+mod type_lookahead;
 
 use crate::ast::{
     Annotation, ArrayInit, ArrayInitArena, ArrayInitId, Class, ClassKind, ClassMember,

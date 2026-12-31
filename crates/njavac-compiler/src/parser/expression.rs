@@ -1,4 +1,4 @@
-use super::statement::TypeLookahead;
+use super::type_lookahead::TypeLookahead;
 use super::{Parser, check_type_name, is_primitive_type, primitive_type_of};
 use crate::ast::{
     BinOp, CmpOp, ExprId, ExprKind, LogOp, Name, NewArrayExpr, NewArrayKind, NewObjectExpr,
