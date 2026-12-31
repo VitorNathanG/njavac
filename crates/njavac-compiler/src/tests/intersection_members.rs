@@ -1,7 +1,7 @@
 //! The members of a value whose type is a type variable with several bounds (JLS 25 §4.4, §4.9). The
 //! bounds have type arguments.
 
-use super::class_path::references;
+use super::class_path::{library_failure, references};
 use super::library_members::refusal;
 use crate::diagnostic::DiagnosticCode::{SemanticError, UnsupportedSemantic};
 use crate::test_library::class_files::class_path;
@@ -148,4 +148,33 @@ fn a_method_of_the_class_replaces_one_with_the_same_erased_signature() {
         let cause = "depend on a type argument whose effect is not known is unsupported";
         assert!(message.ends_with(cause), "{call}: {message}");
     }
+}
+
+#[test]
+fn an_intersection_can_have_a_final_class() {
+    let (_root, library) = class_path(
+        "interface Right
+           m(){S}
+           size()I
+         final class Closed
+           size()I
+           own()I
+         class Hold = <T:LClosed;:LRight;>{O}
+           get()LClosed; = ()TT;
+         class Sub : Closed
+         class Use
+           static any()LHold; = ()LHold<*>;",
+    );
+    for (method, reference) in [
+        ("m", "Right.m:()Ljava/lang/String;"),
+        ("own", "Closed.own:()I"),
+        ("size", "Closed.size:()I"),
+    ] {
+        let source = format!("class X {{ void f() {{ Use.any().get().{method}(); }} }}");
+        let found = references(&library, &source);
+        assert!(found.last().unwrap().ends_with(reference), "{found:?}");
+    }
+    // The class of a class file cannot extend it.
+    let (_, reason) = library_failure(&library, "class X extends Sub {}");
+    assert!(reason.contains("extends the final class"), "{reason}");
 }

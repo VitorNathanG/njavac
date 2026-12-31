@@ -80,11 +80,11 @@ pub(crate) fn nest_in(outer: &str, class: ClassSpec, flags: u16, name: &str) -> 
 /// A class path from lines such as these, where `-` is `Object`, the types after `=` are
 /// signatures, and a class with `$` in its name is a member class, which the class before it
 /// declares. Its constructor takes the enclosing instance unless it is `static`. A class or method
-/// is `public` unless it is `package` or `private`, and a method has a body unless it is
-/// `abstract`. `bridge` makes it synthetic, and it calls the method with the descriptor after `>`.
-/// A field has its descriptor after its name. It is `public` unless it is `protected`, and can be
-/// `final` or `static`. `{O}`, `{C}`, `{S}`, and `{I}` stand for `Object`, `CharSequence`,
-/// `String`, and `Integer`:
+/// is `public` unless it is `package`, and a method can be `private`. A method has a body unless it
+/// is `abstract`. A class can be `abstract` or `final`. `bridge` makes a method synthetic, and it
+/// calls the method with the descriptor after `>`. A field has its descriptor after its name. It is
+/// `public` unless it is `protected`, and can be `final` or `static`. `{O}`, `{C}`, `{S}`, and
+/// `{I}` stand for `Object`, `CharSequence`, `String`, and `Integer`:
 ///
 /// ```text
 /// class D : Outer$In I = LOuter<{S}>.In;LI;
@@ -118,11 +118,15 @@ pub(crate) fn class_path(text: &str) -> (Root, Library) {
             .position(|it| ["class", "interface"].contains(it))
         {
             let name = words[at + 1];
-            let mut flags = if words[0] == "package" { 0 } else { PUBLIC };
+            let mut flags = match words[..at] {
+                [] | ["static"] => PUBLIC,
+                ["package"] => 0,
+                ["abstract"] => PUBLIC | ABSTRACT,
+                ["final"] if words[at] == "class" => PUBLIC | FINAL,
+                _ => panic!("{line}"),
+            };
             if words[at] == "interface" {
                 flags |= INTERFACE | ABSTRACT;
-            } else if words[0] == "abstract" {
-                flags |= ABSTRACT;
             }
             assert!(
                 classes.iter().all(|it| it.name != name),

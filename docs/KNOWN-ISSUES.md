@@ -433,11 +433,10 @@ Affected scope and observable limit: a `?:`, the parameter of a `catch` clause, 
 - A `default` method of an interface with a type argument, if the class has a concrete method with its name and descriptor that does not replace it, as `Object name(T)` of `Named<String>` beside `Object name(Object)`. The JVM would run the method of the class, and the call returns `NJS1001`. No class can have both types by JLS 25 §8.4.8.3, but the reference compiler accepts one.
 - A `default` method that the class of the intersection inherits beside a `private` method of a superclass with its descriptor, although another part has it too. The reference names the class, in which the JVM finds the `private` one, and the call returns `NJS1001`.
 - `(c ? a : b).new In()`, and `(c ? a : b).super()` with the enclosing instance of a superclass, return `NJS1001`. The reference compiler refuses the first one, too, although the class of the intersection can have the member class `In`.
-- Each member of a value whose type has a `final` class and an interface as its parts, as `any.value.m()` on a `Words<?>` with `class Words<T extends String & Right>`. The compiler reads the class of the intersection like a subclass, and stops with an error for the class file of `String`. The reference compiler accepts the call. Library types in [Roadmap](ROADMAP.md) removes this item.
 
-Evidence: compiler tests for each item, except for the `final` class, which was observed with both compilers, and the `protected` method, two `default` methods, and the methods that the class shares with an interface or `Object`, which are static traces. Impact 4: avoidable refusal. Frequency 1 (estimate over supported compilations): each needs an unusual pair of supertypes, or an unassigned conditional or a type variable with several bounds as an enclosing instance.
+Evidence: compiler tests for each item, except for the `protected` method, two `default` methods, and the methods that the class shares with an interface or `Object`, which are static traces. Impact 4: avoidable refusal. Frequency 1 (estimate over supported compilations): each needs an unusual pair of supertypes, or an unassigned conditional or a type variable with several bounds as an enclosing instance.
 
-Mitigation: no wrong class file is written, and a variable of the interface type, or of the class for the item on enclosing instances, accepts the value, except for the item on a `final` class. Remove an item when the program compiles.
+Mitigation: no wrong class file is written, and a variable of the interface type, or of the class for the item on enclosing instances, accepts the value. Remove an item when the program compiles.
 
 ## Length and `clone()` of arrays with an inaccessible common superclass
 

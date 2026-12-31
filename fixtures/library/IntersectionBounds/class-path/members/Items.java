@@ -81,6 +81,35 @@ public class Items {
         }
     }
 
+    /** It does not implement `Second`, so that only `null` has both types. */
+    public static final class Closed {
+        public int size = 3;
+
+        public int twice() {
+            return 2 * size;
+        }
+    }
+
+    public static class ClosedHold<T extends Closed & Second<String>> extends Hold<T> {
+        ClosedHold(T item) {
+            super(item);
+        }
+    }
+
+    /** An unchecked cast gives the value the class of the first bound. */
+    @SuppressWarnings("unchecked")
+    private static <T extends Closed & Second<String>> ClosedHold<T> closedOf(Object item) {
+        return new ClosedHold<T>((T) item);
+    }
+
+    public static ClosedHold<?> closed() {
+        return closedOf(new Closed());
+    }
+
+    public static ClosedHold<?> none() {
+        return closedOf(null);
+    }
+
     public static NumberHold<? extends Comparable<Integer>> comparable() {
         return new NumberHold<Integer>(7);
     }

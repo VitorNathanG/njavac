@@ -210,7 +210,7 @@ pub(super) fn supertypes(
             Some(record) => record,
             None => library.require(name)?,
         };
-        library.check_kind(&record, kind)?;
+        library.check_kind(&subtype, &record, kind)?;
         if finished.iter().any(|it| it.name == name) {
             continue;
         }

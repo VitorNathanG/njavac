@@ -407,11 +407,19 @@ impl Library {
         self.find(name)?.ok_or_else(|| self.missing_class(name))
     }
 
-    /// Check that a direct supertype is a class or an interface as `kind` says.
-    fn check_kind(&self, class: &ClassFileRecord, kind: Kind) -> Result<(), LibraryError> {
+    /// Check that a direct supertype of `subtype` is a class or an interface as `kind` says. The
+    /// class that an intersection type induces can extend a `final` class (JLS 25 §4.9).
+    fn check_kind(
+        &self,
+        subtype: &ClassFileRecord,
+        class: &ClassFileRecord,
+        kind: Kind,
+    ) -> Result<(), LibraryError> {
         let what = match (kind, class.is_interface()) {
             (Kind::Class, true) => "a class extends the interface",
-            (Kind::Class, false) if class.flags & ACC_FINAL != 0 => {
+            (Kind::Class, false)
+                if class.flags & ACC_FINAL != 0 && subtype.origin != Origin::Induced =>
+            {
                 "a class extends the final class"
             }
             (Kind::Interface, false) => "a class is used as an interface",
