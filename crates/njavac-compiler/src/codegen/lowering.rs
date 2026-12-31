@@ -26,14 +26,13 @@ use crate::desugar::{
 use crate::diagnostic::CompileResult;
 use crate::fxhash::FxHashMap;
 use crate::sema::{
-    Analysis, DeclaredField, EnclosingInstance, FieldInfo, MethodInfo, ParameterRole, Parameters,
-    exception_name,
+    Analysis, DeclaredField, EnclosingInstance, FieldAccess, FieldInfo, MethodInfo, ParameterRole,
+    Parameters, SelectedField, exception_name,
 };
 use crate::source_type::ClassType;
 use crate::span::Span;
 use crate::types::Type;
 
-use self::variable::SelectedField;
 use super::CodegenError;
 use super::assembler::{Emitter, TryRange};
 use super::instruction::*;
@@ -415,10 +414,12 @@ impl<'m> Gen<'_, 'm> {
             self.emit_this()?;
         }
         self.gen_var_init(value, field.ty)?;
-        self.emit_put_field(SelectedField::Direct {
+        let field = self.field_reference(SelectedField {
             field: DeclaredField::Source(field.id),
             owner: ClassType::Source(field.owner),
-        })
+            access: FieldAccess::Direct,
+        });
+        self.emit_put(field)
     }
 
     /// Replace the pending `LineNumberTable` line for the next emitted

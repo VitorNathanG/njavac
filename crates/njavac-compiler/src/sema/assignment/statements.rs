@@ -451,7 +451,7 @@ impl Walk<'_, '_> {
             Resource::Declaration(decl) => self.visit_local_decl(decl)?,
             Resource::Variable(expr) => {
                 self.visit_expr(*expr)?;
-                if let Some(ResolvedVar::Local(local)) = self.program.facts.denoted_variable(*expr)
+                if let Some(ResolvedVar::Local(local)) = self.program.facts.variable(*expr)
                     && self.declares(local)
                 {
                     let span = self.program.exprs.span(*expr);

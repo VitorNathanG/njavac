@@ -80,9 +80,9 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
     /// The clause whose exception parameter `expr` names. If the clause does not assign the
     /// parameter, `throw expr` throws what the clause catches (JLS 25 §11.2.2).
     fn rethrown_handler(&self, expr: ExprId, exprs: &ExprArena) -> Option<HandlerId> {
-        match self.expr_facts.variables[exprs.unwrap_parens(expr).index()]? {
+        match self.expr_facts.variable(exprs.unwrap_parens(expr))? {
             ResolvedVar::Local(local) => self.expr_facts.locals[local].handler,
-            ResolvedVar::Field { .. } | ResolvedVar::Accessed(_) => None,
+            ResolvedVar::Field(_) => None,
         }
     }
 

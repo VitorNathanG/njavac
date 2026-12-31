@@ -27,8 +27,8 @@ Evidence: static inspection across `crates/njavac-compiler/src/{ast.rs,parser/,s
 | Chained assignments to a field `i = i = 1` | 8,280 | 1,040 |
 | Nested indexing `a[a[0]]` | 9,160 | 680 |
 | Chained `?:` | 9,840 | 1,110 |
-| Flat chain of field selections `n.n.n` | 13,760 | 3,420 |
 | Flat `a + a + ...` | 20,100 | 4,040 |
+| Flat chain of field selections `n.n.n` | 21,800 | 3,360 |
 | Nested array initializer braces `{{...}}` | 37,300 | 4,860 |
 
 A `finally` block whose jump runs the next outer `finally` block adds up the depth of all of them. `try` statements whose `finally` blocks hold a `return` in 20 nested blocks abort from about 950 nested statements on in a release build, and from about 105 in a debug build.

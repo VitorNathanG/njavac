@@ -90,7 +90,7 @@ fn one_accessor_performs_one_operation_on_one_member() {
         &library,
         &[
             (
-                "class X extends l.Base { static class N { int f(X x) { x.f = 1; x.f = x.f; return x.f; } } }",
+                "class X extends l.Base { static class N { int f(X x) { (x.f) = 1; x.f = x.f; return x.f; } } }",
                 &[
                     "private access$0(I)V putfield X.f:I",
                     "private access$1()I getfield X.f:I",
@@ -103,7 +103,7 @@ fn one_accessor_performs_one_operation_on_one_member() {
                 ],
             ),
             (
-                "class X extends l.Base { static class N { long f(X x) { return x.w += x.f++; } } }",
+                "class X extends l.Base { static class N { long f(X x) { return x.w += (x.f)++; } } }",
                 &[
                     "private access$0()J getfield X.w:J",
                     "private access$1(J)V putfield X.w:J",
@@ -144,9 +144,9 @@ fn one_accessor_performs_one_operation_on_one_member() {
                     "static X.access$2:(I)V",
                 ],
             ),
-            // The value of a constant needs no access.
+            // The value of a constant needs no access, which could run the initializer of `X`.
             (
-                "class X extends l.Base { static class N { int f() { return K + X.K; } } }",
+                "class X extends l.Base { static { } static class N { int f() { return K + X.K; } } }",
                 &[],
                 &[],
             ),

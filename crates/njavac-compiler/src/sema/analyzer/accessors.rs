@@ -11,7 +11,7 @@ use crate::library::{
 };
 use crate::sema::accessor::FieldUse;
 use crate::sema::member::FoundField;
-use crate::sema::{FieldAccess, ResolvedCall, ResolvedVar};
+use crate::sema::{FieldAccess, FieldRoute, ResolvedCall, ResolvedVar};
 use crate::source_type::{ClassId, ClassType, ClassUse, UpperType};
 use crate::types::CodeContext;
 
@@ -110,23 +110,33 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         unreachable!("a class around the code permits the use of the member")
     }
 
-    /// Record that `expr`, a field that was recorded, is used through accessors of `host`.
-    pub(super) fn use_field_accessors(
+    /// Record how the class file uses the field that `expr` was recorded to denote: through
+    /// accessors of `host`, if there is one.
+    pub(super) fn record_field_route(
         &mut self,
-        host: ClassId,
         expr: ExprId,
+        host: Option<ClassId>,
         usage: FieldUse,
     ) -> SemaResult<()> {
-        let classes = self.class.classes;
-        let facts = &mut *self.expr_facts;
-        let variable = facts.variables[expr.index()].expect("the field is recorded");
-        let ResolvedVar::Field { field, .. } = variable else {
+        let Some(ResolvedVar::Field(selected)) = self.expr_facts.variable(expr) else {
             unreachable!("the expression denotes a field")
         };
-        let member = field.facts(self.class.fields, &facts.library_fields);
+        if usage == FieldUse::Read && self.field_constant(selected.field).is_some() {
+            let routes = &mut self.expr_facts.field_routes;
+            routes.insert(expr, FieldRoute::Constant);
+            return Ok(());
+        }
+        let Some(host) = host else {
+            return Ok(());
+        };
+        let classes = self.class.classes;
+        let facts = &mut *self.expr_facts;
+        let member = selected
+            .field
+            .facts(self.class.fields, &facts.library_fields);
         let accessors = &mut facts.accessors;
-        let id = accessors.add_field_use(classes, host, expr, variable, member, usage)?;
-        facts.variables[expr.index()] = Some(ResolvedVar::Accessed(id));
+        let route = accessors.field_accessors(classes, host, selected, member, usage)?;
+        facts.field_routes.insert(expr, route);
         Ok(())
     }
 

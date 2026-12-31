@@ -1,14 +1,14 @@
 use super::super::CodegenError;
 use super::super::stack::{StackTy, StackValue};
-use super::variable::{FieldReference, SelectedField};
+use super::variable::FieldReference;
 use crate::ast::{BinOp, ExprId, ExprKind};
 use crate::desugar::{VariablePlace, boxing_call, unboxing_call, variable_place};
 use crate::java_string::JavaString;
 use crate::library::JAVA_LANG_THROWABLE;
 use crate::primitive::PrimitiveType;
 use crate::sema::{
-    CompileConstant, Conversion, InvocationMode, LocalId, ParameterRole, PrimitiveConstant,
-    ResolvedInvocation,
+    CompileConstant, Conversion, FieldRoute, InvocationMode, LocalId, ParameterRole,
+    PrimitiveConstant, ResolvedInvocation, SelectedField,
 };
 use crate::source_type::{ClassId, ClassType};
 use crate::types::Type;
@@ -232,7 +232,6 @@ impl<'m> Gen<'_, 'm> {
             name: info.outer_field.as_deref()?,
             ty: Type::Class(ClassType::Source(outer)),
             is_static: false,
-            constant: None,
         })
     }
 
@@ -309,21 +308,12 @@ impl<'m> Gen<'_, 'm> {
 
     /// What a selected field is in the class file.
     pub(super) fn field_reference(&self, field: SelectedField) -> FieldReference<'m> {
-        match field {
-            SelectedField::Accessed(id) => {
-                let variable = self.analysis.accessed_field(id).variable;
-                self.field_reference(SelectedField::of(variable).0)
-            }
-            SelectedField::Direct { field, owner } => {
-                let facts = self.analysis.field_facts(field);
-                FieldReference {
-                    owner,
-                    name: facts.name,
-                    ty: facts.ty,
-                    is_static: facts.is_static,
-                    constant: self.analysis.field_constant(field),
-                }
-            }
+        let facts = self.analysis.field_facts(field.field);
+        FieldReference {
+            owner: field.owner,
+            name: facts.name,
+            ty: facts.ty,
+            is_static: facts.is_static,
         }
     }
 
@@ -336,15 +326,21 @@ impl<'m> Gen<'_, 'm> {
         Ok(self.lowering.cp.fieldref(owner, field.name, &descriptor)?)
     }
 
-    /// Read a field. An instance field takes its object from the stack.
-    pub(super) fn emit_get_field(&mut self, field: SelectedField) -> Result<(), CodegenError> {
-        if let SelectedField::Accessed(id) = field {
-            let accessed = self.analysis.accessed_field(id);
-            self.mark_line(self.exprs.line(accessed.expr));
-            let accessor = accessed.read.expect("the code reads the field");
-            return self.emit_method_call(&self.analysis.accessor(accessor).method);
+    /// Read the field that `expr` denotes. An instance field takes its object from the stack.
+    pub(super) fn emit_get_field(
+        &mut self,
+        expr: ExprId,
+        field: SelectedField,
+    ) -> Result<(), CodegenError> {
+        match self.analysis.field_route(expr) {
+            FieldRoute::Direct => self.emit_get(self.field_reference(field)),
+            FieldRoute::Constant => unreachable!("the value replaces the read"),
+            FieldRoute::Accessors { read, .. } => {
+                self.mark_line(self.exprs.line(expr));
+                let accessor = read.expect("the code reads the field");
+                self.emit_method_call(&self.analysis.accessor(accessor).method)
+            }
         }
-        self.emit_get(self.field_reference(field))
     }
 
     pub(super) fn emit_get(&mut self, field: FieldReference<'_>) -> Result<(), CodegenError> {
@@ -358,15 +354,22 @@ impl<'m> Gen<'_, 'm> {
         Ok(())
     }
 
-    /// Store into a field. An instance field takes its object from below the value.
-    pub(super) fn emit_put_field(&mut self, field: SelectedField) -> Result<(), CodegenError> {
-        if let SelectedField::Accessed(id) = field {
-            let accessed = self.analysis.accessed_field(id);
-            self.mark_line(self.exprs.line(accessed.expr));
-            let accessor = accessed.write.expect("the code assigns the field");
-            return self.emit_method_call(&self.analysis.accessor(accessor).method);
+    /// Store into the field that `expr` denotes. An instance field takes its object from below the
+    /// value.
+    pub(super) fn emit_put_field(
+        &mut self,
+        expr: ExprId,
+        field: SelectedField,
+    ) -> Result<(), CodegenError> {
+        match self.analysis.field_route(expr) {
+            FieldRoute::Direct => self.emit_put(self.field_reference(field)),
+            FieldRoute::Constant => unreachable!("the code assigns the field"),
+            FieldRoute::Accessors { write, .. } => {
+                self.mark_line(self.exprs.line(expr));
+                let accessor = write.expect("the code assigns the field");
+                self.emit_method_call(&self.analysis.accessor(accessor).method)
+            }
         }
-        self.emit_put(self.field_reference(field))
     }
 
     pub(super) fn emit_put(&mut self, field: FieldReference<'_>) -> Result<(), CodegenError> {

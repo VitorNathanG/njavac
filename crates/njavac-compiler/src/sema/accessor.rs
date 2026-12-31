@@ -3,9 +3,8 @@
 
 use super::{
     FieldAccess, FieldFacts, InvocationMode, MethodOwner, ResolvedCall, ResolvedInvocation,
-    ResolvedVar,
+    SelectedField,
 };
-use crate::ast::ExprId;
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::library::LibraryError;
 use crate::source_type::{ClassId, ClassType};
@@ -33,25 +32,25 @@ pub(crate) struct Accessor {
 
 pub(crate) enum AccessorOperation {
     /// Return the value of a field.
-    Read(ResolvedVar),
+    Read(SelectedField),
     /// Store the parameter in a field.
-    Write(ResolvedVar),
+    Write(SelectedField),
     /// Call a method with the parameters.
     Call(ResolvedInvocation),
 }
 
-/// Index of a use of a field through accessors in [`Accessors`].
+/// How the class file uses a field that an expression denotes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct AccessedFieldId(u32);
-
-/// A use of a field through accessors.
-pub(crate) struct AccessedField {
-    /// The name or member selection.
-    pub(crate) expr: ExprId,
-    /// What the expression denotes.
-    pub(crate) variable: ResolvedVar,
-    pub(crate) read: Option<AccessorId>,
-    pub(crate) write: Option<AccessorId>,
+pub(crate) enum FieldRoute {
+    /// The code itself reads and writes the field.
+    Direct,
+    /// The value of the constant variable replaces the read.
+    Constant,
+    /// Accessors read and write the field, each only if the expression does so.
+    Accessors {
+        read: Option<AccessorId>,
+        write: Option<AccessorId>,
+    },
 }
 
 /// What a use of a field does with it.
@@ -84,12 +83,11 @@ struct Key {
     descriptor: String,
 }
 
-/// The accessors of a program and the uses of fields through them.
+/// The accessors of a program.
 #[derive(Default)]
 pub(super) struct Accessors {
     accessors: Vec<Accessor>,
     by_key: FxHashMap<Key, AccessorId>,
-    fields: Vec<AccessedField>,
 }
 
 impl Accessors {
@@ -101,47 +99,35 @@ impl Accessors {
         &self.accessors[id.0 as usize]
     }
 
-    pub(super) fn field(&self, id: AccessedFieldId) -> &AccessedField {
-        &self.fields[id.0 as usize]
-    }
-
-    /// Record that `expr` uses the field `variable` with `facts` through accessors of `host`.
-    pub(super) fn add_field_use(
+    /// The accessors of `host` for `usage` of `field`, which has `facts`.
+    pub(super) fn field_accessors(
         &mut self,
         classes: &ClassTable<'_>,
         host: ClassId,
-        expr: ExprId,
-        variable: ResolvedVar,
+        field: SelectedField,
         facts: FieldFacts<'_>,
         usage: FieldUse,
-    ) -> Result<AccessedFieldId, LibraryError> {
+    ) -> Result<FieldRoute, LibraryError> {
         let read = match usage {
             FieldUse::Read | FieldUse::Update => {
-                Some(self.field_accessor(classes, host, variable, facts, OperationKind::Read)?)
+                Some(self.field_accessor(classes, host, field, facts, OperationKind::Read)?)
             }
             FieldUse::Assign => None,
         };
         let write = match usage {
             FieldUse::Assign | FieldUse::Update => {
-                Some(self.field_accessor(classes, host, variable, facts, OperationKind::Write)?)
+                Some(self.field_accessor(classes, host, field, facts, OperationKind::Write)?)
             }
             FieldUse::Read => None,
         };
-        let id = AccessedFieldId(index(self.fields.len()));
-        self.fields.push(AccessedField {
-            expr,
-            variable,
-            read,
-            write,
-        });
-        Ok(id)
+        Ok(FieldRoute::Accessors { read, write })
     }
 
     fn field_accessor(
         &mut self,
         classes: &ClassTable<'_>,
         host: ClassId,
-        variable: ResolvedVar,
+        field: SelectedField,
         facts: FieldFacts<'_>,
         kind: OperationKind,
     ) -> Result<AccessorId, LibraryError> {
@@ -151,21 +137,18 @@ impl Accessors {
             is_static,
             ..
         } = facts;
-        let ResolvedVar::Field { owner, .. } = variable else {
-            unreachable!("accessors use a field")
-        };
         let key = Key {
             host,
             kind,
-            owner,
+            owner: field.owner,
             member: name.to_owned(),
             descriptor: String::new(),
         };
         let (params, result, operation) = if kind == OperationKind::Read {
-            (Vec::new(), ty, AccessorOperation::Read(variable))
+            (Vec::new(), ty, AccessorOperation::Read(field))
         } else {
             let params = vec![ty];
-            (params, Type::Void, AccessorOperation::Write(variable))
+            (params, Type::Void, AccessorOperation::Write(field))
         };
         self.accessor_for(classes, key, params, result, is_static, operation)
     }

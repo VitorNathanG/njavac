@@ -10,7 +10,7 @@ use crate::primitive::PrimitiveType;
 use crate::sema::{
     ASSERTIONS_DISABLED, Accessor, AccessorOperation, Analysis, Bridge, CapturedVariable,
     ClassAnalysis, InvocationMode, ParameterIndex, ParameterRole, Parameters, ResolvedInvocation,
-    ResolvedVar,
+    SelectedField,
 };
 use crate::source_type::{ClassId, ClassType};
 use crate::types::Type;
@@ -60,7 +60,7 @@ pub(crate) enum Field<'a> {
     Generated(GeneratedField<'a>),
     /// A field of the source or of a class file. How the source reaches its object does not
     /// matter here.
-    Resolved(ResolvedVar),
+    Resolved(SelectedField),
 }
 
 #[derive(Clone, Copy)]
@@ -203,13 +203,13 @@ pub(super) fn access(accessor: &Accessor) -> Operation<'_> {
         None => Value::This,
     });
     match &accessor.operation {
-        AccessorOperation::Read(variable) => Operation::Return(Value::Read {
+        AccessorOperation::Read(field) => Operation::Return(Value::Read {
             object: object.map(Box::new),
-            field: Field::Resolved(*variable),
+            field: Field::Resolved(*field),
         }),
-        AccessorOperation::Write(variable) => Operation::Assign {
+        AccessorOperation::Write(field) => Operation::Assign {
             object,
-            field: Field::Resolved(*variable),
+            field: Field::Resolved(*field),
             value: accessor_arguments(accessor)
                 .next()
                 .expect("the accessor takes the value"),

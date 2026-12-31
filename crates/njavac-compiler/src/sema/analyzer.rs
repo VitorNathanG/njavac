@@ -45,8 +45,8 @@ use super::{
     ASSERTIONS_DISABLED, Arguments, CallReceiver, ClassContext, ConstructorCall, ConstructorId,
     ConstructorInfo, DeclaredField, EnclosingInstance, ExprFacts, FieldAccess, FieldFacts, FieldId,
     FieldInfo, Finality, Jump, LocalId, LocalInfo, MemberOrder, MethodHeader, MethodInfo,
-    ResolvedCall, ResolvedInvocation, ResolvedVar, SwitchDispatch, SwitchPlan, java_string_hash,
-    resolve_declared_type,
+    ResolvedCall, ResolvedInvocation, ResolvedVar, SelectedField, SwitchDispatch, SwitchPlan,
+    java_string_hash, resolve_declared_type,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -713,12 +713,13 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             let message = format!("an inherited field `{ASSERTIONS_DISABLED}` is unsupported");
             return Err(Diagnostic::unsupported_semantic(name.span, message).into());
         }
-        let variable = ResolvedVar::Field {
+        let selected = SelectedField {
             field: id,
             owner,
             access,
         };
-        self.expr_facts.record_variable(expr, variable);
+        self.expr_facts
+            .record_variable(expr, ResolvedVar::Field(selected));
         Ok(ActiveTarget::Field {
             field: id,
             ty,
@@ -744,7 +745,9 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         } = named;
         self.require_right_initializer(field)?;
         let Some(around) = around else {
-            return self.record_field(expr, field, owner, FieldAccess::Direct, name, true);
+            let target = self.record_field(expr, field, owner, FieldAccess::Direct, name, true)?;
+            self.record_field_route(expr, None, usage)?;
+            return Ok(target);
         };
         let is_simple_assign = usage == FieldUse::Assign;
         self.check_unqualified_field_context(&around, field, name, is_simple_assign)?;
@@ -764,9 +767,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         if is_enclosing {
             self.use_field_instance(class, &target);
         }
-        if let Some(host) = host {
-            self.use_field_accessors(host, expr, usage)?;
-        }
+        self.record_field_route(expr, host, usage)?;
         Ok(target)
     }
 

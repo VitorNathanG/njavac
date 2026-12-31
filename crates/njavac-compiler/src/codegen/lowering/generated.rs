@@ -4,7 +4,7 @@ use super::super::CodegenError;
 use super::super::instruction::*;
 use super::super::stack::StackValue;
 use super::Gen;
-use super::variable::{FieldReference, SelectedField};
+use super::variable::FieldReference;
 use crate::desugar::{Body, Field, GeneratedField, Operation, Value};
 use crate::library::{ACC_STATIC, JAVA_LANG_CLASS};
 use crate::sema::{InvocationMode, ParameterIndex};
@@ -103,7 +103,7 @@ impl<'m> Gen<'_, 'm> {
     fn generated_reference(&self, field: &Field<'m>) -> FieldReference<'m> {
         match field {
             Field::Generated(field) => self.generated_field(*field),
-            Field::Resolved(variable) => self.field_reference(SelectedField::of(*variable).0),
+            Field::Resolved(field) => self.field_reference(*field),
         }
     }
 
@@ -114,7 +114,6 @@ impl<'m> Gen<'_, 'm> {
             name: field.name,
             ty: field.ty,
             is_static: field.flags & ACC_STATIC != 0,
-            constant: None,
         }
     }
 }

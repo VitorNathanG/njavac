@@ -67,22 +67,18 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             expr,
             ty,
             &|child| self.expr_facts.constant_fact(child),
-            &|variable| match self.expr_facts.variables[variable.index()] {
+            &|variable| match self.expr_facts.variable(variable) {
                 Some(ResolvedVar::Local(id)) => self.expr_facts.locals[id].constant.clone(),
-                Some(ResolvedVar::Field {
-                    field,
-                    access: FieldAccess::Direct | FieldAccess::Enclosing(_),
-                    ..
-                }) => self.field_constant(field).cloned(),
                 // JLS 25 §15.29 admits only simple names and `TypeName.Identifier`.
-                Some(ResolvedVar::Field {
-                    access:
-                        FieldAccess::Expression | FieldAccess::Super | FieldAccess::EnclosingSuper(_),
-                    ..
-                })
-                // No constant variable needs an accessor.
-                | Some(ResolvedVar::Accessed(_))
-                | None => None,
+                Some(ResolvedVar::Field(it)) => match it.access {
+                    FieldAccess::Direct | FieldAccess::Enclosing(_) => {
+                        self.field_constant(it.field).cloned()
+                    }
+                    FieldAccess::Expression
+                    | FieldAccess::Super
+                    | FieldAccess::EnclosingSuper(_) => None,
+                },
+                None => None,
             },
         );
         let flow = eval_boolean_flow(exprs, expr, ty, constant.primitive(), &|child| {
@@ -363,9 +359,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let host = self.field_host(class, field, name, access, permission)?;
         let target = self.record_field(expr, field, class, access, name, is_qualified)?;
         self.find_lower_bound(self.target_type(&target), usage)?;
-        if let Some(host) = host {
-            self.use_field_accessors(host, expr, usage)?;
-        }
+        self.record_field_route(expr, host, usage)?;
         Ok(target)
     }
 

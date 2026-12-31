@@ -1,7 +1,5 @@
 use crate::ast::{ExprId, ExprKind};
-use crate::sema::{
-    AccessedFieldId, CompileConstant, DeclaredField, FieldAccess, LocalId, ResolvedVar,
-};
+use crate::sema::{FieldAccess, FieldRoute, LocalId, ResolvedVar, SelectedField};
 use crate::source_type::{ClassId, ClassType};
 use crate::types::Type;
 
@@ -10,35 +8,6 @@ use super::super::instruction::*;
 use super::super::ops::{array_load_op, array_store_op};
 use super::Gen;
 
-/// A field that an expression selects.
-#[derive(Clone, Copy)]
-pub(super) enum SelectedField {
-    /// The code itself uses the field.
-    Direct {
-        field: DeclaredField,
-        /// The class that the reference names.
-        owner: ClassType,
-    },
-    /// Accessors read and write the field.
-    Accessed(AccessedFieldId),
-}
-
-impl SelectedField {
-    /// The field that `variable` denotes, and how the source selects it.
-    pub(super) fn of(variable: ResolvedVar) -> (Self, FieldAccess) {
-        match variable {
-            ResolvedVar::Field {
-                field,
-                owner,
-                access,
-            } => (Self::Direct { field, owner }, access),
-            ResolvedVar::Local(_) | ResolvedVar::Accessed(_) => {
-                unreachable!("the variable is a field")
-            }
-        }
-    }
-}
-
 /// The facts of a field that its instructions need.
 #[derive(Clone, Copy)]
 pub(super) struct FieldReference<'m> {
@@ -46,8 +15,6 @@ pub(super) struct FieldReference<'m> {
     pub(super) name: &'m str,
     pub(super) ty: Type,
     pub(super) is_static: bool,
-    /// The value that replaces a read.
-    pub(super) constant: Option<&'m CompileConstant>,
 }
 
 /// Where the object of a field comes from.
@@ -66,6 +33,8 @@ pub(super) enum FieldObject {
 pub(super) enum VariableTarget {
     Local(LocalId),
     Field {
+        /// The name or member selection.
+        expr: ExprId,
         field: SelectedField,
         object: FieldObject,
     },
@@ -114,7 +83,7 @@ impl Gen<'_, '_> {
     ) -> Result<(), CodegenError> {
         match target {
             VariableTarget::Local(_) => Ok(()),
-            VariableTarget::Field { field, object } => self.gen_field_object(field, object),
+            VariableTarget::Field { field, object, .. } => self.gen_field_object(field, object),
             VariableTarget::ArrayElement { array, index } => {
                 self.gen_value(array)?;
                 self.gen_value(index)
@@ -157,20 +126,24 @@ impl Gen<'_, '_> {
         let target = self.resolve_variable_target(expr);
         match target {
             VariableTarget::Local(id) => self.emit_load_local(id),
-            VariableTarget::Field { field, object } => {
-                let reference = self.field_reference(field);
-                let Some(constant) = reference.constant else {
+            VariableTarget::Field {
+                expr,
+                field,
+                object,
+            } => {
+                if self.analysis.field_route(expr) != FieldRoute::Constant {
                     self.gen_target_operands(target)?;
-                    return self.emit_get_field(field);
-                };
+                    return self.emit_get_field(expr, field);
+                }
                 match object {
                     FieldObject::This | FieldObject::Enclosing(_) => {}
-                    FieldObject::Qualifier(qualifier) if reference.is_static => {
+                    FieldObject::Qualifier(qualifier) if self.field_reference(field).is_static => {
                         self.gen_discarded_object(qualifier)?
                     }
                     FieldObject::Qualifier(qualifier) => self.gen_null_check(qualifier)?,
                 }
-                self.load_compile_const(constant)
+                let constant = self.analysis.field_constant(field.field);
+                self.load_compile_const(constant.expect("the field is a constant variable"))
             }
             VariableTarget::ArrayElement { .. } => {
                 panic!("array element read as a named variable")
@@ -193,17 +166,14 @@ impl Gen<'_, '_> {
                 panic!("a variable target must be a name, a member, or an array element: {other:?}")
             }
         };
-        let (field, access) = match self.analysis.variable(inner) {
+        let field = match self.analysis.variable(inner) {
             ResolvedVar::Local(id) => return VariableTarget::Local(id),
-            ResolvedVar::Accessed(id) => {
-                let (_, access) = SelectedField::of(self.analysis.accessed_field(id).variable);
-                (SelectedField::Accessed(id), access)
-            }
-            variable => SelectedField::of(variable),
+            ResolvedVar::Field(field) => field,
         };
         VariableTarget::Field {
+            expr: inner,
             field,
-            object: match access {
+            object: match field.access {
                 FieldAccess::Direct | FieldAccess::Super => FieldObject::This,
                 FieldAccess::Enclosing(class) | FieldAccess::EnclosingSuper(class) => {
                     FieldObject::Enclosing(class)
@@ -219,11 +189,11 @@ impl Gen<'_, '_> {
     pub(super) fn emit_target_load(&mut self, target: VariableTarget) -> Result<(), CodegenError> {
         match target {
             VariableTarget::Local(id) => self.emit_load_local(id),
-            VariableTarget::Field { field, .. } => {
+            VariableTarget::Field { expr, field, .. } => {
                 if !self.field_reference(field).is_static {
                     self.emit_op(DUP)?;
                 }
-                self.emit_get_field(field)
+                self.emit_get_field(expr, field)
             }
             VariableTarget::ArrayElement { .. } => {
                 self.emit_op(DUP2)?;
@@ -257,7 +227,7 @@ impl Gen<'_, '_> {
             VariableTarget::Local(id) => {
                 self.emit_store(self.local_slot(id), self.analysis.locals()[id].ty)
             }
-            VariableTarget::Field { field, .. } => self.emit_put_field(field),
+            VariableTarget::Field { expr, field, .. } => self.emit_put_field(expr, field),
             VariableTarget::ArrayElement { .. } => {
                 self.emit_op(array_store_op(self.target_type(target)))
             }

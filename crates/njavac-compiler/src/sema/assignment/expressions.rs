@@ -1,7 +1,7 @@
 //! Expressions (JLS 25 §16.1).
 
 use super::super::constants::PrimitiveConstant;
-use super::super::{DeclaredField, ResolvedVar};
+use super::super::{DeclaredField, ResolvedVar, SelectedField};
 use super::{Branches, Step, Variable, Walk};
 use crate::ast::{ExprId, ExprKind, LogOp, NewArrayKind, UnaryOp, VarInit};
 use crate::diagnostic::SemaResult;
@@ -143,12 +143,12 @@ impl Walk<'_, '_> {
     /// The variable that `expr` denotes, if the walk follows it: a local, or a blank `final` field
     /// that the body can assign, with a simple name or `this`.
     pub(super) fn variable(&self, expr: ExprId) -> Option<Variable> {
-        match self.program.facts.denoted_variable(expr)? {
+        match self.program.facts.variable(expr)? {
             ResolvedVar::Local(local) if self.declares(local) => Some(Variable::Local(local)),
-            ResolvedVar::Field {
+            ResolvedVar::Field(SelectedField {
                 field: DeclaredField::Source(field),
                 ..
-            } if !self.is_qualified(expr) && self.fields.binary_search(&field).is_ok() => {
+            }) if !self.is_qualified(expr) && self.fields.binary_search(&field).is_ok() => {
                 Some(Variable::BlankField(field))
             }
             _ => None,
@@ -162,7 +162,7 @@ impl Walk<'_, '_> {
     }
 
     fn read(&self, expr: ExprId, span: Span) -> SemaResult<()> {
-        if let Some(ResolvedVar::Local(local)) = self.program.facts.denoted_variable(expr)
+        if let Some(ResolvedVar::Local(local)) = self.program.facts.variable(expr)
             && !self.declares(local)
         {
             return self.read_outer(local, span);

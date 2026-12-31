@@ -49,9 +49,7 @@ mod static_import;
 pub(crate) mod subtyping;
 mod throws;
 
-pub(crate) use accessor::{
-    AccessedField, AccessedFieldId, Accessor, AccessorId, AccessorOperation,
-};
+pub(crate) use accessor::{Accessor, AccessorId, AccessorOperation, FieldRoute};
 pub(crate) use constants::{
     BooleanFlow, CompileConstant, PrimitiveConstant, compile_constant_to_utf16,
 };
@@ -138,14 +136,16 @@ pub(crate) struct MemberOrder(usize);
 pub(crate) enum ResolvedVar {
     /// A local variable of the body, or of the code around a local or anonymous class.
     Local(LocalId),
-    Field {
-        field: DeclaredField,
-        /// The class that the reference in the class file names (JLS 25 §13.1).
-        owner: ClassType,
-        access: FieldAccess,
-    },
-    /// A field that the code uses through accessors.
-    Accessed(AccessedFieldId),
+    Field(SelectedField),
+}
+
+/// A field that an expression selects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SelectedField {
+    pub(crate) field: DeclaredField,
+    /// The class that the reference in the class file names (JLS 25 §13.1).
+    pub(crate) owner: ClassType,
+    pub(crate) access: FieldAccess,
 }
 
 /// The declaration of a field that an expression selects.
@@ -555,6 +555,8 @@ struct ExprFacts {
     store_conversions: FxHashMap<ExprId, UseConversion>,
     /// The variable that each name or member selection denotes.
     variables: Vec<Option<ResolvedVar>>,
+    /// How the class file uses the field that an expression denotes, if not directly.
+    field_routes: FxHashMap<ExprId, FieldRoute>,
     locals: Locals,
     declared_locals: Vec<Option<LocalId>>,
     statements: StatementFacts,
@@ -592,6 +594,7 @@ impl ExprFacts {
             use_conversions: FxHashMap::default(),
             store_conversions: FxHashMap::default(),
             variables: vec![None; expr_count],
+            field_routes: FxHashMap::default(),
             locals: Locals::default(),
             declared_locals: vec![None; local_decl_count as usize],
             statements: StatementFacts::default(),
@@ -619,12 +622,8 @@ impl ExprFacts {
         assert!(previous.is_none(), "variable {expr:?} resolved twice");
     }
 
-    /// The variable that `expr` denotes, however the code uses it.
-    fn denoted_variable(&self, expr: ExprId) -> Option<ResolvedVar> {
-        match self.variables[expr.index()] {
-            Some(ResolvedVar::Accessed(id)) => Some(self.accessors.field(id).variable),
-            variable => variable,
-        }
+    fn variable(&self, expr: ExprId) -> Option<ResolvedVar> {
+        self.variables[expr.index()]
     }
 
     fn record_local(&mut self, declaration: LocalDeclId, local: LocalId) {
@@ -2726,12 +2725,15 @@ impl<'l> Analysis<'l> {
         self.expr_facts.accessors.accessor(id)
     }
 
-    pub(crate) fn accessed_field(&self, id: AccessedFieldId) -> &AccessedField {
-        self.expr_facts.accessors.field(id)
+    /// How the class file uses the field that `expr` denotes.
+    pub(crate) fn field_route(&self, expr: ExprId) -> FieldRoute {
+        let route = self.expr_facts.field_routes.get(&expr);
+        route.copied().unwrap_or(FieldRoute::Direct)
     }
 
     pub(crate) fn variable(&self, expr: ExprId) -> ResolvedVar {
-        self.expr_facts.variables[expr.index()]
+        self.expr_facts
+            .variable(expr)
             .unwrap_or_else(|| panic!("sema did not resolve the variable {expr:?}"))
     }
 
