@@ -8,7 +8,7 @@ use super::subtyping::{is_class_subtype, is_reference_subtype};
 use crate::ast::ClassTypeSyntax;
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::{
-    GenericType, JAVA_LANG_THROWABLE, LibraryError, MethodPlace, MethodRecord, Supertype, View,
+    GenericType, JAVA_LANG_THROWABLE, LibraryError, MethodPlace, MethodRecord, Supertype, View, Way,
 };
 use crate::source_type::{
     CaptureId, Certain, ClassType, ClassUse, Hidden, SourceType, Unknown, UpperType, known_if,
@@ -205,19 +205,20 @@ impl Exception {
     }
 }
 
-/// The exceptions that a call can throw which selects the method at the first one of `places` in
-/// the type `receiver`. The others are those of the other inherited methods with the signature. A
-/// type of one clause counts if each other clause has a supertype of it (JLS 25 §15.12.2.5).
+/// The exceptions that a call can throw which selects the first one of `methods` in the type
+/// `receiver`. The others are the other inherited methods with the signature. Each has the way to
+/// its class. A type of one clause counts if each other clause has a supertype of it (JLS 25
+/// §15.12.2.5).
 pub(super) fn exceptions_of_call(
     classes: &ClassTable<'_>,
     receiver: ClassUse,
-    places: &[MethodPlace<'_>],
+    methods: &[(MethodPlace<'_>, Way)],
 ) -> Result<Vec<Thrown>, LibraryError> {
     // The type variables of all clauses belong to one capture. No other type names them.
     let id = classes.new_capture(receiver);
-    let mut types = Vec::with_capacity(places.len());
-    for &place in places {
-        let clause = exceptions_of(classes, receiver, id, place)?;
+    let mut types = Vec::with_capacity(methods.len());
+    for &method in methods {
+        let clause = exceptions_of(classes, receiver, id, method)?;
         if clause.is_empty() {
             return Ok(Vec::new());
         }
@@ -317,7 +318,7 @@ pub(super) fn exceptions_of_member(
     receiver: ClassUse,
     place: MethodPlace<'_>,
 ) -> Result<Vec<Thrown>, LibraryError> {
-    exceptions_of_call(classes, receiver, &[place])
+    exceptions_of_call(classes, receiver, &[(place, Way::default())])
 }
 
 /// The exceptions in the `throws` clause of the method at `place` as a member of the type
@@ -326,7 +327,7 @@ fn exceptions_of(
     classes: &ClassTable<'_>,
     receiver: ClassUse,
     id: CaptureId,
-    place: MethodPlace<'_>,
+    (place, way): (MethodPlace<'_>, Way),
 ) -> Result<Vec<Exception>, LibraryError> {
     let method = place.method();
     let mut exceptions = Vec::with_capacity(method.exceptions.len());
@@ -335,7 +336,8 @@ fn exceptions_of(
         exceptions.push(match exception.type_parameter() {
             None => Exception::of_class(erased),
             Some(parameter) => {
-                let found = given_exception(classes, receiver, id, place, &parameter, erased)?;
+                let found =
+                    given_exception(classes, (receiver, id), (place, way), &parameter, erased)?;
                 found.unwrap_or(Exception {
                     ty: None,
                     class: erased,
@@ -351,9 +353,8 @@ fn exceptions_of(
 /// class files come from different versions of the source.
 fn given_exception(
     classes: &ClassTable<'_>,
-    receiver: ClassUse,
-    id: CaptureId,
-    place: MethodPlace<'_>,
+    (receiver, id): (ClassUse, CaptureId),
+    (place, way): (MethodPlace<'_>, Way),
     parameter: &GenericType,
     erased: SourceType,
 ) -> Result<Option<Exception>, LibraryError> {
@@ -366,7 +367,7 @@ fn given_exception(
     }
     let view = MemberView {
         view,
-        substitution: seen.substitution.as_ref().map_err(|it| *it),
+        substitution: seen.on_way(way),
         receiver: Some((receiver, id)),
     };
     let ty = view.substitute(classes, parameter)?;

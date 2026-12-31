@@ -37,7 +37,8 @@ use super::super::relation::{
 };
 use super::super::subtyping::{
     Support, boxed_value, is_erased_subtype, is_interface, is_of_interface, is_reference_subtype,
-    least_upper_bound, reference_comparison, type_of_two_values, unboxed_type,
+    least_upper_bound, reference_comparison, type_of_two_values, type_of_two_variables,
+    unboxed_type,
 };
 use super::super::throws::{Thrown, exceptions_of_call};
 use super::super::{
@@ -1574,7 +1575,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             return Err(Diagnostic::unsupported_semantic(exprs.span(expr), message).into());
         };
         let ty = if types[0] == types[1] {
-            type_of_two_values(self.class.classes, ty)?
+            if operands.iter().any(|it| it.is_of_type_variable()) {
+                type_of_two_variables(self.class.classes, ty)?
+            } else {
+                type_of_two_values(self.class.classes, ty)?
+            }
         } else {
             ty
         };
@@ -4421,8 +4426,8 @@ impl<'c> Chosen<'c> {
             return Ok(Vec::new());
         }
         let methods = iter::once(&self.method).chain(&self.others);
-        let places: Vec<_> = methods.map(MethodCandidate::place).collect();
-        exceptions_of_call(classes, receiver, &places)
+        let methods: Vec<_> = methods.map(|it| (it.place(), it.found.way())).collect();
+        exceptions_of_call(classes, receiver, &methods)
     }
 }
 

@@ -10,7 +10,7 @@ use crate::ast::Name;
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::library::{
     ACC_PRIVATE, ACC_PROTECTED, Access, ClassFileRecord, FieldPlace, FieldRecord, LibraryError,
-    MethodPlace, MethodRecord, Supertype, View, is_inherited,
+    MethodPlace, MethodRecord, Origin, SeenSupertype, Supertype, View, Way, is_inherited,
 };
 use crate::source_type::{Capture, CaptureId, ClassId, ClassType, ClassUse, SourceType, Unknown};
 use crate::span::Span;
@@ -76,6 +76,8 @@ pub(super) struct NamedField<'a> {
 #[derive(Clone, Copy)]
 pub(super) struct FoundMethod<'a> {
     place: MethodPlace<'a>,
+    /// The way to the declaring interface that gives the types, if there are several.
+    way: Way,
     types: TypeSource<'a>,
 }
 
@@ -93,6 +95,31 @@ enum TypeSource<'a> {
 impl<'a> FoundMethod<'a> {
     pub(super) fn place(self) -> MethodPlace<'a> {
         self.place
+    }
+
+    /// Whether the types or the `throws` clause can differ between the ways to the declaring class.
+    fn depends_on_way(self) -> bool {
+        let TypeSource::Record(view) = self.types else {
+            return false;
+        };
+        let mut exceptions = self.record().exceptions.iter();
+        view.receiver.is_some() || exceptions.any(|it| it.type_parameter().is_some())
+    }
+
+    /// The method with the types on `way` to the declaring type, which the class of the search sees
+    /// as `seen`.
+    fn on_way(mut self, seen: &'a SeenSupertype, way: Way) -> Self {
+        self.way = way;
+        if let TypeSource::Record(view) = &mut self.types
+            && view.receiver.is_some()
+        {
+            view.substitution = seen.on_way(way);
+        }
+        self
+    }
+
+    pub(super) fn way(self) -> Way {
+        self.way
     }
 
     pub(super) fn record(self) -> &'a MethodRecord {
@@ -365,7 +392,11 @@ impl<'a> Members<'a> {
             Some(class) => TypeSource::Header(self.of(class).headers.at(place.position())),
             None => TypeSource::Record(self.method_view(class, capture, position, place)?),
         };
-        Ok(FoundMethod { place, types })
+        Ok(FoundMethod {
+            place,
+            way: Way::default(),
+            types,
+        })
     }
 
     /// How `class` sees the method of a class file at `place`, which the type at `position` of its
@@ -501,13 +532,23 @@ impl<'a> Members<'a> {
             }
         };
         found.usable.reserve_exact(members.len());
+        let is_induced = hierarchy.types[0].record.origin == Origin::Induced;
         for member in members.iter() {
             let class = &hierarchy.types[member.owner].record;
             let record = &class.methods()[member.position];
             let place = MethodPlace::new(class, member.position);
             let method = self.found_method(searched, capture, member.owner, place)?;
             if accepts(record) {
-                found.add(class, record.flags, method, access);
+                if is_induced && method.depends_on_way() {
+                    // An intersection type has the method once for each type that it has for the
+                    // declaring interface (JLS 25 §4.9, §9.4.1).
+                    let (_, seen) = self.classes.seen(searched, member.owner)?;
+                    for way in seen.ways() {
+                        found.add(class, record.flags, method.on_way(seen, way), access);
+                    }
+                } else {
+                    found.add(class, record.flags, method, access);
+                }
             }
         }
         Ok(found)

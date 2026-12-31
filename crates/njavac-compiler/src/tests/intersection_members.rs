@@ -152,7 +152,7 @@ fn a_method_of_the_class_replaces_one_with_the_same_erased_signature() {
 }
 
 #[test]
-fn a_bound_that_names_its_own_variable_adds_no_members() {
+fn a_bound_that_names_its_own_variable_adds_no_members_to_a_class() {
     let (_root, library) = class_path(
         "interface Cmp = <T:{O}>{O}
            over({O}){S} = (TT;){S}
@@ -162,14 +162,10 @@ fn a_bound_that_names_its_own_variable_adds_no_members() {
            own()I
          class Raw : - Cmp
            raw()I
-         interface Mine : - Cmp = {O}LCmp<LMine;>;
-           mine(){S}
          class Gen : - Cmp = <X:{O}>{O}LCmp<LGen<TX;>;>;
            item(){O} = ()TX;
          interface Text : - Cmp = {O}LCmp<{S}>;
          interface Runs
-         class Late = <T::LCmp<TT;>;:LMine;>{O}
-           get()LCmp; = ()TT;
          class Fix : - Cmp = <X:{O}>{O}LCmp<LFix<*>;>;
          interface Items = <E:{O}>{O}
          class Listed : - Cmp Items = {O}LCmp<LListed;>;LItems<LItems<*>;>;
@@ -224,7 +220,6 @@ fn a_bound_that_names_its_own_variable_adds_no_members() {
            host()LHost; = ()LHost<+LListed;>;
            withRaw()LWithRaw; = ()LWithRaw<+LListed;>;
            raw()LSelf; = ()LSelf<+LRaw;>;
-           late()LLate; = ()LLate<*>;
            generic()LSelf; = ()LSelf<+LGen<{S}>;>;
            also()LAlso; = ()LAlso<+LOwn;>;
            ofArray()LOfArray; = ()LOfArray<+LOwn;>;
@@ -286,15 +281,6 @@ fn a_bound_that_names_its_own_variable_adds_no_members() {
                 "virtual Listed.me:()Ljava/lang/Object;",
                 "checkcast Listed",
                 "virtual Listed.listed:()I",
-            ],
-        ),
-        // The bound with the members is the last one, which only a class file can declare.
-        (
-            "u.late().get().me().mine();",
-            &[
-                "interface Cmp.me:()Ljava/lang/Object;",
-                "checkcast Mine",
-                "interface Mine.mine:()Ljava/lang/String;",
             ],
         ),
         // The value has the wrapper class, so it is unboxed.

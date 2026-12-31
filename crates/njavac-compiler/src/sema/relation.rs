@@ -180,8 +180,9 @@ pub(super) fn converts_unchecked(
 
 /// The bounds that give a value the type of a captured type variable (JLS 25 §4.4, §4.9): one that
 /// has the members of all, or several that an intersection type has. No intersection type can have
-/// two classes, or bounds that give one supertype different type arguments. One with an array is
-/// unsupported, and so is one with a wrapper class, because the value would be unboxed.
+/// two classes. Bounds that give one supertype different type arguments are unsupported, unless all
+/// are interfaces whose members are known. So is an array as one of several bounds, and a wrapper
+/// class, because the value would be unboxed.
 pub(super) fn bounds_of_value(
     classes: &ClassTable<'_>,
     capture: &Capture,
@@ -190,13 +191,20 @@ pub(super) fn bounds_of_value(
     let mut question = Question::new(classes);
     let written = question.written_bounds(capture, position)?;
     let bounds = question.least_bounds(&written)?;
+    let mut can_differ = false;
     if bounds.len() > 1 {
         // The result `T` of a method has all written bounds, and can be below the lower bound of
-        // another type variable. If one of these leads to more types than the class alone does, the
-        // class does not stand for the type variable.
+        // another type variable. If one of these leads to more types than the bounds alone do, the
+        // members of the bounds are not all that count.
         let has_more_types = written.iter().any(|&it| can_convert_unchecked(classes, it))
             || !Pairs::of_capture(classes, *capture).is_empty();
-        if !has_more_types {
+        if bounds.iter().all(|&it| is_interface_bound(classes, it)) {
+            // A bound that is a type variable has members that are not given here.
+            let mut direct = question.upper_bounds(capture, position).into_iter();
+            let is_variable =
+                |it: Result<SourceType, _>| it.is_ok_and(|it| it.is_of_type_variable());
+            can_differ = !has_more_types && !direct.any(is_variable);
+        } else if !has_more_types {
             for &own in &bounds {
                 if question.replaces_others(own, &bounds, (*capture, position))? {
                     return Ok(vec![own]);
@@ -218,12 +226,18 @@ pub(super) fn bounds_of_value(
     }
     for (at, &bound) in bounds.iter().enumerate() {
         for &other in &bounds[at + 1..] {
-            if !question.agree_on_supertypes([bound, other])?? {
+            if !question.agree_on_supertypes([bound, other])?? && !can_differ {
                 return Err(NoType::Unsupported.into());
             }
         }
     }
     Ok(bounds)
+}
+
+/// Whether the bound `ty` of a type variable is known to be an interface.
+fn is_interface_bound(classes: &ClassTable<'_>, ty: SourceType) -> bool {
+    let class = erased(classes, ty).ok().and_then(|it| class_of(it.ok()?));
+    !ty.is_array() && class.is_some_and(|it| is_interface(classes, it))
 }
 
 /// The erasures of the bounds of a captured type variable as they are written, with those of
@@ -1005,7 +1019,7 @@ impl<'c, 'l> Question<'c, 'l> {
     }
 
     /// Whether no generic class or interface is a supertype of both types with different type
-    /// arguments (JLS 25 §4.4).
+    /// arguments (JLS 25 §4.4). A type argument that is not known leaves this open.
     fn agree_on_supertypes(&mut self, [a, b]: [SourceType; 2]) -> Result<Certain, LibraryError> {
         let classes = self.classes;
         let (a_type, b_type) = (erased(classes, a)?, erased(classes, b)?);
@@ -1018,12 +1032,18 @@ impl<'c, 'l> Question<'c, 'l> {
         };
         let (a_types, b_types) = (classes.supertypes(a_class)?, classes.supertypes(b_class)?);
         let (a, b) = (class_use(a_class, a), class_use(b_class, b));
+        let mut agree = true;
         for (at, ty) in a_types.iter().enumerate() {
             let name = &ty.record.name;
             let Some(other_at) = b_types.iter().position(|it| it.record.name == *name) else {
                 continue;
             };
             if !classes.has_raw_type(classes.class_type(name)?)? {
+                continue;
+            }
+            let is_raw = |ty, at| Ok(classes.seen(ty, at)?.0 == View::Raw);
+            // A class has one raw type (JLS 25 §4.8).
+            if is_raw(a, at)? && is_raw(b, other_at)? {
                 continue;
             }
             let own = self.types_for_supertype(a, at)?;
@@ -1033,13 +1053,13 @@ impl<'c, 'l> Question<'c, 'l> {
                 Err(reason) => return Ok(Err(reason)),
             };
             for (a, b) in own.types().zip(others.types()) {
-                let is_equal = self.are_equal(a, b);
-                if is_equal != Ok(true) {
-                    return Ok(is_equal);
+                match self.are_equal(a, b) {
+                    Ok(is_equal) => agree &= is_equal,
+                    Err(reason) => return Ok(Err(reason)),
                 }
             }
         }
-        Ok(Ok(true))
+        Ok(Ok(agree))
     }
 
     /// The types that the capture of `from` gives the type parameters in scope in its supertype at

@@ -477,6 +477,10 @@ impl View {
     }
 }
 
+/// The position of one of several ways to a supertype that give different types.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Way(usize);
+
 /// How a type sees one of its supertypes.
 #[derive(Debug)]
 pub(crate) struct SeenSupertype {
@@ -484,6 +488,26 @@ pub(crate) struct SeenSupertype {
     /// The types for the type parameters in scope in the supertype, if it is not raw and all ways
     /// to it give the same.
     pub(crate) substitution: Result<Substitution, Unknown>,
+    /// The types for them on each way, if the class is one that an intersection type induces and
+    /// all ways are known to give different ones. The class then has each method of the supertype
+    /// once for each way.
+    ways: Vec<Substitution>,
+}
+
+impl SeenSupertype {
+    /// The ways for each of which the class has a method of the supertype once, if the types of
+    /// that name type parameters.
+    pub(crate) fn ways(&self) -> impl Iterator<Item = Way> {
+        (0..self.ways.len().max(1)).map(Way)
+    }
+
+    /// The types on `way`. The first one stands for the only types if there are no several ways.
+    pub(crate) fn on_way(&self, way: Way) -> Result<&Substitution, Unknown> {
+        match self.ways.get(way.0) {
+            Some(types) => Ok(types),
+            None => self.substitution.as_ref().map_err(|it| *it),
+        }
+    }
 }
 
 /// The different types that the class at the start of `types` has for each of `types` on the ways
@@ -537,6 +561,24 @@ fn certainly_differ(table: &TypeTable, ways: &[Link]) -> bool {
     })
 }
 
+/// The types on each of the `ways`, or none if two ways are not known to give different ones.
+fn different_types(table: &TypeTable, ways: &[Link]) -> Vec<Substitution> {
+    let mut different: Vec<Substitution> = Vec::with_capacity(ways.len());
+    for way in ways {
+        let Link::Typed(types) = way else {
+            return Vec::new();
+        };
+        if different
+            .iter()
+            .any(|it| it.equals(table, types) != Ok(false))
+        {
+            return Vec::new();
+        }
+        different.push(types.clone());
+    }
+    different
+}
+
 /// How a type of the class at the start of `types` sees each of `types`. It is raw if the class
 /// or one of its enclosing instances has type parameters and `has_arguments` does not hold.
 pub(super) fn views_of(
@@ -553,13 +595,23 @@ pub(super) fn views_of(
         });
         let view = views.reduce(View::merge);
         let view = view.expect("there is a way to each supertype");
+        let is_induced = types[0].record.origin == Origin::Induced;
+        let different = if is_induced && view == View::NotRaw && ways.len() > 1 {
+            different_types(table, &ways)
+        } else {
+            Vec::new()
+        };
         let substitution = match (view, &mut ways[..]) {
             (View::Undecided(reason), _) => Err(reason),
             (_, [Link::Typed(substitution)]) => Ok(std::mem::take(substitution)),
             (View::NotRaw, ways) if certainly_differ(table, ways) => Err(Unknown::Mismatch),
             (View::NotRaw | View::Raw, _) => Err(Unknown::TypeArguments),
         };
-        SeenSupertype { view, substitution }
+        SeenSupertype {
+            view,
+            substitution,
+            ways: different,
+        }
     };
     let itself = types[0].scope.named(&types[0].record, has_arguments);
     ways(table, types, itself).into_iter().map(seen).collect()

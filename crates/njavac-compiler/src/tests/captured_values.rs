@@ -305,7 +305,6 @@ const CLASSES: &str = "
       wrapped()LLefts; = ()LLefts<+{I}>;
       both()LBoth; = ()LBoth<*>;
       rec()LRec; = ()LRec<*>;
-      recInt()LRec; = ()LRec<+LCmp<{I}>;>;
       par()LPar; = ()LPar<**>;
       numPar()LNumPar; = ()LNumPar<*-{S}>;
       intPar()LIntPar; = ()LIntPar<*-{I}>;
@@ -672,9 +671,8 @@ fn a_value_without_one_type_is_refused() {
         &library,
         "a type without support in the result of method",
         &[
-            // The bounds are two classes, or one interface with different type arguments.
+            // The bounds are two classes.
             "u.numText().get();",
-            "u.recInt().get();",
             // One of several bounds is a wrapper class.
             "u.wrapped().get();",
         ],

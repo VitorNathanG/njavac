@@ -207,7 +207,8 @@ struct Seen<'t> {
 }
 
 /// The different types that a method has on the ways to its class. There is more than one
-/// only for class files that no source describes, and below raw types.
+/// only for class files that no source describes, below raw types, and in the class that an
+/// intersection type induces.
 #[derive(Clone, PartialEq, Eq)]
 struct Ways {
     first: MemberTypes,

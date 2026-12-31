@@ -426,17 +426,10 @@ pub(crate) fn least_upper_bound(
         let array = |it: UpperType| it.array(1).expect("a component is in an array");
         return Ok(bound.map(array));
     }
-    let shared = shared_supertypes(classes, &types)?;
-    let mut minimal = Vec::with_capacity(shared.len());
-    for &class in &shared {
-        let mut is_implied = false;
-        for &other in &shared {
-            is_implied |= other != class && is_class_subtype(classes, other, class)?;
-        }
-        if !is_implied {
-            let part = with_common_arguments(classes, UpperType::erased(class), &types)?;
-            minimal.push(part.as_class().expect("each supertype is a class"));
-        }
+    let mut minimal = Vec::new();
+    for class in minimal_classes(classes, &shared_supertypes(classes, &types)?)? {
+        let part = with_common_arguments(classes, UpperType::erased(class), &types)?;
+        minimal.push(part.as_class().expect("each supertype is a class"));
     }
     let intersection = intersection_of(classes, minimal);
     let class = intersection.class;
@@ -449,6 +442,24 @@ pub(crate) fn least_upper_bound(
     }
     let id = classes.add_intersection(intersection)?;
     Ok(Some(id.into()))
+}
+
+/// Each class or interface of `candidates` once that is no supertype of another one.
+fn minimal_classes(
+    classes: &ClassTable<'_>,
+    candidates: &[ClassType],
+) -> Result<Vec<ClassType>, LibraryError> {
+    let mut minimal = Vec::with_capacity(candidates.len());
+    for &class in candidates {
+        let mut is_implied = minimal.contains(&class);
+        for &other in candidates {
+            is_implied |= other != class && is_class_subtype(classes, other, class)?;
+        }
+        if !is_implied {
+            minimal.push(class);
+        }
+    }
+    Ok(minimal)
 }
 
 /// The intersection of the types `parts`, of which none is a supertype of another one and at most
@@ -467,8 +478,8 @@ pub(super) fn intersection_of(classes: &ClassTable<'_>, mut parts: Vec<ClassUse>
     }
 }
 
-/// The type of a conditional expression whose operands both have the type `ty`.
-/// The type arguments that the capture of `? super` gives are not known (JLS 25 §4.10.4, §15.25.3).
+/// The type of a conditional expression whose operands both have the type `ty`. The type arguments
+/// that the capture of `? super` gives are not known (JLS 25 §15.25.3).
 pub(super) fn type_of_two_values(
     classes: &ClassTable<'_>,
     ty: UpperType,
@@ -499,6 +510,42 @@ pub(super) fn type_of_two_values(
         interfaces: intersection.interfaces.iter().copied().map(part).collect(),
     })?;
     Ok(id.into())
+}
+
+/// The type of a conditional expression of which an operand has a type variable as its type, or an
+/// array of one, and both have values of the type `ty`. The types of the operands are different, so
+/// it has one part for each class of `ty` that is no supertype of another one, with type arguments
+/// that are not known (JLS 25 §4.10.4).
+pub(super) fn type_of_two_variables(
+    classes: &ClassTable<'_>,
+    ty: UpperType,
+) -> Result<UpperType, LibraryError> {
+    let hidden = || hidden_in(classes, [ty.ty()]);
+    let without_arguments = |it: TypeArguments| match it {
+        TypeArguments::Known(_) => TypeArguments::Given(hidden()),
+        TypeArguments::None | TypeArguments::Given(_) | TypeArguments::Perhaps(_) => it,
+    };
+    let Some((id, dims)) = ty.intersection() else {
+        return Ok(ty.with_arguments(without_arguments(ty.arguments())));
+    };
+    let parts: Vec<ClassUse> = classes.intersection(id).parts().collect();
+    let erased: Vec<ClassType> = parts.iter().map(|it| it.class).collect();
+    let mut minimal = Vec::new();
+    for class in minimal_classes(classes, &erased)? {
+        let part = parts.iter().find(|it| it.class == class);
+        let arguments = part.expect("the class is that of a part").arguments;
+        minimal.push(ClassUse {
+            class,
+            arguments: without_arguments(arguments),
+        });
+    }
+    let intersection = intersection_of(classes, minimal);
+    let of_values = if intersection.interfaces.is_empty() {
+        intersection.class.into()
+    } else {
+        classes.add_intersection(intersection)?.into()
+    };
+    Ok(UpperType::array(of_values, dims).expect("the operands have these dimensions"))
 }
 
 /// `ty`, which all `types` have as a supertype after erasure, as they see it: raw if each of them

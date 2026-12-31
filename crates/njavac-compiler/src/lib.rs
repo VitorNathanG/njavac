@@ -212,6 +212,7 @@ mod tests {
     mod inheritance;
     mod inner_class_names;
     mod inner_classes;
+    mod interface_bounds;
     mod interface_methods;
     mod interfaces;
     mod intersection_members;
