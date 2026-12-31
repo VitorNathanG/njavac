@@ -99,7 +99,7 @@ use library_member::{LibraryField, Parameter, erased_signature};
 use locals::LocalInfo;
 pub(crate) use locals::{LocalId, Locals};
 use member::{FoundField, Members};
-use relation::is_known_subtype;
+use relation::{is_known_subtype, written_erasures};
 use scope::{Scope, UnitScope};
 use statement_facts::StatementFacts;
 use subtyping::is_interface;
@@ -2112,7 +2112,13 @@ impl<'a> ClassContext<'a> {
     fn induced_class(&self, id: IntersectionId) -> Result<Arc<InducedClass>, LibraryError> {
         let classes = self.classes;
         let package = self.scope.access.package;
-        classes.induced_class(id, package, &|a, b| is_known_subtype(classes, a, b))
+        let erasure_of = |ty| {
+            let (capture, position) = classes.types().captured_variable(ty)?;
+            let bounds = written_erasures(classes, &capture, position).ok()?;
+            Some(bounds.first()?.ty())
+        };
+        let is_subtype = |a, b| is_known_subtype(classes, a, b);
+        classes.induced_class(id, package, &is_subtype, &erasure_of)
     }
 
     /// How a value of type `ty` selects a member (JLS 25 §6.6.2.1).

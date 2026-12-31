@@ -1,5 +1,5 @@
-//! The members of intersection types and of type variables with several bounds (JLS 25 §4.4, §4.9),
-//! and the classes that references to them name.
+//! The members of intersection types and of type variables (JLS 25 §4.4, §4.9), and the classes
+//! that references to them name.
 
 use super::MethodAnalyzer;
 use super::attribution::{Candidates, MethodCandidate, MethodQualifier};
@@ -14,7 +14,7 @@ use crate::sema::member::{Denied, Found, FoundField, undecided_methods};
 use crate::sema::relation::{member_bounds, written_erasures};
 use crate::sema::subtyping::{is_erased_subtype, is_interface};
 use crate::source_type::{
-    CaptureId, Certain, ClassType, ClassUse, IntersectionId, SourceType, UpperType,
+    CaptureId, Certain, ClassType, ClassUse, Intersection, IntersectionId, SourceType, UpperType,
 };
 use crate::types::Type;
 
@@ -49,6 +49,54 @@ struct VariableCall<'a, 'c> {
 }
 
 impl<'c> MethodAnalyzer<'_, 'c, '_> {
+    /// Leave out the methods that a value of the type `ty`, a type variable, does not have,
+    /// although `class`, which gives it its members, has them. The class that the bounds induce
+    /// extends `class` and inherits a concrete method rather than an `abstract` or `default` one of
+    /// which it has the signature or its erasure (JLS 25 §4.4, §4.9, §8.4.2, §8.4.8).
+    // Few values have such a type.
+    #[inline(never)]
+    pub(super) fn retain_inherited_methods(
+        &self,
+        ty: SourceType,
+        class: ClassUse,
+        candidates: &mut Candidates<'c>,
+        name: &Name,
+    ) -> SemaResult<()> {
+        let classes = self.class.classes;
+        let can_lose = |it: &MethodCandidate<'c>| {
+            let place = it.place();
+            place.declaring().is_interface() || place.method().is_abstract()
+        };
+        if !ty.is_of_type_variable()
+            || classes.upper(ty).as_class().is_none()
+            || is_interface(classes, class.class)
+            || !candidates.usable.iter().any(can_lose)
+        {
+            return Ok(());
+        }
+        let id = classes.add_intersection(Intersection {
+            class,
+            interfaces: Vec::new(),
+        })?;
+        let induced = self.class.induced_class(id)?;
+        let hierarchy = classes.hierarchy(induced.class)?;
+        let Ok(members) = hierarchy.methods(classes.types(), &name.text) else {
+            let message = format!(
+                "a call of method `{}` on a value whose type variable can lack a method of its \
+                 bound is unsupported",
+                name.text
+            );
+            return Err(Diagnostic::unsupported_semantic(name.span, message).into());
+        };
+        candidates.usable.retain(|it| {
+            members.iter().any(|member| {
+                let declaring = &hierarchy.types[member.owner].record;
+                MethodPlace::new(declaring, member.position) == it.place()
+            })
+        });
+        Ok(())
+    }
+
     /// Refuse a call on a value of the type `ty` if this is a captured type variable whose bounds
     /// can give the value other members than `candidates` (JLS 25 §4.4, §4.9, §8.4.8, §9.4.1).
     /// They were found in `searched`, the type of the value, which leaves out some bounds.

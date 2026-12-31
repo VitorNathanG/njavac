@@ -2493,7 +2493,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let access = self.method_access(qualifier)?;
         let mut candidates = self.method_candidates(searched, name, argument_count, access)?;
         if let MethodQualifier::Expression(ty) = qualifier {
+            // This compares also the methods that the value does not inherit with other bounds.
             self.require_same_members(ty, searched, &candidates, name, argument_count)?;
+            self.retain_inherited_methods(ty, searched, &mut candidates, name)?;
         }
         if let Some(id) = self.intersection_qualifier(qualifier) {
             self.retain_accessible_methods(id, &mut candidates, name, access)?;

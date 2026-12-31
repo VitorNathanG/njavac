@@ -285,9 +285,10 @@ pub(crate) struct InducedTypes {
     links: Vec<Link>,
     /// The names of the type parameters of the class with their erasures. Each stands for a type
     /// variable that the capture of a part has, because each selection of a member captures the
-    /// parts anew (JLS 25 §5.1.10).
+    /// parts anew (JLS 25 §5.1.10), or for one of another capture that is a type argument of a
+    /// part.
     pub(crate) parameters: Vec<(Arc<str>, SourceType)>,
-    /// For each type parameter the one of a part whose type variable it stands for.
+    /// For each type parameter the one of a part whose type it stands for.
     pub(crate) captured: Vec<CapturedParameter>,
     /// What a type parameter of a supertype can hide if the parts do not give its type.
     pub(crate) hidden: Hidden,
@@ -351,6 +352,7 @@ impl InducedTypes {
         parts: &[InducedPart<'_>],
         table: &TypeTable,
         is_subtype: &dyn Fn(SourceType, SourceType) -> bool,
+        erasure_of: &dyn Fn(SourceType) -> Option<SourceType>,
     ) -> Self {
         let mut induced = Self {
             class,
@@ -361,14 +363,31 @@ impl InducedTypes {
         };
         // It is in no type of the class.
         let id = CaptureId::Comparison(0);
+        let inner = captures_inside(table, parts, id);
+        // The type variables of other captures with the type parameters for them.
+        let mut others: Vec<(SourceType, SourceType)> = Vec::new();
         for (at, part) in parts.iter().enumerate() {
             let link = match part.view {
                 View::Raw => Link::Raw,
                 View::NotRaw if part.class.scope.missing.is_none() => {
                     let mut types = part.types(table, id);
                     for (position, ty) in types.types_mut().enumerate() {
-                        let captured = table.captured_variable(*ty);
-                        if captured.is_none_or(|(capture, _)| capture.id != id) {
+                        let Some((capture, _)) = table.captured_variable(*ty) else {
+                            continue;
+                        };
+                        if capture.id != id {
+                            if let Some((_, known)) = others.iter().find(|(it, _)| it == ty) {
+                                *ty = *known;
+                            } else if !inner.contains(&capture)
+                                && let Some(erasure) = erasure_of(*ty)
+                            {
+                                induced
+                                    .captured
+                                    .push(CapturedParameter { part: at, position });
+                                let parameter = induced.add_parameter(table, erasure);
+                                others.push((*ty, parameter));
+                                *ty = parameter;
+                            }
                             continue;
                         }
                         let erasure = part.erasure_in_class(table, position, is_subtype);
@@ -407,6 +426,23 @@ impl InducedTypes {
             erased,
         })
     }
+}
+
+/// The captures of which a type variable is inside a type argument of `parts`, or the element of an
+/// array there. A type parameter in place of the variable alone would then not equal it.
+fn captures_inside(table: &TypeTable, parts: &[InducedPart<'_>], id: CaptureId) -> Vec<Capture> {
+    let mut found = Vec::new();
+    for part in parts {
+        for ty in part.types(table, id).types() {
+            if let TypeArguments::Known(arguments) = ty.arguments() {
+                found.extend(table.captures_in(arguments));
+            }
+            if ty.is_array() {
+                found.extend(table.captured_variable(ty).map(|(capture, _)| capture));
+            }
+        }
+    }
+    found
 }
 
 /// How a class with the type parameters `own` in scope names a direct supertype with

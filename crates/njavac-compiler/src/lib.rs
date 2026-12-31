@@ -248,6 +248,7 @@ mod tests {
     mod thrown_types;
     mod type_equality;
     mod type_syntax;
+    mod uninherited_methods;
     mod units;
     mod unreachable_code;
 

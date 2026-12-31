@@ -1287,7 +1287,7 @@ public class InducedClassMembers {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and the program prints `I`.
 - Required `njavac` behavior: print `Object...`.
-- Current `njavac` status: with classes from class files, selects the method of `I`, too, as described in [Known Issues](KNOWN-ISSUES.md#values-whose-type-is-a-type-variable-of-a-capture).
+- Current `njavac` status: with classes from class files, selects `m(Object...)`, also with `class Box<X>`, verified by executed comparisons, compiler tests and `UninheritedMethodOfBound` in `corpus/divergences/`. A call that only the missing method fits returns `NJS0001`, while the reference compiler runs that method: `only("a", "b")` if `I` has `default String only(String... values)` and `C` has `String only(T value)`.
 
 #### `static` Method of an Interface Selected on a Value of a Type Variable (JLS 25 §4.4, §4.9, §9.4.1, §15.12.2)
 
@@ -3327,7 +3327,7 @@ public class AbstractBesideConcrete {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and the program prints `String[]`.
 - Required `njavac` behavior: print `Object...`.
-- Current `njavac` status: with `G` from a class file, the call on a subclass of `G<String>` selects `m(Object...)`, verified by an executed comparison.
+- Current `njavac` status: with `G` from a class file, the call on a subclass of `G<String>` selects `m(Object...)`, and so does one on the value of a `Box<? extends G<String>>` with `class Box<X>`, for which the reference compiler also prints `String[]`, verified by executed comparisons.
 
 #### `super.m()` Runs a Method That the Superclass Does Not Inherit (JLS 25 §8.2, §15.12.2)
 

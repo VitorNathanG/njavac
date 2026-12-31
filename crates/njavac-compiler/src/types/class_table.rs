@@ -234,12 +234,14 @@ impl<'l> ClassTable<'l> {
 
     /// The class or interface that the intersection type induces in `package` (JLS 25 §4.9). It has
     /// the parts as its direct supertypes and declares nothing. No name finds it. `is_subtype`
-    /// tells whether it is known that one erased type is a subtype of another one.
+    /// tells whether it is known that one erased type is a subtype of another one, and `erasure_of`
+    /// the erasure of the type variable of a capture if it is known.
     pub(crate) fn induced_class(
         &self,
         id: IntersectionId,
         package: &str,
         is_subtype: &dyn Fn(SourceType, SourceType) -> bool,
+        erasure_of: &dyn Fn(SourceType) -> Option<SourceType>,
     ) -> Result<Arc<InducedClass>, LibraryError> {
         let key = (id, package.to_owned());
         if let Some(known) = self.induced.borrow().get(&key) {
@@ -251,7 +253,7 @@ impl<'l> ClassTable<'l> {
         // No class has such a name (JVMS 25 §4.2.2).
         let name = join_package(package, ";");
         let class = self.types.add_unnamed_class(&name);
-        let induced = InducedTypes::of(class, &parts, &self.types, is_subtype);
+        let induced = InducedTypes::of(class, &parts, &self.types, is_subtype, erasure_of);
         let parameters = induced.parameters.iter().map(|(name, erased)| {
             let bound = erased_type(self, erased.erasure(self));
             TypeParameter {
@@ -288,7 +290,8 @@ impl<'l> ClassTable<'l> {
     }
 
     /// The type in which an expression of the intersection type selects members: `induced`, the
-    /// class that it induces, with the type variables of a new capture of each part.
+    /// class that it induces, with the type variables of a new capture of each part, and those of
+    /// other captures that are type arguments of the parts.
     pub(crate) fn induced_type(
         &self,
         id: IntersectionId,
@@ -1160,7 +1163,8 @@ mod tests {
                 class: ClassUse::erased(ClassType::Object),
                 interfaces: vec![captured, ClassUse::erased(class(other))],
             });
-            let induced = classes.induced_class(intersection.unwrap(), "p", &|a, b| a == b);
+            let induced =
+                classes.induced_class(intersection.unwrap(), "p", &|a, b| a == b, &|_| None);
             let induced = induced.unwrap().class;
             assert_eq!(induced.internal_name(&classes), "p/;");
             let types = classes.supertypes(induced).unwrap();

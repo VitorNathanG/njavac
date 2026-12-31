@@ -18,7 +18,7 @@ pub(crate) use class_table::{CodeContext, LocalScope, Parents, SurroundingClass}
 #[derive(Debug)]
 pub(crate) struct InducedClass {
     pub(crate) class: ClassType,
-    /// For each of its type parameters the one of a part whose type variable it stands for.
+    /// For each of its type parameters the one of a part whose type it stands for.
     captured: Vec<CapturedParameter>,
     /// What a type parameter of a supertype can hide if the parts do not give its type.
     hidden: Hidden,
