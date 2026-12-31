@@ -628,6 +628,13 @@ impl<'c, 'l> Search<'c, 'l> {
     }
 }
 
+/// Whether an unchecked conversion can lead from the raw type of the bound `ty` to a subtype of it
+/// with other type arguments (JLS 25 §5.1.9, §5.3): it is raw or has a wildcard, or its class file
+/// or type arguments do not tell.
+pub(super) fn can_convert_unchecked(classes: &ClassTable<'_>, ty: SourceType) -> bool {
+    own_view(classes, ty) != View::NotRaw || can_have_own_wildcard(classes, ty)
+}
+
 /// Whether `ty`, or the type of its elements, is raw. Without type arguments, this is not known
 /// without the class file.
 fn own_view(classes: &ClassTable<'_>, ty: SourceType) -> View {
@@ -1040,8 +1047,7 @@ impl Pairs {
                 // bound and after one with a wildcard, without the types between the bounds.
                 let is_within = self.is_own_subtype(classes, lower, bound);
                 let is_same = lower == bound && bound.arguments() == TypeArguments::None;
-                let is_before_raw = own_view(classes, bound) != View::NotRaw
-                    || can_have_own_wildcard(classes, bound);
+                let is_before_raw = can_convert_unchecked(classes, bound);
                 if is_within == Ok(true) && (is_same || !is_before_raw) {
                     continue;
                 }

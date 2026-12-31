@@ -43,6 +43,7 @@ const CLASSES: &str = "
       farther()LIn; = ()LIn<[LSub;+[LRun;>;
       objects()LIn; = ()LIn<{O}+[{S}>;
       crossed()LIn; = ()LIn<[LRun;+[Ljava/lang/Number;>;
+      crossedInts()LIn; = ()LIn<LRun;+[I>;
       copied()LCopied; = ()LCopied<+[I>;
       same()LSame; = ()LSame<{S}>;
       cloneables()LIn; = ()LIn<[I+Ljava/lang/Cloneable;>;
@@ -281,6 +282,10 @@ fn unsupported_uses_are_refused() {
     let (_root, library) = library();
     for (code, message) in [
         ("u.crossed().get();", "a type without support in the result"),
+        (
+            "u.crossedInts().get();",
+            "a type without support in the result",
+        ),
         (
             "Object o = u.hidden().get();",
             "inaccessible type `p.Hidden[]`",

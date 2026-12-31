@@ -5,7 +5,7 @@ mod call_types;
 pub(super) use self::call_types::{
     CallTypes, can_be_below_lower_bound, hidden_in, permits_other_classes,
 };
-use self::call_types::{Mark, Pairs, Search, known_erasure};
+use self::call_types::{Mark, Pairs, Search, can_convert_unchecked, known_erasure};
 use super::library_member::{NoType, TypeError};
 use super::subtyping::{class_of, is_interface, is_reference_subtype, parts, unboxed_type};
 use crate::library::{
@@ -188,11 +188,20 @@ pub(super) fn bounds_of_value(
     position: usize,
 ) -> Result<Vec<SourceType>, TypeError> {
     let mut question = Question::new(classes);
-    let bounds = question.least_bounds(capture, position)?;
+    let written = question.written_bounds(capture, position)?;
+    let bounds = question.least_bounds(&written)?;
     if bounds.len() > 1 {
-        for &own in &bounds {
-            if question.replaces_others(own, &bounds, (*capture, position))? {
-                return Ok(vec![own]);
+        // The result `T` of a method has all written bounds, and can be below the lower bound of
+        // another type variable. If one of these leads to more types than the class alone does, the
+        // class does not stand for the type variable.
+        let captured = SourceType::Class(capture.class, TypeArguments::Known(capture.arguments));
+        let has_more_types = written.iter().any(|&it| can_convert_unchecked(classes, it))
+            || hidden_in(classes, [captured]) != Hidden::Nothing;
+        if !has_more_types {
+            for &own in &bounds {
+                if question.replaces_others(own, &bounds, (*capture, position))? {
+                    return Ok(vec![own]);
+                }
             }
         }
         let mut classes_among = 0;
@@ -924,15 +933,10 @@ impl<'c, 'l> Question<'c, 'l> {
         Ok(written)
     }
 
-    /// The upper bounds of a captured type variable without those of which another one is a
-    /// subtype.
-    fn least_bounds(
-        &mut self,
-        capture: &Capture,
-        position: usize,
-    ) -> Result<Vec<SourceType>, Unknown> {
+    /// The bounds in `written` without those of which another one is a subtype.
+    fn least_bounds(&mut self, written: &[SourceType]) -> Result<Vec<SourceType>, Unknown> {
         let mut least: Vec<SourceType> = Vec::new();
-        for bound in self.written_bounds(capture, position)? {
+        for &bound in written {
             let mut is_needed = true;
             for &known in &least {
                 is_needed &= !self.is_subtype(known, bound)?;

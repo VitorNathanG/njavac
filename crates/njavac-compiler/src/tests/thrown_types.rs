@@ -417,6 +417,50 @@ fn an_exception_that_is_not_known_has_a_bound() {
 }
 
 #[test]
+fn a_type_that_is_not_known_can_be_below_a_lower_bound() {
+    // A value of the type `T` has no type, because one of its several bounds has a wildcard.
+    // Through the lower bound `Own` of `U`, `T` is a subtype of `U`, so that a call can throw it.
+    let (_root, library) = class_path(
+        "interface Set = <E:{O}>{O}
+         class Own : java/io/IOException Set = Ljava/io/IOException;LSet<LOwn;>;
+         interface P = <X:Ljava/io/IOException;>{O}
+           abstract m()V throws java/io/IOException = ()V^TX;
+         interface Q = <X:LLate;>{O}
+           abstract m()V throws Late = ()V^TX;
+         class Late : java/lang/Exception
+         abstract class Both : - P Q = <T:Ljava/io/IOException;:LSet<TT;>;:LMark<*>;U:LLate;>{O}LP<TT;>;LQ<TU;>;
+         interface Mark = <E:{O}>{O}
+         interface Any = <X:Ljava/lang/Exception;>{O}
+           abstract m()V throws java/lang/Exception = ()V^TX;
+         abstract class Wide : - Any Q = <T:Ljava/io/IOException;:LSet<TT;>;:LMark<*>;U:LLate;>{O}LAny<TT;>;LQ<TU;>;
+         class V
+           wide()LWide; = ()LWide<+LOwn;-LOwn;>;
+           low()LBoth; = ()LBoth<+LOwn;-LOwn;>;
+           free()LBoth; = ()LBoth<+LOwn;*>;",
+    );
+    let method = |code: &str| format!("class X {{ void f(V v) {code} }}");
+    let unreported = "an exception of an unknown type";
+    let undecided = "a thrown type is not known";
+    for (code, expected) in [
+        ("throws java.io.IOException { v.low().m(); }", unreported),
+        ("throws Late { v.low().m(); }", unreported),
+        // The declared class `Exception` is above `Late`, but `T` need not be a `Late`.
+        ("throws Late { v.wide().m(); }", unreported),
+        (
+            "{ try { v.low().m(); } catch (java.io.IOException e) { } catch (Exception e) { } }",
+            undecided,
+        ),
+    ] {
+        let (code, message) = refusal(&library, &method(code));
+        assert_eq!(code, UnsupportedSemantic, "{message}");
+        assert!(message.contains(expected), "{message}");
+    }
+    check(&library, &method("throws Exception { v.low().m(); }"), None);
+    // Without a lower bound, no class is a subtype of both.
+    check(&library, &method("{ v.free().m(); }"), None);
+}
+
+#[test]
 fn a_catch_clause_is_reachable_below_or_above_the_thrown_type() {
     let (_root, library) = class_path(
         "class Late : java/lang/Exception

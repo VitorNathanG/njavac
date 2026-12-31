@@ -2,7 +2,7 @@
 //! exceptions are checked, and which a clause permits (§11.1.1, §11.2).
 
 use super::library_member::{MemberView, record_bounds, record_lower_bound, type_or_reason};
-use super::relation::CallTypes;
+use super::relation::{CallTypes, hidden_in};
 use super::scope::Scope;
 use super::subtyping::{is_class_subtype, is_reference_subtype};
 use crate::ast::ClassTypeSyntax;
@@ -11,7 +11,7 @@ use crate::library::{
     GenericType, JAVA_LANG_THROWABLE, LibraryError, MethodPlace, MethodRecord, Supertype, View,
 };
 use crate::source_type::{
-    CaptureId, Certain, ClassType, ClassUse, SourceType, UpperType, known_if,
+    CaptureId, Certain, ClassType, ClassUse, Hidden, SourceType, Unknown, UpperType, known_if,
 };
 use crate::types::{ClassTable, Type};
 use std::iter;
@@ -232,13 +232,14 @@ pub(super) fn exceptions_of_call(
     };
     let capture = view.capture().into_iter().collect();
     let call = CallTypes::new(classes, None, capture, iter::empty());
+    let hidden = hidden_in(classes, [receiver.into()]);
     let mut thrown = Vec::new();
     for (position, clause) in types.iter().enumerate() {
         for &exception in clause {
             let mut found = vec![exception.thrown()];
             for (other, clause) in types.iter().enumerate() {
                 if other != position {
-                    found = below_clause(&call, exception.ty, &found, clause)?;
+                    found = below_clause(&call, hidden, exception.ty, &found, clause)?;
                 }
             }
             thrown.append(&mut found);
@@ -251,6 +252,7 @@ pub(super) fn exceptions_of_call(
 /// `thrown` has one exception of the type `ty`, or several that an open type can be.
 fn below_clause(
     call: &CallTypes<'_, '_>,
+    hidden: Hidden,
     ty: Option<SourceType>,
     thrown: &[Thrown],
     clause: &[Exception],
@@ -260,7 +262,7 @@ fn below_clause(
         let mut possible = Vec::new();
         let mut is_permitted = false;
         for &other in clause {
-            match is_below(call, ty, exception.class, other)? {
+            match is_below(call, hidden, ty, exception.class, other)? {
                 Ok(true) => is_permitted = true,
                 Err(_) => possible.push(Thrown::perhaps(exception.class)),
                 // An open type can be the class of the other one or a subclass of that.
@@ -274,17 +276,22 @@ fn below_clause(
             }
         }
         if is_permitted {
-            found.push(exception);
-        } else {
-            found.append(&mut possible);
+            possible = vec![exception];
+        }
+        for exception in possible {
+            if !found.contains(&exception) {
+                found.push(exception);
+            }
         }
     }
     Ok(found)
 }
 
 /// Whether the type `ty`, or an open type with the bound `class`, is a subtype of that of `other`.
+/// The type arguments of the receiver have `hidden`.
 fn is_below(
     call: &CallTypes<'_, '_>,
+    hidden: Hidden,
     ty: Option<SourceType>,
     class: SourceType,
     other: Exception,
@@ -293,7 +300,10 @@ fn is_below(
         return Ok(call.relation(ty, other)?.is_subtype());
     }
     if !is_subclass(call.classes(), class, other.class)? {
-        return Ok(Ok(false));
+        return Ok(match hidden {
+            Hidden::Nothing => Ok(false),
+            Hidden::LowerBound => Err(Unknown::LowerBound),
+        });
     }
     // An open type or a type variable can be a subtype of its bound that is not above this one.
     let is_class = other.ty.is_some_and(|it| !it.is_of_type_variable());

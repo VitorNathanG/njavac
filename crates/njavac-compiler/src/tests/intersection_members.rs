@@ -170,6 +170,24 @@ fn a_bound_that_names_its_own_variable_adds_no_members() {
          interface Runs
          class Late = <T::LCmp<TT;>;:LMine;>{O}
            get()LCmp; = ()TT;
+         class Fix : - Cmp = <X:{O}>{O}LCmp<LFix<*>;>;
+         interface Items = <E:{O}>{O}
+         class Listed : - Cmp Items = {O}LCmp<LListed;>;LItems<LItems<*>;>;
+           listed()I
+         class WithExact = <T::LCmp<TT;>;:LItems<LItems<*>;>;>{O}
+           get()LCmp; = ()TT;
+         class WithAny = <T::LCmp<TT;>;:LItems<*>;>{O}
+           get()LCmp; = ()TT;
+         class Beside = <T::LCmp<TT;>;U::LCmp<LOwn;>;>{O}
+           get()LCmp; = ()TT;
+         class WithItems = <T::LCmp<TT;>;U::LItems<*>;>{O}
+           get()LCmp; = ()TT;
+         class Keeper = <S:{O}U::LItems<{S}>;>{O}
+           kept()LBeside; = ()LBeside<+TS;*>;
+         class Host = <S::LItems<*>;>{O}
+           held()LSelf; = ()LSelf<+TS;>;
+         class WithRaw = <T::LCmp<TT;>;:LItems;>{O}
+           get()LCmp; = ()TT;
          class Self = <T::LCmp<TT;>;>{O}
            get()LCmp; = ()TT;
            all()[LCmp; = ()[TT;
@@ -192,6 +210,14 @@ fn a_bound_that_names_its_own_variable_adds_no_members() {
            get()LCmp; = ()TT;
          class Use
            own()LSelf; = ()LSelf<+LOwn;>;
+           fix()LSelf; = ()LSelf<+LFix<*>;>;
+           withExact()LWithExact; = ()LWithExact<+LListed;>;
+           withAny()LWithAny; = ()LWithAny<+LListed;>;
+           beside()LBeside; = ()LBeside<+LOwn;-LOwn;>;
+           withItems()LWithItems; = ()LWithItems<+LListed;-LListed;>;
+           keeper()LKeeper; = ()LKeeper<+LOwn;-LOwn;>;
+           host()LHost; = ()LHost<+LListed;>;
+           withRaw()LWithRaw; = ()LWithRaw<+LListed;>;
            raw()LSelf; = ()LSelf<+LRaw;>;
            late()LLate; = ()LLate<*>;
            generic()LSelf; = ()LSelf<+LGen<{S}>;>;
@@ -235,6 +261,26 @@ fn a_bound_that_names_its_own_variable_adds_no_members() {
                 "virtual Gen.item:()Ljava/lang/Object;",
                 "checkcast java/lang/String",
                 "virtual java/lang/String.length:()I",
+            ],
+        ),
+        // The other type variable is above the class, but the class is a subtype of its bound, too.
+        (
+            "u.beside().get().me().own();",
+            &[
+                "checkcast Own",
+                "virtual Own.me:()Ljava/lang/Object;",
+                "checkcast Own",
+                "virtual Own.own:()I",
+            ],
+        ),
+        // The class is a subtype of a third bound without a wildcard.
+        (
+            "u.withExact().get().me().listed();",
+            &[
+                "checkcast Listed",
+                "virtual Listed.me:()Ljava/lang/Object;",
+                "checkcast Listed",
+                "virtual Listed.listed:()I",
             ],
         ),
         // The bound with the members is the last one, which only a class file can declare.
@@ -297,6 +343,41 @@ fn a_bound_that_names_its_own_variable_adds_no_members() {
         // The second type argument is another class.
         (
             "u.wrong().get();",
+            UnsupportedSemantic,
+            "a type without support",
+        ),
+        // The result `T` of `me()` converts to a `Fix<String>`, but a `Fix<?>` does not.
+        (
+            "u.fix().get();",
+            UnsupportedSemantic,
+            "a type without support",
+        ),
+        // It converts to an `Items<String>`, too, which a `Listed` does not.
+        (
+            "u.withAny().get();",
+            UnsupportedSemantic,
+            "a type without support",
+        ),
+        // Through the lower bound `Listed` of the other type variable, `T` is an `Items<?>`.
+        (
+            "u.withItems().get();",
+            UnsupportedSemantic,
+            "a type without support",
+        ),
+        // The lower bound is in the capture of the type that has the method.
+        (
+            "u.keeper().kept().get();",
+            UnsupportedSemantic,
+            "a type without support",
+        ),
+        // The bound with the wildcard is that of another type variable.
+        (
+            "u.host().held().get();",
+            UnsupportedSemantic,
+            "a type without support",
+        ),
+        (
+            "u.withRaw().get();",
             UnsupportedSemantic,
             "a type without support",
         ),
