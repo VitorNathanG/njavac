@@ -682,9 +682,7 @@ impl Parser {
     }
 
     fn is_switch_pattern_label(&self) -> bool {
-        let has_annotation =
-            matches!(self.peek(), TokenKind::Final) && matches!(self.peek_kind(1), TokenKind::At);
-        has_annotation || TypeLookahead::new(&self.tokens, self.pos).match_switch_pattern_label()
+        TypeLookahead::new(&self.tokens, self.pos).match_switch_pattern_label()
     }
 
     /// Whether `null` or `null, default` and a separator follow.

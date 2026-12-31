@@ -169,7 +169,7 @@ class Account {
 
 - `@Override`, `@Override()`, and `@java.lang.Override` can stand before, between, and after the keywords of a method. The method must override one of a supertype. In an interface, the `public` methods of `Object` count too, so the annotation is right on `hashCode()` and wrong on `clone()` (JLS 25 §9.6.4.4). A method that overrides nothing, a `static` method, and a repeated annotation (§9.7.5) return `NJS0001`. The class file does not contain the annotation.
 - The name is resolved as that of a type, so a class `Override` of the source hides the one of `java.lang` and is refused as an annotation (`NJS0001`).
-- Another annotation on a method returns `NJS1001`. Annotations on other declarations and on types, annotations with elements, and `@interface` return `NJP1001`.
+- Another annotation on a method returns `NJS1001`. Annotations on other declarations and on types, annotations with elements, and `@interface` return `NJP1001`. So does a statement that starts with an annotation. Method references and lambdas return `NJP0001`, also with an annotated type.
 
 ## Member Classes
 

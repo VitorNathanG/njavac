@@ -195,13 +195,6 @@ impl Parser {
     //          | primitive_type ('[' ']')* '.' 'class' | 'void' '.' 'class'
     // where '.' follows 'super'
     fn primary(&mut self) -> CompileResult<ExprId> {
-        // The parser stops before an `@`, so that the error can tell what is unsupported.
-        if matches!(self.peek(), TokenKind::At) {
-            return Err(Diagnostic::parse(
-                self.span(),
-                "expected an expression, found `@`",
-            ));
-        }
         let token = self.bump();
         let anchor = token.anchor();
         let expr = match token.kind {
@@ -422,6 +415,7 @@ impl Parser {
         }
         let anchor = self.anchor();
         self.bump();
+        self.refuse_annotation()?;
         let name = self.expect_name()?;
         check_type_name(&name)?;
         let class = ClassTypeSyntax {
@@ -515,6 +509,7 @@ impl Parser {
             }
             base => base,
         };
+        self.refuse_annotated_brackets()?;
         if !matches!(self.peek(), TokenKind::LBracket) {
             return Err(self.missing(&TokenKind::LBracket));
         }

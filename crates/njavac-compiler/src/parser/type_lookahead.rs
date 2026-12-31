@@ -78,8 +78,64 @@ impl<'a> TypeLookahead<'a> {
         }
     }
 
+    /// Skip the annotations that start here. Return whether there is one.
+    fn skip_annotations(&mut self) -> bool {
+        let start = self.pos;
+        while matches!(self.peek(), Some(TokenKind::At))
+            && matches!(self.peek_next_raw(), Some(TokenKind::Ident(_)))
+        {
+            self.bump();
+            self.bump();
+            while matches!(self.peek(), Some(TokenKind::Dot))
+                && matches!(self.peek_next_raw(), Some(TokenKind::Ident(_)))
+            {
+                self.bump();
+                self.bump();
+            }
+            if matches!(self.peek(), Some(TokenKind::LParen)) {
+                self.skip_parentheses();
+            }
+        }
+        self.pos > start
+    }
+
+    /// Skip a `(` and all tokens up to its `)`.
+    fn skip_parentheses(&mut self) {
+        let mut depth = 0usize;
+        loop {
+            match self.peek() {
+                Some(TokenKind::LParen) => depth += 1,
+                Some(TokenKind::RParen) => depth -= 1,
+                None | Some(TokenKind::Eof) => return,
+                _ => {}
+            }
+            self.bump();
+            if depth == 0 {
+                return;
+            }
+        }
+    }
+
+    /// Skip `final` and annotations before the type of a variable. Return whether there is one.
+    fn skip_variable_modifiers(&mut self) -> bool {
+        let start = self.pos;
+        self.skip_annotations();
+        if matches!(self.peek(), Some(TokenKind::Final)) {
+            self.bump();
+            self.skip_annotations();
+        }
+        self.pos > start
+    }
+
+    /// Match annotations and the `[` or `...` that they belong to.
+    pub(super) fn match_annotated_brackets(&mut self) -> bool {
+        self.skip_annotations()
+            && matches!(self.peek(), Some(TokenKind::LBracket | TokenKind::Ellipsis))
+    }
+
     /// Match a type (JLS 25 §4.1).
     fn match_type(&mut self) -> Option<TypeShape> {
+        self.skip_annotations();
         let is_primitive = self.peek().is_some_and(is_primitive_type);
         let has_valid_names = if is_primitive {
             self.bump();
@@ -97,14 +153,19 @@ impl<'a> TypeLookahead<'a> {
     /// Match `[]` pairs and return their number.
     fn match_array_dims(&mut self) -> usize {
         let mut dims = 0;
-        while matches!(self.peek(), Some(TokenKind::LBracket))
-            && matches!(self.peek_next_raw(), Some(TokenKind::RBracket))
-        {
+        loop {
+            let start = self.pos;
+            self.skip_annotations();
+            if !matches!(self.peek(), Some(TokenKind::LBracket))
+                || !matches!(self.peek_next_raw(), Some(TokenKind::RBracket))
+            {
+                self.pos = start;
+                return dims;
+            }
             self.bump();
             self.bump();
             dims += 1;
         }
-        dims
     }
 
     /// Match a class or interface type. Return whether its identifiers can name types.
@@ -112,6 +173,7 @@ impl<'a> TypeLookahead<'a> {
         let mut has_valid_names = true;
         let mut has_arguments = false;
         loop {
+            self.skip_annotations();
             let Some(TokenKind::Ident(name)) = self.peek() else {
                 return None;
             };
@@ -147,6 +209,7 @@ impl<'a> TypeLookahead<'a> {
     }
 
     fn match_type_argument(&mut self) -> bool {
+        self.skip_annotations();
         if matches!(self.peek(), Some(TokenKind::Question)) {
             self.bump();
             if matches!(self.peek(), Some(TokenKind::Extends | TokenKind::Super)) {
@@ -162,7 +225,7 @@ impl<'a> TypeLookahead<'a> {
     /// Whether a local variable declaration starts here. Its type can have a name that is not
     /// valid, which is an error of the declaration.
     pub(super) fn match_local_declaration(&mut self) -> bool {
-        if matches!(self.peek(), Some(TokenKind::Final)) {
+        if self.skip_variable_modifiers() {
             return true;
         }
         let Some(ty) = self.match_type() else {
@@ -210,9 +273,7 @@ impl<'a> TypeLookahead<'a> {
     }
 
     pub(super) fn match_enhanced_for_header(&mut self) -> bool {
-        if matches!(self.peek(), Some(TokenKind::Final)) {
-            self.bump();
-        }
+        self.skip_variable_modifiers();
         if matches!(self.peek(), Some(TokenKind::Ident(s)) if s == "var")
             && !matches!(self.peek_next_raw(), Some(TokenKind::Dot))
         {
@@ -283,12 +344,7 @@ impl<'a> TypeLookahead<'a> {
             self.bump();
             return true;
         }
-        let has_final = if matches!(self.peek(), Some(TokenKind::Final)) {
-            self.bump();
-            true
-        } else {
-            false
-        };
+        let has_modifier = self.skip_variable_modifiers();
         if context == PatternContext::Component
             && matches!(self.peek(), Some(TokenKind::Ident(s)) if s == "var")
             && !matches!(self.peek_next_raw(), Some(TokenKind::Dot))
@@ -299,7 +355,7 @@ impl<'a> TypeLookahead<'a> {
         let Some(ty) = self.match_type().filter(|it| it.has_valid_names) else {
             return false;
         };
-        if !has_final
+        if !has_modifier
             && !ty.is_primitive
             && ty.dims == 0
             && matches!(self.peek(), Some(TokenKind::LParen))

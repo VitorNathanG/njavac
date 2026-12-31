@@ -30,10 +30,11 @@ use crate::ast::{
     Program, QualifiedName, ReturnTypeSyntax, Stmt, StmtKind, TypeBase, TypeSyntax, Unit, VarInit,
     Visibility, validate_constructor_modifiers, validate_no_duplicate_or_conflicting_access,
 };
-use crate::diagnostic::{CompileResult, Diagnostic, DiagnosticCode, UnitDiagnostic};
+use crate::diagnostic::{CompileResult, Diagnostic, UnitDiagnostic};
 use crate::lexer::{Token, TokenKind};
 use crate::primitive::PrimitiveType;
 use crate::span::{Anchor, Span};
+use type_lookahead::TypeLookahead;
 
 const UNSUPPORTED_MODIFIER: &str = "`sealed`, `non-sealed`, and `strictfp` types are unsupported";
 const UNSUPPORTED_ANNOTATION: &str = "an annotation is supported only on a method";
@@ -56,7 +57,6 @@ pub fn parse(units: Vec<Vec<Token>>) -> Result<Program, UnitDiagnostic> {
         parser.tokens = tokens;
         parser.pos = 0;
         let parsed = parser.compilation_unit();
-        let parsed = parsed.map_err(|error| parser.unsupported_annotation(error));
         parsed_units.push(parsed.map_err(|diagnostic| diagnostic.in_unit(unit))?);
     }
     Ok(Program {
@@ -168,16 +168,26 @@ impl Parser {
         Diagnostic::parse(span, format!("expected {expected}, found {}", self.peek()))
     }
 
-    /// The refusal of an annotation in place of `error`, if that is about an `@`, at which the
-    /// parser then stopped.
-    fn unsupported_annotation(&self, error: Diagnostic) -> Diagnostic {
-        let is_about_annotation = matches!(self.peek(), TokenKind::At)
-            && (error.span == self.span() || error.span == self.missing(TokenKind::At).span);
-        if error.code != DiagnosticCode::ParseError || !is_about_annotation {
-            return error;
+    /// Refuse an annotation at a place where Java permits one.
+    fn refuse_annotation(&self) -> CompileResult<()> {
+        if matches!(self.peek(), TokenKind::At) && matches!(self.peek_kind(1), TokenKind::Ident(_))
+        {
+            return Err(self.unsupported_annotation());
         }
-        let message = format!("{}; {UNSUPPORTED_ANNOTATION}", error.message);
-        Diagnostic::unsupported_syntax(self.span(), message)
+        Ok(())
+    }
+
+    /// Refuse annotations before `[` or `...`. Others can belong to the next member of a class
+    /// after a missing `;`.
+    fn refuse_annotated_brackets(&self) -> CompileResult<()> {
+        if TypeLookahead::new(&self.tokens, self.pos).match_annotated_brackets() {
+            return Err(self.unsupported_annotation());
+        }
+        Ok(())
+    }
+
+    fn unsupported_annotation(&self) -> Diagnostic {
+        Diagnostic::unsupported_syntax(self.span(), UNSUPPORTED_ANNOTATION)
     }
 
     /// Consume an identifier as a source-level name occurrence.
@@ -486,9 +496,13 @@ impl Parser {
                 let span = self.span();
                 self.bump();
                 keywords.push(Modifier { kind, span });
-            } else if matches!(self.peek(), TokenKind::At)
-                && !matches!(self.peek_kind(1), TokenKind::Interface)
-            {
+            } else if matches!(self.peek(), TokenKind::At) {
+                if matches!(self.peek_kind(1), TokenKind::Interface) {
+                    return Err(Diagnostic::unsupported_syntax(
+                        self.span(),
+                        "annotation interfaces are unsupported",
+                    ));
+                }
                 annotations.push(self.annotation()?);
             } else {
                 break;
@@ -644,6 +658,7 @@ impl Parser {
             let params = self.params()?;
             self.expect(&TokenKind::RParen)?;
 
+            self.refuse_annotated_brackets()?;
             if matches!(self.peek(), TokenKind::LBracket) {
                 let ReturnTypeSyntax::Type(ty) = &mut return_type else {
                     return Err(Diagnostic::parse(
@@ -824,6 +839,7 @@ impl Parser {
     }
 
     fn class_type(&mut self) -> CompileResult<ClassTypeSyntax> {
+        self.refuse_annotation()?;
         let start = self.span();
         if !matches!(self.peek(), TokenKind::Ident(_)) {
             return Err(Diagnostic::parse(
@@ -831,26 +847,35 @@ impl Parser {
                 format!("expected a type, found {}", self.peek()),
             ));
         }
-        let first = self.expect_name()?;
-        let name = self.qualified_name(first)?;
-        check_type_name(&name.name)?;
+        let mut qualifier = Vec::new();
+        let mut name = self.expect_name()?;
+        while matches!(self.peek(), TokenKind::Dot) {
+            self.bump();
+            self.refuse_annotation()?;
+            qualifier.push(std::mem::replace(&mut name, self.expect_name()?));
+        }
+        check_type_name(&name)?;
         if matches!(self.peek(), TokenKind::Lt) {
             return Err(Diagnostic::unsupported_syntax(
                 start.join(self.span()),
                 "parameterized type is unsupported",
             ));
         }
-        Ok(ClassTypeSyntax { name })
+        Ok(ClassTypeSyntax {
+            name: QualifiedName { qualifier, name },
+        })
     }
 
     /// Consume zero or more `[]` pairs and return their count, which saturates
     /// far above the JVM dimension limit.
     fn parse_array_dims(&mut self) -> CompileResult<u32> {
         let mut dims = 0u32;
+        self.refuse_annotated_brackets()?;
         while matches!(self.peek(), TokenKind::LBracket) {
             self.bump();
             self.expect(&TokenKind::RBracket)?;
             dims = dims.saturating_add(1);
+            self.refuse_annotated_brackets()?;
         }
         Ok(dims)
     }

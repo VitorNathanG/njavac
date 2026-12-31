@@ -1197,12 +1197,10 @@ mod tests {
             "if (true {}",
             "?",
             ":",
+            "@",
         ] {
             assert_code(&wrap_main(body), DiagnosticCode::ParseError);
         }
-
-        // NJP1001 (UnsupportedSyntax)
-        assert_code(&wrap_main("@"), DiagnosticCode::UnsupportedSyntax);
 
         // NJS1001 (UnsupportedSemantic)
         assert_code(
@@ -2112,6 +2110,7 @@ public class LoopLines {
             "switch (1) { case var x: break; }",
             "switch (1) { case var _: break; }",
             "switch (1) { case final var x: break; }",
+            "switch (1) { case final final String s: break; }",
             "switch (1) { case record x: break; }",
             "switch (1) { case yield x: break; }",
             "switch (1) { case sealed x: break; }",

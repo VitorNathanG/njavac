@@ -1,5 +1,6 @@
 use super::class_path::compile;
 use super::inheritance::{class_files, refuse};
+use super::units::assert_refused;
 use crate::diagnostic::DiagnosticCode::{
     ParseError, SemanticError, UnsupportedSemantic, UnsupportedSyntax,
 };
@@ -176,6 +177,65 @@ fn the_name_of_an_annotation_is_resolved() {
 }
 
 #[test]
+fn annotations_of_variables_and_types_are_unsupported() {
+    let members = [
+        "String ¦@A [] x;",
+        "int x ¦@A [];",
+        "int[] ¦@A(f = (1)) @p.A [] x;",
+        "p.¦@A X m() { return null; }",
+        "int m() ¦@A [] { return null; }",
+        "void m(¦@A final int x) { }",
+        "void m(final ¦@A int x) { }",
+        "void m(int ¦@A ... x) { }",
+        "void m(int x ¦@A []) { }",
+        "void m() throws Error, ¦@A Exception { }",
+        "class In extends ¦@A Object { }",
+        "class In implements p.I, ¦@A I { }",
+        "Object x = new ¦@A X();",
+        "Object x = new p.¦@A X();",
+        "Object x = new ¦@A int[1];",
+        "Object x = new int ¦@A [1];",
+        "Object x = new int[1] ¦@A [2];",
+        "Object x = new int[1][] ¦@A [];",
+        "Object x = o.new ¦@A In();",
+        "Object x = (¦@A int) 1;",
+        "Object x = (int ¦@A []) o;",
+        "Object x = (p.¦@A X) o;",
+        "boolean x = o instanceof ¦@A X;",
+        "boolean x = o instanceof int ¦@A [];",
+    ];
+    let statements = [
+        "int ¦@A [] x;",
+        "X ¦@A [] x;",
+        "int x ¦@A [];",
+        "p.¦@A X x;",
+        "for (¦@A final int i = 0; ; ) { }",
+        "for (final ¦@A int i = 0; ; ) { }",
+        "for (int ¦@A [] i = null; ; ) { }",
+        "for (¦@A final int i : a) { }",
+        "try (¦@A X x = null) { }",
+        "try { } catch (¦@A final Error e) { }",
+        "try { } catch (Error | ¦@A Exception e) { }",
+    ];
+    let members = members.map(|it| format!("class X {{ {it} }}"));
+    let statements = statements.map(|it| format!("class X {{ void m() {{ {it} }} }}"));
+    for program in members.iter().chain(&statements) {
+        assert_refused(
+            UnsupportedSyntax,
+            "an annotation is supported only on a method",
+            &[program],
+        );
+    }
+    for ty in ["L<@A ? super X>", "L<? extends @A int[]>"] {
+        assert_refused(
+            UnsupportedSyntax,
+            "parameterized type is unsupported",
+            &[&format!("class X {{ void m() {{ ¦{ty} x; }} }}")],
+        );
+    }
+}
+
+#[test]
 fn annotations_are_unsupported_elsewhere() {
     let (_root, library) = class_files();
     refuse(
@@ -213,57 +273,59 @@ fn annotations_are_unsupported_elsewhere() {
             ),
             (
                 UnsupportedSyntax,
-                "expected `;`, found `@`; an annotation is supported only on a method",
-                &["class X { int x ¦@Override public String toString() { return null; } }"],
-            ),
-            (
-                UnsupportedSyntax,
-                "expected `class`, found `@`; an annotation is supported only on a method",
-                &["public ¦@interface X { }"],
-            ),
-            (
-                UnsupportedSyntax,
-                "expected an expression, found `@`; an annotation is supported only on a method",
+                "annotation interfaces are unsupported",
                 &[
-                    "class X { void m() { for (¦@Deprecated int i = 0; ; ) { } } }",
-                    "class X { void m() { try (¦@Deprecated X x = null) { } } }",
-                    "class X { void m(Object o) { switch (o) { case ¦@Deprecated X x -> { } } } }",
-                    "class X { Object o = (¦@Deprecated X) null; }",
+                    "public ¦@interface X { }",
+                    "class X { static ¦@interface A { } }",
                 ],
             ),
             (
                 UnsupportedSyntax,
                 "switch pattern label is unsupported",
                 &[
-                    "class X { void m(Object o) { switch (o) { ¦case final @Deprecated X x -> { } } } }",
+                    "class X { void m(Object o) { switch (o) { ¦case @A final X x -> { } } } }",
+                    "class X { void m(Object o) { switch (o) { ¦case final @A X x -> { } } } }",
+                    "class X { void m(Object o) { switch (o) { ¦case R(int a, final @A var b) -> { } } } }",
                 ],
-            ),
-            (
-                UnsupportedSyntax,
-                "expected a type, found `@`; an annotation is supported only on a method",
-                &[
-                    "class X { ¦@interface A { } }",
-                    "class X { void m(¦@Deprecated int x) { } }",
-                    "class X { void m(final ¦@Deprecated int x) { } }",
-                    "class X { void m() { for (final ¦@Deprecated int i = 0; ; ) { } } }",
-                    "class X { void m(int[] a) { for (final ¦@Deprecated int x : a) { } } }",
-                    "class X { void m() { try { } catch (¦@Deprecated RuntimeException e) { } } }",
-                    "class X { boolean m(Object o) { return o instanceof ¦@Deprecated X; } }",
-                    "class X { Object o = new ¦@Deprecated X(); }",
-                    "class X { void m() throws ¦@Deprecated Exception { } }",
-                    "class X extends ¦@Deprecated Object { }",
-                ],
-            ),
-            (
-                UnsupportedSyntax,
-                "expected identifier, found `@`; an annotation is supported only on a method",
-                &["class X { String ¦@Deprecated [] x; }"],
             ),
             // The error is about a token before the annotation.
             (
                 ParseError,
                 "expected an expression, found `;`",
                 &["class X { int x = ¦; @Override public String toString() { return null; } }"],
+            ),
+            // The annotation belongs to the next member.
+            (
+                ParseError,
+                "expected `;`, found `@`",
+                &[
+                    "class X { int x¦ @Override public String toString() { return null; } }",
+                    "class X { int x¦ @SuppressWarnings(\"a\") int[] y; }",
+                    "class X { int x¦ @A(",
+                ],
+            ),
+            (
+                ParseError,
+                "expected an expression, found `@`",
+                &[
+                    "class X { int x = ¦@A 1; }",
+                    "class X { void m(Object o) { switch (o) { case ¦@A R(int a) -> { } } } }",
+                    "class X { void m() { ¦@interface L { } } }",
+                ],
+            ),
+            (
+                ParseError,
+                "expected a type, found `@`",
+                &["class X { void m() { final ¦@interface L { } } }"],
+            ),
+            (
+                ParseError,
+                "expected identifier, found `@`",
+                &[
+                    "class X { String¦ @A x; }",
+                    "class X { void m() { X.¦@A x = 1; } }",
+                    "package p.¦@A q;",
+                ],
             ),
             (
                 ParseError,
