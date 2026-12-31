@@ -480,8 +480,9 @@ fn the_expression_throws_what_the_initializers_and_the_superclass_throw() {
         ("new l.Throwing() {};", &["java/io/IOException"][..]),
         ("new Object() { int x = g(); };", &["java/io/IOException"]),
         ("new Object() { { g(); } };", &["java/io/IOException"]),
+        // The initialization of the class wraps what the static initializers throw.
         (
-            "new Object() { static int x = g(); };",
+            "new Object() { static { if (g() > 1) throw new l.Checked(); } int x = g(); };",
             &["java/io/IOException"],
         ),
         (
@@ -528,6 +529,12 @@ fn the_expression_throws_what_the_initializers_and_the_superclass_throw() {
     );
     accept(&library, &program);
     let unreported = |body: &str| format!("class A {{ {throwing} {body} }}");
+    accept(
+        &library,
+        &unreported(
+            "void f() { new Object() { static int x = g(); static { new Object() { int y = g(); }; } }; }",
+        ),
+    );
     refuse(
         &library,
         &[
@@ -547,9 +554,76 @@ fn the_expression_throws_what_the_initializers_and_the_superclass_throw() {
             (
                 SemanticError,
                 "unreported checked exception thrown by method `g`",
+                &[
+                    &unreported("void f() { new Object() { void h() { ¦g(); } }; }"),
+                    &unreported(
+                        "void f() { new Object() { static class B { static int x = ¦g(); } }; }",
+                    ),
+                ],
+            ),
+            (
+                SemanticError,
+                "the `try` block never throws `IOException`",
                 &[&unreported(
-                    "void f() { new Object() { void h() { ¦g(); } }; }",
+                    "void f() { try { new Object() { static int x = g(); }; } catch (¦java.io.IOException e) {} }",
                 )],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_try_statement_or_clause_permits_a_throw_statement_in_a_static_initializer() {
+    let (_root, library) = class_files();
+    // A `try` statement that cannot throw the exception, or a clause, permits a `throw` statement.
+    for code in [
+        "void f() throws Exception { CLASS; }",
+        "A() throws Exception { CLASS; }",
+        "class R implements AutoCloseable { public void close() { } } void f() { try (R r = new R()) { CLASS; } }",
+        "void f() throws Exception { new Object() { { CLASS; } }; }",
+        "void f() { try { CLASS; } finally { } }",
+        "void f() { try { CLASS; } catch (RuntimeException e) { } }",
+        "void f() throws Exception { class L { void g() { CLASS; } } }",
+        "A() throws Exception { } Object o = CLASS;",
+        "void f() { new Object() { static { try { CLASS; } catch (Throwable e) { } } }; }",
+    ] {
+        let class = "new Object() { static { if (true) throw new Exception(); } }";
+        let classes = accept(
+            &library,
+            &format!("class A {{ {} }}", code.replace("CLASS", class)),
+        );
+        let anonymous = classes.iter().filter(|it| it.this_class.contains('$'));
+        for method in anonymous.flat_map(|it| &it.methods) {
+            assert_eq!(method.exceptions, None, "{code}");
+        }
+    }
+    refuse(
+        &library,
+        &[
+            (
+                SemanticError,
+                "unreported checked exception thrown by `throw`",
+                &[
+                    "class A { void f() { new Object() { static { if (true) ¦throw new Exception(); } }; } }",
+                    "class A { void f() throws java.io.IOException { new Object() { static { if (true) ¦throw new Exception(); } }; } }",
+                    "class A { void f() { new Object() { { new Object() { static { if (true) ¦throw new Exception(); } }; } }; } }",
+                    "class A { void f() { new Object() { static { new Object() { static { if (true) ¦throw new Exception(); } }; } }; } }",
+                    "class A { static Object f = new Object() { static { if (true) ¦throw new Exception(); } }; }",
+                    "class A { void f() { new Object() { static { try { if (true) throw new Exception(); } catch (Exception e) { ¦throw e; } } }; } }",
+                    // Only the block of the statement is a `try` block.
+                    "class A { static class R implements AutoCloseable { R(Object o) { } public void close() { } } void f() { try (R r = new R(new Object() { static { if (true) ¦throw new Exception(); } })) { } } }",
+                    "class A { void f() { try { } catch (RuntimeException e) { new Object() { static { if (true) ¦throw new Exception(); } }; } } }",
+                    "class A { void f() { try { } finally { new Object() { static { if (true) ¦throw new Exception(); } }; } } }",
+                    // A call before it throws the same class.
+                    "class A { static void g() throws Exception {} void f() { new Object() { static { try { g(); if (true) ¦throw new Exception(); } finally { } } }; } }",
+                ],
+            ),
+            (
+                SemanticError,
+                "the `try` block never throws `Checked`",
+                &[
+                    "class A { void f() { try { new Object() { static { if (true) throw new l.Checked(); } }; } catch (¦l.Checked e) {} } }",
+                ],
             ),
         ],
     );

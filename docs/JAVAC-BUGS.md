@@ -1833,6 +1833,61 @@ public class WhileAssignPat {
 - Required `njavac` behavior: keep DA/DU slots disjoint per variable (reject `ForPatVerify.java` with `NJS0001`; accept `ForPatFinalDu.java`, `ForPatUninit.java`, and `WhileAssignPat.java`).
 - Current `njavac` status: affects Patterns and unnamed variables in [Roadmap](ROADMAP.md).
 
+#### Static Initializers of an Anonymous Class Make Its Creation Throw Their Exceptions (JLS 25 §11.2.1, §11.2.3, §14.18, §15.9.5.1)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: a class instance creation expression with a body can throw what "some instance initializer or instance variable initializer in the ClassBody" can throw (§11.2.1), and the clause of the anonymous constructor lists the exceptions of the same initializers (§15.9.5.1). §11.2.3 forbids a checked exception in a static initializer or class variable initializer only for a named class or interface. So no code has to handle one that a call or a creation throws in an anonymous class, and a `catch` clause for it has a `try` block that cannot throw it. A `throw` statement of a checked exception has a rule of its own (§14.18). It must be in a method or constructor whose clause permits the exception, or in the `try` block of a statement that cannot throw it. A `try` block around the creation is such a block if no other code in the statement throws the exception.
+- Minimal reproducers (`AnonymousStaticInitializer.java` and `AnonymousStaticInitializerCaught.java`):
+
+```java
+public class AnonymousStaticInitializer {
+    static class Checked extends Exception {
+    }
+
+    static int fail() throws Checked {
+        throw new Checked();
+    }
+
+    static void create() {
+        new Object() {
+            static int value = fail();
+        };
+    }
+
+    public static void main(String[] args) {
+        try {
+            create();
+        } catch (ExceptionInInitializerError e) {
+            System.out.println(e.getCause() instanceof Checked);
+        }
+    }
+}
+```
+
+```java
+class AnonymousStaticInitializerCaught {
+    static class Checked extends Exception {
+    }
+
+    static int fail() throws Checked {
+        throw new Checked();
+    }
+
+    static void create() {
+        try {
+            new Object() {
+                static int value = fail();
+            };
+        } catch (Checked e) {
+        }
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` refuses the first program with `error: unreported exception Checked; must be caught or declared to be thrown` and accepts the second one, whose anonymous constructor declares `Checked`. The clause never runs, because the first creation throws an `ExceptionInInitializerError` with the exception as its cause, and a later one a `NoClassDefFoundError` (§12.4.2).
+- Required `njavac` behavior: accept the first program, which prints `true`, and refuse the second one with `NJS0001` at the class that the clause names. A `throw` statement in the static initializer is accepted if the class is in such a `try` block, in a method or constructor whose clause permits the exception, also outside a local class, or in an instance initializer of a named class whose constructors all permit it. `javac` treats it like a call and requires a handler for the creation.
+- Current `njavac` status: implemented (`corpus/divergences/AnonymousStaticInitializer.java` and `AnonymousStaticInitializerCaught.java`), except that some `throw` statements in a `try` statement that can throw the exception are accepted (see [Known Issues](KNOWN-ISSUES.md#throw-in-a-static-initializer-of-an-anonymous-class)).
+
 ### Inheritance, Interfaces, and Nested Types
 
 #### Inner Class Initialized Before the Qualifier of `new` Is Evaluated (JLS 25 §12.4.1, §15.9.4)
@@ -4165,6 +4220,8 @@ Items below are not classified as standalone JLS 25 / JVMS 25 `javac` bytecode-l
 - Constructor call after statements that cannot complete normally (JLS 25 §8.8.7, §14.22 wording): the call is no statement by the grammar, and §14.22 only says when the statements before and after it are reachable. `P() { while (true) {} super(); }` breaks no rule by the text. `javac` and `njavac` treat the call like a statement and reject it as unreachable.
 - Blank `final` assigned in the block of a `try` statement with resources (JLS 25 §14.20.3.1, §16.2.15 wording): by the translation the statement has a `finally` clause, so a variable is unassigned after it only if it is unassigned before each jump, `return`, and `throw` of the block. This refuses `final int x; try (r) { if (b) { x = 1; return; } } x = 2;`, although no way through it assigns `x` twice. `javac` and `njavac` keep the state of the block, because closing assigns nothing, and accept the program.
 - Effectively final variables without an initializer (JLS 25 §4.12.4 spec defect): the list of conditions asks for a variable that is not definitely assigned before an assignment, which no variable is in code that never runs. The end of the section calls a variable effectively final if `final` could be added. For `R r; if (false) r = a; else r = b;` the two disagree. They also do for `int x; if (false) x++; else x = 1;`, because the list forbids `x++` altogether. `javac` and `njavac` follow the end of the section and accept `r` as a resource, and `x` in a local class.
+- Clause of an anonymous constructor (JLS 25 §15.9.5.1 wording): the clause "lists all the checked exceptions" of the superclass constructor and of the instance initializers. `javac` and `njavac` leave out a class if the clause has a superclass of it, which only reflection shows.
+- `throw` statements in initializers (JLS 25 §14.18 wording): the three conditions permit an uncaught checked exception only in a method or constructor with a clause for it. A later sentence permits it, too, in an instance initializer whose constructors all declare it, and §11.2.3 also in one of an anonymous class. `javac` and `njavac` follow §11.2.3. `njavac` reads the sentence of §14.18 on static initializers as a description of the check of §11.2.3, which covers only those of named classes. The exceptions of a rethrown parameter are those of §11.2.2, although §14.18 uses the type of the expression.
 - Reachable `catch` clauses (JLS 25 §14.22 wording): the text makes a clause unreachable that catches only subclasses of the exceptions of the `try` block, or whose class is a subclass of the common type of an earlier clause with several alternatives. §11.2.3, with its example, and §14.20 permit both, and `javac` and `njavac` accept them.
 - Soundness-preserving `assert false : (x = 1)` blank-`final` rejection (JLS 25 §16.2.8 spec defect): `javac` rejects `final int x; try { assert false : (x = 1); } catch (AssertionError e) { x = 2; }` (and the `finally` equivalent), preventing double-assignment under `-ea` that literal JLS 25 §16.2.8 would allow by omitting the second `assert` expression from definite-unassignment tracking, while accepting `assert true : (x = 1);`; `njavac` does the same, for soundness rather than implementing the literal §16.2.8 omission (`corpus/refused/exceptions/AssertMessageAssigned.java`).
 - Assertions in the static initializers of their own class (JLS 25 §14.10 and §12.4.2 wording): an `assert` that runs before the initialization of its class completes is enabled by the text, so `class C { static { assert false; } }` fails without `-ea`. `javac` and `njavac` ask for the status at the start of the initialization, and the statement does nothing. Code of the class that runs before that, called by the initializer of a superclass, does find the assertions enabled. In a `default` method of an interface that is called so, they are disabled, because the status of the interface is asked for when the assertion runs.
@@ -4181,7 +4238,7 @@ Items below are not classified as standalone JLS 25 / JVMS 25 `javac` bytecode-l
 ## Verification Limits
 
 - All minimal reproducers in the first two sections are verified against the pinned GraalVM CE `25.0.2` Docker image via `javac`, `javap`, and `java -Xverify:all`; supplementary controls, variant sweeps, and paired observations in the third section were verified empirically against the same pinned image.
-- Direct verification against the published Oracle JLS 25 / JVMS 25 specification text and official OpenJDK JBS issue records remains pending across all entries except published Oracle JLS 25 §14.20.3.1, §16.2.7, §16.2.8, §16.2.10, §16.2.12, §16.2.13, and §16.2.15 (covering assignments to blank `final` variables in dead branches), §3.8 and §3.9 (covering ignorable characters), §15.29 (covering `ShortCircuitDivZero` and the §15.29 constant-expression rules in `LongUshrConst` and `BoolCastDa`), §4.9 (covering the `?:` over array types and the members of intersection types), §8.2, §8.3, §8.4.8, and §13.1 (covering these members), §8.4.8.3, §9.2, §9.4.1.2, and §15.12.3 (covering interface methods, `I.super.m()`, and signature polymorphic calls), §5.3, §15.12.2.2 to §15.12.2.5, §5.1.8, §15.25, and §15.25.3 (covering `?:` arguments, wrapper-bounded type variables in `?:`, and variable arity), and §15.8.3 (covering early-construction `this.staticField = expr`; other cited JLS/JVMS clauses and OpenJDK JBS records remain pending, and cited JBS open/closed statuses and fix versions are point-in-time summaries subject to change).
+- Direct verification against the published Oracle JLS 25 / JVMS 25 specification text and official OpenJDK JBS issue records remains pending across all entries except published Oracle JLS 25 §14.20.3.1, §16.2.7, §16.2.8, §16.2.10, §16.2.12, §16.2.13, and §16.2.15 (covering assignments to blank `final` variables in dead branches), §3.8 and §3.9 (covering ignorable characters), §11.2.1, §11.2.3, §14.18, and §15.9.5.1 (covering the exceptions of anonymous classes), §15.29 (covering `ShortCircuitDivZero` and the §15.29 constant-expression rules in `LongUshrConst` and `BoolCastDa`), §4.9 (covering the `?:` over array types and the members of intersection types), §8.2, §8.3, §8.4.8, and §13.1 (covering these members), §8.4.8.3, §9.2, §9.4.1.2, and §15.12.3 (covering interface methods, `I.super.m()`, and signature polymorphic calls), §5.3, §15.12.2.2 to §15.12.2.5, §5.1.8, §15.25, and §15.25.3 (covering `?:` arguments, wrapper-bounded type variables in `?:`, and variable arity), and §15.8.3 (covering early-construction `this.staticField = expr`; other cited JLS/JVMS clauses and OpenJDK JBS records remain pending, and cited JBS open/closed statuses and fix versions are point-in-time summaries subject to change).
 - Polarity-pending clauses, javadocs, and JBS resolutions needing direct official verification:
   - JLS 25 and JVMS 25 clauses: JLS 25 §4.5.1 / §4.7 / §15.10.1 (`? extends Object` reifiability and generic array creation), §4.12.4 (dead-branch assignments and effectively-final status), §5.1.6.2 and §5.5 (narrowing reference conversion from `Object` and raw types to `G<? extends U>` matching `G`'s declared upper bound `U`), §5.3 / §15.28.1 (boxing in poly `switch` arguments of signature polymorphic calls, and `switch` arguments of the null type), §6.5.6.1 and §14.11.1 (normative three-context list versus right-hand-side gloss for simple expression-name capture conversion in standalone `?:` / `switch` operands and simple-name wildcard `switch` selectors), §7.7.2 (`package-info.java`-only `exports`), §8.9.1 / §8.9.2 (qualified static field forward references in enum constant arguments), §9.6.4.2 and JVMS 25 §4.7.20.1 (binary retention and `localvar_target` representation of unnamed pattern `LOCAL_VARIABLE` type annotations; `catch` `EXCEPTION_PARAMETER` `0x42` is unconditionally required), §15.13.3 / §15.27.2 (void-targeted `@PolymorphicSignature` method references versus expression lambdas), and §16.1.6 (`finally` updates on exiting `yield` across `switch` expression types).
   - OpenJDK JBS and JDK javadoc records: `JDK-8347912` (`package-info.java`-only `exports`), `JDK-8294461` / `JDK-8299849` (dead-branch effectively-final assignments), `JDK-8373719` (early-construction `this`/`super` field-access specification clarification), `JDK-8396674` (automatic module JAR containing an unnamed-package class), and JDK 25 `SwitchBootstraps.typeSwitch` `invocationName` javadoc (distinct from confirmed `JDK-8363917` on `SwitchBootstraps.enumSwitch`).

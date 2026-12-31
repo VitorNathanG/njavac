@@ -3,12 +3,12 @@
 //! The analysis of the bodies records what can throw. The check follows it, because what a `throw`
 //! statement throws can depend on an assignment that comes later (§11.2.2).
 
-use std::borrow::Cow;
+use std::fmt;
 use std::ops::Range;
 
+use super::ConstructorId;
 use super::member::Members;
 use super::throws::{Knowledge, Thrown, is_checked, is_permitted, is_subclass};
-use super::{ConstructorId, MethodHeader};
 use crate::ast::CatchClause;
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::source_type::{ClassId, ClassType, SourceType, any_holds, known_if};
@@ -22,9 +22,12 @@ pub(super) enum Code {
     StaticInitializers,
     /// The instance initializers of such a class. Each constructor must permit what they throw.
     InstanceInitializers,
-    /// The static or the instance initializers of an anonymous class. Its constructor declares what
-    /// they throw.
-    AnonymousInitializers,
+    /// The static initializers of an anonymous class. Their expressions can throw everything
+    /// (JLS 25 §11.2.3). A `throw` statement needs a `try` statement or a clause around it
+    /// (§14.18).
+    AnonymousStaticInitializers,
+    /// The instance initializers of an anonymous class, whose constructor declares what they throw.
+    AnonymousInstanceInitializers,
     Constructor(ConstructorId),
     /// The method at this position among those of the class.
     Method(usize),
@@ -34,8 +37,28 @@ pub(super) enum Code {
 pub(super) struct Throw {
     pub(super) exception: Thrown,
     pub(super) span: Span,
-    /// What throws it, for an error.
-    pub(super) thrower: Cow<'static, str>,
+    pub(super) thrower: Thrower,
+}
+
+/// What throws an exception.
+#[derive(PartialEq, Eq)]
+pub(super) enum Thrower {
+    /// A call or creation of the member with this description.
+    Call(String),
+    /// The creation of an object of an anonymous class, because of its instance initializers.
+    InstanceInitializer,
+    /// A `throw` statement.
+    Statement,
+}
+
+impl fmt::Display for Thrower {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Thrower::Call(member) => f.write_str(member),
+            Thrower::InstanceInitializer => f.write_str("an initializer of the class body"),
+            Thrower::Statement => f.write_str("`throw`"),
+        }
+    }
 }
 
 /// Identity of a `catch` clause of the analyzed top-level class.
@@ -164,7 +187,7 @@ enum Event {
         declared: Thrown,
         span: Span,
     },
-    /// The start of a `try` block with the `catch` clauses at these positions.
+    /// The start of a `try` block with the `catch` clauses at these positions, if any.
     Try(Range<usize>),
     /// The end of that block. The blocks of the clauses follow.
     EndTry,
@@ -253,7 +276,7 @@ impl ExceptionEvents {
 
     /// Check that a `try` statement catches each recorded exception or a `throws` clause permits
     /// it, and that each `catch` clause can catch something (JLS 25 §11.2.3). Return what the
-    /// initializers of each anonymous class throw. No event remains.
+    /// instance initializers of each anonymous class throw. No event remains.
     pub(super) fn check(
         &mut self,
         members: Members<'_>,
@@ -278,20 +301,42 @@ impl ExceptionEvents {
 enum Level {
     /// The start of code with its own `throws` clause or without one.
     Code(ClassId, Code),
-    /// The `catch` clauses at these positions, and the exceptions of their `try` block.
+    /// The `catch` clauses at these positions, if any, and the exceptions of their `try` block.
     Catch {
         handlers: Range<usize>,
         thrown: Vec<Thrown>,
     },
-    /// A `finally` clause, and the exceptions of its `try` block, each with the first code that
-    /// throws it.
+    /// A `finally` clause, and the exceptions of its `try` block.
     Finally(Vec<Throw>),
-    /// An anonymous class, and the exceptions of its initializers.
+    /// An anonymous class, and the exceptions of its instance initializers.
     AnonymousClass {
         class: ClassId,
         name: Span,
         thrown: Vec<Thrown>,
     },
+}
+
+/// Whether a `throws` clause permits `code` of `class` to throw `exception`.
+fn permits(
+    members: Members<'_>,
+    class: ClassId,
+    code: Code,
+    exception: SourceType,
+) -> SemaResult<bool> {
+    let headers = &members.of(class).headers;
+    let headers = match code {
+        Code::StaticInitializers
+        | Code::AnonymousStaticInitializers
+        | Code::AnonymousInstanceInitializers => return Ok(false),
+        Code::InstanceInitializers => headers.constructors(),
+        Code::Constructor(ConstructorId(position)) => &headers.constructors()[position..=position],
+        Code::Method(position) => &headers.methods()[position..=position],
+    };
+    let mut is_permitted_by_all = true;
+    for header in headers {
+        is_permitted_by_all &= is_permitted(members.classes, exception, &header.exceptions)?;
+    }
+    Ok(is_permitted_by_all)
 }
 
 struct Check<'e, 'c> {
@@ -370,9 +415,7 @@ impl Check<'_, '_> {
                     }
                 }
                 Level::Finally(thrown) => {
-                    if !thrown.iter().any(|it| it.exception == throw.exception) {
-                        thrown.push(throw);
-                    }
+                    thrown.push(throw);
                     return Ok(());
                 }
                 &mut Level::Code(class, code) => break (class, code),
@@ -384,18 +427,25 @@ impl Check<'_, '_> {
             span,
             thrower,
         } = throw;
-        let headers = &self.members.of(class).headers;
-        let permits = |it: &MethodHeader| is_permitted(classes, exception.class, &it.exceptions);
         let is_reported = match code {
-            Code::StaticInitializers => false,
-            Code::InstanceInitializers => {
-                let mut is_reported = true;
-                for header in headers.constructors() {
-                    is_reported &= permits(header)?;
+            // A `try` statement permits the exception if it cannot throw it (§14.18). The creation
+            // of an object does not throw it (§11.2.1). Whether other code in the statement
+            // throws it is not checked.
+            Code::AnonymousStaticInitializers if thrower == Thrower::Statement => {
+                let mut is_reported = false;
+                for level in levels {
+                    is_reported |= match *level {
+                        Level::Catch { .. } | Level::Finally(_) => true,
+                        Level::Code(class, code) => {
+                            permits(self.members, class, code, exception.class)?
+                        }
+                        Level::AnonymousClass { .. } => false,
+                    };
                 }
                 is_reported
             }
-            Code::AnonymousInitializers => {
+            Code::AnonymousStaticInitializers => true,
+            Code::AnonymousInstanceInitializers => {
                 let Some(Level::AnonymousClass { thrown, .. }) = levels.next() else {
                     unreachable!("the initializers are those of an anonymous class");
                 };
@@ -403,8 +453,7 @@ impl Check<'_, '_> {
                 // The constructor declares the exceptions, so each must be known.
                 exception.is_exact()
             }
-            Code::Constructor(position) => permits(&headers.constructors()[position.0])?,
-            Code::Method(position) => permits(&headers.methods()[position])?,
+            _ => permits(self.members, class, code, exception.class)?,
         };
         if is_reported {
             return Ok(());
@@ -431,7 +480,7 @@ impl Check<'_, '_> {
                 self.throw(Throw {
                     exception,
                     span,
-                    thrower: "`throw`".into(),
+                    thrower: Thrower::Statement,
                 })?;
             }
         }
@@ -440,7 +489,7 @@ impl Check<'_, '_> {
 
     fn end_try(&mut self) -> SemaResult<()> {
         let Some(Level::Catch { handlers, thrown }) = self.levels.pop() else {
-            unreachable!("the block has `catch` clauses");
+            unreachable!("the `try` block began");
         };
         let classes = self.members.classes;
         let mut uncaught = thrown.clone();
@@ -451,7 +500,7 @@ impl Check<'_, '_> {
         Ok(())
     }
 
-    /// The creation of an object throws what the initializers of its class throw.
+    /// The creation of an object throws what the instance initializers of its class throw.
     fn end_anonymous_class(&mut self) -> SemaResult<()> {
         let Some(Level::AnonymousClass {
             class,
@@ -465,7 +514,7 @@ impl Check<'_, '_> {
             self.throw(Throw {
                 exception,
                 span: name,
-                thrower: "an initializer of the class body".into(),
+                thrower: Thrower::InstanceInitializer,
             })?;
         }
         if !thrown.is_empty() {

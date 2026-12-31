@@ -225,6 +225,10 @@ fn an_exception_that_is_not_known_is_no_language_error() {
             &[&program("try { CALL; } catch (Exception e) { }")],
         )
         .unwrap();
+        // No constructor declares what a static initializer throws.
+        let in_static =
+            format!("new Object() {{ static {{ {class} a = null; V v = null; CALL; }} }};");
+        compile(&library, &[&program(&in_static)]).unwrap();
         for (code, message) in [
             ("CALL;", thrown),
             // The exception can be another one than that of the clause.

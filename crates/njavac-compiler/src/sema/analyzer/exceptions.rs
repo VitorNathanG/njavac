@@ -8,7 +8,7 @@ use crate::span::Span;
 use crate::types::Type;
 
 use super::super::conversion::{Context, Holder};
-use super::super::exceptions::{Handler, HandlerId, Throw};
+use super::super::exceptions::{Handler, HandlerId, Throw, Thrower};
 use super::super::subtyping::{is_class_subtype, least_upper_bound};
 use super::super::throws::{Thrown, is_checked, is_throwable, resolve_exception};
 use super::super::{Finality, ResolvedVar, UseConversion};
@@ -47,13 +47,13 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         if !has_class {
             // Only a path through a lower bound makes it a `Throwable`. The bound on that path is
             // not looked up, so the value counts as any `Throwable`.
-            self.record_throw(Thrown::exact(throwable), statement, &"`throw`")?;
+            self.record_throw(Thrown::exact(throwable), statement, || Thrower::Statement)?;
         } else if let Some(exception) = Thrown::of_value(classes, value) {
             if let Some(handler) = self.rethrown_handler(expr, exprs) {
                 let events = &mut self.expr_facts.exceptions;
                 events.rethrow(handler, exception, statement);
             } else {
-                self.record_throw(exception, statement, &"`throw`")?;
+                self.record_throw(exception, statement, || Thrower::Statement)?;
             }
         }
         Ok(())
@@ -92,13 +92,13 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         &mut self,
         exception: Thrown,
         span: Span,
-        thrower: &dyn std::fmt::Display,
+        thrower: impl FnOnce() -> Thrower,
     ) -> SemaResult<()> {
         if is_checked(self.class.classes, exception.class)? {
             self.expr_facts.exceptions.throw(Throw {
                 exception,
                 span,
-                thrower: thrower.to_string().into(),
+                thrower: thrower(),
             });
         }
         Ok(())

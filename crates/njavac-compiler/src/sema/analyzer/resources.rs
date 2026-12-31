@@ -40,7 +40,10 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         if let Resource::Variable(expr) = statement.resource {
             self.require_final_resource(expr, span)?;
         }
+        // Without a `catch` clause, this is a `try` block for `throw` statements, too (§14.18).
+        let _ = self.expr_facts.exceptions.begin_try(Vec::new());
         let completes = self.validate_block(&statement.block, exprs)?;
+        self.expr_facts.exceptions.end_try();
         self.exit_scope();
         Ok(completes)
     }

@@ -781,7 +781,7 @@ impl ExprFacts {
     }
 
     /// Check the exceptions of the analyzed top-level class. Complete the headers of the
-    /// constructors of its anonymous classes, which declare what the initializers throw.
+    /// constructors of its anonymous classes, which declare what the instance initializers throw.
     fn check_exceptions(&mut self, members: Members<'_>) -> SemaResult<()> {
         for (class, thrown) in self.exceptions.check(members)? {
             let bodies = self.class_bodies[class.index()].as_mut();
@@ -2018,7 +2018,10 @@ fn analyze_class_bodies(
             .any(|member| matches!(member, ClassMember::StaticInit(_)));
     let id = members.id;
     let (static_code, instance_code) = if context.anonymous_creation().is_some() {
-        (Code::AnonymousInitializers, Code::AnonymousInitializers)
+        (
+            Code::AnonymousStaticInitializers,
+            Code::AnonymousInstanceInitializers,
+        )
     } else {
         (Code::StaticInitializers, Code::InstanceInitializers)
     };

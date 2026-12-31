@@ -28,6 +28,7 @@ use super::super::conversion::{
     Context, Converted, Holder, Phase, argument_relation, conversion, fits_after,
     step_of_permitted, with_cast,
 };
+use super::super::exceptions::Thrower;
 use super::super::library_member::{
     NoType, Parameter, declared_type, erased_parameters, is_abstract, is_signature_polymorphic,
     record_lower_bound,
@@ -2920,7 +2921,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         callee: Callee<'_>,
     ) -> SemaResult<()> {
         for exception in chosen.exceptions(self.class.classes, receiver)? {
-            self.record_throw(exception, callee.name.span, &callee)?;
+            let thrower = || Thrower::Call(callee.to_string());
+            self.record_throw(exception, callee.name.span, thrower)?;
         }
         Ok(())
     }
