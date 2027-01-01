@@ -4,7 +4,7 @@ description: Multi-agent specification and review loop for njavac language rungs
 ---
 # Contract Design (`contract-design`)
 
-Never derive a specification by copying an implementation's branches. Draft contracts from the JLS, JVMS, OpenJDK references, and differential observation against the Docker-pinned reference `javac` and JVM, refine them through independent reviews, and ratify the contract before editing production code.
+Never derive a specification by copying an implementation's branches. Draft contracts from the text of the JLS and JVMS alone, with the sentence that requires each condition. Then compare them with the Docker-pinned reference `javac` and JVM, which test a contract but add no condition to it. Refine them through independent reviews, and ratify the contract before editing production code.
 
 ## Draft Contract and Verification Plan
 - Size each contract to one coherent vertical increment: large enough to deliver meaningful end-to-end language value, small enough for fast, incisive reviews.
