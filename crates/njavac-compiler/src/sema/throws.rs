@@ -303,7 +303,7 @@ fn is_below(
     if !is_subclass(call.classes(), class, other.class)? {
         return Ok(match hidden {
             Hidden::Nothing => Ok(false),
-            Hidden::Enclosing | Hidden::LowerBound => Err(Unknown::LowerBound),
+            Hidden::LowerBound => Err(Unknown::LowerBound),
         });
     }
     // An open type or a type variable can be a subtype of its bound that is not above this one.

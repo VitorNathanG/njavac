@@ -66,6 +66,7 @@ const CLASSES: &str = "
       field v {O} = TT;
     class Table = <T:{O}>{O}
       row()LTable$Row; = ()LTable<TT;>.Row;
+      lost()LTable$Row; = ()LTable<TLost;>.Row;
     class Table$Row
       field compared Ljava/lang/Comparable; = {P}<TT;>;
       ints()LInts; = ()LInts<-TT;>;
@@ -258,8 +259,8 @@ fn a_comparison_of_types_without_distinct_arguments_is_valid() {
         ["(b ? u.rawRuns() : u.textRuns())", "u.intBoxes()"],
         // The type argument is not known, and neither class is a supertype of the other.
         ["(b ? u.intNumBox() : u.anyNumBox())", "u.intFace()"],
-        // The type arguments of the enclosing class are not known.
-        ["u.table().row()", "u.table().row()"],
+        // No class declares the type parameter that the signature names.
+        ["u.table().lost()", "u.table().lost()"],
         // The class of the bound is missing, but the types are equal.
         ["u.gone()", "u.gone()"],
         // The bounds leave the comparison open, but one type is a subtype of the other.
@@ -267,7 +268,7 @@ fn a_comparison_of_types_without_distinct_arguments_is_valid() {
         // `TextBox` is a subtype of the type variable, whose bound is `Box<Integer>`.
         ["u.ints().get()", "u.textBox()"],
         // No path through a lower bound is needed, so an open one does not matter.
-        ["u.table().row().ints().get()", "u.intBox()"],
+        ["u.table().lost().ints().get()", "u.intBox()"],
     ] {
         for code in comparisons(operands) {
             references(&library, &in_method(&code));
@@ -292,7 +293,7 @@ fn a_comparison_of_types_with_distinct_arguments_is_refused() {
         (["u.textType()", "(b ? String.class : Integer.class)"], open),
         (["u.textNum().box()", "u.strings()"], open),
         // It is not known whether the lower bound is `TextBox`.
-        (["u.table().row().ints().get()", "u.textBox()"], open),
+        (["u.table().lost().ints().get()", "u.textBox()"], open),
     ] {
         for source in comparisons(operands) {
             let found = refusal(&library, &in_method(&source));
@@ -310,8 +311,8 @@ fn a_concatenation_is_cast_like_another_string() {
         "u.texts[0] += \"a\";",
         // A lower bound is not compared.
         "u.above += \"a\";",
-        // The type argument of the enclosing class is not known.
-        "u.table().row().compared += \"a\";",
+        // No class declares the type parameter that the signature names.
+        "u.table().lost().compared += \"a\";",
         // The bound `Comparable<Integer>` is distinct, but `String` is the lower bound.
         "u.heldAboveText().v += \"a\";",
         "u.heldAboveText().array[0] += \"a\";",
@@ -330,6 +331,7 @@ fn a_concatenation_is_cast_like_another_string() {
     for (code, (expected, message)) in [
         ("u.integer += \"a\";", operands),
         ("u.integers[0] += \"a\";", operands),
+        ("u.table().row().compared += \"a\";", operands),
         ("u.held().v += \"a\";", cast),
         ("u.held().array[0] += \"a\";", cast),
         // `String` is a subtype of the type variable, and this of its bound `Number`.

@@ -12,7 +12,9 @@ use crate::library::{
     ACC_PRIVATE, ACC_PROTECTED, Access, ClassFileRecord, FieldPlace, FieldRecord, LibraryError,
     MethodPlace, MethodRecord, Origin, SeenSupertype, Supertype, View, Way, is_inherited,
 };
-use crate::source_type::{Capture, CaptureId, ClassId, ClassType, ClassUse, SourceType, Unknown};
+use crate::source_type::{
+    Capture, CaptureId, ClassId, ClassType, ClassUse, SourceType, TypeArguments, Unknown,
+};
 use crate::span::Span;
 use crate::types::{ClassTable, SurroundingClass};
 use std::borrow::Cow;
@@ -340,12 +342,12 @@ impl<'a> Members<'a> {
         position: usize,
     ) -> Result<MemberView<'a>, LibraryError> {
         let classes = self.classes;
-        // The supertypes can be missing, and only the type parameters of the class itself need
+        // The supertypes can be missing, and only the type parameters in scope in the class need
         // them.
         let own_view = (position == 0).then(|| classes.own_view(class));
         let own_view = own_view.transpose()?;
         if let Some(view) = own_view
-            && (view != View::NotRaw || !classes.is_generic(class.class)?)
+            && (view != View::NotRaw || class.arguments == TypeArguments::None)
         {
             return Ok(MemberView {
                 view,

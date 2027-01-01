@@ -89,9 +89,9 @@ pub(crate) enum Link {
     /// With these types for the type parameters in scope in the supertype, or without type
     /// parameters.
     Typed(Substitution),
-    /// The type arguments of an enclosing class are not known, the class file of one is missing,
-    /// or a class file was compiled against another version of a class, and the numbers in its
-    /// type arguments do not fit. Or there are too many ways to the supertype.
+    /// The class file of an enclosing class is missing, or a class file was compiled against
+    /// another version of a class, and the numbers in its type arguments do not fit. Or there are
+    /// too many ways to the supertype.
     NotKnown(Unknown),
 }
 
@@ -452,13 +452,9 @@ fn link(
         return Ok(Link::NotKnown(Unknown::Mismatch));
     }
     let mut types = Vec::new();
-    for (Level { name, .. }, given) in scope.levels.iter().zip(arguments.iter().rev()) {
-        let is_outer = **name != *record.name;
+    for given in arguments.iter().rev().take(scope.levels.len()) {
         types.extend(given.arguments.iter().map(|argument| match argument {
-            ParsedTypeArgument::Exact(ty) => {
-                let types = &own.scope.types;
-                types.resolve_argument(source.table, ty, is_outer)
-            }
+            ParsedTypeArgument::Exact(ty) => own.scope.types.resolve(source.table, ty),
             // No supertype has such an argument (JLS 25 §8.1.4, §8.1.5).
             ParsedTypeArgument::Unbounded
             | ParsedTypeArgument::Extends(_)
@@ -662,7 +658,7 @@ pub(super) fn views_of(
             ways: different,
         }
     };
-    let itself = types[0].scope.named(&types[0].record, has_arguments);
+    let itself = types[0].scope.named(has_arguments);
     ways(table, types, itself).into_iter().map(seen).collect()
 }
 
@@ -679,7 +675,7 @@ pub(crate) fn types_in_supertype(
 ) -> Result<Option<Substitution>, Unknown> {
     let class = &types[0];
     let itself = if arguments == TypeArguments::None {
-        class.scope.named(&class.record, true)
+        class.scope.named(true)
     } else {
         Link::Typed(types_of_parameters(table, class, arguments, id)?)
     };
@@ -735,7 +731,8 @@ pub(crate) fn unknown_types(class: &Supertype, arguments: TypeArguments) -> Subs
 
 /// The declared bounds of the type parameter at `position` of all in the scope of `class`, with
 /// the types that a type with the type arguments `arguments` and the capture `id` gives the type
-/// parameters in them. There are none if the numbers differ, as for class files of different
+/// parameters of the same class in them (JLS 25 §5.1.10). Those of the classes around it are
+/// unknown. There are none if the numbers differ, as for class files of different
 /// versions, if a bound of any type parameter in scope does not fit its class, or if this takes
 /// more than `left`.
 pub(crate) fn bounds_of_parameter(
@@ -764,14 +761,15 @@ pub(crate) fn bounds_with_types(
     let mut inner = 0;
     for Level { parameters, .. } in &class.scope.levels {
         if let Some(parameter) = parameters.get(position - inner) {
-            // The bound does not see the type parameters of inner classes.
-            let outer;
-            let types = if inner == 0 {
-                types
-            } else {
-                outer = types.clone().without_first(inner);
-                &outer
-            };
+            // The bound does not see the type parameters of inner classes. Those of the classes
+            // around its own one stay type variables, which have no lower bound.
+            let seen = types.parameters().cloned().zip(types.types()).skip(inner);
+            let types = seen.enumerate().map(|(position, (parameter, ty))| {
+                let is_own = position < parameters.len();
+                let outer = SourceType::Unknown(Hidden::Nothing);
+                (parameter, if is_own { ty } else { outer })
+            });
+            let types: Substitution = types.collect();
             let bounds = parameter.bounds.iter();
             return bounds
                 .map(|it| types.resolve_within(table, it, left))
@@ -922,16 +920,12 @@ impl Scope {
         self.missing.is_some()
     }
 
-    /// The type of `class`, which has this scope, with or without type arguments. Those of
-    /// enclosing classes are not known.
-    fn named(&self, class: &ClassFileRecord, has_arguments: bool) -> Link {
-        let is_own = |level: &Level| *level.name == *class.name;
+    /// The type of the class that has this scope, with or without type arguments.
+    fn named(&self, has_arguments: bool) -> Link {
         if !has_arguments && !self.levels.is_empty() {
             Link::Raw
         } else if self.missing.is_some() {
             Link::NotKnown(Unknown::ClassFile)
-        } else if !self.levels.iter().all(is_own) {
-            Link::NotKnown(Unknown::TypeArguments)
         } else {
             Link::Typed(self.types.clone())
         }

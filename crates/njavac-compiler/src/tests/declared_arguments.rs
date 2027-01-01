@@ -16,7 +16,7 @@ const CLASSES: &str = "
     class Outer = <T:{O}>{O}
     class Outer$Base
     interface G = <T:{O}>{O}
-      abstract inner()LList; = ()LList<LOuter<TT;>.Base;>;
+      abstract inner()LList; = ()LList<LOuter<TLost;>.Base;>;
       abstract grid()LList; = ()LList<[TT;>;
     interface Same = <T:{O}>{O}
       abstract take(LList;)V = (LList<LList<TT;>;>;)V

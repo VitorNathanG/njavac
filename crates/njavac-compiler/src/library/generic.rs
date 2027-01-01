@@ -98,24 +98,10 @@ impl GenericType {
 
     /// Whether the type is a type parameter or an array of one.
     pub(crate) fn is_of_parameter(&self) -> bool {
-        self.element.is_parameter()
-    }
-
-    /// Whether a type parameter is anywhere in the type.
-    pub(super) fn has_type_parameter(&self) -> bool {
-        self.has_element(&GenericElement::is_parameter)
-    }
-
-    /// Whether `test` holds for the element of the type or of one in its type arguments.
-    fn has_element(&self, test: &impl Fn(&GenericElement) -> bool) -> bool {
-        if test(&self.element) {
-            return true;
-        }
-        let GenericElement::Class { arguments, .. } = &self.element else {
-            return false;
-        };
-        let mut arguments = arguments.iter().flat_map(|it| &it.arguments);
-        arguments.any(|it| it.bound().is_some_and(|it| it.has_element(test)))
+        matches!(
+            self.element,
+            GenericElement::Named(_) | GenericElement::OfMethod(_)
+        )
     }
 
     /// Add the names of the classes in the type to `names`.
@@ -149,12 +135,6 @@ impl GenericType {
     }
 }
 
-impl GenericElement {
-    fn is_parameter(&self) -> bool {
-        matches!(self, Self::Named(_) | Self::OfMethod(_))
-    }
-}
-
 impl ParsedLevelArguments {
     /// Add the names of the classes in the type arguments to `names`.
     pub(super) fn add_names<'a>(&'a self, names: &mut Vec<&'a str>) {
@@ -183,11 +163,8 @@ impl ParsedTypeArgument {
 
 impl Substitution {
     /// The type `ty` of a class file with the types in place of the names. A name means the
-    /// innermost declaration (JLS 25 §6.4.1). One without a declaration here gives an unknown type.
-    ///
-    /// A type argument of an enclosing class is unknown if it has a type variable. A class file has
-    /// these arguments also where the source does not write them, and then the `T` in
-    /// `Outer<T>.Base` can belong to any class. Nothing tells it from a `T` in scope.
+    /// innermost declaration (JLS 25 §6.4.1), wherever it stands in the type. One without a
+    /// declaration here gives an unknown type.
     pub(crate) fn resolve(&self, table: &TypeTable, ty: &GenericType) -> SourceType {
         self.resolve_member(table, ty, Hidden::LowerBound)
     }
@@ -199,39 +176,9 @@ impl Substitution {
         ty: &GenericType,
         hidden: Hidden,
     ) -> SourceType {
-        self.resolve_part(table, ty, false, hidden)
-    }
-
-    /// Like `resolve`, but without a type if this takes more than `left`.
-    pub(super) fn resolve_within(
-        &self,
-        table: &TypeTable,
-        ty: &GenericType,
-        left: &mut usize,
-    ) -> Result<SourceType, Unknown> {
-        self.translate(table, ty, false, Hidden::LowerBound, left)
-    }
-
-    /// `resolve` for a type argument, which is one of an enclosing class if `is_outer`.
-    pub(super) fn resolve_argument(
-        &self,
-        table: &TypeTable,
-        ty: &GenericType,
-        is_outer: bool,
-    ) -> SourceType {
-        self.resolve_part(table, ty, is_outer, Hidden::LowerBound)
-    }
-
-    /// `translate`, but without the type arguments if they are beyond the limit.
-    fn resolve_part(
-        &self,
-        table: &TypeTable,
-        ty: &GenericType,
-        is_outer: bool,
-        hidden: Hidden,
-    ) -> SourceType {
-        self.translate(table, ty, is_outer, hidden, &mut { MAX_PRODUCED })
+        self.translate(table, ty, hidden, &mut { MAX_PRODUCED })
             .unwrap_or_else(|_| match &ty.element {
+                // Without the type arguments, which are beyond the limit.
                 GenericElement::Class { name, .. } => {
                     let class = ClassUse {
                         class: table.class_named(name),
@@ -243,20 +190,24 @@ impl Substitution {
             })
     }
 
-    /// The type is a type argument of an enclosing class if `is_outer`. An unknown type in place of
-    /// a name can hide `hidden`.
+    /// Like `resolve`, but without a type if this takes more than `left`.
+    pub(super) fn resolve_within(
+        &self,
+        table: &TypeTable,
+        ty: &GenericType,
+        left: &mut usize,
+    ) -> Result<SourceType, Unknown> {
+        self.translate(table, ty, Hidden::LowerBound, left)
+    }
+
+    /// An unknown type in place of a name can hide `hidden`.
     fn translate(
         &self,
         table: &TypeTable,
         ty: &GenericType,
-        is_outer: bool,
         hidden: Hidden,
         left: &mut usize,
     ) -> Result<SourceType, Unknown> {
-        if is_outer && ty.has_type_parameter() {
-            take_work(left)?;
-            return Ok(SourceType::Unknown(Hidden::Enclosing));
-        }
         if let GenericElement::Named(name) = &ty.element {
             let position = self.parameters().position(|it| it.name == *name);
             return match position {
@@ -279,12 +230,11 @@ impl Substitution {
             GenericElement::Class { name, arguments } => {
                 let mut levels = Vec::with_capacity(arguments.len());
                 for level in arguments {
-                    let is_outer = level.name_length != name.len();
                     let arguments = level.arguments.iter();
                     levels.push(LevelArguments {
                         name_length: level.name_length,
                         arguments: arguments
-                            .map(|it| self.translate_argument(table, it, is_outer, hidden, left))
+                            .map(|it| self.translate_argument(table, it, hidden, left))
                             .collect::<Result<_, _>>()?,
                     });
                 }
@@ -299,16 +249,15 @@ impl Substitution {
         Ok(SourceType::with_dims(element, ty.dims))
     }
 
-    /// `translate` for a type argument, which is one of an enclosing class if `is_outer`.
+    /// `translate` for a type argument.
     fn translate_argument(
         &self,
         table: &TypeTable,
         argument: &ParsedTypeArgument,
-        is_outer: bool,
         hidden: Hidden,
         left: &mut usize,
     ) -> Result<TypeArgument, Unknown> {
-        let mut translate = |ty: &GenericType| self.translate(table, ty, is_outer, hidden, left);
+        let mut translate = |ty: &GenericType| self.translate(table, ty, hidden, left);
         Ok(match argument {
             ParsedTypeArgument::Exact(ty) => TypeArgument::Exact(translate(ty)?),
             ParsedTypeArgument::Extends(ty) => TypeArgument::extending(translate(ty)?),

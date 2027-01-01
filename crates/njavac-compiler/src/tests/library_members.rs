@@ -117,6 +117,38 @@ fn a_type_variable_belongs_to_the_innermost_declaration() {
             OBJECTS,
         ),
         (
+            "parameter of the inner class for the enclosing one",
+            "class Outer = <T:{O}>{O}
+             class Outer$Base
+               m([{O})V = ([TT;)V
+               varargs m([{C})V
+             class Outer$In : Outer$Base = <T:{O}>LOuter<TT;>.Base;
+             class D : Outer$In I = LOuter<{I}>.In<{S}>;LI;",
+            TEXTS,
+        ),
+        (
+            "parameter of the enclosing class for itself",
+            "class Outer = <T:{O}>{O}
+             class Outer$Base
+               m([{O})V = ([TT;)V
+               varargs m([{C})V
+             class Outer$In : Outer$Base I = LOuter<TT;>.Base;LI;
+             class D : Outer$In = LOuter<{I}>.In;",
+            STRINGS,
+        ),
+        (
+            "parameter of the method for an enclosing class",
+            "class Outer = <T:{O}>{O}
+             class Outer$Base
+             class A = <U:{O}>{O}
+               m([LOuter$Base;)V = <U:{O}>([LOuter<TU;>.Base;)V
+               varargs m([{O})V
+             class D : A M = LA<{S}>;LM;
+             interface M
+               varargs m([LOuter$Base;)V = <V:{O}>([LOuter<TV;>.Base;)V",
+            OBJECTS,
+        ),
+        (
             "parameter of the method inside an argument",
             "class A = <U:{O}>{O}
                m([Lp/List;)V = <U:{O}>([Lp/List<TU;>;)V
@@ -1017,7 +1049,7 @@ fn a_bridge_replaces_a_method_that_only_a_superclass_overrides() {
         "class p/Outer = <T:{O}>{O}
          class p/Outer$Base
            package m({O}){O} = (TT;){O}
-         class q/M : p/Outer$Base = <T:{O}>Lp/Outer<TT;>.Base;
+         class q/M : p/Outer$Base = <T:{O}>Lp/Outer<TLost;>.Base;
          class p/P : q/M = Lq/M<{O}>;
            m({O}){S}
          interface p/I
@@ -1211,7 +1243,7 @@ fn the_method_that_runs_is_found_across_packages_and_raw_types() {
     let open = "class Outer = <T:{O}>{O}
          class Outer$Base
            m({O})V = (TT;)V
-         class Outer$In : Outer$Base = LOuter<TT;>.Base;
+         class Outer$In : Outer$Base = LOuter<TLost;>.Base;
            m({S})V
          class D : Outer$In = LOuter<{S}>.In;";
     let other = |class| {
@@ -1586,114 +1618,14 @@ fn a_method_with_the_descriptor_of_the_selected_one_can_be_found_first() {
 }
 
 #[test]
-fn a_type_parameter_in_an_argument_of_an_enclosing_class_is_unknown() {
-    // The source can leave out the argument, which can be a parameter of another class then.
-    let interface = "interface I
-           varargs m([{S})V";
-    let undecided = undecided(TYPE_ARGUMENT);
-    for (name, classes) in [
-        (
-            "parameter of the inner class",
-            "class Outer = <T:{O}>{O}
-             class Outer$Base
-               m([{O})V = ([TT;)V
-               varargs m([{C})V
-             class Outer$In : Outer$Base = <T:{O}>LOuter<TT;>.Base;
-             class D : Outer$In I = LOuter<{I}>.In<{S}>;LI;",
-        ),
-        (
-            "array of a primitive type",
-            "class Outer = <T:{O}>{O}
-             class Outer$Base
-               m({O})V = (TT;)V
-               varargs m([{C})V
-             class Outer$In : Outer$Base = <T:{O}>LOuter<TT;>.Base;
-             class D : Outer$In J = LOuter<{I}>.In<[I>;LJ;
-             interface J
-               varargs m([I)V",
-        ),
-        (
-            "bound that can be `Object`",
-            "class p/Box = <E:{O}>{O}
-             class Outer = <T:{O}>{O}
-             class Outer$Base
-               m([Lp/Box;)V = ([Lp/Box<+TT;>;)V
-               varargs m([{C})V
-             class Outer$In : Outer$Base = <T:{O}>LOuter<TT;>.Base;
-             class D : Outer$In J = LOuter<{I}>.In<{S}>;LJ;
-             interface J
-               varargs m([Lp/Box;)V = ([Lp/Box<*>;)V",
-        ),
-        (
-            "part of an argument",
-            "class p/Box = <E:{O}>{O}
-             class Outer = <T:{O}>{O}
-             class Outer$Base
-               m([{O})V = ([TT;)V
-               varargs m([{C})V
-             class Sub : Outer = <U:{O}>LOuter<Lp/Box<TU;>;>;
-             class Sub$In : Outer$Base = <U:{O}>LOuter<Lp/Box<TU;>;>.Base;
-             class D : Sub$In J = LSub<{I}>.In<{S}>;LJ;
-             interface J
-               varargs m([Lp/Box;)V = ([Lp/Box<{S}>;)V",
-        ),
-        (
-            "class inside the same class",
-            "class Outer = <T:{O}>{O}
-             class Outer$Base
-               m([{O})V = ([TT;)V
-               varargs m([{C})V
-             class Outer$In : Outer$Base I = LOuter<TT;>.Base;LI;
-             class D : Outer$In = LOuter<{I}>.In;",
-        ),
-        (
-            "class outside that names an inherited member class",
-            "class Outer = <U:{O}>{O}
-             class Outer$Base
-             class Outer$Base$In
-             class A = <E:{O}>{O}
-               m([{O})V = ([TE;)V
-               varargs m([{C})V
-             class P : A = <T:{O}>LA<LOuter<TT;>.Base.In;>;
-             class D : P J = LP<{S}>;LJ;
-             interface J
-               varargs m([LOuter$Base$In;)V = ([LOuter<{S}>.Base.In;)V",
-        ),
-        (
-            "class inside the class that the argument names",
-            "class K = <X:{O}>{O}
-               m([{O})V = ([TX;)V
-               varargs m([{C})V
-             class Outer = <T:{O}>{O}
-             class Outer$Q
-             class Outer$Free : K = LK<LOuter<TT;>.Q;>;
-             class D : Outer$Free J = LOuter<{S}>.Free;LJ;
-             interface J
-               varargs m([LOuter$Q;)V = ([LOuter<{S}>.Q;)V",
-        ),
-    ] {
-        let (_root, library) = class_path(&format!("{interface}\n{classes}"));
-        let source = "class X { void f(D d) { d.m(\"\", \"\"); } }";
-        assert_eq!(refusal(&library, source), undecided, "{name}");
-    }
-    // The same holds for the parameter of a method.
-    let (_root, library) = class_path(
-        "class Outer = <T:{O}>{O}
-           m(LOuter$Base;{O})V = <T:{O}>(LOuter<TT;>.Base;TT;)V
-         class Outer$Base
-         interface I
-           m(LOuter$Base;{O})V = <T:{O}>(LOuter<TT;>.Base;TT;)V
-         class D : Outer I = LOuter<{S}>;LI;",
-    );
-    let source = "class X { void f(D d) { d.m(null, null); } }";
-    assert_eq!(refusal(&library, source), undecided);
+fn a_type_argument_that_is_not_known_has_no_primitive_type() {
     // No type argument is a primitive type, and no array of them is a class.
     let (_root, library) = class_path(
         "class Outer = <T:{O}>{O}
          class Outer$Base
            m({O})V = (TT;)V
            n([{O})V = ([TT;)V
-         class Outer$In : Outer$Base = LOuter<TT;>.Base;
+         class Outer$In : Outer$Base = LOuter<TLost;>.Base;
            m(I)V
            m()V
            n({S})V
@@ -1702,7 +1634,10 @@ fn a_type_parameter_in_an_argument_of_an_enclosing_class_is_unknown() {
     );
     let source = "class X { void f(D d) { d.m(); d.n(); } }";
     compile(&library, &[source]).unwrap();
-    // The file of the enclosing class is not needed if the inner class has its own arguments.
+}
+
+#[test]
+fn an_inner_class_with_arguments_does_not_need_the_file_of_the_enclosing_class() {
     let (_root, library) = class_path(
         "class Gone$Base = <E:{O}>{O}
            m()V

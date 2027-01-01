@@ -154,7 +154,6 @@ fn classes() -> Root {
             .inner(PUBLIC, "p/Outer$In", Some("p/Outer"), Some("In"))
             .method(PUBLIC, "get", &getter)
             .signed("()TT;"),
-        // It is not known how a `Within` with type arguments sees `Base`.
         class("p/Outer$Within")
             .extends("p/Base")
             .signed("Lp/Base<TT;>;")
@@ -162,6 +161,8 @@ fn classes() -> Root {
             .signed(typed)
             .field(PUBLIC, "of", OBJECT)
             .signed("TT;")
+            .field(PUBLIC, "lost", OBJECT)
+            .signed("TLost;")
             .inner(PUBLIC, "p/Outer$Within", Some("p/Outer"), Some("Within")),
         // The class names the type argument of the enclosing one.
         class("p/OfWithin")
@@ -443,6 +444,7 @@ fn values_have_type_arguments_if_they_are_certainly_not_raw() {
         "p.Base b) { over(p.Make.low(b).get());",
         "boolean c, p.User u) { over((c ? u.low : u.text).get());",
         "p.User u) { over(u.within.own.get());",
+        "p.User u) { over(u.within.of);",
         "p.OfWithin w) { over(w.get());",
         // No unchecked conversion.
         "p.User u) { over(p.Make.base(u.typed).get());",
@@ -479,7 +481,6 @@ fn values_have_type_arguments_if_they_are_certainly_not_raw() {
     for body in [
         "p.Broken b) { p.Make.broken(b).names();",
         "p.Plain.Broken b) { b.own.names();",
-        "p.User u) { u.within.names().names();",
         "p.User u) { u.typed.set(null);",
         "boolean c, p.TwoLists t, p.Child d) { (c ? p.Make.two(null) : t).take(d);",
     ] {
@@ -518,8 +519,8 @@ fn members_of_types_that_can_be_raw_are_refused() {
         ),
         (
             UnsupportedSemantic,
-            "a type argument whose effect is not known in the type of field `of` is unsupported",
-            &["p.User u) { Object o = u.within.of;"],
+            "a type argument whose effect is not known in the type of field `lost` is unsupported",
+            &["p.User u) { Object o = u.within.lost;"],
         ),
         // Raw `Results` has other parameters for the method of `Numbers`.
         (

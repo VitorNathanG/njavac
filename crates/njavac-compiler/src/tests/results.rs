@@ -30,6 +30,7 @@ const TYPES: &str = "
     static class Outer$Nested : - L = <T:{O}>{O}LL<TT;>;
     class Outer$Two : - L = <T:{O}>{O}LL<TT;>;
     class Outer$Flat
+    class Outer$OfOuter : - L = {O}LL<TX;>;
     class OfFlat : Outer$Flat
     class OfTextFlat : Outer$Flat = LOuter<{S}>.Flat;
     class SubFlat : OfTextFlat = <T::LL<{I}>;>LOfTextFlat;
@@ -202,8 +203,7 @@ fn inherited_results_follow_the_same_rule() {
         ("LNum;", "()LNum<-LNum<*>;>;", "{N}", "(){N}", accepted),
         ("LNum;", "()LNum<-LText;>;", "{N}", "(){N}", refused),
         ("LNum;", "()LNum<-LNum<*>;>;", "{I}", "(){I}", refused),
-        // The class file of the lower bound is missing, also where the type argument of the
-        // enclosing class leaves the comparison open, too.
+        // The class file of the lower bound is missing.
         ("LNum;", "()LNum<-LGone;>;", "{N}", "(){N}", open),
         (
             "LOuter$Low;",
@@ -260,8 +260,8 @@ fn inherited_results_follow_the_same_rule() {
             "<T:Ljava/lang/Number;:LL<{I}>;>()LL<{I}>;",
             open,
         ),
-        // An enclosing instance with type parameters leaves the answer open. A static class has
-        // none.
+        // The raw type of an inner class with type parameters converts like that of another class.
+        // The text leaves open what holds if only a class around it has some.
         (
             "LOuter$Nested;",
             "()LOuter$Nested;",
@@ -269,7 +269,21 @@ fn inherited_results_follow_the_same_rule() {
             "()LL<{S}>;",
             accepted,
         ),
-        ("LOuter$In;", "()LOuter$In;", "LL;", "()LL<{S}>;", open),
+        ("LOuter$In;", "()LOuter$In;", "LL;", "()LL<{S}>;", accepted),
+        (
+            "LOuter$OfOuter;",
+            "()LOuter$OfOuter;",
+            "LL;",
+            "()LL<{S}>;",
+            open,
+        ),
+        (
+            "LOuter$OfOuter;",
+            "()LOuter<{I}>.OfOuter;",
+            "LL;",
+            "()LL<{S}>;",
+            refused,
+        ),
         // The bound of a type parameter of an enclosing instance counts, and the class file of one
         // can be missing.
         ("LLimit$In;", "()LLimit$In;", "LL;", "()LL<{S}>;", open),

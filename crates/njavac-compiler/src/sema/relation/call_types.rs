@@ -1003,9 +1003,9 @@ impl Pairs {
         let seen = self.seen;
         for recorded in recorded.iter().filter(|it| it.is_seen(seen)) {
             match recorded.known {
-                Ok(capture) if self.visited.iter().any(|it| is_same_type(it, &capture)) => {}
-                Ok(capture) => self.add_open(classes, vec![Open::Capture(capture)]),
-                Err(hidden) => self.add_hidden(hidden),
+                Some(capture) if self.visited.iter().any(|it| is_same_type(it, &capture)) => {}
+                Some(capture) => self.add_open(classes, vec![Open::Capture(capture)]),
+                None => self.add_hidden(Hidden::LowerBound),
             }
         }
         self.is_connected = true;
@@ -1077,7 +1077,7 @@ impl Pairs {
             for pair in self.found.iter().filter(|it| !it.is_within()) {
                 let (lower, upper) = match *pair {
                     Pair::Known { lower, upper, .. } => (lower, upper),
-                    Pair::Unknown(Hidden::Nothing | Hidden::Enclosing) => continue,
+                    Pair::Unknown(Hidden::Nothing) => continue,
                     Pair::Unknown(Hidden::LowerBound) => return Err(Unknown::LowerBound),
                 };
                 take_work(left)?;

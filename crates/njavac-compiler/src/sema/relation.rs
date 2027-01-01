@@ -875,6 +875,10 @@ impl<'c, 'l> Question<'c, 'l> {
             return Ok(without_bounds(known_if(is_generic, false)));
         };
         let seen: Vec<_> = seen.types().zip(arguments).collect();
+        if is_raw && !classes.is_generic(class)? {
+            // The text leaves open what holds if only an enclosing class has type parameters.
+            return Ok(Err(Unknown::TypeArguments));
+        }
         if is_raw {
             return Ok(without_bounds(self.can_be_contained(&types[0], &seen)));
         }

@@ -208,12 +208,6 @@ impl Substitution {
             table.are_declared_equal(*a, *b)
         })
     }
-
-    /// Without the types of the first `count` type parameters.
-    pub(crate) fn without_first(mut self, count: usize) -> Self {
-        self.0.drain(..count);
-        self
-    }
 }
 
 impl TypeTable {

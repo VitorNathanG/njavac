@@ -976,7 +976,7 @@ fn uses_of_inner_classes_of_class_files_are_checked() {
                 "a mismatch in the class files in a call of constructor `Bare` is unsupported",
                 &["class X { void f(l.Room o) { o.new ¦Bare(1); } }"],
             ),
-            // The type arguments of the enclosing class are not known.
+            // The object of `o.new` does not have the type arguments of `o`.
             (
                 UnsupportedSemantic,
                 "a type argument whose effect is not known in a call of constructor `Item` is unsupported",

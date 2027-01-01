@@ -289,7 +289,7 @@ const CLASSES: &str = "
     class Named : NamedBase = <E:{O}>LNamedBase;
     class Outer = <E:{O}>{O}
     class Outer$In
-      texts()LList; = ()LList<TE;>;
+      texts()LList; = ()LList<TLost;>;
     class RawInner = <T:LOuter$In;>{O}
       inners([LOuter$In;)V = ([LOuter<{S}>.In;)V
       inners({O})V
@@ -879,7 +879,7 @@ fn a_call_that_a_later_capture_can_change_is_refused() {
             "Object a = u.either(ints), b = u.pick(\"x\"), c = u.num(), d = u.rawListsOfInts();",
             "method `either`",
         ),
-        // The type of the list is a type argument of the enclosing class, which is not known.
+        // No class declares the type parameter that is the type argument of the list.
         (
             "Object a = u.pick(\"x\"), b = u.inOfText().texts();",
             "method `pick`",
@@ -934,11 +934,6 @@ fn a_later_capture_that_cannot_change_a_call_does_not_matter() {
         (
             "Object a = u.first(raw), b = u.objectLists();",
             "Use.first:(LList;)",
-        ),
-        // Only the type argument of the enclosing class is not known.
-        (
-            "Object a = u.pick(\"x\"), b = u.inOfText();",
-            "Use.pick:(Ljava/lang/Object;)",
         ),
     ] {
         let found = references_of_classes(&library, &in_method(body));

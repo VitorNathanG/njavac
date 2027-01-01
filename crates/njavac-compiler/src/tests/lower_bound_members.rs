@@ -103,7 +103,7 @@ const CLASSES: &str = "
     class Rows = <A:LBase;>{O}
       row()LOuter$Row; = ()LOuter<TA;>.Row;
       box()LBox; = ()LBox<+LOuter<TA;>.Row;>;
-      order()LBox; = ()LBox<-LOuter<TA;>.Row;>;
+      lost()LOuter$Row; = ()LOuter<TLost;>.Row;
     class Entity = <E:{O}>{O}
       id()I
     class User : Entity = LEntity<LUser;>;
@@ -219,9 +219,9 @@ fn a_member_is_refused_if_a_lower_bound_leads_to_another_class() {
             "u.pair(u.ownRows().row(), u.val().it().over(\"x\"));",
             "over",
         ),
-        // The type arguments of the second value are not known.
+        // The type arguments of the first value are not known.
         (
-            "u.pair(u.pair(u.rows().row(), u.rows().row().values()), u.val().it().over(\"x\"));",
+            "u.pair(u.rows().lost().values(), u.val().it().over(\"x\"));",
             "over",
         ),
         // The class has other type arguments than the bound.
@@ -276,9 +276,6 @@ fn other_members_are_accepted() {
             "u.rawGens().it().m(\"x\");",
             "RawGen.m:(Ljava/lang/Object;)Ljava/lang/String;",
         ),
-        // The type of the row does not tell its type arguments, but no step leads to a class.
-        ("u.pair(u.rows().row(), u.texts().it().size());", PAIR),
-        ("u.pair(u.rows().order(), u.texts().it().size());", PAIR),
         ("u.rows().box().it().size();", "Outer$Row.size:()I"),
         // The class of the value is a subclass of the other one, whatever its type arguments are.
         ("u.pair(u.repo(), u.users().it().id());", PAIR),

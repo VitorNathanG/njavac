@@ -365,8 +365,9 @@ fn is_inheritable(
 }
 
 /// The types of a method in the class that declares it, where the type parameters in scope
-/// are those of `scope`.
-fn declared_types(table: &TypeTable, signature: &MethodSignature, scope: &Scope) -> MemberTypes {
+/// are those of `scope`, or none if the method is `static` (JLS 25 §6.5.5.1).
+fn declared_types(table: &TypeTable, method: &MethodRecord, scope: &Scope) -> MemberTypes {
+    let signature = &method.signature;
     if signature.is_erased() {
         return MemberTypes::Erased;
     }
@@ -374,15 +375,21 @@ fn declared_types(table: &TypeTable, signature: &MethodSignature, scope: &Scope)
         return MemberTypes::Unreadable(Unknown::Mismatch);
     }
     let of_method = &*signature.type_parameters;
+    let no_types = Substitution::new();
+    let in_scope = if method.is_static() {
+        &no_types
+    } else {
+        &scope.types
+    };
     let all = |types: &[GenericType]| {
         let types = types.iter();
-        types.map(|it| scope.types.resolve(table, it)).collect()
+        types.map(|it| in_scope.resolve(table, it)).collect()
     };
     let parameters = of_method.iter();
     let bounds: Vec<Vec<SourceType>> = parameters.map(|it| all(&it.bounds)).collect();
     let mut unreadable: Option<Unknown> = None;
     let mut read = |it: &super::TypeUse| {
-        let ty = scope.types.resolve(table, &it.to_generic());
+        let ty = in_scope.resolve(table, &it.to_generic());
         let erasure = table.erasure(ty, &bounds);
         if erasure != Some(it.erased.resolve(table)) {
             let reason = match erasure {
@@ -497,7 +504,7 @@ impl<'t> NamedMethods<'t> {
             let mut seen = named.inherited(position);
             let own = declared(&types[position], position, name).map(|member| {
                 let types = &types[position];
-                let declared = declared_types(table, &member.method.signature, &types.scope);
+                let declared = declared_types(table, member.method, &types.scope);
                 let keeps_types =
                     member.method.is_static() || matches!(declared, MemberTypes::Unreadable(_));
                 let raw = if keeps_types {

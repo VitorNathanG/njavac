@@ -74,7 +74,7 @@ const CLASSES: &str = "
     class Loop = <T::Ljava/lang/Iterable;>{O}
     class Open = <T::Ljava/lang/AutoCloseable;>{O}
     class Table = <T:{O}>{O}
-      row()LTable$Row; = ()LTable<TT;>.Row;
+      row()LTable$Row; = ()LTable<TLost;>.Row;
     class Table$Row
       duo()LDuo; = ()LDuo<*-TT;>;
     class Use

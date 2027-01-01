@@ -11,7 +11,7 @@ use super::library_member::{
     erased_parameters, erased_signature, is_abstract, read_erasure, to_type,
 };
 use super::member::{Members, undecided_methods};
-use super::relation::{CallTypes, converts_unchecked, hidden_in};
+use super::relation::{CallTypes, converts_unchecked};
 use super::subtyping::is_erased_subtype;
 use super::throws::{erased_exceptions, has_unpermitted_exception, read_exceptions};
 use super::{CONSTRUCTOR_NAME, InvocationMode, MethodHeader, ResolvedInvocation};
@@ -24,8 +24,8 @@ use crate::library::{
     SeenType, Supertype, is_overridable, is_supertype, methods,
 };
 use crate::source_type::{
-    Certain, ClassId, ClassType, Hidden, SourceElement, SourceType, TypeArguments, Unknown,
-    any_holds, known_if,
+    Certain, ClassId, ClassType, SourceElement, SourceType, TypeArguments, Unknown, any_holds,
+    known_if,
 };
 use crate::span::Span;
 use crate::types::{ClassTable, Type};
@@ -438,11 +438,6 @@ pub(super) fn has_result_for(
     // A type with a lower bound has type arguments, so no unchecked conversion starts from it.
     let types = CallTypes::new(classes, None, Vec::new(), iter::once(own.ty));
     let is_subtype = types.relation(own.ty, other.ty)?.is_subtype();
-    let is_open = is_subtype == Err(Unknown::TypeArguments);
-    if is_open && hidden_in(classes, [own.ty]) == Hidden::Nothing {
-        // The classes tell more about the type arguments of enclosing classes.
-        return Ok(by_class);
-    }
     Ok(any_holds([by_class, is_subtype]))
 }
 

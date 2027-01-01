@@ -674,11 +674,7 @@ fn a_type_variable_brings_those_of_its_capture() {
             Yes,
         ),
         // The lower bound for the enclosing class is a type variable.
-        (
-            "u.outer().in()",
-            "LOuter<*>.In<+{S}>;",
-            Refused(LOWER_BOUND),
-        ),
+        ("u.outer().in()", "LOuter<*>.In<+{S}>;", No),
         // The class file of the bound is missing.
         ("u.lost().list()", "LList<*>;", Yes),
         (

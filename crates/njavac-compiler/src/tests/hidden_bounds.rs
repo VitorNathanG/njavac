@@ -33,6 +33,7 @@ const CLASSES: &str = "
     interface LinesOfAll : - LinesOne LinesTwo LinesRaw = <T:{O}U:{O}>{O}LLinesOne<TT;>;LLinesTwo<TU;>;LLinesRaw;
     class Num = <T:{N}>{O}
       in()LNum$In; = ()LNum<TT;>.In;
+      lost()LNum$In; = ()LNum<TLost;>.In;
       self()LNum; = ()LNum<TT;>;
       over({N})V
       over({O})V
@@ -61,7 +62,7 @@ const CLASSES: &str = "
     interface Runs
     interface Ys = <X:{O}Y:{O}>{O}
       abstract ys()LList; = ()LList<TY;>;
-    interface YsOfAny : - Ys = <U:{O}T:{O}>{O}LYs<LOuter<TU;>.In;TT;>;
+    interface YsOfAny : - Ys = <U:{O}T:{O}>{O}LYs<LOuter<TLost;>.In;TT;>;
     interface YsOfText : - Ys = <T:{O}>{O}LYs<LOuter<{S}>.In;TT;>;
     interface YsOfEither : - YsOfAny YsOfText = <T:{O}>{O}LYsOfAny<{S}TT;>;LYsOfText<TT;>;
     class Hub = <S:{N}T::LYsOfEither<TS;>;:LRuns;>{O}
@@ -86,6 +87,7 @@ const CLASSES: &str = "
       over(LList;)V = (LList<TT;>;)V
       over({O})V
     class Use
+      field above LNum$In; = LNum<-{S}>.In;
       linesOfText()LLinesOfAll; = ()LLinesOfAll<{S}{I}>;
       linesOfInteger()LLinesOfAll; = ()LLinesOfAll<{I}{S}>;
       ofText()LHolder; = ()LHolder<{S}>;
@@ -155,8 +157,9 @@ fn select(library: &Library, calls: &[(&str, &str)]) {
 fn a_lower_bound_counts_if_the_type_that_has_it_is_not_known() {
     let (_root, library) = library();
     let calls = [
-        // A member class of a class with type arguments.
-        "u.nums().in().over(\"\")",
+        // The type argument of the class around the member is not known.
+        "u.nums().lost().over(\"\")",
+        // Nor is that of a created object.
         "u.nums().new In().over(\"\")",
         "Take.num(u.nums().new Sub().list(), \"\")",
         // The type of a conditional.
@@ -182,6 +185,8 @@ fn a_type_brings_the_lower_bounds_of_all_that_it_is_made_of() {
     let number = "Take.num:(Ljava/lang/Object;Ljava/lang/Number;)V";
     let object = "Take.num:(Ljava/lang/Object;Ljava/lang/Object;)V";
     let calls = [
+        ("u.nums().in().over(\"\")", "over:(Ljava/lang/Number;)V"),
+        ("u.above.over(\"\")", "over:(Ljava/lang/Number;)V"),
         ("Take.num(u.pair().self(), \"\")", number),
         // The type variable is that of a type whose other type argument has the lower bound.
         ("Take.num(u.pair().two().first(), \"\")", number),

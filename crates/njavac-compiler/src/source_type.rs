@@ -105,10 +105,6 @@ impl TypeArguments {
 pub(crate) enum Hidden {
     /// No type variable with a lower bound that could change an answer.
     Nothing,
-    /// Inside the type arguments, a type argument of an enclosing class that a class file does not
-    /// tell completely. It can mention the type variables of the value from which the member with
-    /// this type was selected, whose own capture the statement has, but brings no other ones.
-    Enclosing,
     /// Perhaps the type variable of a capture with a lower bound (JLS 25 §5.1.10), which decides
     /// what is a subtype of the type (§4.10.2).
     LowerBound,
@@ -305,8 +301,8 @@ pub(crate) struct LowerCapture {
     number: u32,
     /// Where the last expression that brings it began.
     start: ExpressionStart,
-    /// What its type arguments hide if they are not known, or not all parts of them.
-    pub(crate) known: Result<Capture, Hidden>,
+    /// Nothing if its type arguments or parts of them are not known, which can hide a lower bound.
+    pub(crate) known: Option<Capture>,
 }
 
 /// The number of the next capture when the analysis of an expression began.
@@ -333,19 +329,10 @@ impl AnswerPlace {
 }
 
 impl LowerCapture {
-    /// The start that decides which answers it follows. Unknown type arguments of an enclosing
-    /// class follow none. A value with a lower bound of its own records that, too.
-    fn effective_start(&self) -> Option<ExpressionStart> {
-        (!matches!(self.known, Err(Hidden::Enclosing))).then_some(self.start)
-    }
-
     pub(crate) fn is_seen(&self, seen: Seen) -> bool {
         match seen {
             Seen::All => true,
-            Seen::Again(place) => {
-                let start = self.effective_start();
-                self.number <= place.0 || start.is_some_and(|it| place.precedes(it))
-            }
+            Seen::Again(place) => self.number <= place.0 || place.precedes(self.start),
         }
     }
 }
@@ -613,7 +600,7 @@ impl TypeTable {
             return;
         }
         if arguments_of(&levels).any(|it| matches!(it, TypeArgument::Super(_))) {
-            self.push_lower_capture(Ok(capture));
+            self.push_lower_capture(Some(capture));
         }
         for mentioned in self.captures_in(capture.arguments) {
             let mut recorded = self.later_captures.borrow_mut();
@@ -627,11 +614,11 @@ impl TypeTable {
         self.record_hidden(self.hidden_in_arguments(arguments));
         let levels = self.arguments(arguments);
         let is_same = |it: &Capture| (it.class, it.arguments) == (class, arguments);
-        let is_recorded = |it: &LowerCapture| it.known.as_ref().is_ok_and(is_same);
+        let is_recorded = |it: &LowerCapture| it.known.as_ref().is_some_and(is_same);
         if arguments_of(&levels).any(|it| matches!(it, TypeArgument::Super(_)))
             && !self.record_again(is_recorded)
         {
-            self.push_lower_capture(Ok(Capture {
+            self.push_lower_capture(Some(Capture {
                 id: CaptureId::Selection(self.take_capture_number()),
                 class,
                 arguments,
@@ -641,10 +628,9 @@ impl TypeTable {
 
     /// Remember that a value of the statement can hide a type variable with a lower bound.
     pub(crate) fn record_hidden(&self, hidden: Hidden) {
-        let is_recorded = |it: &LowerCapture| it.known.is_err_and(|it| it == hidden);
-        if hidden != Hidden::Nothing && !self.record_again(is_recorded) {
+        if hidden == Hidden::LowerBound && !self.record_again(|it| it.known.is_none()) {
             self.take_capture_number();
-            self.push_lower_capture(Err(hidden));
+            self.push_lower_capture(None);
         }
     }
 
@@ -676,7 +662,7 @@ impl TypeTable {
         self.start_of_expression.set(around);
     }
 
-    fn push_lower_capture(&self, known: Result<Capture, Hidden>) {
+    fn push_lower_capture(&self, known: Option<Capture>) {
         let number = self.next_capture.get();
         let recorded = LowerCapture {
             number,
@@ -689,10 +675,7 @@ impl TypeTable {
     /// The start of the last expression of the statement whose capture can change an answer.
     pub(crate) fn last_start(&self) -> Option<ExpressionStart> {
         let recorded = self.captures_with_lower_bound();
-        recorded
-            .iter()
-            .filter_map(LowerCapture::effective_start)
-            .max()
+        recorded.iter().map(|it| it.start).max()
     }
 
     /// The captures of the statement whose type variables have or hide a lower bound. Those of the
