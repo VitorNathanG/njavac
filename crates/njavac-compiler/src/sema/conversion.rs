@@ -26,8 +26,8 @@ pub(super) enum Phase {
 /// Where a value converts, which decides the conversions that are permitted.
 #[derive(Clone, Copy)]
 pub(super) enum Context<'a, 'c, 'l> {
-    /// An assignment (JLS 25 §5.2) of an expression with this value if it is a constant. Type
-    /// arguments are compared only on a path through a lower bound.
+    /// An assignment (JLS 25 §5.2) of an expression with this value if it is a constant. If the
+    /// classes permit it, type arguments that are not known do, too.
     Assignment(Option<PrimitiveConstant>, Holder),
     /// An argument of a call in a phase of the selection of the method (§5.3), or an assignment to
     /// a type variable, as in the loose phase.
@@ -72,8 +72,8 @@ impl Holder {
 /// How a value converts to a type.
 #[derive(Clone, Copy)]
 pub(super) struct Converted {
-    /// `Relation::SUBTYPE` if the value converts by boxing, unboxing or a checked cast, too: no
-    /// unchecked conversion is needed.
+    /// `Relation::SUBTYPE` if the value converts by boxing, unboxing, a checked cast, or an
+    /// assignment that the classes permit, too.
     relation: Relation,
     /// What happens to the value if it converts. Nothing for a reference that stays as it is.
     pub(super) step: Option<UseConversion>,
@@ -261,28 +261,27 @@ fn boxing(
     };
     let wrapper = classes.class_type(source.wrapper_name())?;
     let own = SourceType::erased(wrapper);
-    let relation = match context {
-        Context::Invocation(call, _) => call.relation(own, target)?,
-        // A cast permits no narrowing after boxing.
-        Context::Assignment(..) | Context::Cast => {
-            erased_relation(classes, own, UpperType::of_target(target))?
+    let by_class = |target| erased_relation(classes, own, UpperType::of_target(target));
+    let (constant, holder) = match context {
+        Context::Invocation(call, _) => {
+            return Ok(boxed(source, wrapper, call.relation(own, target)?));
         }
+        // A cast permits no narrowing after boxing.
+        Context::Cast => return Ok(boxed(source, wrapper, by_class(target)?)),
+        Context::Assignment(constant, holder) => (constant, holder),
     };
-    if relation == Relation::NO
-        && let Context::Assignment(constant, _) = context
-        && let Some(value) = upper.and_then(|it| unboxed_type(classes, it))
+    if by_class(target)? == Relation::SUBTYPE {
+        let relation = relation_of_arguments(classes, own, target, holder)?;
+        return Ok(boxed(source, wrapper, relation));
+    }
+    if let Some(value) = upper.and_then(|it| unboxed_type(classes, it))
         && narrows_constant(source, value, constant)
     {
         let wrapper = classes.class_type(value.wrapper_name())?;
         return Ok(boxed(value, wrapper, Relation::SUBTYPE));
     }
-    if relation == Relation::NO
-        && let Context::Assignment(_, holder) = context
-    {
-        let step = boxed(source, wrapper, relation).step;
-        return after_path(classes, own, target, holder, step);
-    }
-    Ok(boxed(source, wrapper, relation))
+    let step = boxed(source, wrapper, Relation::NO).step;
+    after_path(classes, own, target, holder, step)
 }
 
 /// Whether the reference or `null` type `from` is a subtype of `to`, without type arguments.
@@ -460,12 +459,47 @@ fn of_reference(
             Err(reason) => return Ok(Converted::without_step(Relation::unknown(reason))),
         }
     }
-    if found == Relation::NO
-        && let Context::Assignment(_, holder) = context
-    {
-        return after_path(classes, source, target, holder, None);
+    if let Context::Assignment(_, holder) = context {
+        if found == Relation::NO {
+            return after_path(classes, source, target, holder, None);
+        }
+        let found = relation_of_arguments(classes, source, target, holder)?;
+        return Ok(Converted::without_step(found));
     }
     Ok(Converted::without_step(found))
+}
+
+/// `Relation::NO` if the type arguments prevent an assignment of a reference or `null` to a
+/// variable of `holder` that the classes permit (JLS 25 §5.2), and otherwise `Relation::SUBTYPE`,
+/// also if that is not known. Only an error depends on it.
+#[inline]
+fn relation_of_arguments(
+    classes: &ClassTable<'_>,
+    source: SourceType,
+    target: SourceType,
+    holder: Holder,
+) -> Result<Relation, LibraryError> {
+    if source == SourceType::Null || target.arguments() == TypeArguments::None {
+        return Ok(Relation::SUBTYPE);
+    }
+    compare_assigned(classes, source, target, holder)
+}
+
+/// `relation_of_arguments` for a variable whose type has type arguments.
+#[inline(never)]
+fn compare_assigned(
+    classes: &ClassTable<'_>,
+    source: SourceType,
+    target: SourceType,
+    holder: Holder,
+) -> Result<Relation, LibraryError> {
+    let types = holder.types(classes, iter::once(source));
+    let found = types.relation(source, target)?;
+    Ok(if found.converts() == Ok(false) {
+        Relation::NO
+    } else {
+        Relation::SUBTYPE
+    })
 }
 
 /// Whether the classes and type arguments permit a cast of a reference from `source` to `target`

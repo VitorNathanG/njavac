@@ -3550,7 +3550,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let context = Context::Assignment(constant, holder);
         let Some(Converted { step, .. }) = self.convert(source, target, context, expr, exprs)?
         else {
-            return Err(self.not_assignable(source, target, exprs.span(expr)).into());
+            let span = exprs.span(expr);
+            return Err(self.assignment_error(source, target, span)?.into());
         };
         let classes = self.class.classes;
         // The store to an array checks the class of the object.
@@ -3581,6 +3582,26 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         })
     }
 
+    /// The error for an assignment that the classes of the types or their type arguments prevent.
+    fn assignment_error(
+        &self,
+        source: SourceType,
+        target: SourceType,
+        span: Span,
+    ) -> Result<Diagnostic, LibraryError> {
+        let mut error = self.not_assignable(source, target, span);
+        if target.has_arguments() {
+            let value = match source.as_primitive() {
+                Some(primitive) => SourceType::erased(self.wrapper(primitive)?),
+                None => source,
+            };
+            if self.is_below_by_class(value, target)? {
+                error.message.push_str(" with other type arguments");
+            }
+        }
+        Ok(error)
+    }
+
     pub(super) fn not_assignable(
         &self,
         source: SourceType,
@@ -3592,8 +3613,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Diagnostic::semantic(span, format!("cannot assign `{source}` to `{target}`"))
     }
 
-    /// Convert `expr`, of the type `source`, to `target` if a context that does not compare type
-    /// arguments permits it. The caller decides the cast of the value.
+    /// Convert `expr`, of the type `source`, to `target` if the context permits it. The caller
+    /// decides the cast of the value.
     pub(super) fn convert(
         &mut self,
         source: SourceType,

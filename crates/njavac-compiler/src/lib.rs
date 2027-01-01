@@ -193,6 +193,7 @@ mod tests {
     mod array_bounds;
     mod arrays;
     mod assertions;
+    mod assigned_arguments;
     mod captured_parameters;
     mod captured_values;
     mod casts;
