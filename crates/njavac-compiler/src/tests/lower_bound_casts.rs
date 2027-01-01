@@ -75,7 +75,7 @@ const CLASSES: &str = "
     class Open = <T::Ljava/lang/AutoCloseable;>{O}
     class Table = <T:{O}>{O}
       row()LTable$Row; = ()LTable<TT;>.Row;
-    class Table$Row in Table
+    class Table$Row
       duo()LDuo; = ()LDuo<*-TT;>;
     class Use
       table()LTable; = ()LTable<{O}>;

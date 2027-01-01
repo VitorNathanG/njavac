@@ -142,7 +142,7 @@ pub(crate) fn class_path(text: &str) -> (Root, Library) {
                     classes.insert(at, nest_in(outer, declaring, flags, simple));
                 }
             }
-            // A colon comes before the supertypes.
+            assert!(matches!(words.get(at + 2), None | Some(&":")), "{line}");
             if let Some((superclass, interfaces)) = words.get(at + 3..).and_then(<[_]>::split_first)
             {
                 if *superclass != "-" {

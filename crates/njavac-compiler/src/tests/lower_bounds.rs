@@ -279,7 +279,7 @@ const CLASSES: &str = "
     class NamedBase : - List = {O}LList<{I}>;
     class Named : NamedBase = <E:{O}>LNamedBase;
     class Outer = <E:{O}>{O}
-    class Outer$In in Outer
+    class Outer$In
       texts()LList; = ()LList<TE;>;
     class RawInner = <T:LOuter$In;>{O}
       over(LOuter$In;)V = (LOuter<{S}>.In;)V

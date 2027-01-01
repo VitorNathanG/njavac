@@ -66,7 +66,7 @@ const CLASSES: &str = "
       field v {O} = TT;
     class Table = <T:{O}>{O}
       row()LTable$Row; = ()LTable<TT;>.Row;
-    class Table$Row in Table
+    class Table$Row
       field compared Ljava/lang/Comparable; = {P}<TT;>;
       ints()LInts; = ()LInts<-TT;>;
     class RawRuns : - Box Runs
