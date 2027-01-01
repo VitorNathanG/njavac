@@ -91,8 +91,6 @@ fn classes() -> Root {
             .signed(&format!("Lp/RawBase<{text}>;"))
             .field(PUBLIC, "wild", "Lp/Base;")
             .signed("Lp/Base<+Ljava/lang/CharSequence;>;")
-            .field(PUBLIC, "other", "Lp/Base;")
-            .signed(&format!("Lp/Base<{text}{text}>;"))
             .field(PUBLIC, "bound", "Lp/Bound;")
             .signed(&format!("Lp/Bound<{text}>;"))
             .field(PUBLIC, "missing", "Lp/Base;")
@@ -381,10 +379,7 @@ fn members_have_the_types_that_the_class_gives_to_its_supertypes() {
             "p.Values x) { int i = x.text.a[0].length();",
             vec!["[Ljava/lang/String;"],
         ),
-        (
-            "p.Values x) { x.other.bases(); x.wild.bases(); x.missing.bases();",
-            vec![],
-        ),
+        ("p.Values x) { x.wild.bases(); x.missing.bases();", vec![]),
     ] {
         assert_eq!(casts(&library, code), expected, "{code}");
     }
@@ -425,7 +420,6 @@ fn members_without_a_known_type_are_refused() {
         &[
             // One way to `Get` is raw.
             "p.Mixed m) { m.¦get();",
-            "p.Values x) { x.other.¦get();",
         ],
     );
     let mismatch = "a mismatch in the class files in the result of method `get` is unsupported";

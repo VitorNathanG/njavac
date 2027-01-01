@@ -1150,10 +1150,11 @@ impl From<PrimitiveType> for SourceType {
 /// Why there is no answer. If there are several reasons, the first one in this order counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Unknown {
+    /// The class files do not fit each other, because they come from different versions. A missing
+    /// class file would not change this, so it counts first.
+    Mismatch,
     /// A class file is missing or damaged.
     ClassFile,
-    /// The class files do not fit each other, because they come from different versions.
-    Mismatch,
     /// The question is beyond a limit of the compiler.
     Limit,
     /// The lower bound of a type variable can change the answer.
@@ -1223,13 +1224,8 @@ mod tests {
             (Ok(true), Ok(false), Ok(false), Ok(true)),
             (Ok(true), Err(Limit), Err(Limit), Ok(true)),
             (Ok(false), Err(Limit), Ok(false), Err(Limit)),
-            (
-                Err(ClassFile),
-                Err(Mismatch),
-                Err(ClassFile),
-                Err(ClassFile),
-            ),
-            (Err(Mismatch), Err(Limit), Err(Mismatch), Err(Mismatch)),
+            (Err(Mismatch), Err(ClassFile), Err(Mismatch), Err(Mismatch)),
+            (Err(ClassFile), Err(Limit), Err(ClassFile), Err(ClassFile)),
             (Err(Limit), Err(LowerBound), Err(Limit), Err(Limit)),
             (
                 Err(LowerBound),
@@ -1251,8 +1247,8 @@ mod tests {
             (Ok(1), Ok(2), Ok((1, 2))),
             (Ok(1), Err(Limit), Err(Limit)),
             (Err(Limit), Ok(2), Err(Limit)),
-            (Err(Mismatch), Err(ClassFile), Err(ClassFile)),
-            (Err(ClassFile), Err(Mismatch), Err(ClassFile)),
+            (Err(Mismatch), Err(ClassFile), Err(Mismatch)),
+            (Err(ClassFile), Err(Mismatch), Err(Mismatch)),
         ] {
             assert_eq!(both(a, b), expected);
         }

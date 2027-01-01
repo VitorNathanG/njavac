@@ -54,7 +54,8 @@ const CLASSES: &str = "
     class Three = <A:{N}B:TA;C:{O}>{O}
     class Base = <X:{O}>{O}
       x(){O} = ()TX;
-    class Large : Base = <T:{O}>LBase<LThree<*-{S}LFirst<{many}>;>;>;
+    class Large : Base = <T:{O}>LBase<LThree<*-{S}LVast<{many}>;>;>;
+    class Vast = <{parameters}>{O}
     class Outer = <T:{O}>{O}
     class Outer$In
     interface Runs
@@ -121,7 +122,9 @@ const CLASSES: &str = "
       static num({O}{N})V";
 
 fn library() -> (Root, Library) {
+    let parameters: String = (0..1100).map(|it| format!("T{it}:{{O}}")).collect();
     let classes = CLASSES.replace("{many}", &"{S}".repeat(1100));
+    let classes = classes.replace("{parameters}", &parameters);
     class_path(&classes.replace("{N}", "Ljava/lang/Number;"))
 }
 

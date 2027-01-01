@@ -25,7 +25,7 @@ pub(crate) enum GenericElement {
         /// The binary name with slashes.
         name: Arc<str>,
         /// The type arguments of the class and of those that enclose it, without the classes
-        /// that have none.
+        /// that have none. The outermost class is the first one.
         arguments: Vec<ParsedLevelArguments>,
     },
     /// A type parameter of a class, whose declaration was not looked up.
@@ -115,12 +115,7 @@ impl GenericType {
             return false;
         };
         let mut arguments = arguments.iter().flat_map(|it| &it.arguments);
-        arguments.any(|it| match it {
-            ParsedTypeArgument::Exact(ty)
-            | ParsedTypeArgument::Extends(ty)
-            | ParsedTypeArgument::Super(ty) => ty.has_element(test),
-            ParsedTypeArgument::Unbounded => false,
-        })
+        arguments.any(|it| it.bound().is_some_and(|it| it.has_element(test)))
     }
 
     /// Put a position in place of each name that is in `parameters`, those of a method.
@@ -153,6 +148,14 @@ impl GenericElement {
 }
 
 impl ParsedTypeArgument {
+    /// The type of the argument or the bound of the wildcard.
+    pub(super) fn bound(&self) -> Option<&GenericType> {
+        match self {
+            Self::Exact(ty) | Self::Extends(ty) | Self::Super(ty) => Some(ty),
+            Self::Unbounded => None,
+        }
+    }
+
     pub(super) fn extending(bound: GenericType) -> Self {
         if bound.is_object() {
             Self::Unbounded

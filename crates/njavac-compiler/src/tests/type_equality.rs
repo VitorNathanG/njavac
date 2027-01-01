@@ -38,9 +38,9 @@ const CLASSES: &str = "
       eat({O})V
     interface Pair = <A:{O}B:{O}>{O}
     class First
-      m(LList;)V = (LList<LPair<{S}>;>;)V
+      m(LList;{I})V = (LList<LPair<{S}>;>;{I})V
     class Second : First
-      m(LList;)V = (LList<LPair<{S}{S}>;>;)V
+      m(LList;{I})V = (LList<LPair<{S}{S}>;>;{I})V
       m({I})V
     class Get = <T::LList<{O}>;>{O}
       get()LList; = ()TT;

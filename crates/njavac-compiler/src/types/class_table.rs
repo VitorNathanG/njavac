@@ -381,6 +381,14 @@ impl<'l> ClassTable<'l> {
         })
     }
 
+    /// Whether each type with type arguments in `ty`, which a class file names, has as many as its
+    /// class and the enclosing instances of it have type parameters. Missing classes count
+    /// as fitting.
+    pub(crate) fn has_fitting_arguments(&self, ty: &GenericType) -> Result<bool, LibraryError> {
+        let library = self.library.library();
+        self.with_sources(|it| library.has_fitting_arguments(ty, it))
+    }
+
     /// Whether an inner class is a member of a class with type parameters, directly or through
     /// other inner classes.
     pub(crate) fn is_in_generic_class(&self, class: ClassType) -> Result<bool, LibraryError> {

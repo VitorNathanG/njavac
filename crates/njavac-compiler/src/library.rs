@@ -384,6 +384,17 @@ impl Library {
         hierarchy::view_without_arguments(self, class, source)
     }
 
+    /// Whether each type with type arguments in `ty`, which a class file names, has as many as its
+    /// class and the enclosing instances of it have type parameters. Missing classes count
+    /// as fitting.
+    pub(crate) fn has_fitting_arguments(
+        &self,
+        ty: &GenericType,
+        source: SourceClasses<'_>,
+    ) -> Result<bool, LibraryError> {
+        hierarchy::has_fitting_arguments(self, source, Origin::ClassPath, ty)
+    }
+
     /// Whether an inner class is a member of a class with type parameters, directly or through
     /// other inner classes.
     pub(crate) fn is_in_generic_class(

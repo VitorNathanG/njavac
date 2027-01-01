@@ -203,13 +203,6 @@ fn arguments_are_compared_at_every_depth() {
             "Lp/Map<Lp/Box<{I}>.In;{S}>;",
             true,
         ),
-        (
-            "argument of the inner class instead",
-            "Lp/Map<Lp/Box<{I}>.In;TT;>;",
-            "{S}{I}",
-            "Lp/Map<Lp/Box.In<{I}>;{S}>;",
-            false,
-        ),
     ] {
         // Two arguments that are maps fit both methods of variable arity.
         let text = format!(

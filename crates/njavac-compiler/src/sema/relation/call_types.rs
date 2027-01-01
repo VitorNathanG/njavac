@@ -1187,7 +1187,7 @@ impl Pairs {
             let bounds =
                 bounds_with_types(classes.types(), class, &types, position, &mut self.work);
             let Ok(bounds) = bounds else {
-                // The bounds are too much work, and so are the pairs of their types.
+                // Without the bounds, the pairs of their types are not known either.
                 self.add_unknown();
                 return;
             };

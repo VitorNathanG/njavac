@@ -24,6 +24,9 @@ pub(crate) struct Supertype {
     pub(crate) parents: Vec<usize>,
     /// How this type names each of its `parents`.
     pub(super) links: Vec<Link>,
+    /// Whether the bounds of its type parameters are known to have fitting arguments. Only the
+    /// class at the start of the list is checked.
+    has_fitting_bounds: bool,
     pub(super) scope: Scope,
 }
 
@@ -80,8 +83,8 @@ pub(crate) enum Link {
     /// parameters.
     Typed(Substitution),
     /// The type arguments of an enclosing class are not known, the class file of one is missing,
-    /// or a class file gives a number of them that the supertype does not have, because it was
-    /// compiled against another version of it. Or there are too many ways to the supertype.
+    /// or a class file was compiled against another version of a class, and the numbers in its
+    /// type arguments do not fit. Or there are too many ways to the supertype.
     NotKnown(Unknown),
 }
 
@@ -128,8 +131,8 @@ pub(crate) struct SourceClasses<'f> {
 }
 
 impl<'f> SourceClasses<'f> {
-    /// The source class that a class from `origin` names as `name`, that of its enclosing instance.
-    fn enclosing(&self, origin: Origin, name: &str) -> Option<NestedClass<'f>> {
+    /// The source class that a class from `origin` means by `name`.
+    fn named_by(&self, origin: Origin, name: &str) -> Option<NestedClass<'f>> {
         match origin {
             Origin::Jdk => None,
             Origin::ClassPath if (self.is_in_local)(name) => None,
@@ -235,6 +238,7 @@ pub(super) fn supertypes(
             record,
             parents: Vec::new(),
             links: Vec::new(),
+            has_fitting_bounds: false,
             scope: Scope::default(),
         })
         .collect();
@@ -245,6 +249,8 @@ pub(super) fn supertypes(
             None => Scope::of(library, (&*ty.record).into(), source)?,
         };
     }
+    let bounds = types[0].scope.parameters().flat_map(|it| &it.bounds);
+    types[0].has_fitting_bounds = all_fit(library, source, class.origin, bounds)?;
     for position in 0..types.len() {
         let record = Arc::clone(&types[position].record);
         let declared = record.signature.as_ref();
@@ -263,13 +269,7 @@ pub(super) fn supertypes(
                 _ => {
                     let arguments = declared.and_then(|it| it.supertypes.get(nth));
                     let arguments = arguments.map_or(&[][..], |it| it.as_slice());
-                    link(
-                        library,
-                        source.table,
-                        &types[parent],
-                        arguments,
-                        &types[position].scope,
-                    )?
+                    link(library, source, &types[parent], arguments, &types[position])?
                 }
             };
             types[position].parents.push(parent);
@@ -445,39 +445,38 @@ fn captures_inside(table: &TypeTable, parts: &[InducedPart<'_>], id: CaptureId) 
     found
 }
 
-/// How a class with the type parameters `own` in scope names a direct supertype with
-/// `arguments`. A class file also has those of enclosing classes, and no source class extends an
-/// inner class of a generic class.
+/// How the class `own` names a direct supertype with `arguments`. A class file also has those of
+/// enclosing classes, and no source class extends an inner class of a generic class.
 fn link(
     library: &Library,
-    table: &TypeTable,
+    source: SourceClasses<'_>,
     supertype: &Supertype,
     arguments: &[ParsedLevelArguments],
-    own: &Scope,
+    own: &Supertype,
 ) -> Result<Link, LibraryError> {
     let (record, scope) = (&supertype.record, &supertype.scope);
-    // The type is raw if an enclosing class has type parameters. Its file is needed to know.
-    if arguments.is_empty() && scope.has_outer_parameters(library, &record.name)? {
-        return Ok(Link::Raw);
+    if arguments.is_empty() {
+        // If no known class has type parameters, a missing enclosing class is needed to know.
+        let is_raw =
+            !scope.levels.is_empty() || scope.has_outer_parameters(library, &record.name)?;
+        return Ok(if is_raw {
+            Link::Raw
+        } else {
+            Link::Typed(Substitution::new())
+        });
+    }
+    let origin = own.record.origin;
+    if !scope.fits(arguments) || !nested_types_fit(library, source, origin, arguments)? {
+        return Ok(Link::NotKnown(Unknown::Mismatch));
     }
     let mut types = Vec::new();
-    for Level {
-        name, parameters, ..
-    } in &scope.levels
-    {
-        let mut levels = arguments.iter();
-        let level = levels.find(|it| record.name.get(..it.name_length) == Some(&**name));
-        let level = level.map_or(&[][..], |it| it.arguments.as_slice());
-        if level.len() != parameters.len() {
-            return Ok(if arguments.is_empty() {
-                Link::Raw
-            } else {
-                Link::NotKnown(Unknown::Mismatch)
-            });
-        }
+    for (Level { name, .. }, given) in scope.levels.iter().zip(arguments.iter().rev()) {
         let is_outer = **name != *record.name;
-        types.extend(level.iter().map(|argument| match argument {
-            ParsedTypeArgument::Exact(ty) => own.types.resolve_argument(table, ty, is_outer),
+        types.extend(given.arguments.iter().map(|argument| match argument {
+            ParsedTypeArgument::Exact(ty) => {
+                let types = &own.scope.types;
+                types.resolve_argument(source.table, ty, is_outer)
+            }
             // No supertype has such an argument (JLS 25 §8.1.4, §8.1.5).
             ParsedTypeArgument::Unbounded
             | ParsedTypeArgument::Extends(_)
@@ -723,7 +722,8 @@ pub(crate) fn unknown_types(class: &Supertype, arguments: TypeArguments) -> Subs
 /// The declared bounds of the type parameter at `position` of all in the scope of `class`, with
 /// the types that a type with the type arguments `arguments` and the capture `id` gives the type
 /// parameters in them. There are none if the numbers differ, as for class files of different
-/// versions, or if this takes more than `left`.
+/// versions, if a bound of any type parameter in scope does not fit its class, or if this takes
+/// more than `left`.
 pub(crate) fn bounds_of_parameter(
     table: &TypeTable,
     class: &Supertype,
@@ -744,6 +744,9 @@ pub(crate) fn bounds_with_types(
     position: usize,
     left: &mut usize,
 ) -> Result<Vec<SourceType>, Unknown> {
+    if !class.has_fitting_bounds {
+        return Err(Unknown::Mismatch);
+    }
     let mut inner = 0;
     for Level { parameters, .. } in &class.scope.levels {
         if let Some(parameter) = parameters.get(position - inner) {
@@ -831,7 +834,7 @@ impl Scope {
         known.insert(class.name.to_owned());
         while let Some(name) = next {
             let file;
-            let outer = match source.enclosing(origin, &name) {
+            let outer = match source.named_by(origin, &name) {
                 Some(outer) => outer,
                 // Malformed class files can form a cycle.
                 None if !known.insert(name.clone()) => break,
@@ -884,6 +887,21 @@ impl Scope {
     /// instances has type parameters.
     pub(super) fn has_raw_type(&self) -> bool {
         !self.levels.is_empty() || self.missing.is_some()
+    }
+
+    /// Whether a type of the class can have `arguments`: as many as there are type parameters in
+    /// each level (JLS 25 §4.5). The levels from a missing class file on are not known and count
+    /// as fitting. `arguments` begins with the outermost class and `levels` with the class itself.
+    fn fits(&self, arguments: &[ParsedLevelArguments]) -> bool {
+        let missing = self.missing.as_ref().map_or(0, String::len);
+        let known = arguments
+            .iter()
+            .rev()
+            .take_while(|it| it.name_length > missing);
+        known.map(|it| (it.name_length, it.arguments.len())).eq(self
+            .levels
+            .iter()
+            .map(|it| (it.name.len(), it.parameters.len())))
     }
 
     /// Whether the file of an enclosing class is missing, so that its type parameters are not
@@ -984,6 +1002,77 @@ pub(super) fn view_without_arguments(
     } else {
         View::NotRaw
     })
+}
+
+/// Whether each type with type arguments in `ty`, which a class from `origin` names, has as many as
+/// its class and the enclosing instances of it have type parameters (JLS 25 §4.5). That can be
+/// false for class files of different versions. A missing class counts as fitting.
+pub(super) fn has_fitting_arguments(
+    library: &Library,
+    source: SourceClasses<'_>,
+    origin: Origin,
+    ty: &GenericType,
+) -> Result<bool, LibraryError> {
+    let GenericElement::Class { name, arguments } = &ty.element else {
+        return Ok(true);
+    };
+    if arguments.is_empty() {
+        return Ok(true);
+    }
+    let fits = match source.named_by(origin, name) {
+        Some(class) => class_fits(library, source, class, arguments)?,
+        None => match library.find(name)? {
+            Some(class) => class_fits(library, source, (&*class).into(), arguments)?,
+            None => true,
+        },
+    };
+    Ok(fits && nested_types_fit(library, source, origin, arguments)?)
+}
+
+/// Whether the numbers of `arguments` fit `class`, without the types inside them.
+fn class_fits(
+    library: &Library,
+    source: SourceClasses<'_>,
+    class: NestedClass<'_>,
+    arguments: &[ParsedLevelArguments],
+) -> Result<bool, LibraryError> {
+    if class.enclosing_instance.is_none() {
+        // Most types take this way, which needs no scope.
+        return Ok(matches!(arguments, [own]
+            if own.name_length == class.name.len() && own.arguments.len() == class.parameters.len()));
+    }
+    Ok(Scope::of(library, class, source)?.fits(arguments))
+}
+
+/// `has_fitting_arguments` for each type inside `arguments`.
+fn nested_types_fit(
+    library: &Library,
+    source: SourceClasses<'_>,
+    origin: Origin,
+    arguments: &[ParsedLevelArguments],
+) -> Result<bool, LibraryError> {
+    let arguments = arguments.iter().flat_map(|it| &it.arguments);
+    all_fit(
+        library,
+        source,
+        origin,
+        arguments.filter_map(ParsedTypeArgument::bound),
+    )
+}
+
+/// `has_fitting_arguments` for each of `types`.
+fn all_fit<'t>(
+    library: &Library,
+    source: SourceClasses<'_>,
+    origin: Origin,
+    types: impl Iterator<Item = &'t GenericType>,
+) -> Result<bool, LibraryError> {
+    for ty in types {
+        if !has_fitting_arguments(library, source, origin, ty)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Whether an inner class is a member of a class with type parameters, directly or through
@@ -1097,11 +1186,11 @@ mod tests {
     fn the_first_reason_counts_for_several_ways() {
         for [a, b] in [[ClassFile, Mismatch], [Mismatch, ClassFile]] {
             let view = View::Undecided(a).merge(View::Undecided(b));
-            assert_eq!(view, View::Undecided(ClassFile));
+            assert_eq!(view, View::Undecided(Mismatch));
             let mut ways = vec![Link::Raw];
             add_way(&mut ways, Link::NotKnown(a));
             add_way(&mut ways, Link::NotKnown(b));
-            assert_eq!(ways, [Link::Raw, Link::NotKnown(ClassFile)]);
+            assert_eq!(ways, [Link::Raw, Link::NotKnown(Mismatch)]);
         }
     }
 

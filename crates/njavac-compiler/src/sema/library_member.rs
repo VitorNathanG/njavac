@@ -259,11 +259,18 @@ fn used_type(
         _ if has_arguments => TypeArguments::Given(Hidden::LowerBound),
         _ => TypeArguments::None,
     };
-    supported_type(classes, erasure, arguments)
+    let used = supported_type(classes, erasure, arguments)?;
+    if let Some(generic) = &ty.generic
+        && has_arguments
+        && !classes.has_fitting_arguments(generic)?
+    {
+        return Err(Unknown::Mismatch.into());
+    }
+    Ok(used)
 }
 
-/// The type of a value with the erasure `erasure`, if this compiler lets it pass. It has `arguments`
-/// if its class has type parameters.
+/// The type of a value with the erasure `erasure` and these type arguments, if this compiler lets
+/// it pass.
 #[inline]
 fn supported_type(
     classes: &ClassTable<'_>,
@@ -272,13 +279,7 @@ fn supported_type(
 ) -> Result<SourceType, TypeError> {
     let upper = classes.upper(erasure);
     require_supported(classes, upper)?;
-    let class = class_of(upper).filter(|_| arguments != TypeArguments::None);
-    let can_have_arguments = class.map(|it| classes.has_raw_type(it)).transpose()?;
-    Ok(if can_have_arguments == Some(true) {
-        erasure.with_arguments(arguments)
-    } else {
-        erasure
-    })
+    Ok(erasure.with_arguments(arguments))
 }
 
 /// The erasure of the type `ty`, which stands for the type variable or array of one that
@@ -650,8 +651,7 @@ fn variable_parameter(
     Ok(Parameter { ty, target })
 }
 
-/// The parameter types of `method`, or why the first one without a type has none. A type with `?`
-/// for all type arguments is always known.
+/// The parameter types of `method`, or why the first one without a type has none.
 pub(super) fn parameter_types(
     classes: &ClassTable<'_>,
     method: &MethodRecord,

@@ -613,6 +613,8 @@ impl<'c, 'l> Question<'c, 'l> {
             }
             View::Raw => Relation::UNCHECKED,
             View::NotRaw => Relation::of_subtype(self.has_contained_arguments(from, position, to)?),
+            // The class files give the supertype no type, so not even `?` contains its arguments.
+            View::Undecided(Unknown::Mismatch) => Relation::unknown(Unknown::Mismatch),
             View::Undecided(reason) => match self.has_contained_arguments(from, position, to)? {
                 Ok(true) => Relation::converting(reason),
                 Ok(false) => Relation::unknown(reason),
@@ -1638,8 +1640,6 @@ mod tests {
             ("LList<-{C}>;", "LColl<-{S}>;", SUBTYPE),
             ("LList<*>;", "LColl<{S}>;", NO),
             ("LFixed<{I}>;", "LColl<{S}>;", SUBTYPE),
-            // The type arguments do not fit the class, and it needs none of them for this.
-            ("LFixed<{S}{S}>;", "LColl<{S}>;", SUBTYPE),
             ("LRows<{S}>;", "LColl<LList<{S}>;>;", SUBTYPE),
             ("LRows<{S}>;", "LColl<LList<{I}>;>;", NO),
             ("LRows<+{S}>;", "LColl<LList<{S}>;>;", NO),
@@ -1688,6 +1688,11 @@ mod tests {
             ("LList<LGone;>;", "LList<+LGone;>;", SUBTYPE),
             ("LList<LGone;>;", "LList<{S}>;", NO),
             ("LList<LGone;>;", "LList<+{C}>;", unknown(ClassFile)),
+            (
+                "LList<LGone<{S}>;>;",
+                "LList<LGone<{S}{S}>;>;",
+                unknown(Mismatch),
+            ),
             ("LList<LLost;>;", "LList<+{C}>;", unknown(ClassFile)),
             // The bounds are needed only if that of the wildcard is no subtype.
             ("LBroken<{S}>;", "LBroken<{S}>;", SUBTYPE),
@@ -1698,11 +1703,6 @@ mod tests {
             ("LBroken<*>;", "LBroken<{S}>;", NO),
             ("LFar<+{S}>;", "LFar<+{C}>;", SUBTYPE),
             ("LFar<*>;", "LFar<+{C}>;", unknown(ClassFile)),
-            (
-                "LNum<**>;",
-                "LNum<+Ljava/lang/Number;*>;",
-                unknown(Mismatch),
-            ),
             // The class has two larger types as supertypes in each step.
             (
                 "LDeep<{S}>;",
@@ -1900,8 +1900,8 @@ mod tests {
             (
                 unknown(Mismatch),
                 unknown(ClassFile),
-                unknown(ClassFile),
-                unknown(ClassFile),
+                unknown(Mismatch),
+                unknown(Mismatch),
             ),
             (
                 converting(Arguments),
