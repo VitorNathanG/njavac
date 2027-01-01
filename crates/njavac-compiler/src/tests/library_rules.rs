@@ -1197,8 +1197,8 @@ fn reference_conversions_follow_the_class_files() {
             &["void f() { StringBuilder s = ¦1; }"],
         ),
         (
-            UnsupportedSemantic,
-            "this comparison of library types is unsupported",
+            SemanticError,
+            "incomparable types: `Class` and `Class` with distinct type arguments",
             &["boolean f() { return Integer.TYPE ¦== Long.TYPE; }"],
         ),
         (

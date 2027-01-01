@@ -495,7 +495,6 @@ fn members_of_types_that_can_be_raw_are_refused() {
     let set = "a type argument whose effect is not known in a call of method `set` is unsupported";
     let read =
         "a type argument whose effect is not known in the result of method `read` is unsupported";
-    let comparison = "this comparison of library types is unsupported";
     let rows: &[(DiagnosticCode, &str, &[&str])] = &[
         (
             UnsupportedSemantic,
@@ -541,10 +540,9 @@ fn members_of_types_that_can_be_raw_are_refused() {
         ),
         (
             UnsupportedSemantic,
-            comparison,
+            "this comparison of library types is unsupported",
             &[
-                "p.User u, p.Mid m) { boolean b = u.typed == m;",
-                "p.User u) { boolean b = u.all() == u.all();",
+                "boolean c, p.Direct d, p.User u) { boolean b = (c ? p.Make.direct(null) : d).names() == u.typed;",
             ],
         ),
         // The type parameter for the exception is erased to its bound.
@@ -617,7 +615,7 @@ fn an_import_by_name_hides_a_method_with_the_same_raw_parameters() {
 }
 
 #[test]
-fn a_comparison_without_type_arguments_to_compare_is_valid() {
+fn a_comparison_without_distinct_type_arguments_is_valid() {
     let root = classes();
     let library = root.library(&["d"]);
     for body in [
@@ -625,6 +623,7 @@ fn a_comparison_without_type_arguments_to_compare_is_valid() {
         "p.Base b, p.User u) { return b == u.typed;",
         "p.Child c, p.User u) { return u.typed == c;",
         "p.Child[] c, p.User u) { return u.all() == c;",
+        "p.User u) { return u.all() == u.all();",
         // Only the class around this one has type parameters.
         "p.User u) { return u.within == u.within;",
     ] {

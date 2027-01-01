@@ -2893,7 +2893,8 @@ mod tests {
     use crate::source_type::{ClassType, SourceElement, SourceType};
     use crate::types::{ClassTable, Type};
 
-    use super::subtyping::{self, Support};
+    use super::conversion::reference_comparison;
+    use super::subtyping;
     use super::{
         ClassMembers, Conversion, ExpressionAttribution, FieldId, Implementation, MethodHeader,
         UseConversion, analyze, analyze_declared, declare_classes,
@@ -3259,15 +3260,10 @@ mod tests {
             (strings(1), cloneables(1), false),
             (SourceType::string(), cloneables(0), false),
         ] {
-            let expected = if expected {
-                Support::Valid
-            } else {
-                Support::Invalid
-            };
             for (x, y) in [(a, b), (b, a)] {
                 let (left, right) = (table.upper(x), table.upper(y));
-                let found = subtyping::reference_comparison(&table, left, right).unwrap();
-                assert_eq!(found, expected, "{x:?} == {y:?}");
+                let found = reference_comparison(&table, left, right).unwrap();
+                assert_eq!(found, Ok(expected), "{x:?} == {y:?}");
             }
         }
     }

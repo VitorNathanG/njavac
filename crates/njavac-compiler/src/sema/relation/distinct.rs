@@ -29,8 +29,8 @@ pub(in crate::sema) fn compare_parameterizations(
     a: UpperType,
     b: UpperType,
 ) -> Distinctness {
-    let is_object = |ty| class_of(ty) == Some(ClassType::Object);
-    if is_object(a) || is_object(b) {
+    let has_none = |ty| ty == UpperType::NULL || class_of(ty) == Some(ClassType::Object);
+    if has_none(a) || has_none(b) {
         return Distinctness::Compatible;
     }
     let parts_of = |ty| parts(classes, ty).unwrap_or_else(|| vec![ty]);
@@ -116,9 +116,19 @@ impl Question<'_, '_> {
 
     /// Compare the erasures of two types, or of their bounds. That of several bounds is the one of
     /// the leftmost bound (JLS 25 §4.6), or an intersection type (§4.9, §4.10.4). If the two
-    /// readings give different answers, the text permits both. Nothing if a bound is not known.
+    /// readings give different answers, the text permits both. Nothing if a bound that
+    /// decides is not known.
     fn compare_bounds(&self, a: SourceType, b: SourceType) -> Option<Distinctness> {
-        let (a_bounds, b_bounds) = (self.erased_bounds(a)?, self.erased_bounds(b)?);
+        let (a_bounds, b_bounds) = (self.erased_bounds(a), self.erased_bounds(b));
+        // Each type is a subtype of `Object`, also one that is not known.
+        let is_object = |bounds: &Option<Vec<_>>| {
+            let bounds = bounds.as_ref();
+            bounds.is_some_and(|it| it.iter().all(|&bound| bound == UpperType::object()))
+        };
+        if is_object(&a_bounds) || is_object(&b_bounds) {
+            return Some(Distinctness::Compatible);
+        }
+        let (a_bounds, b_bounds) = (a_bounds?, b_bounds?);
         let leftmost = self.are_related(&a_bounds[..1], &b_bounds[..1])?;
         let intersection = self.are_related(&a_bounds, &b_bounds)?;
         if leftmost && intersection {
@@ -126,14 +136,14 @@ impl Question<'_, '_> {
         }
         // A lower bound that is not below the bounds can make each of them a supertype of the other
         // type (§4.10.2).
-        let is_open = leftmost != intersection
-            || self.has_other_lower_bound(a, &a_bounds)?
-            || self.has_other_lower_bound(b, &b_bounds)?;
-        Some(if is_open {
-            Distinctness::Open
-        } else {
-            Distinctness::Distinct
-        })
+        let has_other = [
+            self.has_other_lower_bound(a, &a_bounds),
+            self.has_other_lower_bound(b, &b_bounds),
+        ];
+        if leftmost != intersection || has_other.contains(&Some(true)) {
+            return Some(Distinctness::Open);
+        }
+        (!has_other.contains(&None)).then_some(Distinctness::Distinct)
     }
 
     /// The erasures of the upper bounds of a type variable, or that of another type.

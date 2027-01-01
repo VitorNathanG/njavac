@@ -135,20 +135,14 @@ fn a_generic_part_is_raw_if_every_operand_has_it_raw() {
             "class X {{ boolean f(boolean c, RawBox p, Texts t, {class} o) {{ return o ¦== (c ? p : t); }} }}"
         )
     };
+    accept(&library, &compared("Words").replace('¦', ""));
     refuse(
         &library,
-        &[
-            (
-                UnsupportedSemantic,
-                "this comparison of library types is unsupported",
-                &[&compared("Words")],
-            ),
-            (
-                SemanticError,
-                "incomparable types: `LastWords` and `Box & Runnable`",
-                &[&compared("LastWords")],
-            ),
-        ],
+        &[(
+            SemanticError,
+            "incomparable types: `LastWords` and `Box & Runnable`",
+            &[&compared("LastWords")],
+        )],
     );
     let message =
         "a type argument whose effect is not known in a call of method `put` is unsupported";

@@ -6,7 +6,7 @@ use crate::primitive::PrimitiveType;
 use crate::source_type::{
     AnswerPlace, Capture, Certain, ClassId, ClassType, ClassUse, Hidden, IntersectionId,
     JAVA_LANG_OBJECT, Seen, SourceArray, SourceType, TypeArguments, Unknown, UpperType, all_hold,
-    any_holds,
+    any_holds, known_if,
 };
 use crate::types::{ClassTable, CodeContext, Type};
 use std::borrow::Cow;
@@ -25,7 +25,7 @@ use super::super::accessor::FieldUse;
 use super::super::constants::{ConcatFact, ConstantFact, decide_condition, eval_constant};
 use super::super::conversion::{
     Context, Converted, Holder, Phase, argument_relation, conversion, fits_after, is_below_by_path,
-    step_of_permitted, unboxing_in_cast, with_cast,
+    reference_comparison, step_of_permitted, unboxing_in_cast, with_cast,
 };
 use super::super::exceptions::Thrower;
 use super::super::library_member::{
@@ -37,8 +37,8 @@ use super::super::relation::{
     CallTypes, Relation, can_be_below_lower_bound, hidden_in, permits_other_classes, relation,
 };
 use super::super::subtyping::{
-    Support, boxed_value, is_erased_subtype, is_interface, is_of_interface, is_reference_subtype,
-    least_upper_bound, reference_comparison, type_of_two_values, type_of_two_variables,
+    boxed_value, is_castable, is_erased_subtype, is_interface, is_of_interface,
+    is_reference_subtype, least_upper_bound, type_of_two_values, type_of_two_variables,
     unboxed_type,
 };
 use super::super::throws::{Thrown, exceptions_of_call};
@@ -3480,7 +3480,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let [left, right] = operands.map(|(_, ty)| ty);
         let classes = self.class.classes;
         let mut found = reference_comparison(classes, classes.upper(left), classes.upper(right))?;
-        if found == Support::Invalid {
+        if found != Ok(true) {
             for ty in [left, right] {
                 if classes.types().captured_variable(ty).is_some() {
                     record_lower_bound(classes, ty)?;
@@ -3488,30 +3488,37 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             }
             // The captures of both operands count.
             let types = CallTypes::new(classes, None, Vec::new(), [left, right].into_iter());
-            let to_right = types.relation(left, right)?.is_subtype();
-            let to_left = types.relation(right, left)?.is_subtype();
-            found = match any_holds([to_right, to_left]) {
-                Ok(true) => Support::Valid,
-                Ok(false) => found,
-                Err(_) => Support::Unsupported,
+            let is_below = |ty, other: SourceType| -> Result<Certain, LibraryError> {
+                let is_subtype = types.relation(ty, other)?.is_subtype();
+                // A type that can be raw can have any type arguments.
+                let is_known = !matches!(other.arguments(), TypeArguments::Perhaps(_));
+                Ok(all_hold([is_subtype, known_if(is_known, true)]))
             };
+            for (ty, other) in [(left, right), (right, left)] {
+                if found != Ok(true) {
+                    found = any_holds([found, is_below(ty, other)?]);
+                }
+            }
         }
         match found {
-            Support::Valid => Ok(DirectAttribution::RefCompare),
-            Support::Unsupported => Err(Diagnostic::unsupported_semantic(
+            Ok(true) => Ok(DirectAttribution::RefCompare),
+            Err(_) => Err(Diagnostic::unsupported_semantic(
                 span,
                 "this comparison of library types is unsupported",
             )
             .into()),
-            Support::Invalid => Err(Diagnostic::semantic(
-                span,
-                format!(
-                    "incomparable types: `{}` and `{}`",
-                    left.source_name(classes),
-                    right.source_name(classes)
-                ),
-            )
-            .into()),
+            Ok(false) => {
+                // The classes alone permit a cast, so the type arguments prevent it.
+                let arguments = if is_castable(classes, classes.upper(left), classes.upper(right))?
+                {
+                    " with distinct type arguments"
+                } else {
+                    ""
+                };
+                let [left, right] = [left, right].map(|it| it.source_name(classes));
+                let message = format!("incomparable types: `{left}` and `{right}`{arguments}");
+                Err(Diagnostic::semantic(span, message).into())
+            }
         }
     }
 

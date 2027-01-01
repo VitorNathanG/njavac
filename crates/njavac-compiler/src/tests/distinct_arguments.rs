@@ -1,5 +1,5 @@
-//! Casts and `instanceof` between types whose type arguments can be provably distinct (JLS 25 §4.5,
-//! §4.5.1, §5.1.6.1, §5.5, §15.20.2).
+//! Casts, `instanceof`, `==` and `!=` between types whose type arguments can be provably distinct
+//! (JLS 25 §4.5, §4.5.1, §5.1.6.1, §5.5, §15.20.2, §15.21.3).
 
 use super::class_path::references;
 use super::library_members::refusal;
@@ -50,7 +50,34 @@ const CLASSES: &str = "
     class TextRows : - Rows = {O}LRows<{S}>;
     class Above = <A:{N}>{O}
       num()LNum; = ()LNum<-TA;>;
+    class Numbers = <A:{N}:{P}<TA;>;>{O}
+      array()[LBox; = ()[LBox<TA;>;
+    class Ints = <T::LBox<{I}>;>{O}
+      get()LBox; = ()TT;
+    class Table = <T:{O}>{O}
+      row()LTable$Row; = ()LTable<TT;>.Row;
+    class Table$Row in Table
+      ints()LInts; = ()LInts<-TT;>;
+    class RawRuns : - Box Runs
+    class TextRuns : - Box Runs = {O}LBox<{S}>;LRuns;
     class Use
+      rawRuns()LRawRuns;
+      textRuns()LTextRuns;
+      listBox()LListBox;
+      intNumBox()LNumBox; = ()LNumBox<{I}>;
+      anyNumBox()LNumBox; = ()LNumBox<*>;
+      intBoxes()LBox; = ()LBox<{I}>;
+      any()LBox; = ()LBox<*>;
+      aboveInteger()LBox; = ()LBox<-{I}>;
+      textNested()LTextNested;
+      textBox()LTextBox;
+      intBox()LIntBox;
+      aboveIntegerType()Ljava/lang/Class; = ()Ljava/lang/Class<-{I}>;
+      textType()Ljava/lang/Class; = ()Ljava/lang/Class<{S}>;
+      comparables()[LBox; = ()[LBox<+{P}<*>;>;
+      numberArrays()LNumbers; = ()LNumbers<*>;
+      ints()LInts; = ()LInts<-LTextBox;>;
+      table()LTable; = ()LTable<LTextBox;>;
       serialNum()LNum; = ()LNum<+Ljava/io/Serializable;>;
       intNum()LNum; = ()LNum<-{I}>;
       runner()LRunner; = ()LRunner<*>;
@@ -180,5 +207,68 @@ fn a_cast_whose_type_arguments_the_text_leaves_open_is_unsupported() {
         assert_eq!(found, UnsupportedSemantic, "{code}: {message}");
         let cause = "a type argument whose effect is not known in a conversion";
         assert!(message.contains(cause), "{code}: {message}");
+    }
+}
+
+/// The code of `==` and `!=` for two operands in both orders.
+fn comparisons([a, b]: [&str; 2]) -> [String; 2] {
+    [format!("b = {a} == {b};"), format!("b = {b} != {a};")]
+}
+
+#[test]
+fn a_comparison_of_types_without_distinct_arguments_is_valid() {
+    let (_root, library) = library();
+    for operands in [
+        // Only the erased bounds are compared, and neither type is a subtype of the other.
+        ["u.lists()", "u.listBox()"],
+        // A lower bound is not compared.
+        ["u.aboveInteger()", "u.strings()"],
+        // `TextNested` is a subtype of `Nested<?>`, whose wildcard is taken as written. That of its
+        // capture would make the type arguments of `Box` distinct.
+        ["u.nested()", "u.textNested()"],
+        // The upper bound `Object` permits each type argument, also one that is not known.
+        ["u.aboveIntegerType()", "String.class"],
+        // It is not known whether the part `Box` is raw.
+        ["(b ? u.rawRuns() : u.textRuns())", "u.intBoxes()"],
+        // The type argument is not known, and neither class is a supertype of the other.
+        ["(b ? u.intNumBox() : u.anyNumBox())", "u.intFace()"],
+        // The type arguments of the enclosing class are not known.
+        ["u.table().row()", "u.table().row()"],
+        // The class of the bound is missing, but the types are equal.
+        ["u.gone()", "u.gone()"],
+        // The bounds leave the comparison open, but one type is a subtype of the other.
+        ["u.numberArrays().array()", "u.comparables()"],
+        // `TextBox` is a subtype of the type variable, whose bound is `Box<Integer>`.
+        ["u.ints().get()", "u.textBox()"],
+        // No path through a lower bound is needed, so an open one does not matter.
+        ["u.table().row().ints().get()", "u.intBox()"],
+    ] {
+        for code in comparisons(operands) {
+            references(&library, &in_method(&code));
+        }
+    }
+}
+
+#[test]
+fn a_comparison_of_types_with_distinct_arguments_is_refused() {
+    let (_root, library) = library();
+    let invalid = (SemanticError, "incomparable types");
+    let open = (UnsupportedSemantic, "this comparison of library types");
+    for (operands, (code, message)) in [
+        (["u.strings()", "u.intBoxes()"], invalid),
+        (["u.nums()", "u.strings()"], invalid),
+        // Neither class is a supertype of the other.
+        (["u.intFace()", "u.textBox()"], invalid),
+        // The type arguments of a class literal are not known.
+        (["u.textType()", "String.class"], open),
+        (["u.textNum().box()", "u.strings()"], open),
+        // It is not known whether the lower bound is `TextBox`.
+        (["u.table().row().ints().get()", "u.textBox()"], open),
+    ] {
+        for source in comparisons(operands) {
+            let found = refusal(&library, &in_method(&source));
+            assert_eq!(found.0, code, "{source}: {}", found.1);
+            assert!(found.1.contains(message), "{source}: {}", found.1);
+        }
     }
 }

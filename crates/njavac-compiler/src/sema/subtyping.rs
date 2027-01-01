@@ -188,57 +188,26 @@ pub(super) fn uses_library(ty: UpperType) -> bool {
     matches!(class_of(ty), Some(ClassType::Library(_)))
 }
 
-/// What the language says about the two operands of `==`, in the order in which the answers for the
-/// parts of an intersection win over each other.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Support {
-    Valid,
-    /// The program can be valid, but the compiler does not decide it.
-    Unsupported,
-    Invalid,
-}
-
-/// Whether `==` accepts two reference or `null` operands (JLS 25 §15.21.3): one type
-/// must convert to the other by casting. If the wider type is generic and neither operand
-/// has it as a raw type, that depends on type arguments and is unsupported. An intersection
-/// compares each of its parts, unless one of the types is a subtype of the other.
-pub(super) fn reference_comparison(
+/// Whether `==` accepts two types that a cast converts, although type arguments are not known. It
+/// does not if one is a subclass of the other and the wider one has type parameters, unless one is
+/// an intersection type.
+pub(super) fn is_comparable_by_class(
     classes: &ClassTable<'_>,
     a: UpperType,
     b: UpperType,
-) -> Result<Support, LibraryError> {
-    if a == UpperType::NULL || b == UpperType::NULL {
-        return Ok(Support::Valid);
+) -> Answer {
+    if a.intersection().or(b.intersection()).is_some() {
+        return Ok(true);
     }
     let wider = if is_reference_subtype(classes, a, b)? {
         b
     } else if is_reference_subtype(classes, b, a)? {
         a
-    } else if let Some((parts, other)) = parts_and_other(classes, a, b) {
-        let mut all = Support::Valid;
-        for part in parts {
-            all = all.max(reference_comparison(classes, part, other)?);
-        }
-        return Ok(all);
-    } else if is_castable(classes, a, b)? {
-        return Ok(Support::Valid);
     } else {
-        return Ok(Support::Invalid);
+        return Ok(true);
     };
-    if a.intersection().or(b.intersection()).is_some() {
-        return Ok(Support::Valid);
-    }
-    let has_raw = match generic_class(classes, wider)? {
-        None => true,
-        Some(class) => {
-            view(classes, a, class)? == View::Raw || view(classes, b, class)? == View::Raw
-        }
-    };
-    Ok(if has_raw {
-        Support::Valid
-    } else {
-        Support::Unsupported
-    })
+    let class = class_of(wider).expect("only a class has type arguments that are not known");
+    Ok(!classes.is_generic(class)?)
 }
 
 /// The parts of one of two types, if it is an intersection or an array of one, and the other type.
@@ -249,17 +218,6 @@ fn parts_and_other(
 ) -> Option<(Vec<UpperType>, UpperType)> {
     let of = |ty, other| parts(classes, ty).map(|parts| (parts, other));
     of(a, b).or_else(|| of(b, a))
-}
-
-/// The class with type parameters that `ty` is or has as array element.
-fn generic_class(
-    classes: &ClassTable<'_>,
-    ty: UpperType,
-) -> Result<Option<ClassType>, LibraryError> {
-    let Some(class) = class_of(ty) else {
-        return Ok(None);
-    };
-    Ok(classes.is_generic(class)?.then_some(class))
 }
 
 /// Whether the classes of the class, interface, intersection, array, or `null` types `from` and

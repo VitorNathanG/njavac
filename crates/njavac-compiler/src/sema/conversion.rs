@@ -2,12 +2,13 @@
 
 use super::relation::{CallTypes, Distinctness, Relation, compare_parameterizations};
 use super::subtyping::{
-    PRIMITIVE_TYPES, boxed_value, is_castable, is_reference_subtype, unboxed_type,
+    PRIMITIVE_TYPES, boxed_value, is_castable, is_comparable_by_class, is_reference_subtype,
+    unboxed_type,
 };
 use super::{Conversion, PrimitiveConstant, UseConversion, primitive_widens_to};
 use crate::library::LibraryError;
 use crate::primitive::PrimitiveType;
-use crate::source_type::{Capture, Certain, Seen, SourceType, Unknown, UpperType};
+use crate::source_type::{Capture, Certain, Seen, SourceType, TypeArguments, Unknown, UpperType};
 use crate::types::{ClassTable, Type};
 use std::iter;
 
@@ -482,6 +483,29 @@ fn narrows(
     Ok(match compare_parameterizations(classes, source, target) {
         Distinctness::Compatible | Distinctness::NotKnown => Ok(true),
         Distinctness::Open => Err(Unknown::TypeArguments),
+        Distinctness::Distinct => Ok(false),
+    })
+}
+
+/// Whether a cast that compares the classes and type arguments permits `==` for two reference or
+/// `null` operands (JLS 25 §5.1.6.1, §15.21.3). Unless this is certain, the operands are also valid
+/// if one type is a subtype of the other.
+pub(super) fn reference_comparison(
+    classes: &ClassTable<'_>,
+    a: UpperType,
+    b: UpperType,
+) -> Result<Certain, LibraryError> {
+    // Equal types without type arguments need no question about their supertypes.
+    if a == b && a.arguments() == TypeArguments::None {
+        return Ok(Ok(true));
+    }
+    if !is_castable(classes, a, b)? {
+        return Ok(Ok(false));
+    }
+    Ok(match compare_parameterizations(classes, a, b) {
+        Distinctness::Compatible => Ok(true),
+        Distinctness::NotKnown if is_comparable_by_class(classes, a, b)? => Ok(true),
+        Distinctness::NotKnown | Distinctness::Open => Err(Unknown::TypeArguments),
         Distinctness::Distinct => Ok(false),
     })
 }
