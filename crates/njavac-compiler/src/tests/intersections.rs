@@ -529,13 +529,14 @@ fn a_part_that_is_not_accessible_is_not_named() {
             format!(
                 "package q; class X {{ void f(boolean c, p.A a, p.B b) {{ {body} }} }} \
                  | package p; public abstract class A implements {hidden}, {open} {{}} | package p; public abstract class B implements {hidden}, {open} {{}} \
-                 | package p; interface {hidden} extends T {{ Object K = \"\"; int H = 1; void both(); void t(); void over(String s); String toString(); void hidden(); }} \
-                 | package p; public interface {open} extends T {{ Object K = \"\"; void both(); void over(Object o); }} \
-                 | package p; public interface T {{ void t(); void u(); }}"
+                 | package p; interface {hidden} extends T {{ int H = 1; void both(); void t(); String toString(); void hidden(); }} \
+                 | package p; public interface {open} extends T {{ void both(); }} \
+                 | package p; public interface T {{ Object K = \"\"; void t(); void u(); }}"
             )
         };
         for (body, expected) in [
             ("(c ? a : b).u();", format!("interface p/{open}.u:()V")),
+            // Both inherit it.
             (
                 "Object o = (c ? a : b).K;",
                 format!("getstatic p/{open}.K:Ljava/lang/Object;"),
@@ -543,10 +544,6 @@ fn a_part_that_is_not_accessible_is_not_named() {
             (
                 "(c ? a : b).both();",
                 format!("interface p/{open}.both:()V"),
-            ),
-            (
-                "(c ? a : b).over(\"x\");",
-                format!("interface p/{open}.over:(Ljava/lang/Object;)V"),
             ),
             (
                 "(c ? a : b).toString();",
@@ -587,6 +584,176 @@ fn a_part_that_is_not_accessible_is_not_named() {
          | package p; class S { public void m() {} } | package p; public interface I {}";
     let message = "method `m` is a member of `p.S`, which is not accessible";
     refuse(&library, &[(SemanticError, message, &[class])]);
+}
+
+#[test]
+fn an_inaccessible_part_with_another_member_refuses_the_use() {
+    let library = library();
+    let program = |body: &str, hidden: &str, open: &str| {
+        let supertypes = if hidden.starts_with("class") {
+            "extends H implements O"
+        } else {
+            "implements H, O"
+        };
+        format!(
+            "package q; class X {{ void f(boolean c, p.A a, p.B b) {{ {body} }} }} \
+             | package p; public abstract class A {supertypes} {{}} | package p; public abstract class B {supertypes} {{}} \
+             | package p; {hidden} | package p; public interface O {{ {open} }}"
+        )
+    };
+    for (body, hidden, open) in [
+        // The hidden method does not apply.
+        (
+            "(c ? a : b).¦m(5);",
+            "interface H { void m(String s); }",
+            "void m(Object o);",
+        ),
+        // The type of the call depends on it.
+        (
+            "(c ? a : b).¦m();",
+            "interface H { String m(); }",
+            "Object m();",
+        ),
+        // So do its exceptions.
+        (
+            "(c ? a : b).¦m();",
+            "interface H { void m(); }",
+            "void m() throws Exception;",
+        ),
+        // It takes other numbers of arguments.
+        (
+            "(c ? a : b).¦m(null);",
+            "interface H { void m(Object... o); }",
+            "void m(Object[] o);",
+        ),
+        // The accessible method has the types of only one of two.
+        (
+            "(c ? a : b).¦m(\"\");",
+            "interface H { void m(Object o); void m(String s); }",
+            "void m(Object o);",
+        ),
+    ] {
+        let message = "a use of method `m` on a value with an inaccessible supertype that has \
+                       another method of this name is unsupported";
+        refuse(
+            &library,
+            &[(
+                UnsupportedSemantic,
+                message,
+                &[&program(body, hidden, open)],
+            )],
+        );
+    }
+    let message = "a use of field `K` on a value with an inaccessible supertype that has another \
+                   field of this name is unsupported";
+    let interface = program(
+        "Object k = (c ? a : b).¦K;",
+        "interface H { Object K = \"\"; }",
+        "Object K = \"\";",
+    );
+    refuse(&library, &[(UnsupportedSemantic, message, &[&interface])]);
+    // A class does not inherit a field that its code cannot access.
+    let class = program(
+        "Object k = (c ? a : b).K;",
+        "class H { public Object K; }",
+        "Object K = \"\";",
+    );
+    assert_eq!(
+        references_of(&accept(&library, &class)[0]),
+        ["getstatic p/O.K:Ljava/lang/Object;"]
+    );
+    for (body, hidden, open, expected) in [
+        // No number of arguments fits both methods.
+        (
+            "(c ? a : b).m(1, 2);",
+            "class H { public void m(int i) {} }",
+            "void m(int i, int j);",
+            "interface p/O.m:(II)V",
+        ),
+        // One of two accessible methods has the types.
+        (
+            "(c ? a : b).m(\"\");",
+            "interface H { void m(String s); }",
+            "void m(String s); void m(Object o);",
+            "interface p/O.m:(Ljava/lang/String;)V",
+        ),
+        // The results and the exceptions are equal, too.
+        (
+            "try { Object o = (c ? a : b).m(); } catch (Exception e) {}",
+            "interface H { Object m() throws Exception; }",
+            "Object m() throws Exception;",
+            "interface p/O.m:()Ljava/lang/Object;",
+        ),
+    ] {
+        let classes = accept(&library, &program(body, hidden, open));
+        assert_eq!(references_of(&classes[0]), [expected], "{body}");
+    }
+    for (argument, generic, open) in [
+        // The result has another type argument.
+        (
+            "null",
+            "abstract m({O})LList; = ({O})LList<TT;>;",
+            "abstract m({O})LList; = ({O})LList<{O}>;",
+        ),
+        // The types are equal, but the descriptors differ.
+        ("null", "abstract m({O})V = (TT;)V", "abstract m({S})V"),
+        // The type argument gives the method other types than the descriptor.
+        ("null", "abstract m({O})V = (TT;)V", "abstract m({O})V"),
+        // The type of the parameter is not known.
+        (
+            "null",
+            "abstract m({O})V = <U:{O}>(TU;)V",
+            "abstract m({O})V",
+        ),
+        // Each method throws its own type parameter.
+        (
+            "",
+            "abstract m()V throws java/lang/Exception = <E:Ljava/lang/Exception;>()V^TE;",
+            "abstract m()V throws java/lang/Exception = <E:Ljava/lang/Exception;>()V^TE;",
+        ),
+    ] {
+        let (_root, library) = class_path(&format!(
+            "interface List = <E:{{O}}>{{O}}
+             package interface p/G = <T:{{O}}>{{O}}
+               {generic}
+             package interface p/H : - p/G = {{O}}Lp/G<{{S}}>;
+             interface p/O
+               {open}
+             abstract class p/A : - p/H p/O
+             abstract class p/B : - p/H p/O"
+        ));
+        let program = format!(
+            "class X {{ void f(boolean c, p.A a, p.B b) {{ (c ? a : b).¦m({argument}); }} }}"
+        );
+        let message = "a use of method `m` on a value with an inaccessible supertype that has \
+                       another method of this name is unsupported";
+        refuse(&library, &[(UnsupportedSemantic, message, &[&program])]);
+    }
+    let fields = |supertypes: &str| {
+        class_path(&format!(
+            "package interface p/H
+               static final field K {{O}}
+             interface p/O
+               static final field K {{O}}
+             interface p/P
+               static final field K {{O}}
+             class p/S
+             abstract class p/A : {supertypes}
+             abstract class p/B : {supertypes}"
+        ))
+    };
+    let program = "class X { void f(boolean c, p.A a, p.B b) { Object k = (c ? a : b).¦K; } }";
+    // Accessible parts alone make the name ambiguous.
+    let (_root, library) = fields("- p/H p/O p/P");
+    let message = "reference to `K` is ambiguous";
+    refuse(&library, &[(SemanticError, message, &[program])]);
+    // The class does not inherit the field of the interface.
+    let (_root, library) = fields("p/S p/H p/O");
+    let classes = accept(&library, &program.replace('¦', ""));
+    assert_eq!(
+        references_of(&classes[0]),
+        ["getstatic p/O.K:Ljava/lang/Object;"]
+    );
 }
 
 #[test]

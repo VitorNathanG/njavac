@@ -102,8 +102,7 @@ impl<'a> FoundMethod<'a> {
         let TypeSource::Record(view) = self.types else {
             return false;
         };
-        let mut exceptions = self.record().exceptions.iter();
-        view.receiver.is_some() || exceptions.any(|it| it.type_parameter().is_some())
+        view.receiver.is_some() || self.record().throws_type_parameter()
     }
 
     /// The method with the types on `way` to the declaring type, which the class of the search sees

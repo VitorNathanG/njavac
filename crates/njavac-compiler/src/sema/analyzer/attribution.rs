@@ -4080,6 +4080,35 @@ impl<'c> MethodCandidate<'c> {
             && (0..self.parameter_count()).all(|it| self.parameter(it) == other.parameter(it))
     }
 
+    /// Whether the call is the same with `other`: both have the same descriptor and exceptions,
+    /// certainly the same types, and take the same numbers of arguments.
+    pub(super) fn can_stand_for(
+        &self,
+        other: &Self,
+        classes: &ClassTable<'_>,
+    ) -> Result<bool, LibraryError> {
+        let (own, hidden) = (self.record(), other.record());
+        if own.descriptor != hidden.descriptor
+            || own.is_variable_arity() != hidden.is_variable_arity()
+            || own.exceptions != hidden.exceptions
+            || own.throws_type_parameter()
+        {
+            return Ok(false);
+        }
+        let (Ok(parameters), Ok(others)) = (&self.parameters, &other.parameters) else {
+            return Ok(false);
+        };
+        let results = (self.found.result(classes)?, other.found.result(classes)?);
+        let (Ok(result), Ok(other_result)) = results else {
+            return Ok(false);
+        };
+        let types = parameters.iter().map(|it| it.ty).chain([result]);
+        let other_types = others.iter().map(|it| it.ty).chain([other_result]);
+        let mut pairs = types.zip(other_types);
+        // With equal descriptors both results are `void`, or none is.
+        Ok(pairs.all(|(a, b)| a == SourceType::Void || classes.types().equals(a, b) == Ok(true)))
+    }
+
     /// Whether one of the signatures is a subsignature of the other (JLS 25 §8.4.2). Both have one
     /// name and no type parameters.
     fn is_override_equivalent(&self, other: &Self) -> bool {

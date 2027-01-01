@@ -4377,9 +4377,38 @@ public class Left implements Hidden, Public {}
 public class Right implements Hidden, Public {}
 ```
 
-- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0` and names `p.Hidden`, so the call throws `IllegalAccessError`. It does the same for a `public` method or field of a class with package access that `Left` and `Right` extend. It refuses a method that `Hidden` itself declares. For a `T[]` with `T extends Hidden & Public`, it names and casts to `Hidden[]` for `clone()`, and casts to it for `length`, an element and an enhanced `for` if the class file declares an array of another class, with the same error.
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0` and names `p.Hidden`, so the call throws `IllegalAccessError`. It does the same for a `public` method or field of a class with package access that `Left` and `Right` extend. A method that `Hidden` itself declares has the same effect. If the operands of the `?:`, or the alternatives of a `catch` clause, also share a class, as `Exception`, `javac` refuses such a method, because `Hidden` is not public. For a `T[]` with `T extends Hidden & Public`, it names and casts to `Hidden[]` for `clone()`, and casts to it for `length`, an element and an enhanced `for` if the class file declares an array of another class, with the same error.
 - Required `njavac` behavior: name a part or bound that is accessible, so that the program prints `open`, and refuse a member that only inaccessible parts have.
-- Current `njavac` status: implemented (`corpus/divergences/IntersectionWithInaccessiblePart`), except if another part has a method that fits the call, which then runs. On a type variable with several bounds, such a call returns `NJS1001`. Both are described in [Known Issues](KNOWN-ISSUES.md#member-calls-refused-on-intersection-types).
+- Current `njavac` status: implemented (`corpus/divergences/IntersectionWithInaccessiblePart`), except that a call returns `NJS1001` if an inaccessible part has another method with the name that one of the accessible part cannot stand for, the use of a field if an inaccessible interface has another one and the operands share no class but `Object`, and a call, except of a `public` method of `Object`, if the type of the value is a type variable with several bounds and an inaccessible one of them can give members, as described in [Known Issues](KNOWN-ISSUES.md#member-calls-refused-on-intersection-types).
+
+### Field of an Inaccessible Part Makes a Name Ambiguous on an Intersection Type (JLS 25 §4.9, §6.6.1, §8.3, §15.11.1)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: the class that `Hid & Other` induces is in the package of the code (JLS 25 §4.9). A class inherits the fields of its superclass that are "accessible (§6.6) to code in the class" (§8.3). A member of a class is accessible only if the class is (§6.6.1), so the field of `Hid` is not inherited, and the name denotes only the one of `Other` (§15.11.1).
+- Minimal reproducer (`FieldOfInaccessiblePart.java` and `concealed/*.java`):
+
+```java
+import concealed.First;
+import concealed.Second;
+
+public class FieldOfInaccessiblePart {
+    public static void main(String[] args) {
+        System.out.println((args.length == 0 ? new First() : new Second()).size);
+    }
+}
+```
+
+```java
+package concealed;
+class Hid { public int size = 1; }
+public interface Other { int size = 2; }
+public class First extends Hid implements Other {}
+public class Second extends Hid implements Other {}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `1` with `reference to size is ambiguous`. It does the same if `Hid` is an interface and the operands share another class.
+- Required `njavac` behavior: accept the program, which prints `2`.
+- Current `njavac` status: implemented (`corpus/divergences/FieldOfInaccessiblePart`).
 
 ### Interface Method Called Beside a `protected` Method of the Class of an Intersection Type (JLS 25 §4.9, §6.6.2.1, §8.4.8)
 
@@ -4533,7 +4562,8 @@ Items below are not classified as standalone JLS 25 / JVMS 25 `javac` bytecode-l
 - Members of a type variable with several bounds (JLS 25 §4.4, §4.9, §5.1.10, §6.6.1, §9.4.1.1). The text leaves these questions open, among others:
   - For a type variable among the bounds, §4.9 induces an interface "whose members are the same as the public members" of it, without superinterfaces. An interface overrides only methods of its superinterfaces (§9.4.1.1), so it is open whether this one overrides a method of another bound. With `Top { List<?> items(); }`, `Left extends Top` that declares `List items()` and `Right extends Top`, a value of the type variable `B` with `A extends Left` and `B extends A`, and the wildcard `? extends Right`, has the `items()` of `Left`, or both. Both compilers took that of `Left`. For `m("a", "b")` with `m(String...)` in `Top`, `m(String[])` in `Left`, `m(Object...)` in an `S extends Top`, `A extends S` and `? extends Left`, `javac` selects the method of `Left`. `njavac` returns `NJS1001` for each such call.
   - Whether each of two equal bounds with wildcards has its own capture. `njavac` takes them as one bound; with two, some calls that both compilers accept are ambiguous.
-  - The package of the class that the bounds of a capture induce. §4.9 names the package in which the intersection type appears, and §4.4 the point where the type variable is declared. `njavac` takes the package of the code.
+  - The package of the class that the bounds of a capture induce. §4.9 names the package in which the intersection type appears, and §4.4 the point where the type variable is declared. `njavac` takes the package of the code. A class of that package does not inherit a field of a bound that is not accessible there (§8.3), so `box.v.size` for a `Box<?>` and `class Box<V extends Hid & Other>` denotes the `size` of `Other` if `Hid` has package access in another package. `javac` refuses the name as ambiguous.
+  - Whether the class that an intersection type induces inherits a field that its inaccessible superclass inherits from an accessible class. The field is `public` in an accessible class, but a member of a type that is not accessible (§6.6.1, §8.3). `njavac` does not count it and takes the field of another part, and `javac` refuses the name as ambiguous. This concerns a `?:` and a `catch` parameter, too.
   - Whether a member is accessible if the code can access only one of several bounds that have it. `njavac` returns `NJS1001`, but accepts a call of a `public` method of `Object`, such as `toString()`, which `javac` refuses.
 - Qualifying type of a member of an intersection type (JLS 25 §13.1 spec defect): the text names the erasure of the first type of `V1 & … & Vn` for each field, and for each method that `Object` does not declare. For a method that only another type has, the JVM would then find no method (JVMS 25 §5.4.3.3, §5.4.3.4). `njavac` names a type of the intersection that has the member, and so does `javac` apart from the entries above.
 - Implicit constructor of a class whose superclass constructor has a `throws` clause with only unchecked exceptions, as in `class B extends A {}` with `A() throws RuntimeException {}`: JLS 25 §8.8.9 literally requires a superclass constructor without a `throws` clause, although an explicit `B() {}` with the same call is valid. `javac 25.0.2` accepts the class and refuses it only for a checked exception; `njavac` matches `javac 25.0.2`.

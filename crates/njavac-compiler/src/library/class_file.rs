@@ -258,6 +258,11 @@ impl MethodRecord {
         self.flags & ACC_ABSTRACT != 0
     }
 
+    pub(crate) fn throws_type_parameter(&self) -> bool {
+        let mut exceptions = self.exceptions.iter();
+        exceptions.any(|it| it.type_parameter().is_some())
+    }
+
     /// A class file can have the flag without an array as the last parameter.
     pub(crate) fn is_variable_arity(&self) -> bool {
         let last = self.signature.parameters.last();

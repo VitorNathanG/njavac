@@ -4,7 +4,7 @@
 use super::MethodAnalyzer;
 use super::attribution::{Candidates, MethodCandidate, MethodQualifier};
 use crate::ast::{ExprArena, ExprId, Name};
-use crate::diagnostic::{Diagnostic, SemaResult};
+use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::library::{
     ACC_PRIVATE, Access, LibraryError, MemberPosition, MethodPlace, MethodRecord, NamedMethods,
     Supertype, View,
@@ -274,8 +274,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         if candidate.place() != place || signature.unmatched.is_some() {
             return Ok(false);
         }
-        let mut exceptions = method.exceptions.iter();
-        let throws_parameter = exceptions.any(|it| it.type_parameter().is_some());
+        let throws_parameter = method.throws_type_parameter();
         if signature.is_erased() && !throws_parameter {
             return Ok(true);
         }
@@ -331,7 +330,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// Leave out the methods that no accessible part of the intersection type has. `access` is that
-    /// of the call.
+    /// of the call. If other methods stay, the call is refused, because the specification does not
+    /// say whether such a method counts (JLS 25 §4.9, §6.6.1), unless one that stays can stand for
+    /// each of them.
     pub(super) fn retain_accessible_methods(
         &self,
         id: IntersectionId,
@@ -339,42 +340,68 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         name: &Name,
         access: Access<'c>,
     ) -> SemaResult<()> {
+        let classes = self.class.classes;
         let Candidates { usable, denied } = candidates;
-        self.retain_accessible(usable, denied, |it| {
-            let intersection = self.class.classes.intersection(id);
+        let left_out = self.retain_accessible(usable, denied, |it| {
+            let intersection = classes.intersection(id);
             self.part_with_method(intersection.parts(), it, name, access)
-        })
+        })?;
+        if usable.is_empty() {
+            return Ok(());
+        }
+        for method in left_out {
+            let mut has_same = false;
+            for other in usable.iter() {
+                has_same |= other.can_stand_for(&method, classes)?;
+            }
+            if !has_same {
+                return Err(hidden_member("method", name));
+            }
+        }
+        Ok(())
     }
 
-    /// Leave out the fields that no accessible part of the intersection type has.
+    /// Leave out the fields that no accessible part of the intersection type has. The class that
+    /// the type induces does not inherit them (JLS 25 §4.9, §8.3). An interface does (§9.2), and
+    /// the specification does not say whether the name is ambiguous if one other field stays
+    /// (§6.6.1, §15.11.1), so the access is refused.
     pub(super) fn retain_accessible_fields(
         &self,
         id: IntersectionId,
         found: &mut Found<FoundField<'c>>,
         name: &Name,
         access: Access<'c>,
-    ) -> Result<(), LibraryError> {
+    ) -> SemaResult<()> {
         let Found { usable, denied, .. } = found;
-        self.retain_accessible(usable, denied, |it| {
+        let left_out = self.retain_accessible(usable, denied, |it| {
             self.part_with_field(id, *it, name, access)
-        })
+        })?;
+        let induces_interface =
+            self.class.classes.intersection(id).class.class == ClassType::Object;
+        if induces_interface && !left_out.is_empty() && usable.len() == 1 {
+            return Err(hidden_member("field", name));
+        }
+        Ok(())
     }
 
+    /// Leave the members in `usable` that an accessible part has, and return the others.
     fn retain_accessible<T, E>(
         &self,
         usable: &mut Vec<T>,
         denied: &mut Option<Denied>,
         part_with: impl Fn(&T) -> Result<Part, E>,
-    ) -> Result<(), E> {
+    ) -> Result<Vec<T>, E> {
+        let mut left_out = Vec::new();
         for member in std::mem::take(usable) {
             let part = part_with(&member)?;
             if part.is_accessible {
                 usable.push(member);
             } else {
                 *denied = Some(Denied::Class(part.class.source_name(self.class.classes)));
+                left_out.push(member);
             }
         }
-        Ok(())
+        Ok(left_out)
     }
 
     /// The class that a reference to `method` names, a member of `qualifier`, if the type of that
@@ -615,4 +642,15 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             is_accessible: false,
         })
     }
+}
+
+/// The refusal of a use of `name` if only inaccessible parts of an intersection type have one of
+/// the members of this `kind` with the name, and accessible ones have others.
+fn hidden_member(kind: &str, name: &Name) -> SemaError {
+    let message = format!(
+        "a use of {kind} `{}` on a value with an inaccessible supertype that has another {kind} of \
+         this name is unsupported",
+        name.text
+    );
+    Diagnostic::unsupported_semantic(name.span, message).into()
 }
