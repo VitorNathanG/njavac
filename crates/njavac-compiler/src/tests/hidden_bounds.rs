@@ -16,6 +16,7 @@ const CLASSES: &str = "
       get()LList; = ()TT;
     interface Tk
       abstract over({O})V
+      abstract cells()LNumS; = ()LNumS<-LCell;>;
     class Shape : - Tk
       over({O})V
       over({I})V
@@ -263,6 +264,9 @@ fn a_conditional_whose_type_a_lower_bound_can_change_is_refused() {
         "(c ? u.caps() : u.caps()).over(1)",
         // The operand names no type variable of the value on which it is selected.
         "(c ? u.cells().cell() : u.shape()).over(1)",
+        // The value with the lower bound comes after the conditional expression.
+        "Object a = (c ? u.cell() : u.shape()).toString(), b = u.cells()",
+        "(c ? u.cell() : u.shape()).over(u.cells())",
     ];
     let expected = "a conditional expression whose type can depend on a lower bound";
     refuse(&library, &calls, expected);
@@ -285,6 +289,11 @@ fn a_conditional_whose_type_no_lower_bound_can_change_has_a_type() {
         (
             "(c ? u.cells().get() : \"none\").toString()",
             "Object.toString:",
+        ),
+        // The capture of the result has the lower bound, and a later one has another.
+        (
+            "Object a = (c ? u.cell() : u.shape()).cells(), b = u.nums()",
+            "Use.nums:()LNum;",
         ),
         // The target decides the type, and not the operands.
         (

@@ -10,7 +10,7 @@ use super::super::relation::permits_other_classes;
 use super::super::subtyping::{is_erased_subtype, is_of_interface, is_reference_subtype};
 use super::super::{Finality, UseConversion, resolve_declared_type};
 use super::{ControlTarget, MethodAnalyzer};
-use crate::source_type::{SourceType, UpperType};
+use crate::source_type::{Seen, SourceType, UpperType};
 use crate::types::Type;
 
 impl<'m> MethodAnalyzer<'_, '_, 'm> {
@@ -56,7 +56,8 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
             let iterable = classes.class_type(JAVA_LANG_ITERABLE)?;
             let is_iterable =
                 is_reference_subtype(classes, classes.upper(ty), UpperType::erased(iterable))?
-                    || is_below_by_path(classes, ty, SourceType::erased(iterable))? != Ok(false);
+                    || is_below_by_path(classes, ty, SourceType::erased(iterable), Seen::All)?
+                        != Ok(false);
             if is_iterable {
                 let message = "an enhanced `for` over an `Iterable` is unsupported";
                 return Err(Diagnostic::unsupported_semantic(span, message).into());

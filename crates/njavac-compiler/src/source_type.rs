@@ -311,27 +311,27 @@ pub(crate) struct LowerCapture {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct ExpressionStart(u32);
 
-/// The place of the selection of a method among the captures, which takes a number of theirs.
+/// The place among the captures of an answer about subtypes, which takes a number of theirs.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct SelectionPlace(u32);
+pub(crate) struct AnswerPlace(u32);
 
-/// The captures that a selection sees.
+/// The captures that an answer about subtypes sees.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Seen {
     All,
-    /// Those that this selection has seen, and those of the expressions after it.
-    Again(SelectionPlace),
+    /// Those that the answer at this place has seen, and those of the expressions after it.
+    Again(AnswerPlace),
 }
 
-impl SelectionPlace {
-    /// Whether the expression with this `start` began after the selection.
+impl AnswerPlace {
+    /// Whether the expression with this `start` began after the answer.
     pub(crate) fn precedes(self, start: ExpressionStart) -> bool {
         start.0 > self.0
     }
 }
 
 impl LowerCapture {
-    /// The start that decides which selections it follows. Unknown type arguments of an enclosing
+    /// The start that decides which answers it follows. Unknown type arguments of an enclosing
     /// class follow none. A value with a lower bound of its own records that, too.
     fn effective_start(&self) -> Option<ExpressionStart> {
         (!matches!(self.known, Err(Hidden::Enclosing))).then_some(self.start)
@@ -631,7 +631,7 @@ impl TypeTable {
         }
     }
 
-    /// Record the capture again if the statement has it already. It then counts for the calls
+    /// Record the capture again if the statement has it already. It then counts for the uses
     /// before this expression, too. Returns whether the statement has it.
     fn record_again(&self, is_same: impl Fn(&LowerCapture) -> bool) -> bool {
         let first = self.first_of_statement.get();
@@ -644,9 +644,9 @@ impl TypeTable {
         true
     }
 
-    /// The place of a selection that ends now.
-    pub(crate) fn end_selection(&self) -> SelectionPlace {
-        SelectionPlace(self.take_capture_number())
+    /// The place of an answer that is given now.
+    pub(crate) fn answer_place(&self) -> AnswerPlace {
+        AnswerPlace(self.take_capture_number())
     }
 
     /// Start the analysis of an expression. `end_expression` needs the result.
@@ -669,7 +669,7 @@ impl TypeTable {
         self.lower_captures.borrow_mut().push(recorded);
     }
 
-    /// The start of the last expression of the statement whose capture a selection can need again.
+    /// The start of the last expression of the statement whose capture can change an answer.
     pub(crate) fn last_start(&self) -> Option<ExpressionStart> {
         let recorded = self.captures_with_lower_bound();
         recorded
@@ -912,6 +912,11 @@ impl SourceType {
     /// Whether the type is a type variable. An expression has only one of a capture.
     pub(crate) fn is_type_variable(self) -> bool {
         matches!(self, SourceType::Variable(_))
+    }
+
+    /// Whether the members of a value of the type are those of its bounds or parts.
+    pub(crate) fn has_members_of_bounds(self) -> bool {
+        self.is_type_variable() || matches!(self, SourceType::Intersection(_))
     }
 
     /// The class or interface that the type itself names, which is not the bound of a type

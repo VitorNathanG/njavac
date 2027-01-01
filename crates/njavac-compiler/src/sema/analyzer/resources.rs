@@ -11,7 +11,7 @@ use super::super::{ClosedResource, ResolvedVar};
 use super::MethodAnalyzer;
 use super::attribution::{MethodQualifier, ResultUse};
 use super::type_variables::MemberKind;
-use crate::source_type::{SourceType, UpperType};
+use crate::source_type::{Seen, SourceType, UpperType};
 
 impl<'m> MethodAnalyzer<'_, '_, 'm> {
     /// Validate a `try` statement with a resource. Return whether it can complete normally.
@@ -60,7 +60,9 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         if !ty.is_reference() || !is_reference_subtype(classes, upper, closeable)? {
             let name = ty.source_name(classes);
             // The type need not have a method `close()` then.
-            if ty.is_reference() && is_below_by_path(classes, ty, closeable.ty())? != Ok(false) {
+            if ty.is_reference()
+                && is_below_by_path(classes, ty, closeable.ty(), Seen::All)? != Ok(false)
+            {
                 let message = format!(
                     "a resource of type `{name}`, which only a lower bound can make an `AutoCloseable`, is unsupported"
                 );
@@ -76,7 +78,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         };
         self.require_accessible_type(upper, &name)?;
         self.require_no_private_member(ty, &name, MemberKind::Method)?;
-        self.require_known_class(ty, &name)?;
+        self.refuse_other_class(ty, &name, Seen::All)?;
         let (call, _) = self.resolve_method_call(
             MethodQualifier::Expression(ty),
             &name,

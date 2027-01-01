@@ -2,12 +2,13 @@
 //! that this compiler refuses because the type variable differs from its bound there.
 
 use super::MethodAnalyzer;
+use super::attribution::RepeatableUse;
 use crate::ast::{ExprArena, ExprId, Name, Visibility};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::{ACC_PRIVATE, LibraryError};
 use crate::sema::relation::can_reach_other_class;
 use crate::sema::subtyping::boxed_value;
-use crate::source_type::{ClassType, SourceType};
+use crate::source_type::{ClassType, Seen, SourceType};
 use crate::span::Span;
 
 /// The kind of member that an expression selects.
@@ -72,11 +73,27 @@ impl MethodAnalyzer<'_, '_, '_> {
         Ok(())
     }
 
+    /// Refuse the selection of `name` from a value of the type `ty` if a lower bound can give it
+    /// the members of another class, also one that a later expression brings.
+    /// Outside `validate_expr`, whose stack frame repeats for nested expressions.
+    #[inline(never)]
+    pub(super) fn require_known_class(&mut self, ty: SourceType, name: &Name) -> SemaResult<()> {
+        if !ty.has_members_of_bounds() {
+            return Ok(());
+        }
+        self.settle_and_record(RepeatableUse::Member(ty, name.clone()))
+    }
+
     /// Refuse the selection of `name` from a value of the type `ty`, if this is a type variable or
-    /// an intersection type and a lower bound can lead from it to another class. The value then has
-    /// the members of that class, too (JLS 25 §4.9, §4.10.2).
-    pub(super) fn require_known_class(&self, ty: SourceType, name: &Name) -> SemaResult<()> {
-        if !can_reach_other_class(self.class.classes, ty) {
+    /// an intersection type and one of the lower bounds that are `seen` can lead from it to another
+    /// class. The value then has the members of that class, too (JLS 25 §4.9, §4.10.2).
+    pub(super) fn refuse_other_class(
+        &self,
+        ty: SourceType,
+        name: &Name,
+        seen: Seen,
+    ) -> SemaResult<()> {
+        if !can_reach_other_class(self.class.classes, ty, seen) {
             return Ok(());
         }
         let message = format!(

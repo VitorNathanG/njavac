@@ -25,6 +25,7 @@ const CLASSES: &str = "
     interface Own : - Extra
       varargs over([{O}){S}
       free()I
+      low()LBound; = ()LBound<-LOwn;>;
     interface Ends : - Extra java/lang/AutoCloseable
     interface Mid = <V:LBase;>{O}
     class Duo = <T::LExtra;U:LBase;>{O}
@@ -82,6 +83,7 @@ const CLASSES: &str = "
       values()LBox; = ()LBox<TA;>;
       size()I
     class One : - Own Mark
+      field g I
     class One$In
       <init>(LOne;LBound;)V
     class Ones = <T:LOne;>{O}
@@ -192,6 +194,17 @@ fn a_member_is_refused_if_a_lower_bound_leads_to_another_class() {
         ("(c ? u.one() : u.two()).over(u.bound());", "over"),
         // The lower bound is a type variable that has one itself.
         ("u.val().it().over(u.owns().below());", "over"),
+        // The capture is made after the selection.
+        (
+            "Object a = u.val().it().over(\"x\"), b = u.bound();",
+            "over",
+        ),
+        ("Object a = u.ones().it().g, b = u.toBase();", "g"),
+        ("Object a = u.ones().it().g = 1, b = u.toBase();", "g"),
+        (
+            "Object a = u.ones().it().new In(null), b = u.toBase();",
+            "In",
+        ),
         // The capture is that of an argument for a constructor.
         ("Object o = u.ones().it().new In(u.toBase());", "In"),
         // The value of which the row is a member has it.
@@ -259,6 +272,11 @@ fn other_members_are_accepted() {
         (
             "u.any().visitor().visit(u.val().it().free());",
             "Visitor.visit:(I)I",
+        ),
+        // The capture of the result leads to the other class, and a later one does not.
+        (
+            "Object a = u.val().it().low(), b = u.toBase();",
+            "Use.toBase:()LBound;",
         ),
         // No lower bound counts.
         (

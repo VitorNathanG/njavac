@@ -213,7 +213,7 @@ pub(super) fn analyze_constructor(
         Some((ConstructorCallee::This, _, args, span)) => {
             let around = class.classes.types().start_statement();
             let (target, call) = analyzer.validate_alternate_call(args, span, exprs)?;
-            analyzer.check_calls(0)?;
+            analyzer.settle_again(0)?;
             class.classes.types().end_statement(around);
             (ConstructorCall::This(call), Some((target, span)))
         }
@@ -224,7 +224,7 @@ pub(super) fn analyze_constructor(
             };
             let around = class.classes.types().start_statement();
             let call = analyzer.validate_super_call(qualifier, args, span, exprs)?;
-            analyzer.check_calls(0)?;
+            analyzer.settle_again(0)?;
             class.classes.types().end_statement(around);
             analyzer.finish_early_construction();
             (ConstructorCall::Super(call), None)
@@ -378,9 +378,9 @@ struct MethodAnalyzer<'a, 'c, 'm> {
     /// has its own.
     jumps: Jumps,
     live_assertion: Option<Span>,
-    /// The selections of the innermost part of the program and of those around it that a later
-    /// capture could change.
-    repeatable: Vec<attribution::Repeatable<'c>>,
+    /// The uses in the innermost part of the program and in those around it that a later capture
+    /// could change.
+    recorded_uses: Vec<attribution::RecordedUse<'c>>,
     expr_facts: &'a mut ExprFacts,
 }
 
@@ -403,7 +403,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             control_stack: Vec::new(),
             jumps: Jumps::default(),
             live_assertion: None,
-            repeatable: Vec::new(),
+            recorded_uses: Vec::new(),
             expr_facts,
         }
     }
@@ -525,7 +525,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         };
         let around = self.class.classes.types().start_statement();
         let result = self.validate_var_init(init, field.source_type, Holder::None, exprs);
-        let result = result.and_then(|()| self.check_calls(0));
+        let result = result.and_then(|()| self.settle_again(0));
         self.class.classes.types().end_statement(around);
         result
     }
@@ -1074,9 +1074,9 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     /// Validate a reachable statement. Return whether it can complete normally.
     fn validate_stmt(&mut self, stmt: &'m Stmt, exprs: &ExprArena) -> SemaResult<bool> {
         let around = self.class.classes.types().start_statement();
-        let first = self.repeatable.len();
+        let first = self.recorded_uses.len();
         let result = self.validate_stmt_with_label(stmt, exprs, None);
-        let result = result.and_then(|it| self.check_calls(first).map(|()| it));
+        let result = result.and_then(|it| self.settle_again(first).map(|()| it));
         self.class.classes.types().end_statement(around);
         result
     }

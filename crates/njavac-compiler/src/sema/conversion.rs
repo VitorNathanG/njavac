@@ -7,7 +7,7 @@ use super::subtyping::{
 use super::{Conversion, PrimitiveConstant, UseConversion, primitive_widens_to};
 use crate::library::LibraryError;
 use crate::primitive::PrimitiveType;
-use crate::source_type::{Capture, Certain, SourceType, UpperType};
+use crate::source_type::{Capture, Certain, Seen, SourceType, UpperType};
 use crate::types::{ClassTable, Type};
 use std::iter;
 
@@ -401,7 +401,7 @@ fn of_reference(
     let found = erased_relation(classes, source, to)?;
     // No narrowing conversion exists to a supertype (JLS 25 §5.1.6.1), so a path decides first.
     if matches!(context, Context::Cast) && found == Relation::NO {
-        let is_subtype = is_below_by_path(classes, source, target)?;
+        let is_subtype = is_below_by_path(classes, source, target, Seen::All)?;
         if is_subtype != Ok(false) {
             return Ok(Converted::without_step(Relation::of_subtype(is_subtype)));
         }
@@ -459,10 +459,12 @@ pub(super) fn is_below_by_path(
     classes: &ClassTable<'_>,
     source: SourceType,
     target: SourceType,
+    seen: Seen,
 ) -> Result<Certain, LibraryError> {
-    let Some(paths) = paths_from(classes, source, Holder::None) else {
+    let paths = Holder::None.types(classes, iter::once(source)).seeing(seen);
+    if !paths.can_have_path(source) {
         return Ok(Ok(false));
-    };
+    }
     Ok(paths.relation(source, target)?.is_subtype())
 }
 

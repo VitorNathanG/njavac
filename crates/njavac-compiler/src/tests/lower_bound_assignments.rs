@@ -41,7 +41,7 @@ const CLASSES: &str = "
     interface Blue
     class Apple : - Red Blue
     class Berry : - Red Blue
-    class Mixed = <T::LRed;:LBlue;>{O}
+    class Mixed : - Mark = <T::LRed;:LBlue;>{O}LMark;
     class Takes = <T::Lp/Hid;>{O}
       set(Lp/Hid;)V = (TT;)V
     class Reds = <T::LRed;>{O}
@@ -77,7 +77,7 @@ const CLASSES: &str = "
       keptRuns()LKeep; = ()LKeep<LRuns;>;
       apples()[LApple;
       berries()[LBerry;
-      mixed()LMixed; = ()LMixed<-{O}>;
+      mixed()LMixed; = ()LMixed<-LMark;>;
       takes()LTakes; = ()LTakes<LRed;>;
       reds()LReds; = ()LReds<-{S}>;
       nested()LNested; = ()LNested<-{S}>;

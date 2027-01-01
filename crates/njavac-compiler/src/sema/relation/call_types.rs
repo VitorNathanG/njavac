@@ -1299,18 +1299,19 @@ fn most_hidden(pairs: &Pairs) -> Hidden {
 }
 
 /// Whether one of `types` can be a subtype of the lower bound of a type variable of their captures
-/// or of another one of the statement. It then has supertypes that its class does not tell (JLS 25
+/// or of another one that is `seen`. It then has supertypes that its class does not tell (JLS 25
 /// §4.10.2).
 pub(in crate::sema) fn can_be_below_lower_bound(
     classes: &ClassTable<'_>,
     types: [SourceType; 2],
+    seen: Seen,
 ) -> bool {
     // Two operands of the same type give it (JLS 25 §15.25.3), but each capture makes a new one.
     let [ty, other] = types;
     if ty == other && !can_have_own_wildcard(classes, ty) {
         return false;
     }
-    let mut pairs = Pairs::of_types(classes, types, Seen::All);
+    let mut pairs = Pairs::of_types(classes, types, seen);
     pairs.add_unconnected(classes);
     let is_below = |ty| pairs.can_have_path(classes, Some(classes.upper(ty)), false);
     types.into_iter().any(is_below)
@@ -1318,12 +1319,16 @@ pub(in crate::sema) fn can_be_below_lower_bound(
 
 /// Whether a lower bound can lead from `ty`, a type variable of a capture or an intersection type,
 /// to a class or array type that its bounds or parts do not tell. The value then has the members of
-/// that type (JLS 25 §4.9, §4.10.2). The captures of the statement so far count.
-pub(in crate::sema) fn can_reach_other_class(classes: &ClassTable<'_>, ty: SourceType) -> bool {
-    if !ty.is_type_variable() && !matches!(ty, SourceType::Intersection(_)) {
+/// that type (JLS 25 §4.9, §4.10.2). The captures of the statement that are `seen` count.
+pub(in crate::sema) fn can_reach_other_class(
+    classes: &ClassTable<'_>,
+    ty: SourceType,
+    seen: Seen,
+) -> bool {
+    if !ty.has_members_of_bounds() {
         return false;
     }
-    let mut pairs = Pairs::of_types(classes, [ty], Seen::All);
+    let mut pairs = Pairs::of_types(classes, [ty], seen);
     pairs.add_unconnected(classes);
     !pairs.is_empty() && pairs.lead_to_other_class(classes, ty).unwrap_or(true)
 }

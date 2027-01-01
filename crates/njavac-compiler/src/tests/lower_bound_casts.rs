@@ -53,6 +53,9 @@ const CLASSES: &str = "
       field v {O} = TT;
     class Nums : Holds = <T:{N}>LHolds<TT;>;
     class Lib : Gone
+    class Close
+      under()LUnder; = ()LUnder<-{O}>;
+    class Under = <T:LClose;>{O}
     interface Tag
     interface Low : - Tag
     class Held : Holds Low = <T::LTag;>LHolds<TT;>;LLow;
@@ -325,6 +328,18 @@ fn a_cast_to_a_type_above_a_lower_bound_checks_only_what_a_use_needs() {
             "o = (java.io.Serializable) u.integers.v;",
             vec!["checkcast java/io/Serializable"],
         ),
+        // A value with a lower bound comes after the cast. `null` has each type without a path.
+        (
+            "Object a = (Number) null, c = u.num();",
+            vec!["checkcast java/lang/Number"],
+        ),
+        // The wrapper class is taken after a narrowing, whatever paths there are.
+        ("Object a = (int) o, c = u.of();", vec![integer]),
+        // A path to `Close` begins only at the capture of the result.
+        (
+            "Object a = ((Close) o).under(), c = u.of();",
+            vec!["checkcast Close"],
+        ),
     ] {
         assert_eq!(checks(&library, code), expected, "{code}");
     }
@@ -408,7 +423,7 @@ fn instanceof_is_true_for_each_object_whose_cast_checks_nothing() {
             "instanceof java/lang/Object",
         ),
         (
-            "b = ((b ? (Integer[]) u.marked().all : new String[1])[0] = (Integer) u.of()) \
+            "b = ((b ? (Integer[]) u.marked().all : new String[1])[0] = ((Integer[]) u.marked().all)[0]) \
              instanceof java.io.Serializable;",
             "instanceof java/lang/Object",
         ),
@@ -541,6 +556,17 @@ fn a_conversion_whose_path_is_not_known_or_not_used_yet_is_unsupported() {
         ("o = (Runs) u.lost();", UnsupportedSemantic, cause),
         ("b = u.lost() instanceof Runs;", UnsupportedSemantic, cause),
         ("b = u.lost() == n;", UnsupportedSemantic, "this comparison"),
+        // The value with the lower bound comes after the use.
+        (
+            "Object a = (Number) o, c = u.num();",
+            UnsupportedSemantic,
+            cause,
+        ),
+        (
+            "b = o instanceof Number & u.num() == null;",
+            UnsupportedSemantic,
+            cause,
+        ),
         // The type `String` names no type variable of the value on which it is selected.
         (
             "o = (Number) u.textNum().toString();",
