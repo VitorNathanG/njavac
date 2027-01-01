@@ -34,7 +34,8 @@ use super::super::library_member::{
 };
 use super::super::member::{Denied, Found, FoundMethod, undecided_methods};
 use super::super::relation::{
-    CallTypes, Relation, can_be_below_lower_bound, hidden_in, permits_other_classes, relation,
+    CallTypes, Relation, can_be_below_lower_bound, conflict_in_capture, hidden_in,
+    permits_other_classes, relation,
 };
 use super::super::subtyping::{
     boxed_value, is_castable, is_erased_subtype, is_interface, is_of_interface,
@@ -153,6 +154,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         result: ResultUse,
         exprs: &ExprArena,
     ) -> SemaResult<SourceType> {
+        self.check_capture(ty, span)?;
         if !matches!(result, ResultUse::Discarded) {
             self.record_read_value(expr, call.invocation().return_type(), ty, span)?;
         }
@@ -3728,6 +3730,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         span: Span,
     ) -> SemaResult<()> {
         let ty = self.target_type(target);
+        self.check_capture(ty, span)?;
         if let Some(declared) = self.declared_field_type(target)
             // Most values have the type of the declaration, which leaves nothing to decide.
             && ty != SourceType::from(declared)
@@ -3735,6 +3738,33 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             self.record_read_value(expr, declared, ty, span)?;
         }
         Ok(())
+    }
+
+    /// Check the capture of `ty`, the type of a field, a method result or an array element (JLS 25
+    /// §6.5.6, §15.10.3, §15.11.1, §15.12.3, §15.26).
+    #[inline]
+    pub(super) fn check_capture(&self, ty: SourceType, span: Span) -> SemaResult<()> {
+        match ty {
+            SourceType::Class(class, arguments @ TypeArguments::Known(_)) => {
+                self.check_captured_bounds(ClassUse { class, arguments }, span)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Outside `check_capture`, which each value needs.
+    #[inline(never)]
+    fn check_captured_bounds(&self, ty: ClassUse, span: Span) -> SemaResult<()> {
+        let classes = self.class.classes;
+        let Some(conflict) = conflict_in_capture(classes, ty) else {
+            return Ok(());
+        };
+        let [bound, other] = conflict.map(|it| it.ty().source_name(classes));
+        let message = format!(
+            "the bounds `{bound}` and `{other}` of a wildcard in the type `{}` are not related",
+            SourceType::from(ty).source_name(classes)
+        );
+        Err(Diagnostic::semantic(span, message).into())
     }
 
     /// The type of the field `target` in its descriptor.
@@ -3773,6 +3803,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         if !ty.is_reference() {
             return Ok(());
         }
+        self.check_capture(ty, exprs.span(expr))?;
         let declared = self.declared_element(array, exprs);
         let own = ty.erasure(classes);
         let has_class = is_erased_subtype(classes, declared, own)?;

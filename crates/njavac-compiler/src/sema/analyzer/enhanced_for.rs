@@ -64,6 +64,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
             }
         }
         if let Some(array) = self.array_with_members(ty) {
+            self.check_capture(array.component_type(), span)?;
             self.take_array(expr, array, exprs)?;
             return Ok(array.component_type());
         }

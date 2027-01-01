@@ -307,6 +307,58 @@ pub(super) fn written_erasures(
     bounds.into_iter().map(erasure).collect()
 }
 
+/// Two bounds of a type variable in the capture of `ty` that have no greatest lower bound, if it is
+/// known that there are some. The capture is then an error (JLS 25 §5.1.10).
+pub(super) fn conflict_in_capture(
+    classes: &ClassTable<'_>,
+    ty: ClassUse,
+) -> Option<[UpperType; 2]> {
+    let TypeArguments::Known(arguments) = ty.arguments else {
+        return None;
+    };
+    let levels = classes.types().arguments(arguments);
+    // A type variable without an upper bound of its own has those of a declaration.
+    let is_bounded = |it: &TypeArgument| matches!(it, TypeArgument::Extends(_));
+    if !arguments_of(&levels).any(|it| is_bounded(&it)) {
+        return None;
+    }
+    let capture = Capture {
+        id: Question::new(classes).new_capture(),
+        class: ty.class,
+        arguments,
+    };
+    // A type can be below another one through a type variable between them (JLS 25 §4.10.2).
+    let has_lower_bound = has_lower_bound(&levels);
+    let class = known_class(classes, ty.class).ok()?;
+    let arguments = arguments_in_scope(class, &levels).ok()?;
+    let mut bounded = (0..arguments.len()).filter(|&at| is_bounded(&arguments[at]));
+    bounded.find_map(|position| {
+        let bounds = written_erasures(classes, &capture, position).ok()?;
+        let [bound, other] = conflict_among(classes, &bounds)?;
+        // For two classes only their declarations count (§5.1.10).
+        let is_certain = !has_lower_bound || !bound.is_array() && !other.is_array();
+        is_certain.then_some([bound, other])
+    })
+}
+
+/// Two of the erased types `bounds` that certainly have no greatest lower bound: classes or arrays
+/// of which neither is a subtype of the other (JLS 25 §4.9, §5.1.10). The type arguments do not
+/// count, as in §5.1.10: the bounds `Color` and `Enum<E>` of the type variable `E` are no conflict.
+fn conflict_among(classes: &ClassTable<'_>, bounds: &[UpperType]) -> Option<[UpperType; 2]> {
+    // Each type is below `Object`, which stands for the class of an interface.
+    let has_class = |it: &UpperType| {
+        it.is_array() || class_of(*it).is_some_and(|it| !is_interface(classes, it))
+    };
+    let bounds: Vec<_> = bounds.iter().copied().filter(has_class).collect();
+    let is_unrelated = |a, b| {
+        is_reference_subtype(classes, a, b) == Ok(false)
+            && is_reference_subtype(classes, b, a) == Ok(false)
+    };
+    let mut pairs = (0..bounds.len()).flat_map(|at| (0..at).map(move |before| [before, at]));
+    let pair = pairs.find(|it| is_unrelated(bounds[it[0]], bounds[it[1]]))?;
+    Some(pair.map(|it| bounds[it]))
+}
+
 /// The erasure of a captured type variable, or of an array of it with `dims` dimensions, for a
 /// parameter with the type `declared` in the descriptor: that of the leftmost bound (JLS 25 §4.6).
 /// If the descriptor has a class of which that is no subtype, the next bound that is one counts,

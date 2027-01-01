@@ -254,6 +254,7 @@ mod tests {
     mod uninherited_methods;
     mod units;
     mod unreachable_code;
+    mod unrelated_bounds;
 
     use super::{CompileObserver, CompilePhase, CompiledClass, SourceUnit, compile_observed};
     use crate::classfile::{self, DecodedFrame, decode_stack_map};

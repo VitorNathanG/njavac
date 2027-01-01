@@ -107,6 +107,8 @@ const CLASSES: &str = "
       field v Ljava/lang/CharSequence; = TT;
     class SortedRight = <A:{O}B::Ljava/lang/Comparable<TA;>;:LRight;>{O}
       field v Ljava/lang/Comparable; = TB;
+    class TwoClasses = <T:{S}:Ljava/lang/Number;>{O}
+      get(){S} = ()TT;
     class Lefts = <T::LLeft;>{O}
       get()LLeft; = ()TT;
     class Both = <T::LLeft;:LRight;>{O}
@@ -331,7 +333,7 @@ const CLASSES: &str = "
       secretAboveText()LOfSecret; = ()LOfSecret<-{S}>;
       numTop()LNum; = ()LNum<-Ljava/lang/Number;>;
       numCmp()LNum; = ()LNum<+LCmp<{I}>;>;
-      numText()LNum; = ()LNum<+{S}>;
+      twoClasses()LTwoClasses; = ()LTwoClasses<*>;
       things()LLefts; = ()LLefts<+LThing;>;
       wrapped()LLefts; = ()LLefts<+{I}>;
       both()LBoth; = ()LBoth<*>;
@@ -759,8 +761,8 @@ fn a_value_without_one_type_is_refused() {
         &library,
         "a type without support in the result of method",
         &[
-            // The bounds are two classes.
-            "u.numText().get();",
+            // The declaration has two classes as bounds, one of them as an interface.
+            "u.twoClasses().get();",
             // One of several bounds is a wrapper class.
             "u.wrapped().get();",
             // A bound that is left out has the raw `List` as a supertype, and so more types.

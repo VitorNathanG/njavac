@@ -906,6 +906,28 @@ public class SuperObjectAsObject {
 - Same cause, other effects, each observed with library classes: `javac` accepts a class that inherits `List<Comparator<Object>> v()` and `List<Comparator<? super Object>> v()` and a call of `v()`, which is ambiguous (§15.12.2.5), and a method with the result `Comparator<? super Object>` that overrides one with the result `Comparator<Object>` (§8.4.5). It selects `eat(List<T>)` and not `eat(Object)` for a `List<Object>` on a `Box<? super Object>`, selects `pick(List<? super Object>)` for a `List<Object>` where `pick(Collection<Object>)` makes the call ambiguous, and accepts `box.v = l` for a field of the type `T`, a `Box<? super List<Comparator<Object>>>` and a `List<Comparator<? super Object>>`.
 - Current `njavac` status: implemented for classes from class files, verified by compiler tests and corpus programs. The compiler tests cover the invalid calls.
 
+#### Capture With Unrelated Array Bounds Accepted (JLS 25 §4.9, §5.1.10)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: capture conversion gives the type variable of `? extends Comparable<?>[]` for a type parameter with the bound `Number[]` the upper bound `Comparable<?>[] & Number[]` (JLS 25 §5.1.10). Among the most specific class or array types of the parts of an intersection type, one must be a subtype of all others, or a compile-time error occurs (§4.9). Neither array type is a subtype of the other. §5.1.10 names the error only for two classes, but the intersection type is an error for arrays, too.
+- Minimal reproducer (`UnrelatedArrays.java`):
+
+```java
+public class UnrelatedArrays {
+    static class Near<A, T extends A> {
+        T get() { return null; }
+    }
+    static Near<Number[], ? extends Comparable<?>[]> numbers = new Near<Number[], Integer[]>();
+    public static void main(String[] args) {
+        System.out.println(numbers.get() == null);
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and the program prints `true`. It also accepts `Comparable<?>[]` beside `Runnable[]`. It refuses a declaration with arrays of two unrelated classes, as `Number[]` and `String[]`, with an array beside an unrelated class, or with two unrelated classes.
+- Required `njavac` behavior: reject each expression with such a type, also if no member of the value is used, and each assignment to a field or array element with it (§15.26). Type arguments do not count, as in §5.1.10, so `Base<?>[]` beside `Base<String>[]` is valid, although §4.9 read literally refuses it. Without the wildcard, as in `Near<Number[], Integer[]>`, the program is valid.
+- Current `njavac` status: implemented for members of class files (`corpus/divergences/UnrelatedArrayBounds`). The source cannot write such a type yet.
+
 #### Lower Bound of a Captured Type Variable Not Used With Its Bounds (JLS 25 §4.10.2, §5.1.10)
 
 - OpenJDK JBS: None confirmed.

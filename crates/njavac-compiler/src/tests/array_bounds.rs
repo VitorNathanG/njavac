@@ -42,7 +42,6 @@ const CLASSES: &str = "
       nearer()LIn; = ()LIn<[LRun;+[LSub;>;
       farther()LIn; = ()LIn<[LSub;+[LRun;>;
       objects()LIn; = ()LIn<{O}+[{S}>;
-      crossed()LIn; = ()LIn<[LRun;+[Ljava/lang/Number;>;
       crossedInts()LIn; = ()LIn<LRun;+[I>;
       copied()LCopied; = ()LCopied<+[I>;
       same()LSame; = ()LSame<{S}>;
@@ -279,7 +278,6 @@ fn a_lower_bound_outside_the_array_keeps_its_paths() {
 fn unsupported_uses_are_refused() {
     let (_root, library) = library();
     for (code, message) in [
-        ("u.crossed().get();", "a type without support in the result"),
         (
             "u.crossedInts().get();",
             "a type without support in the result",
