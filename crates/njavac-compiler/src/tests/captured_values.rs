@@ -189,6 +189,7 @@ const CLASSES: &str = "
     class Outer = <T:Ljava/lang/Number;>{O}
       in()LOuter$In; = ()LOuter<-TT;>.In<TT;>;
     class Outer$In = <U:{O}>{O}
+    class Outer$Plain
     interface GetOf = <T:{O}>{O}
       abstract m(){O} = ()TT;
     interface GetText
@@ -213,6 +214,11 @@ const CLASSES: &str = "
     class Use
       any()LBox; = ()LBox<*>;
       all()[LList; = ()[LList<{S}>;
+      listGrid()[[LList; = ()[[LList<{S}>;
+      integerArray()[{I}
+      numberArray()[Ljava/lang/Number;
+      inners()[LOuter$In; = ()[LOuter<{I}>.In<{S}>;
+      plains()[LOuter$Plain; = ()[LOuter<{I}>.Plain;
       fixed()LFixed; = ()LFixed<*>;
       colls()LColls; = ()LColls<*>;
       itself()LSelf; = ()LSelf<*>;
@@ -462,9 +468,22 @@ fn a_value_has_the_bounds_of_its_type_variable() {
         ("u.wilds().get()", "LList<*>;", Yes),
         // An array has no type arguments itself.
         ("u.all()", "[LList<{S}>;", Yes),
-        ("u.all()", "[LList<{I}>;", Refused(TYPE_ARGUMENT)),
+        ("u.all()", "[LList<{I}>;", Yes),
         ("u.all()", "[{S}", No),
-        ("u.wilds().array()", "[LList<{I}>;", Refused(TYPE_ARGUMENT)),
+        ("u.wilds().array()", "[LList<{I}>;", Yes),
+        // Each subtype of the array of the raw type converts.
+        ("u.listGrid()", "[[LList<{I}>;", Yes),
+        ("u.all()", "[[LList<{I}>;", No),
+        ("u.integerArray()", "[Ljava/lang/Comparable<{S}>;", Yes),
+        ("u.numberArray()", "[Ljava/lang/Comparable<{S}>;", No),
+        // The unchecked conversion does not need the type arguments of the enclosing class, but the
+        // class itself has to have type parameters.
+        ("u.inners()", "[LOuter<Ljava/lang/Number;>.In<{S}>;", Yes),
+        (
+            "u.plains()",
+            "[LOuter<Ljava/lang/Number;>.Plain;",
+            Refused(TYPE_ARGUMENT),
+        ),
         ("u.things().get()", "LLeft;", Yes),
         ("u.things().get()", "LThing;", Yes),
         ("u.both().get()", "LRight;", Yes),

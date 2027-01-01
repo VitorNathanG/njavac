@@ -1,7 +1,5 @@
 package rawbound;
 
-import java.util.List;
-
 public class Sorter<T extends Comparable> {
     private final T[] values;
 
@@ -29,23 +27,11 @@ public class Sorter<T extends Comparable> {
         return values[0];
     }
 
-    public T[] all() {
-        return values;
-    }
-
     public static String over(Comparable<Integer> value) {
         return "Comparable<Integer>";
     }
 
     public static String over(Object value) {
-        return "Object";
-    }
-
-    public static String arrays(Comparable<Integer>[] values) {
-        return "Comparable<Integer>[]";
-    }
-
-    public static String arrays(Object values) {
         return "Object";
     }
 }

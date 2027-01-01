@@ -12,7 +12,7 @@ mod chain;
 use std::cell::OnceCell;
 use std::iter;
 
-use self::chain::raw_type;
+use self::chain::{raw_array, raw_type};
 use super::{
     MAX_WORK, Paths, Question, Relation, Start, can_be_named, can_have_own_wildcard, captured_form,
     class_use, erased, has_lower_bound, has_variable_bound, known_class, relation, upper_bounds,
@@ -130,7 +130,14 @@ impl<'c, 'l> CallTypes<'c, 'l> {
         if self.can_have_path(from) {
             found = self.with_paths(found, from, to_upper);
         }
-        if found.converts() == Ok(false) && to_upper.arguments() != TypeArguments::None {
+        if found.converts() == Ok(true) || !has_arguments {
+            return Ok(found);
+        }
+        if let Some(raw) = raw_array(self.classes, to) {
+            let reaches_raw = self.relation(from, raw)?.is_subtype();
+            return Ok(found.through_raw_array(reaches_raw));
+        }
+        if found.converts() == Ok(false) {
             found = found.or(self.unchecked_conversion(from, to_upper)?);
         }
         Ok(found)
@@ -145,10 +152,11 @@ impl<'c, 'l> CallTypes<'c, 'l> {
         to: UpperType,
     ) -> Result<Relation, LibraryError> {
         if from.is_array() || to.is_array() {
-            // An array of a type with type arguments has none itself (JLS 25 §4.5), so a chain
-            // through the array of the raw type can be permitted.
-            let is_below = is_reference_subtype(self.classes, self.classes.upper(from), to)?;
-            return Ok(if is_below && to.is_array() {
+            // Left open for an array of a class without type parameters of its own, and for type
+            // arguments that are not known.
+            let can_convert =
+                to.is_array() && is_reference_subtype(self.classes, self.classes.upper(from), to)?;
+            return Ok(if can_convert {
                 Relation::with_open_conversion(Unknown::TypeArguments)
             } else {
                 Relation::NO
@@ -399,7 +407,8 @@ impl<'c, 'l> Search<'c, 'l> {
     }
 
     fn relation(mut self, to: SourceType) -> Relation {
-        self.needs_chains = true;
+        // No chain of types without arrays leads to an array.
+        self.needs_chains = !to.is_array();
         if self.follow(to, Use::Subtype, is_certain) {
             return Relation::SUBTYPE;
         }
@@ -418,7 +427,9 @@ impl<'c, 'l> Search<'c, 'l> {
             converts: if converts {
                 Ok(true)
             } else {
-                self.add_to_chains(self.from, to, true);
+                if self.needs_chains {
+                    self.add_to_chains(self.from, to, true);
+                }
                 open_if(can_be_subtype || self.has_array_before(to) || self.can_have_chain(to))
             },
         }
@@ -642,8 +653,8 @@ impl<'c, 'l> Search<'c, 'l> {
         upper.dims().saturating_add(depth) <= most
     }
 
-    /// Whether an array of a raw type can be before an unchecked conversion to `to`, which is not
-    /// decided.
+    /// Whether an array of a raw type can be before an unchecked conversion to `to`. That is not
+    /// decided here, but `CallTypes::relation` decides it for most arrays.
     fn has_array_before(&self, to: SourceType) -> bool {
         let is_array = |pair: &Pair| match pair {
             Pair::Known { lower, upper, .. } => lower.is_array() || upper.is_array(),

@@ -86,6 +86,19 @@ impl Relation {
         self.converts
     }
 
+    /// The relation to an array of a type with type arguments, if this one is no certain
+    /// conversion. `reaches_raw` tells whether the type is a subtype of the array of the raw type.
+    /// An unchecked conversion leads from there to the target, and the target is a subtype of it.
+    fn through_raw_array(self, reaches_raw: Certain) -> Self {
+        if reaches_raw == Ok(false) {
+            return Self::NO;
+        }
+        Self {
+            is_subtype: self.is_subtype,
+            converts: reaches_raw,
+        }
+    }
+
     /// The answers for two ways of which one is enough, as for two parts of an intersection type.
     pub(super) fn or(self, other: Self) -> Self {
         Self {

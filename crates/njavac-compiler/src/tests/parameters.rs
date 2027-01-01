@@ -51,6 +51,8 @@ const CLASSES: &str = "
       strings()LList; = ()LList<{S}>;
       all()[LList; = ()[LList<{S}>;
       ints()LList; = ()LList<{I}>;
+      intArrays()[LList; = ()[LList<{I}>;
+      goneArrays()[LList; = ()[LList<LGone;>;
       any()LList; = ()LList<*>;
       objects()LList; = ()LList<{O}>;
       wild()LList; = ()LList<+{S}>;
@@ -66,6 +68,7 @@ const CLASSES: &str = "
       static text(LList;)LList; = (LList<{S}>;)LList<{S}>;
       static upper(LList;)LList; = (LList<+{C}>;)LList<{S}>;
       static array([LList;)LList; = ([LList<{S}>;)LList<{S}>;
+      static uppers([LList;)LList; = ([LList<+{C}>;)LList<{S}>;
       static varargs many([LList;)LList; = ([LList<{S}>;)LList<{S}>;
       static pair(LList;LList;)LList; = (LList<*>;LList<*>;)LList<{S}>;
       static two(LList;)V = (LList<{S}>;)V
@@ -145,6 +148,8 @@ fn type_arguments_select_the_method() {
         ("o(Take.upper(u.wild()).get());", text),
         ("o(Take.upper(raw).get());", object),
         ("o(Take.array(raws).get());", object),
+        ("o(Take.array(u.all()).get());", text),
+        ("o(Take.array(u.intArrays()).get());", object),
         ("o(Take.many(u.strings(), names).get());", text),
         ("o(Take.many(u.strings(), raw).get());", object),
         ("o(Take.many(raw, u.strings()).get());", object),
@@ -188,6 +193,12 @@ fn other_type_arguments_are_refused() {
             no_method,
         ),
         ("Take.differs(1);", SemanticError, no_method),
+        // The array converts, but it is not known whether that erases the result.
+        (
+            "o(Take.uppers(u.goneArrays()).get());",
+            UnsupportedSemantic,
+            "a type argument whose effect is not known in the result of",
+        ),
         ("new Bag(u.ints());", SemanticError, no_method),
         ("u.map().put(\"a\", u.strings());", SemanticError, no_method),
         ("u.strings().put(u.ints());", SemanticError, no_method),

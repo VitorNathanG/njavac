@@ -4579,6 +4579,39 @@ class StrictPhaseConditional {
 - Required `njavac` behavior: select `m(T, Object)`, so that the program prints `T, Object`.
 - Current `njavac` status: the declaration of a generic method returns `NJP1001`. With such methods in class files the call returns `NJS1001`. Inference in [Roadmap](ROADMAP.md) selects the required method.
 
+### Array of a Type With Type Arguments Not Converted to One With Other Type Arguments (JLS 25 §4.5, §4.10.3, §5.1.9, §5.2, §5.3)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: `List<Integer>` is a subtype of the raw type `List` (§4.10.2), so a `List<Integer>[]` is a subtype of `List[]` (§4.10.3), and an unchecked conversion leads from there to `List<String>[]` (§5.1.9). Assignment and invocation contexts permit a widening reference conversion followed by an unchecked conversion (§5.2, §5.3). They exclude a chain that "contains two parameterized types that are not in the subtype relation", and a parameterized type is a class or interface type `C<T1,...,Tn>` (§4.5), which an array type is not. So an array converts to `G<...>[]` exactly if it is a subtype of `G[]`, if `G` has type parameters of its own.
+- Contrary indications: the rule on chains can be meant for the element types of arrays, too. Type inference uses the unchecked conversion to an array `G<...>[]` only if no type of the form `G<...>[]` is a supertype of the other type (§18.2.2).
+- Minimal reproducer (`ArrayChain.java`):
+
+```java
+import java.util.ArrayList;
+import java.util.List;
+
+public class ArrayChain {
+    static String over(List<String>[] values) { return "List<String>[]"; }
+    static String over(Object value) { return "Object"; }
+    static String all(List<String>... values) { return "List<String>..."; }
+    static String all(Object value, Object... values) { return "Object, Object..."; }
+    static String pick(ArrayList<Integer>[] values) { return "ArrayList<Integer>[]"; }
+    static String pick(List<String>[] values) { return "List<String>[]"; }
+
+    @SuppressWarnings("unchecked")
+    public static void main(String[] args) {
+        ArrayList<Integer>[] values = new ArrayList[1];
+        System.out.println(over(values));
+        System.out.println(all(values));
+        System.out.println(pick(values));
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and `java -Xverify:all ArrayChain` prints `Object`, `Object, Object...` and `ArrayList<Integer>[]`. It refuses the assignment of a `List<Integer>[]` to a `List<String>[]` and the call of a single method with that parameter, and the same for an `Integer[]` and `Comparable<String>[]`.
+- Required `njavac` behavior: select `over(List<String>[])`, and `all(List<String>...)` in the first phase (§15.12.2.2), accept the assignments, and return `NJS0001` for `pick(values)`. Both methods apply there, and neither parameter type is a subtype of the other (§15.12.2.5).
+- Current `njavac` status: with methods and fields from class files this is so, verified by compiler tests and by `ArrayOfOtherArguments` and `ArraysOfUnrelatedArguments` in `corpus/divergences/`. The declarations in the reproducer return `NJP1001`.
+
 ## Paired JDK `25.0.2` Runtime, Reflection, CLI, and Spec-Gap Divergences
 
 Items below are not classified as standalone JLS 25 / JVMS 25 `javac` bytecode-legality violations: they involve core-library reflection bugs paired with JVMS-permitted classfile layouts, CLI-flag asymmetries outside JLS, compiler convention gaps, diagnostic wording defects, or literal-text JLS specification gaps.

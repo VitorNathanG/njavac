@@ -56,7 +56,11 @@ const CLASSES: &str = "
     class OfHidden = <T:Lp/Hidden;>{O}
       field value Lp/Hidden;
     class BelowSource : Src = <T:{N}>LSrc;
+    class Path = <A:{O}B:TA;>{O}
+      field lists [LList; = [LList<{S}>;
+      field orders [Ljava/lang/Comparable; = [Ljava/lang/Comparable<{S}>;
     class Use
+      path()LPath; = ()LPath<[LList<{I}>;-{I}>;
       belowSource()LBelowSource; = ()LBelowSource<-{S}>;
       field number {N}
       field ints LList; = LList<{I}>;
@@ -156,6 +160,8 @@ fn a_value_is_cast_to_the_type_to_which_a_lower_bound_leads() {
         ("u.ints = u.lists(); return n;", vec!["List"]),
         // An unchecked conversion can follow the path from a type variable.
         ("u.texts = u.rawPair().first(); return n;", vec!["List"]),
+        // Another one can follow the path to an array.
+        ("u.path().lists = 5; return n;", vec!["[LList;"]),
         // The capture of the type of the object counts, too.
         (
             "u.textNum().number = b ? \"x\" : n; return n;",
@@ -251,6 +257,8 @@ fn a_value_that_no_lower_bound_makes_assignable_is_refused() {
         "Integer i = u.num();",
         "u.texts = u.markLists();",
         "int i = u.num();",
+        // The path ends at `List<Integer>[]`.
+        "u.path().orders = 5;",
         // An unboxing conversion narrows nothing.
         "byte b2 = u.of();",
         // The type variable is no array.

@@ -214,6 +214,16 @@ impl Search<'_, '_> {
     }
 }
 
+/// The array of the raw type of the element type of `target`, an array, if an unchecked conversion
+/// leads from there to `target` (JLS 25 §5.1.9). Each subtype of it converts to `target`: the rule
+/// that two types in a chain have to fit is only about parameterized types, and an array is none
+/// (§4.5, §5.2, §5.3).
+pub(super) fn raw_array(classes: &ClassTable<'_>, target: SourceType) -> Option<SourceType> {
+    let array = target.as_array()?;
+    let (element, _) = raw_type(classes, SourceType::with_dims(array.element(), 0))?.element();
+    Some(SourceType::with_dims(element, target.dims()))
+}
+
 /// The raw type of the class of `target`, if an unchecked conversion leads from there to `target`.
 /// That needs a class with type parameters of its own (JLS 25 §5.1.9).
 pub(super) fn raw_type(classes: &ClassTable<'_>, target: SourceType) -> Option<SourceType> {

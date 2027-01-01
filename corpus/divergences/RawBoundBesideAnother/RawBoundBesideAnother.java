@@ -5,7 +5,6 @@ import rawbound.Sorter;
 public class RawBoundBesideAnother {
     public static void main(String[] args) {
         System.out.println(Sorter.over(Sorter.ofText().first()));
-        System.out.println(Sorter.arrays(Sorter.ofText().all()));
         // The class `String` has no raw supertype beside `Comparable<String>`.
         System.out.println(Sorter.over("a"));
         // `String` is a subtype of the type variable, and this one of raw `Comparable`. `Double` is

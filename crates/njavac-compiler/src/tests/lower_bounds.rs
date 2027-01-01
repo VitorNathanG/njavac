@@ -144,6 +144,8 @@ const CLASSES: &str = "
       number({O})V
       lists([LList;)V = ([LList<{S}>;)V
       lists({O})V
+      tables([[LList;)V = ([[LList<{S}>;)V
+      tables({O})V
       grids([[Ljava/io/Serializable;)V
       grids({O})V
     class Par = <A:{I}B:TA;>{O}
@@ -418,6 +420,8 @@ const CLASSES: &str = "
     class Lost = <T:LGone;>{O}
       over(LRuns;)V
       over({O})V
+      lists([LList;)V = ([LList<{S}>;)V
+      lists({O})V
     class Any = <T:{O}>{O}
       varargs log([{O})V
       log({O})V
@@ -942,8 +946,6 @@ fn a_call_that_a_lower_bound_can_change_is_refused() {
         "u.throughGone().over(\"x\")",
         // The capture of the value is not known, as the file of a superclass is missing.
         "u.ofBroken().over(u.broken())",
-        // An array of the raw type can be on the way.
-        "u.listArrays().lists(\"x\")",
         // A raw type is on the way, but no permitted chain to it is certain. A type before it has
         // other type arguments than the parameter.
         "u.ofRawInts().over(u.intList())",
@@ -972,6 +974,7 @@ fn a_call_that_a_lower_bound_can_change_is_refused() {
         "u.grow().over(\"x\")",
         // The class file of the bound is missing.
         "u.lost().over(\"x\")",
+        "u.lost().lists(\"x\")",
     ] {
         refuse(&library, &in_method(&format!("{call};")));
     }
@@ -1023,6 +1026,13 @@ fn an_argument_is_cast_to_the_type_of_the_parameter_in_the_declaration() {
         ),
         // The store checks an element of the array that the call creates.
         ("u.run().va(5, 5)", "[LRuns;", None),
+        // The path leads to an array with other type arguments, which converts unchecked.
+        ("u.listArrays().lists(\"x\")", "[LList;", Some("[LList;")),
+        (
+            "u.listArrays().tables(new String[] { \"x\" })",
+            "[[LList;",
+            Some("[[LList;"),
+        ),
     ] {
         select(&library, call, parameters);
         let found = references(&library, &in_method(&format!("{call};")));
