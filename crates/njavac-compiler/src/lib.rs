@@ -825,6 +825,23 @@ mod tests {
         init_lines: Option<Vec<(u16, u16)>>,
     }
 
+    /// The number of parameters that a method descriptor has.
+    fn parameter_count(descriptor: &str) -> usize {
+        let mut rest = &descriptor[1..descriptor.find(')').unwrap()];
+        let mut count = 0;
+        while !rest.is_empty() {
+            rest = rest.trim_start_matches('[');
+            let end = if rest.starts_with('L') {
+                rest.find(';').unwrap()
+            } else {
+                0
+            };
+            rest = &rest[end + 1..];
+            count += 1;
+        }
+        count
+    }
+
     fn decode_full_class(bytes: &[u8]) -> DecodedFullClass {
         let mut c = classfile::Cursor::new(bytes);
         assert_eq!(c.u32(), 0xCAFE_BABE);
@@ -940,6 +957,7 @@ mod tests {
                 } else if attr_name == "MethodParameters" {
                     let entries = attr_bytes[1..].chunks_exact(4);
                     assert_eq!(attr_bytes.len(), 1 + 4 * usize::from(attr_bytes[0]));
+                    assert_eq!(entries.len(), parameter_count(&descriptor), "{descriptor}");
                     let flags = entries.map(|it| {
                         assert_eq!(it[..2], [0, 0], "a parameter of {name} has a name");
                         u16::from_be_bytes([it[2], it[3]])

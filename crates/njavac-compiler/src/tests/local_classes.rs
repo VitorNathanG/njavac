@@ -517,23 +517,176 @@ fn captured_values_are_stored_before_the_superclass_constructor_runs() {
 }
 
 #[test]
-fn hidden_parameters_have_flags_beside_an_enclosing_instance() {
+fn hidden_parameters_of_local_and_anonymous_classes_have_flags() {
     let (_root, library) = class_files();
-    for (program, descriptor, flags) in [
+    for (members, name, descriptor, flags) in [
+        // No source declares the enclosing instance of a local class.
         (
-            "class A { void f(int p) { class X { X(final int a, int b) { a(p); } void a(int x) {} } } }",
+            "void f(int p) { class X { X(final int a, int b) { a(p); } void a(int x) {} } }",
+            "A$1X",
             "(LA;III)V",
-            Some(vec![FINAL | MANDATED, FINAL, 0, FINAL | SYNTHETIC]),
+            Some(vec![SYNTHETIC, FINAL, 0, SYNTHETIC]),
         ),
         (
-            "class A { static void f(int p) { class X { X(final int a) { a(p); } void a(int x) {} } } }",
+            "void f() { class X {} }",
+            "A$1X",
+            "(LA;)V",
+            Some(vec![SYNTHETIC]),
+        ),
+        // That of a member class is declared, also in a local class.
+        (
+            "void f(int p) { class X { class M { int g() { return p; } } } }",
+            "A$1X$M",
+            "(LA$1X;I)V",
+            Some(vec![MANDATED, SYNTHETIC]),
+        ),
+        // Without an enclosing instance.
+        (
+            "static void f(int p) { class X { X(final int a) { a(p); } void a(int x) {} } }",
+            "A$1X",
             "(II)V",
+            Some(vec![FINAL, SYNTHETIC]),
+        ),
+        (
+            "static void f() { class X { X(final int a) {} } }",
+            "A$1X",
+            "(I)V",
             None,
         ),
+        (
+            "static Object f() { return new Object() {}; }",
+            "A$1",
+            "()V",
+            None,
+        ),
+        (
+            "static class S { S(final int a) {} } static Object f() { return new S(1) {}; }",
+            "A$1",
+            "(I)V",
+            None,
+        ),
+        // A static class that creates a local one has the variables of it.
+        (
+            "static void f(int p) { class X { int g() { return p; } } class Y { static class S { S(final int a) {} X h() { return new X(); } } } }",
+            "A$1Y$S",
+            "(II)V",
+            Some(vec![FINAL, SYNTHETIC]),
+        ),
+        // The arguments of a constructor call have no instance of the class.
+        (
+            "A(Object o) {} A(int p) { this(new Object() { int g() { return p; } }); }",
+            "A$1",
+            "(I)V",
+            Some(vec![SYNTHETIC]),
+        ),
+        // The superclass has no enclosing instance.
+        (
+            "Object f() { return new Object() {}; }",
+            "A$1",
+            "(LA;)V",
+            Some(vec![SYNTHETIC]),
+        ),
+        (
+            "static class S { S(A a) {} } Object f() { return new S(null) {}; }",
+            "A$1",
+            "(LA;LA;)V",
+            Some(vec![SYNTHETIC, 0]),
+        ),
+        (
+            "static void f() { class X {} class Y { Object g() { return new X() {}; } } }",
+            "A$1Y$1",
+            "(LA$1Y;)V",
+            Some(vec![SYNTHETIC]),
+        ),
+        // The instance around the superclass is that around the anonymous class.
+        (
+            "class In {} Object f() { return new In() {}; }",
+            "A$1",
+            "(LA;)V",
+            Some(vec![MANDATED]),
+        ),
+        (
+            "private class In { In(final int a) {} } Object f(int p) { return new In(1) { int g() { return p; } }; }",
+            "A$1",
+            "(LA;II)V",
+            Some(vec![MANDATED, 0, SYNTHETIC]),
+        ),
+        (
+            "Object f() { class X {} return new X() {}; }",
+            "A$1",
+            "(LA;)V",
+            Some(vec![MANDATED]),
+        ),
+        (
+            "class In {} class B { B(Object o) {} B() { this(new In() {}); } }",
+            "A$B$1",
+            "(LA;)V",
+            Some(vec![MANDATED]),
+        ),
+        (
+            "class In {} static class Sub extends A { Object f() { return new In() {}; } }",
+            "A$Sub$1",
+            "(LA$Sub;)V",
+            Some(vec![MANDATED]),
+        ),
+        // It is another one.
+        (
+            "class In {} class Sub extends In { Object f() { return new In() {}; } }",
+            "A$Sub$1",
+            "(LA$Sub;)V",
+            Some(vec![SYNTHETIC]),
+        ),
+        (
+            "private class In {} class Sub extends A { Object f() { return new In() {}; } }",
+            "A$Sub$1",
+            "(LA$Sub;)V",
+            Some(vec![SYNTHETIC]),
+        ),
+        (
+            "void f() { class X {} class Y { Object g() { return new X() {}; } } }",
+            "A$1Y$1",
+            "(LA$1Y;)V",
+            Some(vec![SYNTHETIC]),
+        ),
+        // The qualifier gives it.
+        (
+            "class In { In(int a) {} } Object f(A q) { return q.new In(1) {}; }",
+            "A$1",
+            "(LA;LA;I)V",
+            Some(vec![SYNTHETIC, MANDATED, 0]),
+        ),
+        (
+            "class In {} static Object f(A q, int p) { return q.new In() { int g() { return p; } }; }",
+            "A$1",
+            "(LA;I)V",
+            Some(vec![MANDATED, SYNTHETIC]),
+        ),
     ] {
-        let classes = accept(&library, program);
-        let constructor = method(class(&classes, "A$1X"), "<init>", descriptor);
+        let program = format!("class A {{ {members} }}");
+        let classes = accept(&library, &program);
+        let constructor = method(class(&classes, name), "<init>", descriptor);
         assert_eq!(constructor.parameters, flags, "{program}");
+    }
+}
+
+#[test]
+fn each_parameter_of_a_generated_method_is_synthetic() {
+    let (_root, library) = class_files();
+    let program = "class P { Object f(final int a, long b) { return null; } Object g() { return null; } \
+                   public void h(int a, final A b) {} } \
+                   class A extends P { String f(int a, final long b) { return null; } \
+                   String g() { return null; } } | \
+                   public class B extends P { }";
+    let classes = accept(&library, program);
+    for (name, member, descriptor, flags) in [
+        ("A", "f", "(IJ)Ljava/lang/Object;", Some(vec![SYNTHETIC; 2])),
+        ("A", "g", "()Ljava/lang/Object;", None),
+        // The method is in another class.
+        ("B", "h", "(ILA;)V", Some(vec![SYNTHETIC; 2])),
+        ("P", "h", "(ILA;)V", None),
+    ] {
+        let found = method(class(&classes, name), member, descriptor);
+        assert_eq!(found.parameters, flags, "{name}.{member}");
     }
 }
 

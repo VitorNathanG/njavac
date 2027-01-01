@@ -70,8 +70,8 @@ public class InnerClassReflection {
             Parameter[] parameters = constructors[i].getParameters();
             for (int k = 0; k < parameters.length; k++) {
                 Parameter it = parameters[k];
-                System.out.println("    " + it + " " + it.isNamePresent() + " "
-                        + it.isImplicit() + " " + it.isSynthetic() + " " + it.getModifiers());
+                System.out.println("    " + it.getType() + " " + it.getName() + " "
+                        + it.isNamePresent() + " " + it.isImplicit() + " " + it.isSynthetic());
             }
         }
     }

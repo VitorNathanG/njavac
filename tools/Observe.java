@@ -132,6 +132,7 @@ public final class Observe {
     private static final int ACC_INTERFACE = 0x0200;
     private static final int ACC_ABSTRACT = 0x0400;
     private static final int ACC_SYNTHETIC = 0x1000;
+    private static final int ACC_MANDATED = 0x8000;
     /** The order of class names in which a class comes before those inside it. */
     private static final Comparator<String> OUTER_FIRST =
             Comparator.comparingInt(String::length).thenComparing(Comparator.naturalOrder());
@@ -650,11 +651,15 @@ public final class Observe {
     /**
      * Access flags of the class, with its supertypes, and of every member except
      * {@code <clinit>} and accessors. The key of a method has the exceptions that it declares, and
-     * the flags of its parameters if the class file has them and it is no bridge method.
-     * The classes of the nest have no flags of their own there. The order of the captured
-     * variables of a local or anonymous class is left to the compiler, so it does not count. The class file
-     * of a class does not tell how many of them the constructor that encloses it has, so the
-     * enclosing constructor is compared without the order of all its parameters.
+     * the flags of its parameters if the class file has them. The reference compiler differs there
+     * from JLS 25 §13.1 and JVMS 25 §4.7.24: it marks hidden parameters as final, and in the
+     * constructors of local and anonymous classes, and of classes in them, it gives some the wrong
+     * mark or none. So neither this final nor the parameter flags of these constructors count.
+     * The classes of the nest have no flags of their own there.
+     * The order of the captured variables of a local or anonymous class is left to the compiler,
+     * so it does not count. The class file of a class does not tell how many of them the
+     * constructor that encloses it has, so the enclosing constructor is compared without the order
+     * of all its parameters.
      * The keys have the names of classes as {@code names} changes them.
      */
     private static TreeMap<String, Integer> declarationFlags(
@@ -687,7 +692,7 @@ public final class Observe {
                 flags.put(
                         "method " + name
                                 + ("<init>".equals(name) ? sortLastParameters(type, captured) : type)
-                                + parameterFlags(method) + exceptions(method, isAnonymous(model), names),
+                                + parameterFlags(method, model) + exceptions(method, isAnonymous(model), names),
                         method.flags().flagsMask());
             }
         }
@@ -752,6 +757,21 @@ public final class Observe {
         return "(" + String.join("", parameters) + ")" + parsed.returnType().descriptorString();
     }
 
+    /** Whether the class is local or anonymous, or inside such a class. */
+    private static boolean isInLocalClass(ClassModel model) {
+        TreeMap<String, String> outers = new TreeMap<>();
+        model.findAttribute(Attributes.innerClasses()).ifPresent(attribute -> attribute.classes()
+                .forEach(entry -> outers.put(
+                        entry.innerClass().asInternalName(),
+                        entry.outerClass().map(type -> type.asInternalName()).orElse(""))));
+        String name = model.thisClass().asInternalName();
+        // Removing the entries ends the loop also for classes that contain each other.
+        for (String outer = outers.remove(name); outer != null; outer = outers.remove(name)) {
+            name = outer;
+        }
+        return name.isEmpty();
+    }
+
     private static boolean isAnonymous(ClassModel model) {
         return model.findAttribute(Attributes.innerClasses())
                 .map(attribute -> attribute.classes().stream()
@@ -773,15 +793,19 @@ public final class Observe {
                 + renameTypes(field.fieldType().stringValue(), names);
     }
 
-    private static String parameterFlags(MethodModel method) {
-        if ((method.flags().flagsMask() & ACC_BRIDGE) != 0) {
+    private static String parameterFlags(MethodModel method, ClassModel model) {
+        if ("<init>".equals(method.methodName().stringValue()) && isInLocalClass(model)) {
             return "";
         }
         return method.findAttribute(Attributes.methodParameters())
                 .map(attribute -> attribute.parameters().stream()
-                        .map(parameter -> describeFlags(parameter.flagsMask()))
+                        .map(parameter -> describeFlags(withoutHiddenFinal(parameter.flagsMask())))
                         .collect(Collectors.joining(", ", " with parameters ", "")))
                 .orElse("");
+    }
+
+    private static int withoutHiddenFinal(int flags) {
+        return (flags & (ACC_SYNTHETIC | ACC_MANDATED)) != 0 ? flags & ~ACC_FINAL : flags;
     }
 
     /** The constructor of an anonymous class has no clause that gives the order. */

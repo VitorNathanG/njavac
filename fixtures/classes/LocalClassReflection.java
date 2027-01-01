@@ -68,9 +68,7 @@ public class LocalClassReflection {
             System.out.println(constructors[i]);
             Parameter[] parameters = constructors[i].getParameters();
             for (int j = 0; j < parameters.length; j++) {
-                System.out.println(parameters[j].getType() + " " + parameters[j].isImplicit() + " "
-                        + parameters[j].isSynthetic() + " "
-                        + Modifier.toString(parameters[j].getModifiers()));
+                System.out.println(parameters[j].getType());
             }
         }
         Field[] fields = type.getDeclaredFields();

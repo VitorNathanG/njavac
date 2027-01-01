@@ -784,37 +784,21 @@ Evidence: static trace of `correspondingNames` in `tools/Observe.java`.
 
 Mitigation: a member in one of the classes tells them apart, the interface can be outside, or the program does not print the message. Remove when a fixture needs one of these programs.
 
-## `final` parameters of an anonymous constructor
+## Parameter for the enclosing instance of the superclass of an anonymous class
 
-Affected scope and observable limit: if a parameter of the superclass constructor is declared `final`, the reference compiler marks the parameter of the anonymous constructor as `final` too, if the class has an enclosing instance. `njavac` does not, so `Parameter.getModifiers()` differs (Impact 1, Frequency 1).
+Affected scope and observable limit: for `new T() { }` with an inner class `T` as the superclass, unless `T` is a local class in a static context, JLS 25 §15.9.5.1 declares a first parameter of the anonymous constructor for the enclosing instance of `T`, with the class that declares `T` as its type. `njavac` has only the parameter for the instance around the anonymous class. If that is also the instance for `T`, it has the flag `mandated`, but its type can be a subclass of the class that declares `T`. Otherwise the constructor gets the instance for `T` from it, and it is `synthetic`. For `e.new T() { }` the parameter exists, but comes after that for the instance around the anonymous class. So `Constructor.getParameterTypes()` can differ from the specification (Impact 1, Frequency 1).
 
-Evidence: compared the class files of one program with pinned GraalVM CE `25.0.2`. The frequency is an estimate over supported programs.
+Evidence: compared class files with pinned GraalVM CE `25.0.2`, which has the same parameters. The frequency is an estimate over supported programs, which must inspect such a constructor by reflection.
 
-Mitigation: JLS 25 §15.9.5.1 gives these parameters no modifier. Remove when a program needs the flag.
+Mitigation: the types of the parameters are those of the reference compiler. Remove when the constructor has the parameter of the specification.
 
-## Parameter for the qualifier not marked as mandated
+## Parameter flags that the harness does not compare
 
-Affected scope and observable limit: the constructor of the class of `e.new In() { }` has a parameter for `e`. Outside a static context JLS 25 §13.1 asks for the flag `mandated`. `njavac` writes the parameter without flags, and in a static context no `MethodParameters`, both as the reference compiler does. So `Parameter.isImplicit()` returns `false` (Impact 1, Frequency 1).
+Affected scope and observable limit: the harness ignores `ACC_FINAL` on synthetic and mandated parameters, and all flags in `MethodParameters` for the constructors of local and anonymous classes and of classes in them. The reference compiler differs there from JLS 25 §13.1 and JVMS 25 §4.7.24. So a wrong flag of such a parameter does not fail a fixture (Impact 2, Frequency 0).
 
-Evidence: compared class files with pinned GraalVM CE `25.0.2`. The frequency is an estimate over supported programs, which must inspect that constructor by reflection.
+Evidence: static trace of `parameterFlags` in `tools/Observe.java`.
 
-Mitigation: the result is that of the reference compiler. Remove when the parameter is marked.
-
-## Hidden parameters missing in reflection
-
-Affected scope and observable limit: for `new T() { }` with an inner class `T` as the superclass, JLS 25 §15.9.5.1 declares a first parameter of the anonymous constructor for the enclosing instance of `T`. `njavac` has only the parameter for the instance around the anonymous class, from which the constructor gets that of `T`, so `Constructor.getParameterTypes()` can differ from the specification. The constructor of a local or anonymous class in a static context has no `MethodParameters`, so `Parameter.isSynthetic()` returns `false` for captured variables, which §13.1 asks to mark (Impact 1, Frequency 1).
-
-Evidence: compared class files with pinned GraalVM CE `25.0.2`, which has the same parameters and no attribute either. The frequency is an estimate over supported programs, which must inspect such a constructor by reflection.
-
-Mitigation: the result is that of the reference compiler. Remove when both constructors are as the specification says.
-
-## Enclosing instance of a local class marked as mandated
-
-Affected scope and observable limit: the constructor of a local or anonymous class has a parameter for the enclosing instance with the flag `mandated`. JLS 25 §13.1 asks for that flag only for an inner member class that is not `private`. An anonymous class whose superclass is an inner class declares only the instance for that superclass (§15.9.5.1). The parameter for the enclosing instance of a local or anonymous class should therefore be `synthetic`. `Parameter.isImplicit()` returns `true` (Impact 1, Frequency 1).
-
-Evidence: executed program with a local class; pinned GraalVM CE `25.0.2` gives the same answer. The frequency is an estimate over supported programs, which must inspect that constructor by reflection.
-
-Mitigation: the result is that of the reference compiler. Remove when the parameter is marked as synthetic.
+Mitigation: compiler tests check these flags, and `HiddenParameterFlags` in `corpus/divergences/` checks them at run time. Remove when the reference compiler follows the specification.
 
 ## Captured value that the code does not have
 
@@ -887,14 +871,6 @@ Mitigation: the refusals are deterministic. Remove each entry when the case is h
 Evidence: compiler tests for the names of classes and for the lists of type arguments, and a static trace of `check_final_methods` in `sema/overriding.rs` and of `declare_class` in `sema.rs`. The frequencies are estimates over supported programs.
 
 Mitigation: the refusals are deterministic. Remove each entry when the case is accepted.
-
-## Parameters of bridge methods not marked as synthetic
-
-Affected scope and observable limit: the reference compiler writes `MethodParameters` for a bridge method, with the flag `synthetic` and the `final` of the method that it calls. `njavac` marks only the method, so `Parameter.isSynthetic()` and `getModifiers()` differ for the parameters of bridge methods (Impact 2, Frequency 1).
-
-Evidence: executed reproducer with pinned GraalVM CE `25.0.2`. The frequency is an estimate over supported programs, which must inspect the parameters of a bridge method by reflection.
-
-Mitigation: the harness ignores the parameters of bridge methods. Remove when they have the attribute.
 
 ## Assertion status in a public field of an interface
 

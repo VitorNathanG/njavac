@@ -1,8 +1,8 @@
 //! The methods through which code uses members that only a class around it can use.
 
-use super::DecodedFullClass;
 use super::inheritance::{accept, refuse};
 use super::library_rules::{method_references, references_of};
+use super::{DecodedFullClass, parameter_count};
 use crate::diagnostic::DiagnosticCode::{SemanticError, UnsupportedSemantic};
 use crate::library::Library;
 use crate::test_library::class_files::Root;
@@ -60,6 +60,7 @@ fn class_files() -> (Root, Library) {
 }
 
 /// The accessors of a class: the flags, the name, the descriptor, and what the code refers to.
+/// Each parameter is synthetic.
 fn accessors(class: &DecodedFullClass) -> Vec<String> {
     let methods = class.methods.iter();
     let accessors = methods.filter(|it| it.access_flags & (SYNTHETIC | BRIDGE) == SYNTHETIC);
@@ -71,6 +72,13 @@ fn accessors(class: &DecodedFullClass) -> Vec<String> {
                 _ => "other",
             };
             assert!(it.exceptions.is_none(), "{}", it.name);
+            let flags = vec![SYNTHETIC; parameter_count(&it.descriptor)];
+            assert_eq!(
+                it.parameters.as_deref().unwrap_or_default(),
+                flags,
+                "{}",
+                it.name
+            );
             let used = method_references(class, it).join(" ");
             format!("{kind} {}{} {used}", it.name, it.descriptor)
         })

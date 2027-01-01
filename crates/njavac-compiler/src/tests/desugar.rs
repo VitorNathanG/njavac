@@ -270,8 +270,8 @@ fn constructors_of_an_inner_class_take_and_keep_the_enclosing_instance() {
         1,
         &[],
         &[
-            "0x0 <init>(LC;IJ)V [8010, 10, 0] at `In`:3: check EnclosingInstance 0 @3, call `In`:3 @3 (None), initializers, 0 statements; return Some(3)",
-            "0x0 <init>(LC;)V [8010] at `In`:4: call `this(1, 2);`:4 @4 (Some(4)), 0 statements; return Some(4)",
+            "0x0 <init>(LC;IJ)V [8000, 10, 0] at `In`:3: check EnclosingInstance 0 @3, call `In`:3 @3 (None), initializers, 0 statements; return Some(3)",
+            "0x0 <init>(LC;)V [8000] at `In`:4: call `this(1, 2);`:4 @4 (Some(4)), 0 statements; return Some(4)",
         ],
     );
     assert_class_lowered(
@@ -279,7 +279,7 @@ fn constructors_of_an_inner_class_take_and_keep_the_enclosing_instance() {
         2,
         &[],
         &[
-            "0x0 <init>(LC;LC;)V [1010, 0] at `Sub`:7: check EnclosingInstance 0 @8, call `c.super();`:8 @8 (Some(8)), initializers, 0 statements; return Some(8)",
+            "0x0 <init>(LC;LC;)V [1000, 0] at `Sub`:7: check EnclosingInstance 0 @8, call `c.super();`:8 @8 (Some(8)), initializers, 0 statements; return Some(8)",
         ],
     );
 }

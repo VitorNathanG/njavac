@@ -58,38 +58,36 @@ fn constructor(class: &DecodedFullClass) -> &DecodedMethod {
 #[test]
 fn a_constructor_takes_the_enclosing_instance_before_its_parameters() {
     let (_root, library) = class_files();
-    let mandated = FINAL | MANDATED;
-    let synthetic = FINAL | SYNTHETIC;
     for (program, name, descriptor, parameters) in [
         (
             "class A { class B {} }",
             "A$B",
             "(LA;)V",
-            Some(vec![mandated]),
+            Some(vec![MANDATED]),
         ),
         (
             "class A { private class B {} }",
             "A$B",
             "(LA;)V",
-            Some(vec![synthetic]),
+            Some(vec![SYNTHETIC]),
         ),
         (
             "class A { class B { B(final int x, long y) {} } }",
             "A$B",
             "(LA;IJ)V",
-            Some(vec![mandated, FINAL, 0]),
+            Some(vec![MANDATED, FINAL, 0]),
         ),
         (
             "class A { private class B { B(int x, final String[] y) {} } }",
             "A$B",
             "(LA;I[Ljava/lang/String;)V",
-            Some(vec![synthetic, 0, FINAL]),
+            Some(vec![SYNTHETIC, 0, FINAL]),
         ),
         (
             "class A { class B { class C {} } }",
             "A$B$C",
             "(LA$B;)V",
-            Some(vec![mandated]),
+            Some(vec![MANDATED]),
         ),
         (
             "class A { static class B { B(final int x) {} } }",

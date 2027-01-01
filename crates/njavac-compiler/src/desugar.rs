@@ -27,8 +27,8 @@ use crate::ast::{
 use crate::library::{ACC_BRIDGE, ACC_FINAL, ACC_MANDATED, ACC_PRIVATE, ACC_STATIC, ACC_SYNTHETIC};
 use crate::sema::{
     Accessor, Analysis, Bridge, ClassAnalysis, CompileConstant, ConstructorCall, ConstructorInfo,
-    FieldInfo, InvocationMode, MethodHeader, MethodInfo, ParameterIndex, ParameterRole, Parameters,
-    ResolvedCall, ResolvedInvocation,
+    EnclosingInstance, FieldInfo, InvocationMode, MethodHeader, MethodInfo, ParameterIndex,
+    ParameterRole, Parameters, ResolvedCall, ResolvedInvocation,
 };
 use crate::source_type::{ClassId, ClassType, SourceType};
 use crate::span::Span;
@@ -86,8 +86,7 @@ pub(crate) struct LoweredMethod<'a> {
     pub(crate) descriptor: &'a str,
     /// The types of the exceptions that the method declares.
     pub(crate) exceptions: &'a [SourceType],
-    /// The flags of the parameters, if one has flags that the class file must tell: for a
-    /// constructor of an inner class, whose first parameter the source does not declare.
+    /// The flags of the parameters, if one of them is synthetic or mandated (JLS 25 §13.1).
     pub(crate) parameter_flags: Vec<u16>,
     /// None for an abstract or native method.
     pub(crate) body: Option<Body<'a>>,
@@ -473,11 +472,7 @@ fn constructor<'a>(
         statements.push(Statement::InstanceInitializers(&class_info.instance_init));
     }
     statements.push(Statement::Source(source));
-    let parameter_flags = if outer.is_some() {
-        constructor_parameter_flags(class, decl, parameters)
-    } else {
-        Vec::new()
-    };
+    let parameter_flags = constructor_parameter_flags(class, decl, info);
     let body = Body {
         kind: BodyKind::Constructor,
         parameters,
@@ -493,29 +488,49 @@ fn constructor<'a>(
     }
 }
 
-/// The flags of each parameter in the class file.
+/// The flags of each parameter, or none if no parameter is synthetic or mandated. `final` is only
+/// for a parameter that is declared so (JLS 25 §4.12.4, JVMS 25 §4.7.24).
 fn constructor_parameter_flags(
     class: &Class,
     decl: Option<&ConstructorDecl>,
-    parameters: &Parameters,
+    info: &ConstructorInfo,
 ) -> Vec<u16> {
+    let parameters = &info.header.parameters;
+    if parameters.roles().all(|it| it == ParameterRole::Declared) {
+        return Vec::new();
+    }
     let mut declared = decl.map_or(&[][..], |decl| &decl.params).iter();
     let flags = parameters.roles().map(|role| match role {
-        // Only the constructors of an inner member class that is not private declare it
-        // implicitly (JLS 25 §8.8.1, §13.1). Local and anonymous classes get the same flag.
-        ParameterRole::EnclosingInstance if class.visibility == Visibility::Private => {
-            ACC_FINAL | ACC_SYNTHETIC
+        ParameterRole::EnclosingInstance if declares_enclosing_instance(class, info) => {
+            ACC_MANDATED
         }
-        ParameterRole::EnclosingInstance => ACC_FINAL | ACC_MANDATED,
-        ParameterRole::SuperclassQualifier => 0,
-        // An anonymous class has no declaration.
+        ParameterRole::EnclosingInstance | ParameterRole::Captured => ACC_SYNTHETIC,
+        ParameterRole::SuperclassQualifier => ACC_MANDATED,
+        // An anonymous class has no declaration, and its parameters for arguments have no mark.
         ParameterRole::Declared => match declared.next() {
             Some(declaration) if declaration.is_final => ACC_FINAL,
             _ => 0,
         },
-        ParameterRole::Captured => ACC_FINAL | ACC_SYNTHETIC,
     });
     flags.collect()
+}
+
+/// Whether the source implicitly declares the parameter of a constructor for the enclosing instance
+/// (JLS 25 §13.1). It does for a member class that is not private (§8.8.1). An anonymous class
+/// declares one for the enclosing instance of its superclass (§15.9.5.1), which can be its own one.
+fn declares_enclosing_instance(class: &Class, info: &ConstructorInfo) -> bool {
+    if class.local.is_none() {
+        return class.visibility != Visibility::Private;
+    }
+    let parameters = &info.header.parameters;
+    let own = parameters.first(ParameterRole::EnclosingInstance);
+    let own = own.map(|it| parameters.ty(it));
+    match info.call.resolved().enclosing() {
+        Some(EnclosingInstance::Current(id)) => {
+            class.is_anonymous() && own == Some(Type::Class(ClassType::Source(id)))
+        }
+        Some(EnclosingInstance::Qualifier) | None => false,
+    }
 }
 
 fn declared_method<'a>(
@@ -593,7 +608,7 @@ fn synthetic_method<'a>(
         name: method.member(),
         descriptor: method.method_descriptor(),
         exceptions: &[],
-        parameter_flags: Vec::new(),
+        parameter_flags: vec![ACC_SYNTHETIC; method.parameter_types().len()],
         body: Some(Body {
             kind: if access & ACC_STATIC != 0 {
                 BodyKind::Static

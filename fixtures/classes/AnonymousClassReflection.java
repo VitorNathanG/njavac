@@ -71,8 +71,7 @@ public class AnonymousClassReflection {
             System.out.println(constructors[i].getExceptionTypes().length);
             Parameter[] parameters = constructors[i].getParameters();
             for (int j = 0; j < parameters.length; j++) {
-                System.out.println(parameters[j].getType() + " " + parameters[j].isImplicit() + " "
-                        + parameters[j].isSynthetic());
+                System.out.println(parameters[j].getType());
             }
         }
         Field[] fields = type.getDeclaredFields();

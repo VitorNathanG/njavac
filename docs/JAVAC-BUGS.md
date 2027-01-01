@@ -3493,6 +3493,101 @@ public class Y extends X {
 - Required `njavac` behavior: print `Y`, or refuse the call.
 - Current `njavac` status: returns `NJS1001`, verified by compiler tests.
 
+#### Hidden Parameters Have the Wrong Flags (JLS 25 §4.12.4, §8.8.1, §13.1, §15.9.5.1, JVMS 25 §4.7.24)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: JLS 25 §13.1 asks for the mark `mandated` for a parameter that the source declares implicitly, and for `synthetic` for a construct that corresponds to no declaration. Among the constructors of classes that are no records it names the first parameter in a non-private inner member class and in an anonymous class whose superclass is an inner class, "(not in a static context)". The second one is the enclosing instance for the superclass, and only a superclass that is a local class in a static context has none (§15.9.5.1). So the words in parentheses concern the superclass, and the parameter for a qualifier is mandated also if the anonymous class itself is in a static context. A note in §8.8.1 explains that a local or anonymous class declares no parameter for its own enclosing instance. So that parameter and those for captured variables are synthetic. `ACC_FINAL` says that a parameter "was declared final" (JVMS 25 §4.7.24), and the three kinds of variable that are implicitly declared `final` include no such parameter (JLS 25 §4.12.4).
+- Minimal reproducer (`HiddenParameterFlags.java`):
+
+```java
+import java.lang.reflect.Modifier;
+import java.lang.reflect.Parameter;
+
+public class HiddenParameterFlags {
+    class Member {
+        Member(final int size) {
+        }
+
+        Object below() {
+            return new Member(1) {
+            };
+        }
+    }
+
+    Object[] inInstance(int captured) {
+        class Local {
+            Local(final int size) {
+            }
+
+            int read() {
+                return captured;
+            }
+        }
+        return new Object[] {
+            new Local(1),
+            new Object() {
+                int read() {
+                    return captured;
+                }
+            },
+            new Member(1) {
+            },
+            new HiddenParameterFlags().new Member(1) {
+            },
+            new Member(1).below(),
+        };
+    }
+
+    static Object[] inStatic(int captured) {
+        class Local {
+            Local(final int size) {
+            }
+
+            int read() {
+                return captured;
+            }
+        }
+        return new Object[] {
+            new Local(1),
+            new HiddenParameterFlags().new Member(1) {
+                int read() {
+                    return captured;
+                }
+            },
+        };
+    }
+
+    static void show(Object[] values) {
+        for (Object value : values) {
+            StringBuilder text = new StringBuilder(value.getClass().getName());
+            for (Parameter it : value.getClass().getDeclaredConstructors()[0].getParameters()) {
+                text.append(" [").append(it.getType().getSimpleName());
+                text.append(it.isImplicit() ? " mandated" : "");
+                text.append(it.isSynthetic() ? " synthetic" : "");
+                text.append(Modifier.isFinal(it.getModifiers()) ? " final]" : "]");
+            }
+            System.out.println(text);
+        }
+    }
+
+    public static void main(String[] args) {
+        show(new HiddenParameterFlags().inInstance(1));
+        show(inStatic(2));
+        show(new Object[] {new HiddenParameterFlags().new Member(1)});
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior:
+  - `javac` marks the parameter for the enclosing instance of a local or anonymous class as `mandated`, also if it is not the one for the superclass.
+  - It writes no `MethodParameters` for a constructor of a local or anonymous class, or of a class in one, that has no parameter for its own enclosing instance. Its captured variables and the qualifier `e` of `e.new Member(1) { }` are not marked then, and a declared `final` is missing. This concerns static contexts and the arguments of `this(...)` and `super(...)`.
+  - Where it writes the attribute, the qualifier has no flag.
+  - It adds `ACC_FINAL` to each enclosing instance and captured variable that it marks. So it does to a parameter of an anonymous constructor if the superclass constructor declares the one that takes its value `final`, and to the parameter of a bridge if the method that the bridge calls does, but only if the source has that constructor or method.
+  - It does not mark the parameters of the methods `access$000` that give a nested class access to a `protected` member.
+  - Without a qualifier it lacks the first parameter of §15.9.5.1 if the instance for the superclass is another object than the enclosing instance of the anonymous class.
+- Required `njavac` behavior: mark the parameter for the enclosing instance of the superclass and of a non-private member class as `mandated`, and the other hidden parameters as `synthetic`, in static contexts as well. Only a parameter that the source declares `final` is `final`.
+- Current `njavac` status: the flags are implemented, verified by compiler tests and by `HiddenParameterFlags` in `corpus/divergences/`. The parameter of §15.9.5.1 that `javac` lacks is missing in `njavac`, too; see [Known Issues](KNOWN-ISSUES.md#parameter-for-the-enclosing-instance-of-the-superclass-of-an-anonymous-class).
+
 #### Explicit `static` Modifier Accepted on Local Types When Preceded by Another Modifier or Annotation (JLS 25 §14.3)
 
 - OpenJDK JBS: `JDK-8397283` (reported open).
@@ -4713,6 +4808,7 @@ Items below are not classified as standalone JLS 25 / JVMS 25 `javac` bytecode-l
 - Blank `final` assigned in the block of a `try` statement with resources (JLS 25 §14.20.3.1, §16.2.15 wording): by the translation the statement has a `finally` clause, so a variable is unassigned after it only if it is unassigned before each jump, `return`, and `throw` of the block. This refuses `final int x; try (r) { if (b) { x = 1; return; } } x = 2;`, although no way through it assigns `x` twice. `javac` and `njavac` keep the state of the block, because closing assigns nothing, and accept the program.
 - Effectively final variables without an initializer (JLS 25 §4.12.4 spec defect): the list of conditions asks for a variable that is not definitely assigned before an assignment, which no variable is in code that never runs. The end of the section calls a variable effectively final if `final` could be added. For `R r; if (false) r = a; else r = b;` the two disagree. They also do for `int x; if (false) x++; else x = 1;`, because the list forbids `x++` altogether. `javac` and `njavac` follow the end of the section and accept `r` as a resource, and `x` in a local class.
 - Clause of an anonymous constructor (JLS 25 §15.9.5.1 wording): the clause "lists all the checked exceptions" of the superclass constructor and of the instance initializers. `javac` and `njavac` leave out a class if the clause has a superclass of it, which only reflection shows.
+- Parameters for the arguments of an anonymous class (JLS 25 §13.1 and §15.9.5.1 contradiction): the anonymous constructor is declared implicitly with a parameter for each argument, so the general sentence of §13.1 makes these parameters mandated. Its list of the implicitly declared parameters does not name them, so they would be synthetic. `javac` and `njavac` mark them as neither, and write no `MethodParameters` for a constructor that has only such parameters.
 - `throw` statements in initializers (JLS 25 §14.18 wording): the three conditions permit an uncaught checked exception only in a method or constructor with a clause for it. A later sentence permits it, too, in an instance initializer whose constructors all declare it, and §11.2.3 also in one of an anonymous class. `javac` and `njavac` follow §11.2.3. `njavac` reads the sentence of §14.18 on static initializers as a description of the check of §11.2.3, which covers only those of named classes. The exceptions of a rethrown parameter are those of §11.2.2, although §14.18 uses the type of the expression.
 - Reachable `catch` clauses (JLS 25 §14.22 wording): the text makes a clause unreachable that catches only subclasses of the exceptions of the `try` block, or whose class is a subclass of the common type of an earlier clause with several alternatives. §11.2.3, with its example, and §14.20 permit both, and `javac` and `njavac` accept them.
 - Soundness-preserving `assert false : (x = 1)` blank-`final` rejection (JLS 25 §16.2.8 spec defect): `javac` rejects `final int x; try { assert false : (x = 1); } catch (AssertionError e) { x = 2; }` (and the `finally` equivalent), preventing double-assignment under `-ea` that literal JLS 25 §16.2.8 would allow by omitting the second `assert` expression from definite-unassignment tracking, while accepting `assert true : (x = 1);`; `njavac` does the same, for soundness rather than implementing the literal §16.2.8 omission (`corpus/refused/exceptions/AssertMessageAssigned.java`).

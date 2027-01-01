@@ -535,8 +535,8 @@ fn verify_assertion_helpers(
     Ok(())
 }
 
-/// The classes of a nest must agree in their attributes, in those of the constructors, and
-/// in the assertion status of each interface.
+/// The classes of a nest must agree in their attributes, in those of the constructors
+/// and bridges, and in the assertion status of each interface.
 fn verify_nests(
     cfg: &Config,
     observer: &mut LazyObserver<'_>,
@@ -567,13 +567,7 @@ fn verify_nests(
     let (reference, candidate) = compile_both(cfg, observer, directory, &private)?;
     let (_, other_access) = compile_both(cfg, observer, directory, &member("interface A {}"))?;
     let with_renamed = |name: &str, attribute: &str, renamed: &str| {
-        let bytes = class(&candidate, name)?;
-        let position = bytes
-            .windows(attribute.len())
-            .position(|it| it == attribute.as_bytes());
-        let position = position.ok_or_else(|| format!("{name} has no {attribute}"))?;
-        let mut bytes = bytes.to_vec();
-        bytes[position..position + renamed.len()].copy_from_slice(renamed.as_bytes());
+        let bytes = renamed_attribute(class(&candidate, name)?, attribute, renamed)?;
         Ok::<_, String>(with(&candidate, name, &bytes))
     };
     let no_host = with_renamed("SetStatus$A", "NestHost", "NestLost")?;
@@ -600,8 +594,33 @@ fn verify_nests(
     let constant = member("class A { A(final int x) {} }");
     let (_, candidate) = compile_both(cfg, observer, directory, &constant)?;
     let expected = "SetStatus$A: declaration mismatch: \
-        method <init>(LSetStatus;I)V with parameters 0x8010, 0x0000";
+        method <init>(LSetStatus;I)V with parameters 0x8000, 0x0000";
+    require_refused(observer, &reference, &candidate, expected)?;
+
+    // Only the bridge has parameters with flags.
+    let bridge = member(
+        "static class P { Object f(int x) { return null; } } \
+         static class A extends P { String f(int x) { return null; } }",
+    );
+    let (reference, candidate) = compile_both(cfg, observer, directory, &bridge)?;
+    let bytes = class(&candidate, "SetStatus$A")?;
+    let without = renamed_attribute(bytes, "MethodParameters", "MethodParametert")?;
+    let expected = "SetStatus$A: declaration mismatch: \
+        method f(I)Ljava/lang/Object; (expected flags=none";
+    let candidate = with(&candidate, "SetStatus$A", &without);
     require_refused(observer, &reference, &candidate, expected)
+}
+
+/// The class file `bytes` with another name of the same length for `attribute`.
+fn renamed_attribute(bytes: &[u8], attribute: &str, renamed: &str) -> Result<Vec<u8>, String> {
+    assert_eq!(attribute.len(), renamed.len());
+    let position = bytes
+        .windows(attribute.len())
+        .position(|it| it == attribute.as_bytes());
+    let position = position.ok_or_else(|| format!("no attribute {attribute}"))?;
+    let mut bytes = bytes.to_vec();
+    bytes[position..position + renamed.len()].copy_from_slice(renamed.as_bytes());
+    Ok(bytes)
 }
 
 /// The numbers of anonymous classes can differ, but not their declarations and places.
