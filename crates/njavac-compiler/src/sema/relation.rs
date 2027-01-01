@@ -1,11 +1,13 @@
 //! How reference types convert to types with type arguments (JLS 25 §4.5.1, §4.10.2, §5.1.9).
 
 mod call_types;
+mod distinct;
 
 pub(super) use self::call_types::{
     CallTypes, can_be_below_lower_bound, can_reach_other_class, hidden_in, permits_other_classes,
 };
 use self::call_types::{Mark, Pairs, Search, can_convert_unchecked, known_erasure};
+pub(super) use self::distinct::{Distinctness, compare_parameterizations};
 use super::library_member::{NoType, TypeError};
 use super::subtyping::{class_of, is_interface, is_reference_subtype, parts, unboxed_type};
 use crate::library::{
@@ -650,10 +652,7 @@ impl<'c, 'l> Question<'c, 'l> {
             ..from
         };
         let (_, seen) = classes.seen(given, position)?;
-        let id = self.new_capture();
-        // The supertype can need none of the type arguments.
-        let own = types_of_parameters(table, &types[0], from.arguments, id).unwrap_or_default();
-        let own = types_seen(table, &own, seen, &mut self.work);
+        let own = self.types_through(from, seen)?;
         let others = arguments_in_scope(&types[position], &to_levels);
         let (own, others) = match both(own, others) {
             Ok(both) => both,
@@ -1065,17 +1064,10 @@ impl<'c, 'l> Question<'c, 'l> {
         let (Some(a_class), Some(b_class)) = (class_of(a_type), class_of(b_type)) else {
             return Ok(Err(Unknown::Mismatch));
         };
-        let (a_types, b_types) = (classes.supertypes(a_class)?, classes.supertypes(b_class)?);
         let (a, b) = (class_use(a_class, a), class_use(b_class, b));
         let mut agree = true;
-        for (at, ty) in a_types.iter().enumerate() {
-            let name = &ty.record.name;
-            let Some(other_at) = b_types.iter().position(|it| it.record.name == *name) else {
-                continue;
-            };
-            if !classes.has_raw_type(classes.class_type(name)?)? {
-                continue;
-            }
+        for positions in shared_positions(classes, a_class, b_class)? {
+            let (at, other_at) = positions?;
             let is_raw = |ty, at| Ok(classes.seen(ty, at)?.0 == View::Raw);
             // A class has one raw type (JLS 25 §4.8).
             if is_raw(a, at)? && is_raw(b, other_at)? {
@@ -1097,8 +1089,24 @@ impl<'c, 'l> Question<'c, 'l> {
         Ok(Ok(agree))
     }
 
+    /// The types that the capture of `from` gives the type parameters in scope in the supertype that
+    /// its class sees as `seen`. One that needs a type argument of `from` that is not known is an
+    /// unknown type.
+    fn types_through(
+        &mut self,
+        from: ClassUse,
+        seen: &SeenSupertype,
+    ) -> Result<Result<Substitution, Unknown>, LibraryError> {
+        let classes = self.classes;
+        let class = &classes.supertypes(from.class)?[0];
+        let id = self.new_capture();
+        let own = types_of_parameters(classes.types(), class, from.arguments, id);
+        let own = own.unwrap_or_default();
+        Ok(types_seen(classes.types(), &own, seen, &mut self.work))
+    }
+
     /// The types that the capture of `from` gives the type parameters in scope in its supertype at
-    /// `position`.
+    /// `position`, if all its type arguments are known.
     fn types_for_supertype(
         &mut self,
         from: ClassUse,
@@ -1239,6 +1247,25 @@ impl<'c, 'l> Question<'c, 'l> {
         take_work(&mut self.work)?;
         self.classes.types().equals(a, b)
     }
+}
+
+/// The positions among the supertypes of `a` and of `b` of each type that both have and that can be
+/// raw or have type arguments.
+fn shared_positions<'c>(
+    classes: &'c ClassTable<'_>,
+    a: ClassType,
+    b: ClassType,
+) -> Result<impl Iterator<Item = Result<(usize, usize), LibraryError>> + 'c, LibraryError> {
+    let (types, others) = (classes.supertypes(a)?, classes.supertypes(b)?);
+    Ok(types.iter().enumerate().filter_map(move |(at, ty)| {
+        let name = &ty.record.name;
+        let other_at = others.iter().position(|it| it.record.name == *name)?;
+        let class = classes.class_type(name);
+        match class.and_then(|it| classes.has_raw_type(it)) {
+            Ok(has_raw_type) => has_raw_type.then_some(Ok((at, other_at))),
+            Err(error) => Some(Err(error)),
+        }
+    }))
 }
 
 /// The types of the type parameters in scope in the supertype that a class sees as `seen`. `own` are

@@ -204,6 +204,7 @@ mod tests {
     mod declared_arguments;
     mod definite_assignment;
     mod desugar;
+    mod distinct_arguments;
     mod enhanced_for;
     mod evident_arguments;
     mod exceptions;

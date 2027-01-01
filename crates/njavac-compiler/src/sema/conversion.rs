@@ -1,6 +1,6 @@
 //! Conversions of values (JLS 25 §5).
 
-use super::relation::{CallTypes, Relation};
+use super::relation::{CallTypes, Distinctness, Relation, compare_parameterizations};
 use super::subtyping::{
     PRIMITIVE_TYPES, boxed_value, is_castable, is_reference_subtype, unboxed_type,
 };
@@ -31,7 +31,8 @@ pub(super) enum Context<'a, 'c, 'l> {
     /// An argument of a call in a phase of the selection of the method (§5.3), or an assignment to
     /// a type variable, as in the loose phase.
     Invocation(&'a CallTypes<'c, 'l>, Phase),
-    /// A cast (§5.5). Type arguments are compared only on a path through a lower bound.
+    /// A cast (§5.5). Type arguments are compared on a path through a lower bound, and if the cast
+    /// narrows.
     Cast,
 }
 
@@ -94,8 +95,8 @@ impl Converted {
         }
     }
 
-    /// Whether the value converts. This can be open only if it could need a path through a lower
-    /// bound, in a context that does not compare type arguments.
+    /// Whether the value converts. This can be open if the value could need a path through a lower
+    /// bound, or if the type arguments of a narrowing cast leave it open.
     pub(super) fn is_permitted(self) -> Certain {
         self.relation.converts()
     }
@@ -393,10 +394,10 @@ pub(super) fn unboxing_in_cast(
     }
     let wrapper = classes.class_type(target.wrapper_name())?;
     Ok(
-        if is_castable(classes, classes.upper(source), UpperType::erased(wrapper))? {
-            unboxing(wrapper, target, true)
-        } else {
-            open_target.map_or(Converted::NO, open)
+        match narrows(classes, source, UpperType::erased(wrapper))? {
+            Ok(true) => unboxing(wrapper, target, true),
+            Ok(false) => open_target.map_or(Converted::NO, open),
+            Err(reason) => open(reason),
         },
     )
 }
@@ -451,11 +452,12 @@ fn of_reference(
         }
     }
     // The verifier gives `null` no class, so its cast is kept.
-    if matches!(context, Context::Cast)
-        && (found == Relation::NO || source == SourceType::Null)
-        && is_castable(classes, classes.upper(source), to)?
-    {
-        return Ok(Converted::by(UseConversion::Cast(target.erasure(classes))));
+    if matches!(context, Context::Cast) && (found == Relation::NO || source == SourceType::Null) {
+        match narrows(classes, source, to)? {
+            Ok(true) => return Ok(Converted::by(UseConversion::Cast(target.erasure(classes)))),
+            Ok(false) => {}
+            Err(reason) => return Ok(Converted::without_step(Relation::unknown(reason))),
+        }
     }
     if found == Relation::NO
         && let Context::Assignment(_, holder) = context
@@ -463,6 +465,25 @@ fn of_reference(
         return after_path(classes, source, target, holder, None);
     }
     Ok(Converted::without_step(found))
+}
+
+/// Whether a narrowing reference conversion leads from `source` to `target` (JLS 25 §5.1.6.1). It
+/// is permitted if the type arguments are not known. The virtual machine checks the class.
+#[inline(never)]
+fn narrows(
+    classes: &ClassTable<'_>,
+    source: SourceType,
+    target: UpperType,
+) -> Result<Certain, LibraryError> {
+    let source = classes.upper(source);
+    if !is_castable(classes, source, target)? {
+        return Ok(Ok(false));
+    }
+    Ok(match compare_parameterizations(classes, source, target) {
+        Distinctness::Compatible | Distinctness::NotKnown => Ok(true),
+        Distinctness::Open => Err(Unknown::TypeArguments),
+        Distinctness::Distinct => Ok(false),
+    })
 }
 
 /// How a reference of the type `source`, which results from `step`, converts in an assignment to a

@@ -152,8 +152,60 @@ class CapUnbox {
 ```
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `1`, rejecting all six `fail`-prefixed methods with `error: incompatible types: ... cannot be converted to int`, while accepting `okWildWrap`, `okWildDouble`, `okRaw`, `okTypeVar`, and `okInter` with zero unchecked warnings (same failure across all 8 primitive types on `Comparable<?>`).
-- Required `njavac` behavior: allow narrowing reference conversion followed by unboxing whenever the source reference type has a narrowing reference conversion (§5.1.6.1) to the primitive's wrapper class (JLS 25 §5.5 restricts the `null` type separately to casts to reference types, keeping `(int) null` and `(boolean) null` as compile-time errors, while separately allowing unboxing (§5.1.8) optionally preceded by a widening reference conversion (§5.1.5) for wrapper-bounded type variables or intersections and optionally followed by a widening primitive conversion (§5.1.2), such as `(long) integerObj` or `(long) t` where `t` has type `T` with `<T extends Integer>`; see the paired spec-gap note below regarding `Comparable<? super Number>`).
-- Current `njavac` status: implemented for values of class files, such as a field of the type `Comparable<?>` or a value whose type is a type variable of a capture. Provably distinct type arguments are not refused yet. Types of the source with type arguments follow with Parameterized types in source in [Roadmap](ROADMAP.md).
+- Required `njavac` behavior: allow narrowing reference conversion followed by unboxing whenever the source reference type has a narrowing reference conversion (§5.1.6.1) to the primitive's wrapper class (JLS 25 §5.5 restricts the `null` type separately to casts to reference types, keeping `(int) null` and `(boolean) null` as compile-time errors, while separately allowing unboxing (§5.1.8) optionally preceded by a widening reference conversion (§5.1.5) for wrapper-bounded type variables or intersections and optionally followed by a widening primitive conversion (§5.1.2), such as `(long) integerObj` or `(long) t` where `t` has type `T` with `<T extends Integer>`).
+- Current `njavac` status: implemented for values of class files, such as a field of the type `Comparable<?>` or a value whose type is a type variable of a capture. Provably distinct type arguments are refused. Types of the source with type arguments follow with Parameterized types in source in [Roadmap](ROADMAP.md).
+
+#### Lower Bounds and Nested Type Arguments Compared for Provably Distinct Types (JLS 25 §4.5.1, §5.1.6.1)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: if a type argument is a type variable or a wildcard, two type arguments are provably distinct only if neither erased type `|S|` nor `|T|` is a subtype of the other, where a type variable or wildcard stands for its upper bound (JLS 25 §4.5.1). The rule names neither lower bounds nor nested type arguments. The upper bound of `? super Number` is `Object`, so `Comparable<? super Number>` and `Comparable<Integer>` are not provably distinct.
+- Minimal reproducer (`CastBesideLowerBound.java`):
+
+```java
+import java.util.List;
+
+public class CastBesideLowerBound {
+    interface Box<T> { }
+    static class TextLists implements Box<List<String>> { }
+
+    public static void main(String[] args) {
+        Comparable<? super Number> number = (Comparable) 5;
+        System.out.println((Integer) number);
+        Box<? extends List<Integer>> lists = (Box) new TextLists();
+        System.out.println((TextLists) lists != null);
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `1` with `error: incompatible types` for both casts.
+- Required `njavac` behavior: accept both and print `5` and `true`. Both casts can succeed only for an object that unchecked code has put there, because an `Integer` is a `Comparable<Integer>` and a `TextLists` a `Box<List<String>>`. The specification still gives no error.
+- Current `njavac` status: implemented for values of class files, verified by compiler tests and by `CastBesideLowerBound` in `corpus/divergences/`, which also verifies that `javac` refuses the first cast.
+
+#### Provably Distinct Type Arguments Accepted in Casts (JLS 25 §4.5, §4.5.1, §4.8, §5.1.6.1)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: a narrowing reference conversion needs that no parameterized supertypes of both types with the same erasure are provably distinct (JLS 25 §5.1.6.1). Two type arguments that are neither a type variable nor a wildcard are provably distinct if they are not the same type (§4.5.1). The supertypes of a `Foo<?>` are those of its capture (§4.10.2).
+- Minimal reproducer (`CastToNestedArgument.java`):
+
+```java
+import java.util.List;
+
+public class CastToNestedArgument {
+    interface Bar<T> { }
+    interface Foo<T> extends Bar<List<T>> { }
+    static class TextFoo implements Foo<String> { }
+
+    public static void main(String[] args) {
+        Foo<?> foo = new TextFoo();
+        System.out.println((TextFoo) foo != null);
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and the program prints `true`. The supertypes `Bar<List<X>>`, where `X` is the captured type variable, and `Bar<List<String>>` are provably distinct, because neither `List<X>` nor `List<String>` is a type variable or wildcard.
+- `instanceof` with these types is accepted, too, and so is a cast of a `Range<?>` to `IntRange` with `class Range<T> implements Comparable<Range<T>>` and `class IntRange extends Range<Integer>`. Other accepted casts with provably distinct type arguments, observed with library classes: the cast of a `Box<String>` to the raw type of `interface G<X> extends IntBox` with `interface IntBox extends Box<Integer>`, which keeps the type arguments of the supertypes of `IntBox` (§4.8), the cast of a `Comparable<B>` of a `Two<String, ?>` with `class Two<A, B extends A>` to `Integer`, where the bound of `B` is `String`, and the cast of the `Box<A>` of a `Hold<?>` with `class Hold<A extends Number & Comparable<A>>` to a class below `Box<Runnable>` or `Box<String>`.
+- Required `njavac` behavior: refuse these uses. The casts of a `Foo<?>` and a `Range<?>` can succeed when they run; a variable of the raw type, or a cast through `Object`, avoids the error.
+- Current `njavac` status: implemented for values of class files with `NJS0001`, verified by compiler tests and by `CastToNestedArgument` in `corpus/divergences/`.
 
 #### Cast to a Bound of a Type Variable Refused Beside a `final` Class (JLS 25 §4.10.2, §5.1.5, §5.5, §15.20.2, §15.21.3)
 
@@ -4555,7 +4607,6 @@ Items below are not classified as standalone JLS 25 / JVMS 25 `javac` bytecode-l
 - Assertions in the static initializers of their own class (JLS 25 §14.10 and §12.4.2 wording): an `assert` that runs before the initialization of its class completes is enabled by the text, so `class C { static { assert false; } }` fails without `-ea`. `javac` and `njavac` ask for the status at the start of the initialization, and the statement does nothing. Code of the class that runs before that, called by the initializer of a superclass, does find the assertions enabled. In a `default` method of an interface that is called so, they are disabled, because the status of the interface is asked for when the assertion runs.
 - `@PolymorphicSignature` calls in the header of a `for`: for a `VarHandle v`, `for (; c; v.get(a, 0))` emits a descriptor with the result `V`, although JLS 25 §15.12.3 gives this result only to an expression statement, which a statement expression in the initializer or update is not by the grammar (§14.8, §14.14.1). The literal result is `Object`. The difference shows only on a handle with exact invocation behavior, which throws `WrongMethodTypeException` for `V`; `njavac` matches `javac 25.0.2`.
 - `@PolymorphicSignature` void-targeted expression lambda versus block lambda and method reference asymmetry: for `MethodHandle mh`, `() -> mh.invokeExact()` emits `()Ljava/lang/Object;` followed by `pop` (matching literal JLS 25 §15.12.3 "expression statement" wording), whereas block lambda `() -> { mh.invokeExact(); }` and method reference `mh::invokeExact` emit `()V` (with the same expression-vs-block split on `VarHandle` calls); `njavac` matches `javac 25.0.2` pending direct confirmation of published JLS 25 §15.13.3 and §15.27.2 (see Verification Limits).
-- Conservative `Comparable<? super Number>` cast to `(Integer)` rejected: diverges from literal JLS 25 §4.5.1 upper-bound-only provably-distinct wording while remaining semantically sound (an `Integer` implements `Comparable<Integer>`, never `Comparable<Number>` or `Comparable<Object>`); `njavac` matches `javac 25.0.2`'s conservative rejection (see Verification Limits).
 - Qualified `C.this.x`, `((C) this).x`, and `C.X` bypassing blank-`final` DA (`JDK-8193904`, reported open spec gap in JLS 25 §16): matches literal JLS 25 §16 wording restricting DA tracking to simple names and `this.field`; `njavac` follows literal JLS 25 §16.
 - Early-construction `this.staticField = expr` accepted (no confirmed standalone `javac` JBS ID; related to specification issue `JDK-8373719`, "Clarify rules for this/super field accesses in early construction"): `javac 25.0.2` accepts `this.staticField = 2; super();` (distinct from `PrologueSuperStatic`'s `super.f = 2` rejection under §15.11.2); published JLS 25 §15.8.3 allows `this` as the qualifier of a field access that is the target of a simple assignment, whether the field is static or not; `njavac` matches `javac 25.0.2`, and the resolution of `JDK-8373719` remains pending (see Verification Limits).
 - Type of a `?:` over array types whose component types have an intersection as their least upper bound, such as `int[][]` and `long[][]` (JLS 25 §4.9, §4.10.4, §15.25.3): the literal least-upper-bound rules produce an intersection of array types (`Cloneable[]` and `Serializable[]`), for which §4.9 requires a compile-time error because neither is a subtype of the other. `javac 25.0.2` accepts the expression: it takes the least upper bound of the component types, one dimension at a time, and gives an array of `Object & Serializable & Cloneable`; `njavac` matches `javac 25.0.2`.
@@ -4573,8 +4624,8 @@ Items below are not classified as standalone JLS 25 / JVMS 25 `javac` bytecode-l
 ## Verification Limits
 
 - All minimal reproducers in the first two sections are verified against the pinned GraalVM CE `25.0.2` Docker image via `javac`, `javap`, and `java -Xverify:all`; supplementary controls, variant sweeps, and paired observations in the third section were verified empirically against the same pinned image.
-- Direct verification against the published Oracle JLS 25 / JVMS 25 specification text and official OpenJDK JBS issue records remains pending across all entries except published Oracle JLS 25 §14.20.3.1, §16.2.7, §16.2.8, §16.2.10, §16.2.12, §16.2.13, and §16.2.15 (covering assignments to blank `final` variables in dead branches), §3.8 and §3.9 (covering ignorable characters), §11.2.1, §11.2.3, §14.18, and §15.9.5.1 (covering the exceptions of anonymous classes), §15.29 (covering `ShortCircuitDivZero` and the §15.29 constant-expression rules in `LongUshrConst` and `BoolCastDa`), §4.9 (covering the `?:` over array types and the members of intersection types), §8.2, §8.3, §8.4.8, and §13.1 (covering these members), §8.4.8.3, §9.2, §9.4.1.2, and §15.12.3 (covering interface methods, `I.super.m()`, and signature polymorphic calls), §5.3, §15.12.2.2 to §15.12.2.5, §5.1.8, §15.25, and §15.25.3 (covering `?:` arguments, wrapper-bounded type variables in `?:`, and variable arity), and §15.8.3 (covering early-construction `this.staticField = expr`; other cited JLS/JVMS clauses and OpenJDK JBS records remain pending, and cited JBS open/closed statuses and fix versions are point-in-time summaries subject to change).
+- Direct verification against the published Oracle JLS 25 / JVMS 25 specification text and official OpenJDK JBS issue records remains pending across all entries except published Oracle JLS 25 §14.20.3.1, §16.2.7, §16.2.8, §16.2.10, §16.2.12, §16.2.13, and §16.2.15 (covering assignments to blank `final` variables in dead branches), §3.8 and §3.9 (covering ignorable characters), §11.2.1, §11.2.3, §14.18, and §15.9.5.1 (covering the exceptions of anonymous classes), §15.29 (covering `ShortCircuitDivZero` and the §15.29 constant-expression rules in `LongUshrConst` and `BoolCastDa`), §4.9 (covering the `?:` over array types and the members of intersection types), §8.2, §8.3, §8.4.8, and §13.1 (covering these members), §8.4.8.3, §9.2, §9.4.1.2, and §15.12.3 (covering interface methods, `I.super.m()`, and signature polymorphic calls), §5.3, §15.12.2.2 to §15.12.2.5, §5.1.8, §15.25, and §15.25.3 (covering `?:` arguments, wrapper-bounded type variables in `?:`, and variable arity), §4.5, §4.5.1, §4.8, and §5.1.6.1 (covering provably distinct type arguments in casts), and §15.8.3 (covering early-construction `this.staticField = expr`; other cited JLS/JVMS clauses and OpenJDK JBS records remain pending, and cited JBS open/closed statuses and fix versions are point-in-time summaries subject to change).
 - Polarity-pending clauses, javadocs, and JBS resolutions needing direct official verification:
   - JLS 25 and JVMS 25 clauses: JLS 25 §4.5.1 / §4.7 / §15.10.1 (`? extends Object` reifiability and generic array creation), §4.12.4 (dead-branch assignments and effectively-final status), §5.1.6.2 and §5.5 (narrowing reference conversion from `Object` and raw types to `G<? extends U>` matching `G`'s declared upper bound `U`), §5.3 / §15.28.1 (boxing in poly `switch` arguments of signature polymorphic calls, and `switch` arguments of the null type), §6.5.6.1 and §14.11.1 (normative three-context list versus right-hand-side gloss for simple expression-name capture conversion in standalone `?:` / `switch` operands and simple-name wildcard `switch` selectors), §7.7.2 (`package-info.java`-only `exports`), §8.9.1 / §8.9.2 (qualified static field forward references in enum constant arguments), §9.6.4.2 and JVMS 25 §4.7.20.1 (binary retention and `localvar_target` representation of unnamed pattern `LOCAL_VARIABLE` type annotations; `catch` `EXCEPTION_PARAMETER` `0x42` is unconditionally required), §15.13.3 / §15.27.2 (void-targeted `@PolymorphicSignature` method references versus expression lambdas), and §16.1.6 (`finally` updates on exiting `yield` across `switch` expression types).
   - OpenJDK JBS and JDK javadoc records: `JDK-8347912` (`package-info.java`-only `exports`), `JDK-8294461` / `JDK-8299849` (dead-branch effectively-final assignments), `JDK-8373719` (early-construction `this`/`super` field-access specification clarification), `JDK-8396674` (automatic module JAR containing an unnamed-package class), and JDK 25 `SwitchBootstraps.typeSwitch` `invocationName` javadoc (distinct from confirmed `JDK-8363917` on `SwitchBootstraps.enumSwitch`).
-- Confirmed-polarity entries awaiting verbatim wording verification: JLS 25 §4.5.1 (`Comparable<? super Number>` provably-distinct upper-bound-only wording), §14.11.1 (parenthesized qualified enum case constants), §15.10.3 (capture conversion on array access expressions), §15.11.2 (early-construction `super.Identifier` prohibition for `static` fields in `PrologueSuperStatic`), and JVMS 25 §4.10.1.9 (`putfield` predicate wording).
+- Confirmed-polarity entries awaiting verbatim wording verification: JLS 25 §14.11.1 (parenthesized qualified enum case constants), §15.10.3 (capture conversion on array access expressions), §15.11.2 (early-construction `super.Identifier` prohibition for `static` fields in `PrologueSuperStatic`), and JVMS 25 §4.10.1.9 (`putfield` predicate wording).

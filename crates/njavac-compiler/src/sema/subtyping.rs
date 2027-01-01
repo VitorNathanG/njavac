@@ -262,9 +262,8 @@ fn generic_class(
     Ok(classes.is_generic(class)?.then_some(class))
 }
 
-/// Whether a cast converts a value of the class, interface, intersection, array, or `null` type
-/// `from` to `to` (JLS 25 §5.5). Type arguments are not known here, so they are not
-/// compared.
+/// Whether the classes of the class, interface, intersection, array, or `null` types `from` and
+/// `to` permit a cast (JLS 25 §5.5). Type arguments are not compared.
 pub(super) fn is_castable(classes: &ClassTable<'_>, from: UpperType, to: UpperType) -> Answer {
     if is_reference_subtype(classes, from, to)? || is_reference_subtype(classes, to, from)? {
         return Ok(true);
