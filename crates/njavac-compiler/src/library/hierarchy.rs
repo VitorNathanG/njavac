@@ -12,7 +12,7 @@ use crate::fxhash::FxHashSet;
 use crate::source_type::{
     Capture, CaptureId, Certain, ClassType, Hidden, JAVA_LANG_OBJECT, LevelArguments,
     LibraryClassId, SourceType, Substitution, TypeArgument, TypeArguments, TypeParameterId,
-    TypeTable, Unknown, Variable,
+    TypeTable, Unknown, Variable, all_hold, any_holds,
 };
 
 /// A class or one of its supertypes.
@@ -543,6 +543,38 @@ impl SeenSupertype {
             None => self.substitution.as_ref().map_err(|it| *it),
         }
     }
+}
+
+/// Whether the class at the start of `types`, whose type has no type arguments, leads to the raw
+/// type at `position` through direct supertypes without type arguments (JLS 25 §4.8, §4.10.2).
+pub(crate) fn has_raw_chain(types: &[Supertype], position: usize) -> Certain {
+    let mut found = vec![Ok(false); types.len()];
+    found[0] = Ok(true);
+    // A subtype comes before each supertype.
+    for (at, ty) in types[..position].iter().enumerate() {
+        // A chain reaches a generic class only as a raw type, whose supertypes are erased.
+        let is_raw = !ty.scope.levels.is_empty();
+        for (&parent, link) in ty.parents.iter().zip(&ty.links) {
+            let is_permitted = match link {
+                Link::Raw => Ok(true),
+                _ if is_raw || !types[parent].scope.has_raw_type() => Ok(true),
+                // The enclosing class whose file is missing can have type parameters. This type
+                // is raw then, too.
+                Link::Typed(_) if ty.scope.missing.is_some() => Err(Unknown::ClassFile),
+                Link::Typed(_) => Ok(false),
+                Link::NotKnown(reason) => Err(*reason),
+            };
+            found[parent] = any_holds([found[parent], all_hold([found[at], is_permitted])]);
+        }
+    }
+    found[position]
+}
+
+/// Whether the class at the start of `types`, whose type has no type arguments, leads in this way
+/// to a raw type, or this is not known.
+pub(crate) fn can_lead_to_raw_type(types: &[Supertype]) -> bool {
+    let mut positions = 0..types.len();
+    positions.any(|at| types[at].scope.has_raw_type() && has_raw_chain(types, at) != Ok(false))
 }
 
 /// The different types that the class at the start of `types` has for each of `types` on the ways

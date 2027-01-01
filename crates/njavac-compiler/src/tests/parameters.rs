@@ -29,6 +29,12 @@ const CLASSES: &str = "
     class Bag
       <init>(LList;)V = (LList<{S}>;)V
     class Num = <T:Ljava/lang/Number;>{O}
+    interface OfMid = <T::LMid<{I}>;>{O}
+      abstract own()LMid; = ()TT;
+      abstract wild(LList;)V = (LList<*>;)V
+      abstract wild({O})V
+    interface OfMidAndRaw = <T::LMid<{I}>;:LList;>{O}
+      abstract own()LMid; = ()TT;
     interface Mark
     class Loop = <T::Ljava/lang/Comparable<-LLoop<+Ljava/lang/Comparable<-LLoop<*>;>;>;>;>{O}
     interface One
@@ -40,12 +46,16 @@ const CLASSES: &str = "
       abstract r()LList; = ()LList<*>;
     interface OneOf
       abstract r()LList; = ()LList<{S}>;
+    interface MidOf
+      abstract r()LMid; = ()LMid<{I}>;
+    interface MidAndList : - MidOf OneOf
     interface Ofs : - AnyOf OneOf = <T:{O}>{O}LAnyOf<TT;>;LOneOf;
     abstract class Half = <T:{O}>{O}
       m(LList;{O})LList; = (LList<{S}>;TT;)LList<{S}>;
       abstract m(LList;{S})LList; = (LList<{S}>;{S})LList<{S}>;
     class Use
       half()LHalf; = ()LHalf<{S}>;
+      midAndList()LMidAndList;
       ofs()LOfs; = ()LOfs<{S}>;
       lower()LList; = ()LList<-{S}>;
       strings()LList; = ()LList<{S}>;
@@ -57,6 +67,10 @@ const CLASSES: &str = "
       objects()LList; = ()LList<{O}>;
       wild()LList; = ()LList<+{S}>;
       mid()LMid; = ()LMid<{I}>;
+      mids()[LMid; = ()[LMid<{I}>;
+      rawMids()[LMid;
+      boundedByBoth()LOfMidAndRaw; = ()LOfMidAndRaw<*>;
+      boundedByMid()LOfMid; = ()LOfMid<*>;
       map()LMap; = ()LMap<{S}LList<{I}>;>;
       holder()LHolder; = ()LHolder<+{S}>;
       typed()LHolder; = ()LHolder<{S}>;
@@ -102,7 +116,8 @@ const CLASSES: &str = "
 
 const PROGRAM: &str = "class X {
     static void o(Object x) { } static void o(String x) { }
-    void f(Use u, List raw, List[] raws, Names names, Holder h, Both b, Ofs ofs, boolean c) {";
+    void f(Use u, List raw, List[] raws, Names names, Holder h, Both b, Ofs ofs, OfMid ofMid,
+        boolean c) {";
 
 #[test]
 fn type_arguments_select_the_method() {
@@ -120,8 +135,12 @@ fn type_arguments_select_the_method() {
         ("Take.num(u.wild());", list),
         ("Take.box(u.strings());", list),
         ("Take.box(raw);", list),
-        // The superclass of `Mid<Integer>` is a raw type.
-        ("Take.box(u.mid());", list),
+        // The superclass of `Mid<Integer>` is a raw type, but no chain of conversions can have
+        // both that type and `List<String>` (JLS 25 §5.3).
+        ("Take.box(u.mid());", object),
+        ("Take.box(u.boundedByMid().own());", object),
+        // The other bound is the raw type.
+        ("Take.box(u.boundedByBoth().own());", list),
         ("Take.box(u.ints());", object),
         ("Take.box(c ? u.strings() : u.ints());", object),
         // A wildcard has the bound of its type parameter, which is `Object` for a list.
@@ -186,6 +205,7 @@ fn other_type_arguments_are_refused() {
     for (body, code, reason) in [
         ("Take.text(u.ints());", SemanticError, no_method),
         ("Take.text(u.any());", SemanticError, no_method),
+        ("Take.text(u.mid());", SemanticError, no_method),
         ("Take.upper(u.ints());", SemanticError, no_method),
         (
             "Take.many(u.strings(), u.ints());",
@@ -235,6 +255,8 @@ fn other_type_arguments_are_refused() {
             type_argument,
         ),
         ("Take.text(u.lower());", SemanticError, no_method),
+        // No unchecked conversion starts at the result `Mid<Integer>` (JLS 25 §8.4.5).
+        ("u.midAndList().r();", SemanticError, is_ambiguous),
         // One of the two results can be raw.
         (
             "(c ? ofs : u.ofs()).r().get();",
@@ -242,6 +264,18 @@ fn other_type_arguments_are_refused() {
             "a type argument whose effect is not known in the result of",
         ),
         ("u.holder().same(u.any());", SemanticError, no_method),
+        // The value can be raw, and then it converts.
+        (
+            "Take.box((c ? u.mids() : u.rawMids())[0]);",
+            UnsupportedSemantic,
+            type_argument,
+        ),
+        // The receiver can be raw, and then the argument is a subtype of the parameter type.
+        (
+            "(c ? ofMid : u.boundedByMid()).wild(u.mid());",
+            UnsupportedSemantic,
+            type_argument,
+        ),
         // The receiver can be raw, and then the method accepts the argument.
         (
             "(c ? h : u.typed()).text(u.ints());",

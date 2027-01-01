@@ -76,6 +76,11 @@ const CLASSES: &str = "
     class OfRaw = <T:LGen;U:LGen<{S}>;>{O}
       it()LGen; = ()TT;
     class ToRaw = <U:LGen;>{O}
+    class RawGen : Gen = <X:{O}>LGen;
+    class RawGens = <T:LRawGen<{S}>;U:LRawGen<{I}>;>{O}
+      it()LRawGen; = ()TT;
+    class Within = <T:LGen<{I}>;U:LGen<+{S}>;>{O}
+      it()LGen; = ()TT;
     class Gens = <T:LGen<{S}>;>{O}
       it()LGen; = ()TT;
     class Outer = <A:{O}>{O}
@@ -130,6 +135,8 @@ const CLASSES: &str = "
       ofRaw()LOfRaw; = ()LOfRaw<+LOwn;-LOwn;>;
       toRaw()LToRaw; = ()LToRaw<-{O}>;
       gens()LGens; = ()LGens<*>;
+      within()LWithin; = ()LWithin<*-LGen<{S}>;>;
+      rawGens()LRawGens; = ()LRawGens<*-LRawGen<{I}>;>;
       texts()LTexts; = ()LTexts<+LText;>;
       rows()LRows; = ()LRows<LLow;>;
       ownRows()LRows; = ()LRows<-LOwn;>;
@@ -260,6 +267,15 @@ fn other_members_are_accepted() {
         ),
         // The path ends at the raw type of the class, which is a supertype of the bound.
         ("u.pair(u.toRaw(), u.gens().it().m(\"x\"));", PAIR),
+        // The lower bound is within the declared one. The value stays a `Gen<Integer>`.
+        (
+            "u.within().it().m(\"x\");",
+            "Gen.m:([Ljava/lang/Object;)Ljava/lang/String;",
+        ),
+        (
+            "u.rawGens().it().m(\"x\");",
+            "RawGen.m:(Ljava/lang/Object;)Ljava/lang/String;",
+        ),
         // The type of the row does not tell its type arguments, but no step leads to a class.
         ("u.pair(u.rows().row(), u.texts().it().size());", PAIR),
         ("u.pair(u.rows().order(), u.texts().it().size());", PAIR),

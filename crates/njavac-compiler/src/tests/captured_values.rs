@@ -152,6 +152,11 @@ const CLASSES: &str = "
     class Rec = <T::LCmp<TT;>;>{O}
       get()LCmp; = ()TT;
       list()LList; = ()LList<TT;>;
+    interface RawFace : - List
+    interface Selves : - RawFace = <E:{O}>{O}LRawFace;
+    class OwnSelves : - Selves = {O}LSelves<LOwnSelves;>;
+    class RecSelves = <T::LSelves<TT;>;:LRawFace;>{O}
+      get()LSelves; = ()TT;
     class Par = <A:{O}B:TA;>{O}
       first(){O} = ()TA;
       second(){O} = ()TB;
@@ -311,6 +316,7 @@ const CLASSES: &str = "
       wrapped()LLefts; = ()LLefts<+{I}>;
       both()LBoth; = ()LBoth<*>;
       rec()LRec; = ()LRec<*>;
+      recSelves()LRecSelves; = ()LRecSelves<+LOwnSelves;>;
       par()LPar; = ()LPar<**>;
       numPar()LNumPar; = ()LNumPar<*-{S}>;
       intPar()LIntPar; = ()LIntPar<*-{I}>;
@@ -694,6 +700,8 @@ fn a_value_without_one_type_is_refused() {
             "u.numText().get();",
             // One of several bounds is a wrapper class.
             "u.wrapped().get();",
+            // A bound that is left out has the raw `List` as a supertype, and so more types.
+            "u.recSelves().get();",
         ],
     );
     // The class files are of different versions.

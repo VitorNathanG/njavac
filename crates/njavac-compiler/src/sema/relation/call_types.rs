@@ -20,7 +20,8 @@ use super::{
 };
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::library::{
-    LibraryError, View, arguments_in_scope, bounds_with_types, types_of_parameters,
+    LibraryError, View, arguments_in_scope, bounds_with_types, can_lead_to_raw_type,
+    types_of_parameters,
 };
 use crate::sema::library_member::record_lower_bound;
 use crate::sema::subtyping::{class_of, is_interface, is_reference_subtype, parts};
@@ -120,7 +121,7 @@ impl<'c, 'l> CallTypes<'c, 'l> {
                 match (start.element().0, to.element().0) {
                     // Both erasures are compared already.
                     (SourceElement::Class(from), SourceElement::Class(to)) => {
-                        question.of_classes(from, to)?
+                        question.of_classes(from, to, to_upper.is_array())?
                     }
                     _ => question.step(start, to),
                 }
@@ -220,7 +221,8 @@ impl<'c, 'l> CallTypes<'c, 'l> {
             return found;
         }
         let (pairs, start) = self.pairs_for(from);
-        let can_be_unchecked = to.arguments() != TypeArguments::None;
+        // The array of a raw type decides how an array converts.
+        let can_be_unchecked = to.arguments() != TypeArguments::None && !from.is_array();
         let erasure = Some(self.classes.upper(from));
         if !pairs.can_have_path(self.classes, erasure, can_be_unchecked) {
             return found;
@@ -668,8 +670,32 @@ impl<'c, 'l> Search<'c, 'l> {
 /// Whether an unchecked conversion can lead from the raw type of the bound `ty` to a subtype of it
 /// with other type arguments (JLS 25 §5.1.9, §5.3): it is raw or has a wildcard, or its class file
 /// or type arguments do not tell.
-pub(super) fn can_convert_unchecked(classes: &ClassTable<'_>, ty: SourceType) -> bool {
+fn can_convert_unchecked(classes: &ClassTable<'_>, ty: SourceType) -> bool {
     own_view(classes, ty) != View::NotRaw || can_have_own_wildcard(classes, ty)
+}
+
+/// Whether an unchecked conversion can follow after `ty` or one of its supertypes, or this is not
+/// known. A type variable has those of its bounds, and no step through a lower bound counts here.
+/// Without one, no conversion follows after a type with type arguments (JLS 25 §5.2, §5.3). A
+/// supertype of an array does not count, because the array of the raw type decides how it converts.
+pub(super) fn can_be_before_unchecked(
+    classes: &ClassTable<'_>,
+    ty: SourceType,
+    left: &mut usize,
+) -> bool {
+    let mut types = vec![ty];
+    if add_bounds(classes, &mut types, 0, left).is_err() {
+        return true;
+    }
+    without_bounds(classes, &types).into_iter().any(|ty| {
+        let class = UpperType::of(ty).and_then(class_of);
+        let leads_to_raw_type = |class| {
+            let types = classes.read(class).and_then(|()| classes.supertypes(class));
+            types.map_or(true, can_lead_to_raw_type)
+        };
+        let has_others = ty.arguments() == TypeArguments::None && !ty.is_array();
+        can_convert_unchecked(classes, ty) || has_others && class.is_none_or(leads_to_raw_type)
+    })
 }
 
 /// Whether `ty`, or the type of its elements, is raw. Without type arguments, this is not known
@@ -691,7 +717,8 @@ fn own_view(classes: &ClassTable<'_>, ty: SourceType) -> View {
 }
 
 /// The lower bound and a declared bound of one type variable, where it is not certain that the
-/// first is a subtype of the second, or an unchecked conversion can follow after the second.
+/// first is a subtype of the second, or an unchecked conversion can follow after the second or a
+/// supertype of it.
 #[derive(Clone, Copy)]
 enum Pair {
     Known {
@@ -699,7 +726,7 @@ enum Pair {
         upper: SourceType,
         /// Whether the lower bound is a subtype of the declared one without this pair, too. The
         /// wildcards of the declared one do not count then, but an unchecked conversion can follow
-        /// after it.
+        /// after it or a supertype of it.
         is_within: Certain,
         /// Whether the types of the question lead to the capture. The specification does not say
         /// whether another one in the expression counts, so a step through it is open.
@@ -1009,7 +1036,8 @@ impl Pairs {
         let mut next = 0;
         while let Some(&from) = reached.get(next) {
             next += 1;
-            for pair in &self.found {
+            // The class of a lower bound within the declared one tells that bound.
+            for pair in self.found.iter().filter(|it| !it.is_within()) {
                 let (lower, upper) = match *pair {
                     Pair::Known { lower, upper, .. } => (lower, upper),
                     Pair::Unknown(Hidden::Nothing | Hidden::Enclosing) => continue,
@@ -1208,12 +1236,13 @@ impl Pairs {
                     continue;
                 }
                 // The step to a bound that is certain exists without the type variable, too, so the
-                // wildcards in it do not count. An unchecked conversion can follow after a raw
-                // bound and after one with a wildcard, without the types between the bounds.
+                // wildcards in it do not count. An unchecked conversion can follow after the bound
+                // or a supertype of it, without the types between the bounds.
                 let is_within = self.is_own_subtype(classes, lower, bound);
                 let is_same = lower == bound && bound.arguments() == TypeArguments::None;
-                let is_before_raw = can_convert_unchecked(classes, bound);
-                if is_within == Ok(true) && (is_same || !is_before_raw) {
+                if is_within == Ok(true)
+                    && (is_same || !can_be_before_unchecked(classes, bound, &mut self.work))
+                {
                     continue;
                 }
                 self.found.push(Pair::Known {

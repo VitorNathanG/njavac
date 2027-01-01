@@ -234,6 +234,11 @@ const CLASSES: &str = "
     class Unbounded = <T:{O}>{O}
       get(){O} = ()TT;
     class MidList : Array = <E:{O}>{O}LArray;
+    interface Seq : - List = <E:{O}>{O}LList<TE;>;
+    class IntSeq : - Seq = {O}LSeq<{I}>;
+    class TwoLists = <A::LList<{I}>;B::LList<{I}>;>{O}
+      over(LList;)V = (LList<{S}>;)V
+      over({O})V
     class MidLists = <T:LMidList<{I}>;>{O}
       over(LList;)V = (LList<{S}>;)V
       over({O})V
@@ -309,6 +314,8 @@ const CLASSES: &str = "
       over({N})V
       over({O})V
     class RawArray : Array
+    class OverRawArray : RawArray = <E:{O}>LRawArray;
+    class BelowOver : OverRawArray = LOverRawArray<{I}>;
     interface NumI = <T:{N}>{O}
     class BoxI = <R:{O}T::LNumI<-TR;>;>{O}
       list()LList; = ()LList<TT;>;
@@ -319,6 +326,12 @@ const CLASSES: &str = "
     class BoxV = <R:{O}A::LNumI<-TR;>;B:TA;>{O}
     class BoxTwo = <R:{O}T::LRuns;:LNumI<-TR;>;>{O}
     class RawAndNames = <A:LRawArray;B::LList<{S}>;>{O}
+      over(LList;)V = (LList<{S}>;)V
+      over({O})V
+    class AboveRaw = <A:LRawArray;B:TA;>{O}
+      over(LList;)V = (LList<{S}>;)V
+      over({O})V
+    class AboveList = <A::LList;B:TA;>{O}
       over(LList;)V = (LList<{S}>;)V
       over({O})V
     class RawArrays = <T:LRawArray;>{O}
@@ -549,6 +562,11 @@ const CLASSES: &str = "
       held()LHeld; = ()LHeld<{S}>;
       under()LUnder; = ()LUnder<-{I}>;
       rawArrays()LRawArrays; = ()LRawArrays<-{S}>;
+      aboveBelowOver()LRawArrays; = ()LRawArrays<-LBelowOver;>;
+      belowOver()LBelowOver;
+      belowOvers()[LBelowOver;
+      aboveRaw()LAboveRaw; = ()LAboveRaw<-LRawArray;-LBelowOver;>;
+      aboveList()LAboveList; = ()LAboveList<-LList;-LInts;>;
       ofRawInts()LRawArrays; = ()LRawArrays<-LList<{I}>;>;
       intList()LList; = ()LList<{I}>;
       ofInts()LP; = ()LP<LInts;>;
@@ -562,6 +580,10 @@ const CLASSES: &str = "
       twoWays()LTwoWays;
       rawsOfObjects()LRaws; = ()LRaws<-{O}>;
       midLists()LMidLists; = ()LMidLists<-{S}>;
+      midOfNames()LMidLists; = ()LMidLists<-LList<{S}>;>;
+      intSeq()LIntSeq;
+      twoLists()LTwoLists; = ()LTwoLists<-LList<{S}>;-LIntSeq;>;
+      midList()LMidList; = ()LMidList<{I}>;
       anyThenRaw()LAnyThenRaw; = ()LAnyThenRaw<-{S}-LList<+{N}>;>;
       goneLists()LGoneLists;
       crossed()LCrossed; = ()LCrossed<-LGoneLists;-[{I}>;
@@ -951,7 +973,10 @@ fn a_call_that_a_lower_bound_can_change_is_refused() {
         "u.ofRawInts().over(u.intList())",
         "u.rawListsOfIntLists().over(ints)",
         "u.subListsOfLists().over(ints)",
-        "u.midLists().over(\"x\")",
+        // The lower bound permits `MidList<Integer>` before the raw type.
+        "u.midOfNames().over(u.midList())",
+        // It permits `List<Integer>` after `IntSeq`, without the type `Seq<Integer>` of its class.
+        "u.twoLists().over(u.intSeq())",
         "u.anySubLists().over(u.anyList())",
         // One bound of the value leads to the lower bound. The other one, which is raw, does not.
         "u.intSubLists().over(u.rawListsBelowInts().get())",
@@ -1226,6 +1251,12 @@ fn a_lower_bound_makes_a_value_a_subtype() {
         // An unchecked conversion can follow after a raw bound.
         ("u.raws().over(\"x\")", "LList;"),
         ("u.rawArrays().over(\"x\")", "LList;"),
+        // The path avoids `OverRawArray<Integer>`, which the class of the value has before the raw
+        // type.
+        ("u.aboveBelowOver().over(u.belowOver())", "LList;"),
+        // The declared bound is a type variable, which has the other bound.
+        ("u.aboveRaw().over(u.belowOver())", "LList;"),
+        ("u.aboveList().over(ints)", "LList;"),
         // Also if the class of the value has type arguments for `List` on another way.
         ("u.rawListsOfInts().over(ints)", "LList;"),
         // The parameter is a subtype of the type with type arguments on the way.
@@ -1277,7 +1308,7 @@ fn a_lower_bound_makes_a_value_a_subtype() {
 fn a_call_that_no_lower_bound_can_change_selects_a_method() {
     let (_root, library) = library();
     for (call, parameters) in [
-        // A raw bound counts beside the one below it, but a raw supertype of a class does not.
+        // A raw bound counts beside the one below it, but the raw `List` above `List<..>` does not.
         (
             "u.rawListsBelowInts().over(u.rawListsBelowInts().get())",
             "LList;",
@@ -1380,6 +1411,10 @@ fn a_call_that_no_lower_bound_can_change_selects_a_method() {
         ("u.low().over(\"x\")", OBJECT),
         // Each type is below `Object`, also without its class file.
         ("u.gone().log(new int[0])", OBJECT),
+        // No unchecked conversion leads from an array to a class.
+        ("u.aboveBelowOver().over(u.belowOvers())", OBJECT),
+        // The path leads to `MidList<Integer>`, which cannot be before the raw type.
+        ("u.midLists().over(\"x\")", OBJECT),
         // An `Integer` is a `Number` without the lower bound.
         ("u.plain(u.num().toString().length())", NUMBER),
         // The lower bound is that of another statement.

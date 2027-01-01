@@ -986,9 +986,9 @@ public class RawBoundDropped {
 ```
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and `java -Xverify:all RawBoundDropped` prints `Object`. It drops the raw bound also for an array of the type variable. For `over(String)` beside `over(Comparable<Integer>)`, both methods apply to `sorter.first()` and neither is more specific (§15.12.2.5), so the call is ambiguous, but `javac` selects `over(String)`.
-- Same rule with a lower bound: on a `Sorter<? super String>` with an instance method `over(Comparable<Integer>)` beside `over(Object)`, `over("x")` selects `over(Object)` in `javac`, although `String` is a subtype of the type variable and that of raw `Comparable`.
+- Same rule with a lower bound: on a `Sorter<? super String>` with an instance method `over(Comparable<Integer>)` beside `over(Object)`, `over("x")` selects `over(Object)` in `javac`, although `String` is a subtype of the type variable and that of raw `Comparable`. With `class C<A extends List, B extends A>` and `class Ints extends ArrayList<Integer>`, the same holds for `over(List<String>)` with an `Ints` on a `C<? super List, ? super Ints>`, where the second type variable leads to the first one, and that to raw `List`.
 - Same rule with a wildcard in the bound: raw `Comparable` is a direct supertype of `Comparable<?>`, too (§4.10.2). For a value of the type variable of a `Holder<?>` with `class Holder<T extends Comparable<?>>`, the chain has the parameterized types `Comparable<?>` and `Comparable<Integer>`, and the second one is a subtype of the first one, so that `over(Comparable<Integer>)` applies. `javac` selects `over(Object)`, also for `over("x")` on a `Holder<? super String>` that has both methods. It refuses the assignment of the first value to a field of the type `Comparable<Integer>` (§5.2).
-- Required `njavac` behavior: select `over(Comparable<Integer>)` in these cases, accept the assignment, and return `NJS0001` for the ambiguous call.
+- Required `njavac` behavior: select `over(Comparable<Integer>)`, or `over(List<String>)`, in these cases, accept the assignment, and return `NJS0001` for the ambiguous call.
 - Current `njavac` status: with classes from class files, the first case selects the required method, verified by compiler tests and by `RawBoundBesideAnother` in `corpus/divergences/`, and so do the cases with a lower bound or a wildcard in the bound. The assignment is accepted, verified by compiler tests and by `AssignedThroughRawBound`. The ambiguous call returns `NJS0001`, verified by compiler tests.
 
 #### Bound of a Wildcard Not Used Beside a Captured Type Variable (JLS 25 §4.10.2, §5.1.10)
@@ -4578,6 +4578,40 @@ class StrictPhaseConditional {
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and `java -Xverify:all StrictPhaseConditional` prints `Object, String`.
 - Required `njavac` behavior: select `m(T, Object)`, so that the program prints `T, Object`.
 - Current `njavac` status: the declaration of a generic method returns `NJP1001`. With such methods in class files the call returns `NJS1001`. Inference in [Roadmap](ROADMAP.md) selects the required method.
+
+### Type Arguments Below a Raw Supertype Ignored in a Chain of Conversions (JLS 25 §4.5, §4.8, §4.10.2, §5.1.9, §5.2, §5.3, §8.4.5)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: with `class Mid<T> extends ArrayList`, a `Mid<Integer>` has the raw type `List` as a supertype, and an unchecked conversion leads from there to `List<String>` (§5.1.9). But assignment and invocation contexts exclude a chain of conversions that "contains two parameterized types that are not in the subtype relation" (§5.2, §5.3). `Mid<Integer>` is no subtype of `List<String>` or `List<?>`, because its supertype is the raw `ArrayList` (§4.10.2), and these are no subtypes of it. A chain without a parameterized type before the raw one is permitted, as for the raw `Mid`, `class Raws extends ArrayList` and `class Direct extends Mid<Integer> implements List`.
+- Interpretation: the example in §5.2 counts each direct supertype between the types as a part of the chain: `Integer`, `Comparable<Integer>`, `Comparable`, `Comparable<String>`. Only for this reason do a `class Below extends Mid<Integer>` and a type variable with the bound `Mid<Integer>` not convert. The text says "the chain" and does not tell which one counts if several lead to the raw type. One permitted chain is taken as enough, as a subtype needs only one way (§4.10). "In the subtype relation" names no order, so either of the two types can be the subtype. An inner class without type parameters of its own has a raw type, too, if its enclosing class is raw (§4.8). The supertypes of that type are taken as erased.
+- Contrary indications: type inference accepts a class whose only supertype of the form `G` is raw for a parameter `G<T>` (§18.2.2).
+- Minimal reproducer (`RawSuperclassChain.java`):
+
+```java
+import java.util.ArrayList;
+import java.util.List;
+
+public class RawSuperclassChain {
+    @SuppressWarnings("rawtypes")
+    static class Mid<T> extends ArrayList { }
+
+    static String over(List<String> values) { return "List<String>"; }
+    static String over(Object value) { return "Object"; }
+    static String only(List<?> values) { return "List<?>"; }
+
+    @SuppressWarnings("unchecked")
+    public static void main(String[] args) {
+        Mid<Integer> mid = new Mid<>();
+        System.out.println(over(mid));
+        System.out.println(only(mid));
+        List<String> strings = mid;
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and `java -Xverify:all RawSuperclassChain` prints `List<String>` and `List<?>`. It refuses the assignment of an `Integer` to a `Comparable<String>`, the example of §5.2.
+- Required `njavac` behavior: select `over(Object)`, and return `NJS0001` for `only(mid)` and for the assignment. Two methods of one signature with the results `Mid<Integer>` and `List<String>` make a call ambiguous, as §8.4.5 asks for an unchecked conversion of the result itself. `javac` accepts such a call.
+- Current `njavac` status: with methods and fields from class files this is so, verified by compiler tests and by `RawSuperclassOfArguments` and `RawSuperclassAssigned` in `corpus/divergences/`. The declarations in the reproducer return `NJP1001`.
 
 ### Array of a Type With Type Arguments Not Converted to One With Other Type Arguments (JLS 25 §4.5, §4.10.3, §5.1.9, §5.2, §5.3)
 

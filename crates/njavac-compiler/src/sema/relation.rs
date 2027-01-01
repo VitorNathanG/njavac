@@ -6,13 +6,13 @@ mod distinct;
 pub(super) use self::call_types::{
     CallTypes, can_be_below_lower_bound, can_reach_other_class, hidden_in, permits_other_classes,
 };
-use self::call_types::{Mark, Pairs, Search, can_convert_unchecked, known_erasure};
+use self::call_types::{Mark, Pairs, Search, can_be_before_unchecked, known_erasure};
 pub(super) use self::distinct::{Distinctness, compare_parameterizations};
 use super::library_member::{NoType, TypeError};
 use super::subtyping::{class_of, is_interface, is_reference_subtype, parts, unboxed_type};
 use crate::library::{
     LibraryError, SeenSupertype, Supertype, View, arguments_in_scope, bounds_of_parameter,
-    types_in_supertype, types_of_parameters,
+    has_raw_chain, types_in_supertype, types_of_parameters,
 };
 use crate::source_type::{
     Capture, CaptureId, Certain, ClassType, ClassUse, Hidden, LevelArguments, SourceElement,
@@ -35,13 +35,14 @@ const MAX_DEPTH: usize = 50;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Relation {
     is_subtype: Certain,
-    /// Whether it is a subtype, or an unchecked conversion of a raw type leads to one.
+    /// Whether it is a subtype, or a permitted chain of conversions with an unchecked one leads to
+    /// the type.
     converts: Certain,
 }
 
 impl Relation {
     pub(super) const SUBTYPE: Self = Self::of_subtype(Ok(true));
-    /// No subtype, but an unchecked conversion of a raw type leads to one.
+    /// No subtype, but a permitted chain with an unchecked conversion leads to the type.
     pub(super) const UNCHECKED: Self = Self {
         is_subtype: Ok(false),
         converts: Ok(true),
@@ -164,7 +165,9 @@ fn relation_to_arguments(
         let class = class_of(ty).expect("a class or an array of one can have type arguments");
         class_use(class, ty.ty())
     };
-    let of_part = |part: UpperType| Question::new(classes).of_classes(of_class(part), of_class(to));
+    let of_part = |part: UpperType| {
+        Question::new(classes).of_classes(of_class(part), of_class(to), to.is_array())
+    };
     let Some(parts) = parts(classes, from) else {
         return of_part(from);
     };
@@ -211,7 +214,9 @@ pub(super) fn bounds_of_value(
         // The result `T` of a method has all written bounds, and can be below the lower bound of
         // another type variable. If one of these leads to more types than the bounds alone do, the
         // members of the bounds are not all that count.
-        let has_more_types = written.iter().any(|&it| can_convert_unchecked(classes, it))
+        let mut written = written.iter();
+        let has_more_types = written
+            .any(|&it| can_be_before_unchecked(classes, it, &mut question.work))
             || !Pairs::of_capture(classes, *capture).is_empty();
         if bounds.iter().all(|&it| is_interface_bound(classes, it)) {
             // A bound that is a type variable has members that are not given here.
@@ -601,9 +606,14 @@ impl<'c, 'l> Question<'c, 'l> {
     }
 
     /// How a type of the class `from` converts to one of `to`, which is the same class or a
-    /// supertype of it and can have type arguments. Arrays of them with as many dimensions
-    /// convert in the same way.
-    fn of_classes(&mut self, from: ClassUse, to: ClassUse) -> Result<Relation, LibraryError> {
+    /// supertype of it and can have type arguments, or an array of the first to one of the second
+    /// with as many dimensions.
+    fn of_classes(
+        &mut self,
+        from: ClassUse,
+        to: ClassUse,
+        are_arrays: bool,
+    ) -> Result<Relation, LibraryError> {
         let classes = self.classes;
         let position = if from.class == to.class {
             None
@@ -621,10 +631,22 @@ impl<'c, 'l> Question<'c, 'l> {
             Some(position) => classes.seen(from, position)?.0,
         };
         Ok(match view {
-            View::Raw if matches!(to.arguments, TypeArguments::Perhaps(_)) => {
-                Relation::converting(Unknown::TypeArguments)
+            View::Raw => {
+                // No array is a parameterized type, so each one on the way is permitted.
+                let converts = match position {
+                    Some(position) if !are_arrays => self.has_permitted_chain(from, position)?,
+                    _ => Ok(true),
+                };
+                // If the target is raw, this is a subtype.
+                let is_subtype = match to.arguments {
+                    TypeArguments::Perhaps(_) => Err(Unknown::TypeArguments),
+                    _ => Ok(false),
+                };
+                Relation {
+                    is_subtype,
+                    converts: any_holds([is_subtype, converts]),
+                }
             }
-            View::Raw => Relation::UNCHECKED,
             View::NotRaw => Relation::of_subtype(self.has_contained_arguments(from, position, to)?),
             // The class files give the supertype no type, so not even `?` contains its arguments.
             View::Undecided(Unknown::Mismatch) => Relation::unknown(Unknown::Mismatch),
@@ -634,6 +656,24 @@ impl<'c, 'l> Question<'c, 'l> {
                 Err(other) => Relation::unknown(reason.min(other)),
             },
         })
+    }
+
+    /// Whether an unchecked conversion can follow the widening of `from` to its supertype at
+    /// `position`, which is raw: no type on the way, each a direct supertype of the one before, is
+    /// then a parameterized type (JLS 25 §5.2, §5.3).
+    fn has_permitted_chain(
+        &self,
+        from: ClassUse,
+        position: usize,
+    ) -> Result<Certain, LibraryError> {
+        let classes = self.classes;
+        let is_start_permitted = match from.arguments {
+            TypeArguments::None => Ok(true),
+            TypeArguments::Perhaps(_) => Err(Unknown::TypeArguments),
+            TypeArguments::Given(_) | TypeArguments::Known(_) => return Ok(Ok(false)),
+        };
+        let chain = has_raw_chain(classes.supertypes(from.class)?, position);
+        Ok(all_hold([is_start_permitted, chain]))
     }
 
     /// Whether the type `from`, if it is not raw, has type arguments for the class `to` that those
@@ -1254,7 +1294,11 @@ impl<'c, 'l> Question<'c, 'l> {
         if !classes.has_raw_type(to_class)? {
             return Ok(Relation::unknown(Unknown::Mismatch));
         }
-        self.of_classes(class_use(from_class, from), class_use(to_class, to))
+        self.of_classes(
+            class_use(from_class, from),
+            class_use(to_class, to),
+            to.is_array(),
+        )
     }
 
     /// Whether both are one type (JLS 25 §4.3.4).
@@ -1458,6 +1502,10 @@ mod tests {
         Relation::converting(reason)
     }
 
+    fn open(reason: Unknown) -> Relation {
+        Relation::with_open_conversion(reason)
+    }
+
     fn relation(classes: &ClassTable<'_>, from: SourceType, to: SourceType) -> Relation {
         super::relation(classes, classes.upper(from), classes.upper(to)).unwrap()
     }
@@ -1468,11 +1516,20 @@ mod tests {
         class Names : - List = {O}LList<{S}>;
         class RawNames : - List
         class Mid : - List = <T:{O}>{O}LList;
+        class Below : Mid = LMid<{I}>;
+        class BelowRaw : Mid
+        class Low : Below = <T:{O}>LBelow;
+        class BelowRaws : RawNames
+        class Direct : Mid Coll = LMid<{I}>;LColl;
+        class Misfit : Mid Coll = LMid<{I}{I}>;LColl;
+        class Gone$In : - List
+        class Gone$Of : Mid = LMid<{I}>;
         class Fixed : - Coll = <T:{O}>{O}LColl<{S}>;
         class Rows : - Coll = <E:{O}>{O}LColl<LList<TE;>;>;
         class Grid : - Coll = <E:{O}>{O}LColl<[TE;>;
         class Outer = <T:{O}>{O}
         class Outer$In
+        class Outer$Sub : Mid = LMid<{I}>;
         class OfIn : Outer$In = LOuter<{S}>.In;
         class RawIn : Outer$In
         class Outer$Gen = <U:{O}>{O}
@@ -1676,7 +1733,27 @@ mod tests {
             ("LList;", "LList<*>;", UNCHECKED),
             ("LList;", "LColl<{S}>;", UNCHECKED),
             ("LRawNames;", "LColl<{S}>;", UNCHECKED),
-            ("LMid<{I}>;", "LColl<{S}>;", UNCHECKED),
+            // No parameterized type can be before the raw one.
+            ("LMid;", "LColl<{S}>;", UNCHECKED),
+            ("LMid<{I}>;", "LColl<{S}>;", NO),
+            ("LMid<*>;", "LColl<*>;", NO),
+            ("LBelow;", "LColl<{S}>;", NO),
+            ("LBelowRaw;", "LColl<{S}>;", UNCHECKED),
+            ("LLow;", "LColl<{S}>;", NO),
+            ("LBelowRaws;", "LColl<{S}>;", UNCHECKED),
+            ("LOuter<{S}>.Sub;", "LColl<{S}>;", NO),
+            ("LOuter$Sub;", "LColl<{S}>;", UNCHECKED),
+            // One of two ways to the raw `Coll` is enough, but only one leads to `List`.
+            ("LDirect;", "LColl<{S}>;", UNCHECKED),
+            ("LDirect;", "LList<{S}>;", NO),
+            ("LMisfit;", "LColl<{S}>;", UNCHECKED),
+            ("LMisfit;", "LList<{S}>;", open(Mismatch)),
+            // `Gone` perhaps has type parameters.
+            ("LGone$In;", "LColl<{S}>;", UNCHECKED),
+            ("LGone$Of;", "LColl<{S}>;", open(ClassFile)),
+            // No array is a parameterized type.
+            ("[LMid<{I}>;", "[LColl<{S}>;", UNCHECKED),
+            // The supertypes of a raw type are erased.
             ("LFixed;", "LColl<{S}>;", UNCHECKED),
             ("LList<{S}>;", "LList;", SUBTYPE),
             ("LColl;", "LList<{S}>;", NO),
@@ -1790,6 +1867,8 @@ mod tests {
             ("LFixed<{S}>;", "LColl<{S}>;"),
             ("LFixed<{S}>;", "LColl<{I}>;"),
             ("LList<{S}>;", "LColl<{S}>;"),
+            ("LMid<{I}>;", "LColl<{S}>;"),
+            ("[LMid<{I}>;", "[LColl<{S}>;"),
         ];
         with_types(&pairs, |classes, types| {
             for (at, own, other, expected) in [
@@ -1811,6 +1890,13 @@ mod tests {
                 (3, PERHAPS, None, unknown(Arguments)),
                 // The class passes on an argument that is not known.
                 (4, GIVEN, None, unknown(Arguments)),
+                // The raw type is a supertype, but the other one is before it.
+                (5, GIVEN, None, NO),
+                (5, GIVEN, Some(PERHAPS), unknown(Arguments)),
+                (5, RAW, Some(PERHAPS), converting(Arguments)),
+                (5, PERHAPS, None, open(Arguments)),
+                (5, PERHAPS, Some(PERHAPS), unknown(Arguments)),
+                (6, GIVEN, Some(PERHAPS), converting(Arguments)),
             ] {
                 let (from, to) = types[at];
                 let to = other.map_or(to, |it| to.with_arguments(it));

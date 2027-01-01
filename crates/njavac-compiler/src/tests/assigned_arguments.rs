@@ -90,9 +90,6 @@ fn a_value_whose_type_arguments_can_fit_is_assigned_without_a_cast() {
         "u.chars = u.gone;",
         // The array of the raw type is between them.
         "u.array = u.integerArray;",
-        // This needs a chain with `Mid<Integer>` and `List<String>`, which JLS 25 §5.2 excludes,
-        // but the compiler accepts it.
-        "u.strings = u.mid;",
         // `String` could be a subtype of the type variable of the other argument, and so of its
         // bound `Comparable<Integer>`.
         "u.two(u.textCap(), u.integer = \"a\");",
@@ -123,6 +120,8 @@ fn a_value_with_other_type_arguments_is_refused() {
         "u.anyAbove().string = 5;",
         "u.integer = \"a\";",
         "u.strings = b ? u.strings : u.integers;",
+        // No chain of conversions can have both `Mid<Integer>` and `List<String>`.
+        "u.strings = u.mid;",
         "u.ofText = u.ofInteger;",
     ] {
         let (found, message) = refusal(&library, &in_method(code));

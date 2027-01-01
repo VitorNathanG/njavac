@@ -139,8 +139,8 @@ impl Search<'_, '_> {
     }
 
     /// Note whether the raw type of the class of `target` can come after `start` in a chain. It comes
-    /// after a type that sees the class as raw, or after one of which `target` is a subtype. For
-    /// a value, that needs a path from `target`, as its type variables are new.
+    /// after a type from which a permitted chain leads to it, or after one of which `target` is a
+    /// subtype. For a value, that needs a path from `target`, as its type variables are new.
     pub(super) fn add_to_chains(&mut self, start: Start, target: SourceType, is_value: bool) {
         if !target.has_arguments() || self.can_convert {
             return;
