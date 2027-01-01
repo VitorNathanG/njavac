@@ -144,6 +144,8 @@ const CLASSES: &str = "
       number({O})V
       lists([LList;)V = ([LList<{S}>;)V
       lists({O})V
+      inners([LOuter$In;)V = ([LOuter<{S}>.In;)V
+      inners({O})V
       tables([[LList;)V = ([[LList<{S}>;)V
       tables({O})V
       grids([[Ljava/io/Serializable;)V
@@ -289,6 +291,8 @@ const CLASSES: &str = "
     class Outer$In
       texts()LList; = ()LList<TE;>;
     class RawInner = <T:LOuter$In;>{O}
+      inners([LOuter$In;)V = ([LOuter<{S}>.In;)V
+      inners({O})V
       over(LOuter$In;)V = (LOuter<{S}>.In;)V
       over({O})V
     class AnyNums = <A:{N}B::LList<+{N}>;>{O}
@@ -522,6 +526,10 @@ const CLASSES: &str = "
       cut()LCut; = ()LCut<[[{I}-{S}[[LCell;-{I}-LCell;>;
       texts()LBelow; = ()LBelow<[{S}-{S}>;
       listArrays()LBelow; = ()LBelow<[LList<{I}>;-{S}>;
+      rawInnerArrays()LBelow; = ()LBelow<[LOuter$In;-{S}>;
+      innersOfInteger()[LOuter$In; = ()[LOuter<{I}>.In;
+      rawInnerAboveInteger()LRawInner; = ()LRawInner<-LOuter<{I}>.In;>;
+      textInners()LBelow; = ()LBelow<[LOuter<{S}>.In;-{S}>;
       numGrids()LBelow; = ()LBelow<[[{N}-LRuns;>;
       numsBelow()LBelow; = ()LBelow<[LNum<-{O}>;-{S}>;
       objectArrays()LRawArrays; = ()LRawArrays<-{O}>;
@@ -989,8 +997,6 @@ fn a_call_that_a_lower_bound_can_change_is_refused() {
         "u.ofIntegers().over(u.intList())",
         // The raw type comes after a bound with a wildcard.
         "u.skip().over(\"x\")",
-        // No unchecked conversion leads to an inner class without type parameters of its own.
-        "u.rawInner().over(\"x\")",
         // The lower bound in the parameter itself makes it a subtype of the type of the value.
         "u.ofKnown().over(u.known())",
         // The parameter is a subtype of the lower bound, but no declared bound leads back to it.
@@ -1106,6 +1112,8 @@ fn a_lower_bound_makes_a_value_a_subtype() {
         ("u.marked().over(u.subOfMark())", "LRuns;"),
         ("u.markedTwin().over(u.twin())", "LRuns;"),
         ("u.markedListed().over(u.listed())", "LRuns;"),
+        // No conversion is needed for a class without type parameters of its own.
+        ("u.textInners().inners(\"x\")", "[LOuter$In;"),
         // The path starts from a type variable whose bound has the type variable.
         ("u.marked().over(u.selfBelow().get())", "LRuns;"),
         // The path is that of a type argument. The parameter names no type variable.
@@ -1318,6 +1326,15 @@ fn a_call_that_no_lower_bound_can_change_selects_a_method() {
         ("u.num().over(5)", NUMBER),
         ("u.num().over(runs)", OBJECT),
         ("u.num().arr(new Object[0])", OBJECT),
+        // The path leads to a raw inner class without type parameters of its own. No unchecked
+        // conversion starts there.
+        ("u.rawInner().over(\"x\")", OBJECT),
+        ("u.rawInnerArrays().inners(\"x\")", OBJECT),
+        // The array is a subtype of the raw bound, too, but its type arguments count.
+        (
+            "u.rawInnerAboveInteger().inners(u.innersOfInteger())",
+            OBJECT,
+        ),
         ("u.bothText().m(5)", NUMBER),
         // The declared bound is not below the parameter.
         ("u.num().prim(\"x\")", OBJECTS),

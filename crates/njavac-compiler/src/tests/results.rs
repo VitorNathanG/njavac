@@ -31,6 +31,8 @@ const TYPES: &str = "
     class Outer$Two : - L = <T:{O}>{O}LL<TT;>;
     class Outer$Flat
     class OfFlat : Outer$Flat
+    class OfTextFlat : Outer$Flat = LOuter<{S}>.Flat;
+    class SubFlat : OfTextFlat = <T::LL<{I}>;>LOfTextFlat;
     interface OneWay : - L = <T:{O}U:{O}>{O}LL<TT;>;
     class Ways : - L OneWay = <T:{O}U:{O}>{O}LL<TU;>;LOneWay<TT;TU;>;
     class SubBound : Free = <T::LL<{S}>;>LFree;
@@ -508,6 +510,8 @@ fn only_a_raw_result_converts_to_one_with_type_arguments() {
         ("LRows;", "LL<{S}>;", false),
         // A class without type parameters and a type with type arguments are not raw.
         ("LOfRaw;", "LL<{S}>;", false),
+        ("LOfFlat;", "LOuter<{S}>.Flat;", false),
+        ("[LOfTextFlat;", "[LOuter<{I}>.Flat;", false),
         ("[LSubRaw<{I}>;", "[LL<{S}>;", false),
         // No type arguments pass a raw supertype.
         ("LSubRaw;", "LL<{S}>;", false),
@@ -523,6 +527,8 @@ fn only_a_raw_result_converts_to_one_with_type_arguments() {
         ("LRows;", "LL<[{S}>;", true),
         ("LBound;", "LL<{S}>;", true),
         ("LOuter$Flat;", "LOuter<{S}>.Flat;", true),
+        // This result cannot convert, but a raw type with a bound gives no answer.
+        ("[LSubFlat;", "[LOuter<{I}>.Flat;", true),
     ] {
         let found = is_preferred(own, other, "u.any().r()");
         assert_eq!(found, expected, "{own} for {other}");

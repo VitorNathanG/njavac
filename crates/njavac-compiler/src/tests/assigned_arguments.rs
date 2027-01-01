@@ -45,6 +45,8 @@ const CLASSES: &str = "
       field integerArray [LList; = [LList<{I}>;
       field ofText LOuter$In; = LOuter<{S}>.In;
       field ofInteger LOuter$In; = LOuter<{I}>.In;
+      field ofTexts [LOuter$In; = [LOuter<{S}>.In;
+      field ofIntegers [LOuter$In; = [LOuter<{I}>.In;
       holder()LHolder; = ()LHolder<*>;
       anyNum()LNum; = ()LNum<*>;
       textNum()LNum; = ()LNum<-{S}>;
@@ -105,6 +107,7 @@ fn a_value_with_other_type_arguments_is_refused() {
     let (_root, library) = library();
     for code in [
         "u.strings = u.integers;",
+        "u.ofTexts = u.ofIntegers;",
         "u.integers = u.texts;",
         "u.chars = u.integers;",
         "u.strings = u.any;",

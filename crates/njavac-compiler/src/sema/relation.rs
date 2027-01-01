@@ -1243,10 +1243,83 @@ impl<'c, 'l> Question<'c, 'l> {
             return found.or(Relation::of_subtype(lower));
         }
         if !bounds.is_empty() {
-            return found;
+            return if bounds.len() > 1 && found.converts() == Ok(true) {
+                self.with_each_bound(found, bounds, to)
+            } else {
+                found
+            };
         }
         let found = self.of_types(from, to);
         found.unwrap_or(Relation::unknown(Unknown::ClassFile))
+    }
+
+    /// The relation `found` to `to`, to which one of `bounds` converts. No unchecked conversion
+    /// leads to an inner class without type parameters of its own (JLS 25 §5.1.9), but that from
+    /// its raw type is taken for one. This needs that no bound gives the enclosing class other type
+    /// arguments.
+    /// Outside `step_between`, whose stack frame repeats for nested bounds.
+    #[inline(never)]
+    fn with_each_bound(
+        &mut self,
+        found: Relation,
+        bounds: Vec<Result<Start, Unknown>>,
+        to: SourceType,
+    ) -> Relation {
+        let fits = self.fits_type_arguments(bounds, to);
+        let fits = fits.unwrap_or(Err(Unknown::ClassFile));
+        Relation {
+            converts: any_holds([found.is_subtype, fits]),
+            ..found
+        }
+    }
+
+    /// Whether each of the bounds `open` that has the class of `to` is raw there or has type
+    /// arguments that fit, if that is an inner class without type parameters of its own.
+    fn fits_type_arguments(
+        &mut self,
+        mut open: Vec<Result<Start, Unknown>>,
+        to: SourceType,
+    ) -> Result<Certain, LibraryError> {
+        let classes = self.classes;
+        let target = match erased(classes, to)? {
+            Ok(target) => target,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        let Some(class) = class_of(target) else {
+            return Ok(Ok(true));
+        };
+        if classes.is_generic(class)? || !classes.has_raw_type(class)? {
+            return Ok(Ok(true));
+        }
+        let mut all = Ok(true);
+        while let Some(bound) = open.pop() {
+            let bound = match bound.and_then(|it| take_work(&mut self.work).map(|()| it)) {
+                Ok(bound) => bound.ty,
+                Err(reason) => {
+                    all = all_hold([all, Err(reason)]);
+                    continue;
+                }
+            };
+            // Another type variable stands for its bounds.
+            let bounds = self.bounds_of(bound);
+            if !bounds.is_empty() {
+                open.extend(bounds);
+                continue;
+            }
+            let fits = match erased(classes, bound)? {
+                Ok(ty) if !is_reference_subtype(classes, ty, target)? => continue,
+                Ok(ty) => match class_of(ty) {
+                    // Between arrays, the types on the way to a raw one do not matter.
+                    Some(from) => self
+                        .of_classes(class_use(from, bound), class_use(class, to), true)?
+                        .converts(),
+                    None => Err(Unknown::Mismatch),
+                },
+                Err(reason) => Err(reason),
+            };
+            all = all_hold([all, fits]);
+        }
+        Ok(all)
     }
 
     /// Whether `ty` is a type variable, an array of one, or an intersection type.

@@ -224,15 +224,27 @@ pub(super) fn raw_array(classes: &ClassTable<'_>, target: SourceType) -> Option<
     Some(SourceType::with_dims(element, target.dims()))
 }
 
-/// The raw type of the class of `target`, if an unchecked conversion leads from there to `target`.
-/// That needs a class with type parameters of its own (JLS 25 §5.1.9).
-pub(super) fn raw_type(classes: &ClassTable<'_>, target: SourceType) -> Option<SourceType> {
-    let class = match target.element() {
-        (SourceElement::Class(class), 0) => class,
-        _ => return None,
+/// Whether an unchecked conversion can lead to `target`, or this is not known. It needs a class
+/// with type parameters of its own (JLS 25 §5.1.9). The conversion from the raw type of another
+/// inner class is none of these, so that no path through a lower bound leads to it.
+pub(super) fn can_end_unchecked(classes: &ClassTable<'_>, target: SourceType) -> bool {
+    target.has_arguments() && own_arguments(classes, target).is_none_or(|it| it)
+}
+
+/// Whether the class of `target`, or of its elements, has type arguments of its own there, if this
+/// is known.
+fn own_arguments(classes: &ClassTable<'_>, target: SourceType) -> Option<bool> {
+    let SourceElement::Class(class) = target.element().0 else {
+        return None;
     };
     let levels = classes.types().levels_of(class.arguments).ok()?;
     let length = class.class.internal_name(classes).len();
-    let is_generic = levels.iter().any(|it| it.name_length == length);
+    Some(levels.iter().any(|it| it.name_length == length))
+}
+
+/// The raw type of the class of `target`, if an unchecked conversion leads from there to `target`.
+/// That needs a class with type parameters of its own (JLS 25 §5.1.9).
+pub(super) fn raw_type(classes: &ClassTable<'_>, target: SourceType) -> Option<SourceType> {
+    let is_generic = !target.is_array() && own_arguments(classes, target) == Some(true);
     is_generic.then(|| target.with_arguments(TypeArguments::None))
 }

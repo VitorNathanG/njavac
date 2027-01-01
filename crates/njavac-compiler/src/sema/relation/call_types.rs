@@ -12,7 +12,7 @@ mod chain;
 use std::cell::OnceCell;
 use std::iter;
 
-use self::chain::{raw_array, raw_type};
+use self::chain::{can_end_unchecked, raw_array, raw_type};
 use super::{
     MAX_WORK, Paths, Question, Relation, Start, can_be_named, can_have_own_wildcard, captured_form,
     class_use, converts_unchecked, erased, has_lower_bound, has_variable_bound, known_class,
@@ -152,16 +152,10 @@ impl<'c, 'l> CallTypes<'c, 'l> {
         from: SourceType,
         to: UpperType,
     ) -> Result<Relation, LibraryError> {
-        if from.is_array() || to.is_array() {
-            // Left open for an array of a class without type parameters of its own, and for type
-            // arguments that are not known.
-            let can_convert =
-                to.is_array() && is_reference_subtype(self.classes, self.classes.upper(from), to)?;
-            return Ok(if can_convert {
-                Relation::with_open_conversion(Unknown::TypeArguments)
-            } else {
-                Relation::NO
-            });
+        // The relation without paths and `with_paths` have decided this for arrays.
+        let is_array = from.is_array() || to.is_array();
+        if is_array || !can_end_unchecked(self.classes, to.ty()) {
+            return Ok(Relation::NO);
         }
         let (mut pairs, start) = self.pairs_for(from);
         let is_written = UpperType::of(from).is_none_or(|it| it.intersection().is_some());
@@ -450,8 +444,9 @@ impl<'c, 'l> Search<'c, 'l> {
     }
 
     fn relation(mut self, to: SourceType) -> Relation {
+        let can_convert = can_end_unchecked(self.classes, to);
         // No chain of types without arrays leads to an array.
-        self.needs_chains = !to.is_array();
+        self.needs_chains = can_convert && !to.is_array();
         if self.follow(to, Use::Subtype, is_certain) {
             return Relation::SUBTYPE;
         }
@@ -473,7 +468,8 @@ impl<'c, 'l> Search<'c, 'l> {
                 if self.needs_chains {
                     self.add_to_chains(self.from, to, true);
                 }
-                open_if(can_be_subtype || self.has_array_before(to) || self.can_have_chain(to))
+                let can_follow = |it: &mut Self| it.has_array_before(to) || it.can_have_chain(to);
+                open_if(can_be_subtype || can_convert && can_follow(&mut self))
             },
         }
     }

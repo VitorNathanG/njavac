@@ -195,6 +195,14 @@ const CLASSES: &str = "
       in()LOuter$In; = ()LOuter<-TT;>.In<TT;>;
     class Outer$In = <U:{O}>{O}
     class Outer$Plain
+    class OfPlain : Outer$Plain = LOuter<{I}>.Plain;
+    class PlainPair = <A:{O}B:TA;>{O}
+      get()LOuter$Plain; = ()TB;
+      all()[LOuter$Plain; = ()[TB;
+    class MidPlain : Outer$Plain = <T:{O}>LOuter$Plain;
+    class PlainBox = <T:LOuter$Plain;>{O}
+      get()LOuter$Plain; = ()TT;
+      all()[LOuter$Plain; = ()[TT;
     interface GetOf = <T:{O}>{O}
       abstract m(){O} = ()TT;
     interface GetText
@@ -224,6 +232,18 @@ const CLASSES: &str = "
       numberArray()[Ljava/lang/Number;
       inners()[LOuter$In; = ()[LOuter<{I}>.In<{S}>;
       plains()[LOuter$Plain; = ()[LOuter<{I}>.Plain;
+      rawPlains()[LOuter$Plain;
+      belowPlains()[LOfPlain;
+      plainBox()LPlainBox; = ()LPlainBox<*>;
+      plainBoxOfLeft()LPlainBox; = ()LPlainBox<+LLeft;>;
+      midPlain()LMidPlain; = ()LMidPlain<{I}>;
+      midPlains()[LMidPlain; = ()[LMidPlain<{I}>;
+      gonePlainBox()LPlainBox; = ()LPlainBox<+LOuter<+LGone;>.Plain;>;
+      midPlainBox()LPlainBox; = ()LPlainBox<+LMidPlain<{I}>;>;
+      plainPair()LPlainPair; = ()LPlainPair<*+LOuter$Plain;>;
+      wildPlainBox()LPlainBox; = ()LPlainBox<+LOuter<*>.Plain;>;
+      integerPlainPair()LPlainPair; = ()LPlainPair<+LOuter<{I}>.Plain;+LOuter$Plain;>;
+      integerPlainBox()LPlainBox; = ()LPlainBox<+LOuter<{I}>.Plain;>;
       fixed()LFixed; = ()LFixed<*>;
       colls()LColls; = ()LColls<*>;
       itself()LSelf; = ()LSelf<*>;
@@ -482,14 +502,57 @@ fn a_value_has_the_bounds_of_its_type_variable() {
         ("u.all()", "[[LList<{I}>;", No),
         ("u.integerArray()", "[Ljava/lang/Comparable<{S}>;", Yes),
         ("u.numberArray()", "[Ljava/lang/Comparable<{S}>;", No),
-        // The unchecked conversion does not need the type arguments of the enclosing class, but the
-        // class itself has to have type parameters.
+        // An array of a class with type parameters of its own converts through the array of the raw
+        // type, so the type arguments of the enclosing class do not matter. If the class has none
+        // of its own, they have to fit, unless the array is raw.
         ("u.inners()", "[LOuter<Ljava/lang/Number;>.In<{S}>;", Yes),
+        ("u.plains()", "[LOuter<Ljava/lang/Number;>.Plain;", No),
+        ("u.belowPlains()", "[LOuter<Ljava/lang/Number;>.Plain;", No),
+        ("u.rawPlains()", "[LOuter<{I}>.Plain;", Yes),
+        // A chain has no two types with type arguments of which neither is a subtype of the other.
+        ("u.midPlain()", "LOuter<{I}>.Plain;", No),
+        ("u.midPlains()", "[LOuter<{I}>.Plain;", Yes),
         (
-            "u.plains()",
-            "[LOuter<Ljava/lang/Number;>.Plain;",
-            Refused(TYPE_ARGUMENT),
+            "u.plainBox().get()",
+            "LOuter<Ljava/lang/Number;>.Plain;",
+            Yes,
         ),
+        (
+            "u.plainBoxOfLeft().get()",
+            "LOuter<Ljava/lang/Number;>.Plain;",
+            Yes,
+        ),
+        (
+            "u.plainPair().get()",
+            "LOuter<Ljava/lang/Number;>.Plain;",
+            Yes,
+        ),
+        // For the value of a type variable, the chain can begin with the raw bound.
+        ("u.midPlainBox().get()", "LOuter<{I}>.Plain;", Yes),
+        ("u.midPlainBox().all()", "[LOuter<{I}>.Plain;", Yes),
+        // A bound that gives the enclosing class other type arguments counts beside the raw one.
+        (
+            "u.gonePlainBox().get()",
+            "LOuter<+LCmp<*>;>.Plain;",
+            Refused(CLASS_FILE),
+        ),
+        ("u.wildPlainBox().get()", "LOuter<{I}>.Plain;", No),
+        (
+            "u.integerPlainPair().get()",
+            "LOuter<Ljava/lang/Number;>.Plain;",
+            No,
+        ),
+        (
+            "u.integerPlainBox().get()",
+            "LOuter<Ljava/lang/Number;>.Plain;",
+            No,
+        ),
+        (
+            "u.integerPlainBox().all()",
+            "[LOuter<Ljava/lang/Number;>.Plain;",
+            No,
+        ),
+        ("u.integerPlainBox().get()", "LOuter<{I}>.Plain;", Yes),
         ("u.things().get()", "LLeft;", Yes),
         ("u.things().get()", "LThing;", Yes),
         ("u.both().get()", "LRight;", Yes),
