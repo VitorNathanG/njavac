@@ -83,6 +83,9 @@ pub(crate) struct ClassFileRecord {
     pub(crate) top_level: Option<String>,
     /// The permitted direct subclasses and subinterfaces. Only a sealed one has any.
     pub(crate) permitted: Vec<String>,
+    /// The names in the declarations of a class on the class path that have the form of one of a
+    /// local or anonymous class, or of one inside it (JLS 25 §13.1).
+    pub(super) local_names: Vec<String>,
     pub(crate) preview: bool,
 }
 
@@ -355,8 +358,44 @@ impl ClassFileRecord {
             inner_classes: Vec::new(),
             top_level: None,
             permitted: Vec::new(),
+            local_names: Vec::new(),
             preview: false,
         }
+    }
+
+    /// The names of classes that the declarations of the class and of its members have.
+    fn names_in_declarations(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self.superclass.iter().map(String::as_str).collect();
+        names.extend(self.interfaces.iter().map(String::as_str));
+        names.extend(self.permitted.iter().map(String::as_str));
+        let entries = self.inner_classes.iter();
+        names.extend(entries.filter_map(|it| it.outer.as_deref()));
+        if let Some(signature) = &self.signature {
+            let parameters = signature.parameters.iter();
+            let bounds = parameters.flat_map(|it| &it.bounds);
+            bounds.for_each(|it| it.add_names(&mut names));
+            let arguments = signature.supertypes.iter().flatten();
+            arguments.for_each(|it| it.add_names(&mut names));
+        }
+        let methods = || self.methods().iter().chain(&self.synthetic_methods);
+        for method in methods() {
+            names.extend(method.exceptions.iter().map(|it| it.class.as_str()));
+            let parameters = method.signature.type_parameters.iter();
+            let bounds = parameters.flat_map(|it| &it.bounds);
+            bounds.for_each(|it| it.add_names(&mut names));
+        }
+        let signatures = methods().map(|it| &it.signature);
+        let of_methods = signatures.flat_map(|it| it.parameters.iter().chain(&it.result));
+        let fields = self.fields().iter().chain(&self.synthetic_fields);
+        for ty in fields.map(|it| &it.ty).chain(of_methods) {
+            if let Element::Class(name) = &ty.erased.element {
+                names.push(name);
+            }
+            if let Some(generic) = &ty.generic {
+                generic.add_names(&mut names);
+            }
+        }
+        names
     }
 
     fn members(&self) -> &DeclaredMembers {
@@ -458,6 +497,7 @@ impl ClassFileRecord {
             inner_classes: nesting.inner_classes,
             top_level: Some(nesting.top_level),
             permitted: Vec::new(),
+            local_names: Vec::new(),
             preview: false,
         }
     }
@@ -873,6 +913,7 @@ pub(super) fn read_class(file: &[u8], origin: Origin) -> Decoded<ClassFileRecord
         inner_classes: Vec::new(),
         top_level: None,
         permitted: Vec::new(),
+        local_names: Vec::new(),
         preview: false,
     };
     attributes(&mut reader, &pool, |name, content| {
@@ -915,7 +956,18 @@ pub(super) fn read_class(file: &[u8], origin: Origin) -> Decoded<ClassFileRecord
         }
     }
     class.set_members(fields, methods);
+    if origin == Origin::ClassPath {
+        let names = class.names_in_declarations().into_iter();
+        class.local_names = names.filter(|it| is_local(it)).map(str::to_owned).collect();
+    }
     Ok(class)
+}
+
+/// Whether the binary name has the form of one of a local or anonymous class, or of one inside it
+/// (JLS 25 §13.1). Other classes can have such a name, too.
+fn is_local(name: &str) -> bool {
+    let mut nested = name.split('$').skip(1);
+    nested.any(|it| it.starts_with(|first: char| first.is_ascii_digit()))
 }
 
 fn read_field<'a>(reader: &mut Reader<'a>, pool: &Pool<'a>) -> Decoded<FieldRecord> {

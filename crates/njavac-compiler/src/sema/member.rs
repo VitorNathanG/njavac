@@ -84,9 +84,8 @@ pub(super) struct FoundMethod<'a> {
 /// Where the types of a method as a member come from.
 #[derive(Clone, Copy)]
 enum TypeSource<'a> {
-    /// The declaration in the source. The names in its record cannot replace it, because a name is
-    /// read as one of a class file, which means no local class. The types do not depend on the
-    /// receiver, because no class of the source has type parameters.
+    /// The declaration in the source. The types do not depend on the receiver, because no class of
+    /// the source has type parameters.
     Header(&'a MethodHeader),
     /// The record of a class file, as the type in which the method was found sees it.
     Record(MemberView<'a>),

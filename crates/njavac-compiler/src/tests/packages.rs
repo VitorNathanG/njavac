@@ -174,11 +174,15 @@ fn packages_and_classes_do_not_clash() {
         "package `java.util` is already a package of the JDK",
         &["package ¦java.util;"],
     )]);
-    // Neither is visible outside its module.
-    for package in ["logging.internal", "request", "java", "java.util.none"] {
+    refuse(&[(
+        UnsupportedSemantic,
+        "a class in the package `logging.internal` of the JDK is unsupported",
+        &["package ¦logging.internal; class X {}"],
+    )]);
+    for package in ["request", "java", "java.util.none"] {
         accept(&format!("package {package}; class X {{}}"));
     }
-    // The class of the source hides the one of the JDK.
+    // The module with this package is not resolved. The class of the source hides the one there.
     let units = compile(&[
         (
             "A.java",

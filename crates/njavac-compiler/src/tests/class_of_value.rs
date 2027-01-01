@@ -30,6 +30,7 @@ const CLASSES: &str = "
       static getClass()Ljava/lang/Class; = ()Ljava/lang/Class<LPlain;>;
     class Use
       field ofLists Ljava/lang/Class; = Ljava/lang/Class<+LList<{S}>;>;
+      field ofLeft Ljava/lang/Class; = Ljava/lang/Class<+LLeft;>;
       list()LList; = ()LList<{S}>;
       wild()LHeld; = ()LHeld<+LPlain;>;
       above()LHeld; = ()LHeld<-LPlain;>;
@@ -113,6 +114,15 @@ fn uses_that_need_another_or_an_unknown_type_argument_are_refused() {
     for (code, expected) in [
         // The type argument is erased.
         ("u.ofLists = u.list().getClass();", SemanticError),
+        // The supertypes of a local class count as those of any other class.
+        (
+            "class Own extends Plain { } u.ofLeft = Own.class;",
+            SemanticError,
+        ),
+        (
+            "class Own extends Plain { } u.ofLeft = new Own().getClass();",
+            SemanticError,
+        ),
         // The class itself is searched, and not its superclass.
         ("Object x = getClass() == Right.class;", SemanticError),
         // The erasure is the leftmost bound or the intersection type (JLS 25 §4.6).

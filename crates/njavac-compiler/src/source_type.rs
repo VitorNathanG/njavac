@@ -8,7 +8,7 @@ use std::num::NonZeroU8;
 use std::sync::Arc;
 
 use self::arguments::Facts;
-use crate::fxhash::FxHashMap;
+use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::primitive::PrimitiveType;
 
 pub(crate) use self::arguments::{
@@ -264,6 +264,8 @@ impl<T> Blocks<T> {
 pub(crate) struct TypeTable {
     source_names: Vec<Arc<str>>,
     source_classes: FxHashMap<Arc<str>, ClassId>,
+    /// The local and anonymous classes of the source, and those in them.
+    classes_in_local: FxHashSet<ClassId>,
     library_names: Blocks<Arc<str>>,
     library_classes: RefCell<FxHashMap<Arc<str>, LibraryClassId>>,
     library_count: Cell<u16>,
@@ -360,19 +362,34 @@ fn is_selection_before(capture: &Capture, number: u32) -> bool {
 
 impl TypeTable {
     /// The identifier of a new source class, of which there can be 65,536.
-    pub(crate) fn add_source_class(&mut self, name: &str) -> ClassId {
+    /// `is_in_local` tells whether it is a local or anonymous class, or in one.
+    pub(crate) fn add_source_class(&mut self, name: &str, is_in_local: bool) -> ClassId {
         let index = u16::try_from(self.source_names.len());
         let id = ClassId::new(index.expect("the table has a place for the class"));
         let name: Arc<str> = name.into();
         self.source_names.push(Arc::clone(&name));
         let known = self.source_classes.insert(name, id);
         assert!(known.is_none(), "each source class is added once");
+        if is_in_local {
+            self.classes_in_local.insert(id);
+        }
         id
     }
 
     /// The source class with the name `name`.
     pub(crate) fn source_class(&self, name: &str) -> Option<ClassId> {
         self.source_classes.get(name).copied()
+    }
+
+    /// Whether the source class is a local or anonymous one, or in one.
+    pub(crate) fn is_in_local(&self, class: ClassId) -> bool {
+        self.classes_in_local.contains(&class)
+    }
+
+    /// Whether `name` is the name of such a class.
+    pub(crate) fn is_named_in_local(&self, name: &str) -> bool {
+        self.source_class(name)
+            .is_some_and(|it| self.is_in_local(it))
     }
 
     /// The source class that was added as the one at `position`.

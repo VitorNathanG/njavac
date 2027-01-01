@@ -68,7 +68,6 @@ fn classes() -> Root {
         sub("p/Failed", "Ljava/lang/RuntimeException;"),
         sub("p/Source", "Lapp/Own;"),
         sub("p/OfHidden", "Lp/Hidden;"),
-        sub("p/OfLocal", "LX$1Own;"),
         sub("p/OfShown", "Lp/Shown;"),
         sub("p/OfText", "Lp/Base<Ljava/lang/String;>;"),
         // The type parameter is an argument of another type.
@@ -427,8 +426,6 @@ fn members_without_a_known_type_are_refused() {
         mismatch,
         &["p.Outside o) { o.¦get();", "p.Values x) { x.bound.¦get();"],
     );
-    let local = "class X { void f(p.OfLocal o) { class Own {} o.¦get(); } }";
-    refuse(&library, &[(UnsupportedSemantic, mismatch, &[local])]);
     refused(
         "a value of the inaccessible type `p.Hidden` is unsupported here",
         &[

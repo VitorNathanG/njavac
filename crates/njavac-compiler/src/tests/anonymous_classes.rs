@@ -890,9 +890,8 @@ fn the_first_error_that_the_analysis_reaches_counts() {
     );
 }
 
-/// Before the analysis reaches the expression, the supertypes of its class are not known.
 #[test]
-fn a_class_file_names_a_class_after_a_qualified_new() {
+fn a_class_file_does_not_name_a_class_after_a_qualified_new() {
     let root = Root::with(&[
         ClassSpec::new(PUBLIC, "W")
             .method(PUBLIC | STATIC, "run", "()V")
@@ -903,23 +902,29 @@ fn a_class_file_names_a_class_after_a_qualified_new() {
     ]);
     let library = root.library(&["d"]);
     let class = "class In {} Object f(A a) { return a.new In() { class Own extends RuntimeException {} }; }";
-    let reason = "a class file names A$1$Own, a local class of the source whose supertypes are not known yet";
-    for program in [
-        format!("class A {{ void g() {{ W.run(); }} {class} }}"),
-        format!(
-            "interface I {{ RuntimeException m(); }} class S extends R implements I {{}} class A {{ {class} }}"
+    for (program, user) in [
+        (
+            format!("class A {{ void g() {{ W.run(); }} {class} }}"),
+            "W",
+        ),
+        (
+            format!("class A {{ {class} void g() {{ W.run(); }} }}"),
+            "W",
+        ),
+        (
+            format!(
+                "interface I {{ RuntimeException m(); }} class S extends R implements I {{}} class A {{ {class} }}"
+            ),
+            "R",
         ),
     ] {
+        let reason = format!("{user}: the class file names A$1$Own, a local class of the source");
         assert_eq!(library_failure(&library, &program).1, reason, "{program}");
     }
-    accept(
-        &library,
-        &format!("class A {{ {class} void g() {{ W.run(); }} }}"),
-    );
 }
 
 #[test]
-fn a_class_file_does_not_extend_a_local_class_of_the_source() {
+fn a_class_file_does_not_name_a_local_class_of_the_source() {
     let root = Root::with(&[
         ClassSpec::new(PUBLIC, "X")
             .method(PUBLIC, "<init>", "()V")
@@ -934,7 +939,7 @@ fn a_class_file_does_not_extend_a_local_class_of_the_source() {
     ]);
     let library = root.library(&["d"]);
     let qualified = "class In {} static int h() { return 1; } Object f(A a) { return a.new In() { int x = h(); }; }";
-    let first = "X: the supertype A$1 is a local class of the source";
+    let first = "X: the class file names A$1, a local class of the source";
     for (members, user, reason) in [
         (qualified, "class B extends X {}", first),
         (qualified, "class B extends Y {}", first),
@@ -947,20 +952,17 @@ fn a_class_file_does_not_extend_a_local_class_of_the_source() {
         (
             "void f() { class L { class M {} } }",
             "class B extends Z {}",
-            "Z: the supertype A$1L$M is a local class of the source",
+            "Z: the class file names A$1L$M, a local class of the source",
+        ),
+        (
+            "Object f = new Object() {}; Object g(W w) { return w; }",
+            "",
+            "W: the class file names A$1, a local class of the source",
         ),
     ] {
         let program = format!("class A {{ {members} }} {user}");
         assert_eq!(library_failure(&library, &program).1, reason, "{program}");
     }
-    refuse(
-        &library,
-        &[(
-            UnsupportedSemantic,
-            "a mismatch in the class files in the type of field `f` is unsupported",
-            &["class A { Object f = new Object() {}; Object g(W w) { return w.¦f; } }"],
-        )],
-    );
     // The first class that `W$X` names as an outer one is `A$1`.
     let nested = PUBLIC | STATIC;
     let root = Root::with(&[
@@ -973,11 +975,55 @@ fn a_class_file_does_not_extend_a_local_class_of_the_source() {
             .inner(nested, "W", Some("A$1"), Some("W")),
     ]);
     let program = "class A { class In {} Object f(A a) { return a.new In() { int x = hashCode(); void g() {} }; } } class Z extends W.X {}";
-    let classes = accept(&root.library(&["d"]), program);
-    let anonymous = class(&classes, "A$1");
-    assert_eq!(anonymous.super_class, "A$In");
-    assert_eq!(anonymous.fields.len(), 1);
-    method(anonymous, "g", "()V");
+    let reason = "W$X: the class file names A$1, a local class of the source";
+    assert_eq!(library_failure(&root.library(&["d"]), program).1, reason);
     // The class file is no part of the program.
     accept(&library, &format!("class A {{ {qualified} }}"));
+}
+
+/// Each place of a declaration can have the name of a class.
+#[test]
+fn a_class_file_names_no_local_class_in_any_declaration() {
+    let interface = PUBLIC | INTERFACE | ABSTRACT;
+    let object = "Ljava/lang/Object;";
+    let list = "Ljava/util/List;";
+    let named = || ClassSpec::new(interface, "N");
+    let method = |result: &str| named().method(PUBLIC | ABSTRACT, "m", result);
+    for class in [
+        named().implements(&["A$1L"]),
+        named().permits(&["A$1L"]),
+        named().signed(&format!("<T:LA$1L;>{object}")),
+        named()
+            .implements(&["java/util/List"])
+            .signed(&format!("{object}Ljava/util/List<LA$1L;>;")),
+        named().field(PUBLIC | STATIC | FINAL, "f", "[LA$1L;"),
+        named()
+            .field(PUBLIC | STATIC | FINAL, "f", list)
+            .signed("Ljava/util/List<-[LA$1L;>;"),
+        method("()LA$1L;"),
+        method("(LA$1L;)V"),
+        method("()V").throws(&["A$1L"]),
+        method(&format!("({list})V")).signed("(Ljava/util/List<+LA$1L;>;)V"),
+        method("()V").signed("<T:LA$1L;>()V"),
+        named().method(PUBLIC | SYNTHETIC | ABSTRACT, "m", "()LA$1L;"),
+        named().field(PUBLIC | STATIC | FINAL | SYNTHETIC, "f", "LA$1L;"),
+        method("()LA$1L$M;"),
+    ] {
+        let root = Root::with(&[class]);
+        let library = root.library(&["d"]);
+        let user = "int g(N n) { return n.hashCode(); }";
+        let program = format!("class A {{ void f() {{ class L {{ class M {{ }} }} }} {user} }}");
+        let reason = library_failure(&library, &program).1;
+        assert!(
+            reason.starts_with("N: the class file names A$1L"),
+            "{reason}"
+        );
+    }
+    // Another class of the source can have a name of this form.
+    let root = Root::with(&[method("()LA$1L;")]);
+    let library = root.library(&["d"]);
+    accept(
+        &library,
+        "class A { A$1L g(N n) { return n.m(); } } class A$1L { }",
+    );
 }

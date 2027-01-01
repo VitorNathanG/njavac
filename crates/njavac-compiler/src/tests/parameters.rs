@@ -77,7 +77,6 @@ const CLASSES: &str = "
       holder()LHolder; = ()LHolder<+{S}>;
       typed()LHolder; = ()LHolder<{S}>;
       large()LLarge; = ()LLarge<{S}>;
-      local()LList; = ()LList<LX$1Own;>;
       number()LNum; = ()LNum<*>;
       loop()LLoop; = ()LLoop<*>;
     class Take
@@ -111,10 +110,10 @@ const CLASSES: &str = "
       static loop(LLoop;)V = (LLoop<+Ljava/lang/Comparable<-LLoop<*>;>;>;)V
       static loops(LList;)V = (LList<+LLoop<*>;>;)V
       static loops(LColl;)V = (LColl<+LLoop<+Ljava/lang/Comparable<-LLoop<*>;>;>;>;)V
-      static localFirst(LX$1Own;)V
-      static localFirst({O})V = <T:{O}>(TT;)V
+      static misfitFirst(LList;)V = (LList<{S}{S}>;)V
+      static misfitFirst({O})V = <T:{O}>(TT;)V
       static genericFirst({O})V = <T:{O}>(TT;)V
-      static genericFirst(LX$1Own;)V";
+      static genericFirst(LList;)V = (LList<{S}{S}>;)V";
 
 const PROGRAM: &str = "class X {
     static void o(Object x) { } static void o(String x) { }
@@ -246,11 +245,10 @@ fn other_type_arguments_are_refused() {
             UnsupportedSemantic,
             type_argument,
         ),
-        // The supertypes of a local class are not compared with a type argument of a class file.
         (
             "class Own { } Take.mix(Own.class, u.strings());",
-            UnsupportedSemantic,
-            mismatch,
+            SemanticError,
+            no_method,
         ),
         // An unchecked conversion makes no method more specific.
         ("Take.two(raw);", SemanticError, is_ambiguous),
@@ -297,27 +295,13 @@ fn other_type_arguments_are_refused() {
             UnsupportedSemantic,
             type_argument,
         ),
-        // The class file does not mean the local class.
-        (
-            "class Own implements Mark { } Take.marks(u.local());",
-            UnsupportedSemantic,
-            mismatch,
-        ),
         // The bound of the type parameter repeats the question, so no chain of supertypes ends.
         ("Take.loop(u.loop());", SemanticError, no_method),
         // For the same reason, neither parameter type is more specific.
         ("Take.loops(null);", SemanticError, "is ambiguous"),
         // Neither method has parameter types, and the first one counts.
-        (
-            "class Own { } Take.localFirst(u.any());",
-            UnsupportedSemantic,
-            mismatch,
-        ),
-        (
-            "class Own { } Take.genericFirst(u.any());",
-            UnsupportedSemantic,
-            generic,
-        ),
+        ("Take.misfitFirst(u.any());", UnsupportedSemantic, mismatch),
+        ("Take.genericFirst(u.any());", UnsupportedSemantic, generic),
     ] {
         let (found, message) = refusal(&library, &format!("{PROGRAM} {body} }} }}"));
         assert_eq!(found, code, "{body}: {message}");

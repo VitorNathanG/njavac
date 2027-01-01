@@ -409,7 +409,7 @@ impl Headers<'_> {
         let name = class.internal_name(self.classes);
         let record = match record_of(name) {
             Some(record) => record,
-            None => library.require(name)?,
+            None => library.require_beside(self.classes.types(), name)?,
         };
         let supertypes = |source: SourceClasses<'_>| library.supertypes(&record, source);
         Ok(self.classes.with_records(&record_of, supertypes)?)
@@ -450,12 +450,7 @@ impl Headers<'_> {
         let enclosing = std::iter::successors(outer_of(&record.name), |name| outer_of(name));
         // A damaged file can have a cycle of entries.
         for outer in enclosing.take(entries.len()) {
-            let outer = self.classes.class_type(outer)?;
-            // A class file does not mean a local class.
-            let source = outer.as_source();
-            if !source.is_some_and(|it| self.classes.is_in_local(it)) {
-                self.add_dependencies(class, outer)?;
-            }
+            self.add_dependencies(class, self.classes.class_type(outer)?)?;
         }
         Ok(())
     }
@@ -475,21 +470,15 @@ impl Headers<'_> {
         let library = self.classes.library().library();
         let mut known: FxHashSet<String> = FxHashSet::default();
         known.insert(JAVA_LANG_OBJECT.to_owned());
-        let named_by = |record: &ClassFileRecord| -> Vec<(String, String)> {
-            let names = direct_supertypes(record);
-            names
-                .map(|it| (record.name.clone(), it.to_owned()))
-                .collect()
+        let named_by = |record: &ClassFileRecord| -> Vec<String> {
+            direct_supertypes(record).map(str::to_owned).collect()
         };
         let mut open = named_by(record);
-        while let Some((subtype, name)) = open.pop() {
+        while let Some(name) = open.pop() {
             if let Some(class) = self.classes.find(&name) {
-                if self.classes.is_in_local(class) {
-                    return Err(library.local_supertype(&subtype, &name));
-                }
                 found.push(class);
             } else if known.insert(name.clone()) {
-                let record = library.require(&name)?;
+                let record = library.require_beside(self.classes.types(), &name)?;
                 if record.origin != Origin::Jdk {
                     open.extend(named_by(&record));
                 }

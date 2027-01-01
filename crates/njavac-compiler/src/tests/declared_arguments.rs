@@ -1,7 +1,7 @@
 //! Type arguments that class files name in signatures, where only their names or their number count
 //! (JLS 25 §4.5).
 
-use super::class_path::{compile, library_failure, references};
+use super::class_path::{library_failure, references};
 use super::library_members::refusal;
 use crate::diagnostic::DiagnosticCode::{SemanticError, UnsupportedSemantic};
 use crate::library::Library;
@@ -23,25 +23,20 @@ const CLASSES: &str = "
       abstract take({O})V
       abstract twice(LMap;)V = (LMap<TT;TT;>;)V
       abstract twice({O})V
+    class Deep : - Map = <X:{O}>{O}LMap<LMap<-LDeep<LDeep<TX;>;>;-LDeep<LDeep<TX;>;>;>;LMap<-LDeep<LDeep<TX;>;>;-LDeep<LDeep<TX;>;>;>;>;
     interface Throws = <E:Ljava/lang/Exception;>{O}
       abstract run()V throws java/lang/Exception = ()V^TE;
-    class Base
-      m()LX$1Own;
-    class Deep : - Map = <X:{O}>{O}LMap<LMap<-LDeep<LDeep<TX;>;>;-LDeep<LDeep<TX;>;>;>;LMap<-LDeep<LDeep<TX;>;>;-LDeep<LDeep<TX;>;>;>;>;
     class Use
-      local()LList; = ()LList<LX$1Own;>;
+      thrown()LThrows; = ()LThrows<LOwnException;>;
       lost()LList; = ()LList<Lgone/C;>;
       hidden()LList; = ()LList<Llogging/internal/Other;>;
       field damaged LList; = LList<Lgone/C<{S}>;>;
       nested()LList; = ()LList<LList<-{S}>;>;
       g()LG; = ()LG<{S}>;
       ints()LG; = ()LG<[I>;
-      thrown()LThrows; = ()LThrows<LX$1Own;>;
-      inner()LThrows; = ()LThrows<LX$1$Own;>;
       deepFirst()LMap; = ()LMap<LDeep<{S}>;{I}>;
       deepLast()LMap; = ()LMap<{I}LDeep<{S}>;>;
     class Take
-      static own(LList;)V = (LList<LX$1Own;>;)V
       static lost(LList;)V = (LList<Lgone/C;>;)V
       static hidden(LList;)V = (LList<Llogging/internal/Other;>;)V
       static objects(LList;)V = (LList<{O}>;)V
@@ -99,8 +94,6 @@ fn refuse(library: &Library, code: &str, reason: &str) {
 fn equal_names_need_no_class() {
     let (_root, library) = library("");
     for code in [
-        // The name of a local class, which a class file cannot mean.
-        "class Own { } Take.own(u.local());",
         "Take.lost(u.lost());",
         "Take.any(u.lost());",
         // A class of the JDK that is not exported.
@@ -368,46 +361,23 @@ fn a_comparison_has_4096_steps() {
     }
 }
 
-/// Only the names of exceptions are compared, so the local class counts here.
+/// A class file can name a class of the source that is no local one.
 #[test]
-fn a_local_class_with_the_name_from_a_class_file_is_thrown() {
+fn a_source_class_from_a_class_file_is_thrown() {
     let (_root, library) = library("");
-    let code = "class Own extends Exception { } try { u.thrown().run(); } catch (Own e) { }";
-    select(&library, code, "()V");
-}
-
-/// The supertypes of `Own` are known only after the expression around it.
-#[test]
-fn a_class_after_a_qualified_new_with_the_name_from_a_class_file_is_thrown() {
-    let (_root, library) = library("");
-    let own = "Object g() { return this.new In() { class Own extends RuntimeException { } }; }";
-    let class = |members: &str| format!("class X {{ class In {{ }} {members} }}");
-    let call = "void f(Use u) { u.inner().run(); }";
-    let caught = "void f(Use u) { try { u.inner().run(); } catch (Exception e) { } }";
-    let (code, message) = refusal(&library, &class(&format!("{call} {own}")));
-    assert_eq!(code, UnsupportedSemantic, "{message}");
+    let body = "try { u.thrown().run(); } catch (OwnException e) { }";
+    let source = |flow: &str| {
+        format!(
+            "{} class OwnException extends Exception {{ }}",
+            in_method(flow)
+        )
+    };
+    references(&library, &source(body));
+    let other = body.replace("OwnException e", "RuntimeException e");
+    let (code, message) = refusal(&library, &source(&other));
+    assert_eq!(code, SemanticError, "{message}");
     assert!(
-        message.contains("an exception of an unknown type"),
+        message.contains("unreported checked exception"),
         "{message}"
     );
-    for members in [format!("{caught} {own}"), format!("{own} {call}")] {
-        let accepted = compile(&library, &[&class(&members)]);
-        assert!(accepted.is_ok(), "{members}: {accepted:?}");
-    }
-}
-
-/// Only the names of equal results are compared, so the local class counts here.
-#[test]
-fn a_local_class_with_the_name_from_a_class_file_is_the_result() {
-    let (_root, library) = library("");
-    let class = |result: &str| {
-        in_method(&format!(
-            "class Own {{ }} class D extends Base {{ public {result} m() {{ return null; }} }}"
-        ))
-    };
-    let accepted = compile(&library, &[&class("Own")]);
-    assert!(accepted.is_ok(), "{accepted:?}");
-    let (code, message) = refusal(&library, &class("Object"));
-    assert_eq!(code, SemanticError, "{message}");
-    assert!(message.contains("has another result than"), "{message}");
 }

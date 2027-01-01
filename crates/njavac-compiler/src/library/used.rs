@@ -46,7 +46,7 @@ impl<'l> UsedClasses<'l> {
         {
             return Ok(Some(id));
         }
-        let Some(record) = self.library.find(name)? else {
+        let Some(record) = self.library.find_beside(types, name)? else {
             return Ok(None);
         };
         let id = types.library_class(&record.name);

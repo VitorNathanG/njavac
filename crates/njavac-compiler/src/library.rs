@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use class_path::{ClassPath, FoundClass};
 use image::Image;
 
-use crate::source_type::JAVA_LANG_OBJECT;
+use crate::source_type::{JAVA_LANG_OBJECT, TypeTable};
 
 pub(crate) use access::{Access, Body, MemberClass, Selection};
 pub(crate) use class_file::{
@@ -178,7 +178,8 @@ impl Opened {
         let Some((package, base)) = name.rsplit_once('/') else {
             return Ok(None);
         };
-        let Some(module) = self.module_of(package)? else {
+        // A program has the classes of the modules that are resolved without a request.
+        let Some(module) = self.module_of(package)?.filter(|it| it.visible.is_some()) else {
             return Ok(None);
         };
         let Some(bytes) = self.image.class_file(&module.name, package, base)? else {
@@ -254,23 +255,41 @@ impl Library {
         }
     }
 
-    /// The error of a class file that has the name of a local or anonymous source class, or of
-    /// one inside it, as its supertype. It means another class with that name.
-    pub(crate) fn local_supertype(&self, class: &str, supertype: &str) -> LibraryError {
-        let reason = format!("{class}: the supertype {supertype} is a local class of the source");
-        self.error_of(class, reason)
+    /// The class with the binary name `name`, with slashes, or `None` if the library has no such
+    /// class, for a compilation that has the classes in `types`.
+    ///
+    /// A name in a class file never means a local or anonymous class of the source, or one in it,
+    /// whose scope is a block (JLS 25 §6.3). A class file that has such a name in a declaration is
+    /// an error, so that each other function can take a name from a class file for the source class
+    /// that has it.
+    pub(crate) fn find_beside(
+        &self,
+        types: &TypeTable,
+        name: &str,
+    ) -> Result<Option<Arc<ClassFileRecord>>, LibraryError> {
+        let found = self.find(name)?;
+        let mut names = found.iter().flat_map(|it| &it.local_names);
+        match names.find(|it| types.is_named_in_local(it)) {
+            Some(local) => {
+                let reason =
+                    format!("{name}: the class file names {local}, a local class of the source");
+                Err(self.error_of(name, reason))
+            }
+            None => Ok(found),
+        }
     }
 
-    /// The error of a class file that names a class of the source in the body of an anonymous class
-    /// whose superclass is not known yet, or this class itself.
-    pub(crate) fn unknown_local_class(&self, name: &str) -> LibraryError {
-        self.error(format!(
-            "a class file names {name}, a local class of the source whose supertypes are not known yet"
-        ))
+    /// `find_beside` for a class that another class names, so that its absence is a failure.
+    pub(crate) fn require_beside(
+        &self,
+        types: &TypeTable,
+        name: &str,
+    ) -> Result<Arc<ClassFileRecord>, LibraryError> {
+        self.find_beside(types, name)?
+            .ok_or_else(|| self.missing_class(name))
     }
 
-    /// The class with the binary name `name`, with slashes, or `None` if the library
-    /// has no such class.
+    /// The class with the binary name `name`, whatever a compilation declares.
     pub(crate) fn find(&self, name: &str) -> Result<Option<Arc<ClassFileRecord>>, LibraryError> {
         self.classes.get(name, || {
             if let Some(found) = self.on_class_path(name)? {
@@ -393,7 +412,7 @@ impl Library {
         ty: &GenericType,
         source: SourceClasses<'_>,
     ) -> Result<bool, LibraryError> {
-        hierarchy::has_fitting_arguments(self, source, Origin::ClassPath, ty)
+        hierarchy::has_fitting_arguments(self, source, ty)
     }
 
     /// Whether an inner class is a member of a class with type parameters, directly or through

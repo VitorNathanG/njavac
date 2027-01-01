@@ -440,7 +440,6 @@ impl<'l> ClassTable<'l> {
             table: &self.types,
             record_of,
             nested: &|name| Some(self.nested_source_class(self.find(name)?)),
-            is_in_local: &|name| self.find(name).is_some_and(|it| self.is_in_local(it)),
         })
     }
 
@@ -453,7 +452,6 @@ impl<'l> ClassTable<'l> {
             // Their class files need not be read.
             ClassType::Object | ClassType::String => NestedClass {
                 name: class.internal_name(self),
-                origin: Origin::Jdk,
                 parameters: &[],
                 enclosing_instance: None,
             },
@@ -466,7 +464,6 @@ impl<'l> ClassTable<'l> {
         let outer = outer.filter(|_| self.local_scope(class).is_none());
         NestedClass {
             name: self.internal_name(class),
-            origin: Origin::Source(class),
             // No class of the source can declare some.
             parameters: &[],
             enclosing_instance: outer.map(|it| self.internal_name(it)),
@@ -491,7 +488,7 @@ impl<'l> ClassTable<'l> {
                 if let Some(known) = entry.hierarchy.get() {
                     return Ok(known);
                 }
-                self.require_begun(class)?;
+                self.assert_begun(class);
                 let library = self.library.library();
                 let record = self.source_record(class);
                 let found = self.with_sources(|it| library.supertypes(record, it))?;
@@ -516,7 +513,7 @@ impl<'l> ClassTable<'l> {
             ClassType::Library(class) => library.record(class),
             ClassType::String => library.record(library.require(&self.types, JAVA_LANG_STRING)?),
             ClassType::Source(class) => {
-                self.require_begun(class)?;
+                self.assert_begun(class);
                 self.source_record(class)
             }
             ClassType::Object => library.library().object()?,
@@ -539,17 +536,10 @@ impl<'l> ClassTable<'l> {
         }
     }
 
-    /// Whether a class file can name the source class. The JDK can have a hidden class with the
-    /// name of a source class, and a class file does not mean a local class.
-    pub(crate) fn can_be_in_class_file(&self, class: ClassId) -> Result<bool, LibraryError> {
-        let library = self.library.library();
-        Ok(!self.is_in_local(class) && !library.is_jdk_package(self.package(class))?)
-    }
-
     /// The direct supertypes, which are those of a class without clauses until they are set.
     pub(crate) fn parents(&self, class: ClassId) -> &Parents {
         static NONE: Parents = Parents::NONE;
-        assert!(!self.is_ahead(class), "the superclass is not decided yet");
+        self.assert_begun(class);
         let parents = self.entries[class.index()].parents.get();
         parents.unwrap_or(&NONE)
     }
@@ -613,10 +603,9 @@ impl<'l> ClassTable<'l> {
         }
     }
 
-    /// Whether the class has a resolved supertype other than `Object`, or one that is not decided
-    /// yet, so that the question for it fails.
+    /// Whether the class has a supertype other than `Object`.
     pub(crate) fn has_supertypes(&self, class: ClassId) -> bool {
-        self.is_ahead(class) || *self.parents(class) != Parents::NONE
+        *self.parents(class) != Parents::NONE
     }
 
     /// Record that the qualifier of its creation decides the superclass of the anonymous class
@@ -636,19 +625,12 @@ impl<'l> ClassTable<'l> {
         self.entries[class.index()].is_group_begun.set(true);
     }
 
-    /// Whether the analysis has not reached the expression that decides the supertypes of `class`.
-    /// Only a class file can name such a class.
-    fn is_ahead(&self, class: ClassId) -> bool {
+    /// The analysis must have reached the expression that decides the supertypes of `class`.
+    /// Nothing before it can name the class.
+    fn assert_begun(&self, class: ClassId) {
         let group = self.group(class);
-        group.is_some_and(|it| !self.entries[it.index()].is_group_begun.get())
-    }
-
-    fn require_begun(&self, class: ClassId) -> Result<(), LibraryError> {
-        if self.is_ahead(class) {
-            let name = self.internal_name(class);
-            return Err(self.library.library().unknown_local_class(name));
-        }
-        Ok(())
+        let is_begun = group.is_none_or(|it| self.entries[it.index()].is_group_begun.get());
+        assert!(is_begun, "the supertypes are not decided yet");
     }
 
     /// Declare a named package, whose name has slashes. Return the class that has the
@@ -693,7 +675,7 @@ impl<'l> ClassTable<'l> {
             return Err(ClassTableError::Package);
         }
         let source_name = name.replace('/', ".");
-        self.add(&name, source_name, flags)
+        self.add(&name, source_name, flags, false)
     }
 
     /// Declare a member class of `outer`. `flags` are those of the declaration.
@@ -782,7 +764,13 @@ impl<'l> ClassTable<'l> {
             0
         };
         let access_flags = ACC_PUBLIC | ACC_PROTECTED | ACC_PRIVATE | ACC_STATIC;
-        let class = self.add(&entry.class, source_name, flags & !access_flags | access)?;
+        let is_in_local = match place {
+            DeclarationPlace::Local(..) => true,
+            DeclarationPlace::TopLevel => false,
+            DeclarationPlace::Member(outer) => self.types.is_in_local(outer),
+        };
+        let flags_of_file = flags & !access_flags | access;
+        let class = self.add(&entry.class, source_name, flags_of_file, is_in_local)?;
         inner_classes.push(entry);
         let own = &mut self.entries[class.index()];
         own.place = place;
@@ -797,6 +785,7 @@ impl<'l> ClassTable<'l> {
         name: &str,
         source_name: String,
         flags: u16,
+        is_in_local: bool,
     ) -> Result<ClassId, ClassTableError> {
         if self.entries.len() > usize::from(u16::MAX) {
             return Err(ClassTableError::Full);
@@ -804,7 +793,7 @@ impl<'l> ClassTable<'l> {
         if self.find(name).is_some() {
             return Err(ClassTableError::Duplicate);
         }
-        let id = self.types.add_source_class(name);
+        let id = self.types.add_source_class(name, is_in_local);
         self.entries.push(ClassEntry {
             source_name,
             flags,
@@ -902,11 +891,6 @@ impl<'l> ClassTable<'l> {
         }
         let outer = self.record(class)?.enclosing_instance();
         outer.map(|it| self.class_type(it)).transpose()
-    }
-
-    /// Whether `class` is a local or anonymous class, or in one.
-    pub(crate) fn is_in_local(&self, class: ClassId) -> bool {
-        self.local_scope(self.unit_of_analysis(class)).is_some()
     }
 
     /// The place of `class`, if it is a local or anonymous class.

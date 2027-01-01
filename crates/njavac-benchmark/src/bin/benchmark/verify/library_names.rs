@@ -71,7 +71,10 @@ const FILES: [(&str, Option<DiagnosticCode>); 29] = [
     ("import org.w3c.dom.Node;", None),
     ("package java;", None),
     ("package java.none;", None),
-    ("package jdk.internal.misc;", None),
+    (
+        "package jdk.internal.misc;",
+        Some(DiagnosticCode::UnsupportedSemantic),
+    ),
     ("package jdk.incubator.vector;", None),
     ("import java.*;", Some(DiagnosticCode::SemanticError)),
     ("import java.util;", Some(DiagnosticCode::SemanticError)),

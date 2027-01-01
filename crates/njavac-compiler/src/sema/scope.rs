@@ -121,6 +121,18 @@ impl UnitScope {
                 )
                 .into());
             }
+            // The class loader of an application does not look for such a class on the class path.
+            // The class could also have the name of one of the JDK.
+            if library.is_jdk_package(&scope.package)? {
+                return Err(Diagnostic::unsupported_semantic(
+                    package.span(),
+                    format!(
+                        "a class in the package `{}` of the JDK is unsupported",
+                        scope.package.replace('/', ".")
+                    ),
+                )
+                .into());
+            }
         }
         let own_classes = &program_classes[unit.classes.clone()];
         check_class_names(&scope.package, own_classes, classes.library().library())?;

@@ -118,6 +118,14 @@ impl GenericType {
         arguments.any(|it| it.bound().is_some_and(|it| it.has_element(test)))
     }
 
+    /// Add the names of the classes in the type to `names`.
+    pub(super) fn add_names<'a>(&'a self, names: &mut Vec<&'a str>) {
+        if let GenericElement::Class { name, arguments } = &self.element {
+            names.push(name);
+            arguments.iter().for_each(|it| it.add_names(names));
+        }
+    }
+
     /// Put a position in place of each name that is in `parameters`, those of a method.
     pub(super) fn bind(&mut self, parameters: &[Arc<str>]) {
         match &mut self.element {
@@ -144,6 +152,14 @@ impl GenericType {
 impl GenericElement {
     fn is_parameter(&self) -> bool {
         matches!(self, Self::Named(_) | Self::OfMethod(_))
+    }
+}
+
+impl ParsedLevelArguments {
+    /// Add the names of the classes in the type arguments to `names`.
+    pub(super) fn add_names<'a>(&'a self, names: &mut Vec<&'a str>) {
+        let bounds = self.arguments.iter().filter_map(ParsedTypeArgument::bound);
+        bounds.for_each(|it| it.add_names(names));
     }
 }
 

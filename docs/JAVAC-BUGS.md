@@ -227,7 +227,7 @@ public class CompareClassWithSuperclass {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `1` with `incomparable types: Class<CAP#1> and Class<Number>`. So it does for `getClass() == Base.class` in a subclass of `Base`, and for two library fields of the types `Comparable<? extends Integer>` and `Comparable<Number>`.
 - Required `njavac` behavior: accept the comparison. The program prints `false`.
-- Current `njavac` status: implemented (`corpus/divergences/CompareClassWithSuperclass.java`). If the class is a local or anonymous one, the comparison returns `NJS1001` (see [Known Issues](KNOWN-ISSUES.md#conversions-and-comparisons-between-parameterizations-not-refused)).
+- Current `njavac` status: implemented (`corpus/divergences/CompareClassWithSuperclass.java`).
 
 #### Cast to a Bound of a Type Variable Refused Beside a `final` Class (JLS 25 §4.10.2, §5.1.5, §5.5, §15.20.2, §15.21.3)
 

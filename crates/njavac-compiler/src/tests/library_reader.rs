@@ -318,6 +318,10 @@ fn an_image_finds_exactly_its_classes() {
     assert!(tables.redirects.iter().any(|&it| it < 0));
     assert!(tables.redirects.contains(&0));
     for class in standard_classes() {
+        // The module of this package is only resolved on request.
+        if class.name.starts_with("request/") {
+            continue;
+        }
         let found = standard().find(&class.name).unwrap().unwrap();
         assert_eq!(found.name, class.name);
     }
@@ -1112,7 +1116,6 @@ fn a_class_is_found_in_the_module_of_its_package() {
         ("java/util/Date", true),
         ("java/util/logging/Level", true),
         ("logging/internal/Secret", false),
-        ("request/Vector", false),
         ("hidden/Stream", false),
     ] {
         let found = library.find(class).unwrap().unwrap();
@@ -1134,7 +1137,14 @@ fn a_class_is_found_in_the_module_of_its_package() {
             "{package}"
         );
     }
-    for class in ["Date", "java/Date", "none/Date", "java/util/logging/Date"] {
+    // The module of the last one is only resolved on request.
+    for class in [
+        "Date",
+        "java/Date",
+        "none/Date",
+        "java/util/logging/Date",
+        "request/Vector",
+    ] {
         assert_eq!(library.find(class), Ok(None), "{class}");
     }
 }

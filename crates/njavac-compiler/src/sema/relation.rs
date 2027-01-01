@@ -1517,7 +1517,7 @@ fn erased(
     let Some(erasure) = classes.types().erasure(ty, &[]) else {
         return Ok(Err(Unknown::TypeArguments));
     };
-    type_in_file(classes, erasure)
+    read_erased(classes, erasure)
 }
 
 /// Whether it is known that the erased type `ty` is a subtype of `other`. It is not if a class file
@@ -1528,14 +1528,14 @@ pub(super) fn is_known_subtype(
     other: SourceType,
 ) -> bool {
     let is_subtype = || {
-        let Ok(other) = type_in_file(classes, other)? else {
+        let Ok(other) = read_erased(classes, other)? else {
             return Ok(false);
         };
         // This needs no class file of `ty`.
         if other == UpperType::object() {
             return Ok(true);
         }
-        match type_in_file(classes, ty)? {
+        match read_erased(classes, ty)? {
             Ok(ty) => is_reference_subtype(classes, ty, other),
             Err(_) => Ok(false),
         }
@@ -1543,23 +1543,18 @@ pub(super) fn is_known_subtype(
     ty == other || is_subtype().is_ok_and(|it: bool| it)
 }
 
-/// The erased type `ty` after its class is read. There is none for a source class that a class file
-/// cannot mean, because `ty` can come from one.
-fn type_in_file(
+/// The erased type `ty` after its class is read.
+fn read_erased(
     classes: &ClassTable<'_>,
     ty: SourceType,
 ) -> Result<Result<UpperType, Unknown>, LibraryError> {
     let Some(ty) = UpperType::of(ty) else {
         return Ok(Err(Unknown::TypeArguments));
     };
-    let Some(class) = class_of(ty) else {
-        return Ok(Ok(ty));
-    };
-    classes.read(class)?;
-    Ok(match class {
-        ClassType::Source(id) if !classes.can_be_in_class_file(id)? => Err(Unknown::Mismatch),
-        _ => Ok(ty),
-    })
+    if let Some(class) = class_of(ty) {
+        classes.read(class)?;
+    }
+    Ok(Ok(ty))
 }
 
 #[cfg(test)]

@@ -189,21 +189,18 @@ impl MemberView<'_> {
     }
 }
 
-/// Read the class of `ty` if this compiler lets its values pass. A local class is refused, because
-/// `ty` can come from a class file, which cannot name one.
+/// Read the class of `ty` if this compiler lets its values pass.
 /// Values of inaccessible classes are valid too, but those of the JDK are unsupported.
 fn require_supported(classes: &ClassTable<'_>, ty: UpperType) -> Result<(), TypeError> {
     let Some(class) = class_of(ty) else {
         return Ok(());
     };
     let is_supported = match class {
-        ClassType::Object | ClassType::String => true,
-        ClassType::Source(id) if classes.is_in_local(id) => return Err(Unknown::Mismatch.into()),
-        ClassType::Source(id) => classes.can_be_in_class_file(id)?,
+        ClassType::Object | ClassType::String | ClassType::Source(_) => true,
         ClassType::Library(_) => {
             let library = classes.library().library();
             let name = class.internal_name(classes);
-            library.require(name)?.origin == Origin::ClassPath
+            library.require_beside(classes.types(), name)?.origin == Origin::ClassPath
                 || classes.is_accessible(class, Access::outside(""))?
         }
     };
