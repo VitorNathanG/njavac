@@ -155,7 +155,7 @@ class CapUnbox {
 - Required `njavac` behavior: allow narrowing reference conversion followed by unboxing whenever the source reference type has a narrowing reference conversion (§5.1.6.1) to the primitive's wrapper class (JLS 25 §5.5 restricts the `null` type separately to casts to reference types, keeping `(int) null` and `(boolean) null` as compile-time errors, while separately allowing unboxing (§5.1.8) optionally preceded by a widening reference conversion (§5.1.5) for wrapper-bounded type variables or intersections and optionally followed by a widening primitive conversion (§5.1.2), such as `(long) integerObj` or `(long) t` where `t` has type `T` with `<T extends Integer>`).
 - Current `njavac` status: implemented for values of class files, such as a field of the type `Comparable<?>` or a value whose type is a type variable of a capture. Provably distinct type arguments are refused. Types of the source with type arguments follow with Parameterized types in source in [Roadmap](ROADMAP.md).
 
-#### Lower Bounds and Nested Type Arguments Compared for Provably Distinct Types (JLS 25 §4.5.1, §5.1.6.1, §15.21.3)
+#### Lower Bounds and Nested Type Arguments Compared for Provably Distinct Types (JLS 25 §4.5.1, §5.1.6.1, §15.21.3, §15.26.2)
 
 - OpenJDK JBS: None confirmed.
 - Specification rule: if a type argument is a type variable or a wildcard, two type arguments are provably distinct only if neither erased type `|S|` nor `|T|` is a subtype of the other, where a type variable or wildcard stands for its upper bound (JLS 25 §4.5.1). The rule names neither lower bounds nor nested type arguments. The upper bound of `? super Number` is `Object`, so `Comparable<? super Number>` and `Comparable<Integer>` are not provably distinct.
@@ -177,9 +177,9 @@ public class CastBesideLowerBound {
 }
 ```
 
-- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `1` with `error: incompatible types` for both casts. It also refuses `==` of a `Box<? super Integer>` and a `Box<String>`, and of a `Box<List<String>>` and a `Box<? extends List<Integer>>` (§15.21.3), observed with library classes.
-- Required `njavac` behavior: accept both casts, which print `5` and `true`, and the comparisons. Both casts can succeed only for an object that unchecked code has put there, because an `Integer` is a `Comparable<Integer>` and a `TextLists` a `Box<List<String>>`. The specification still gives no error.
-- Current `njavac` status: implemented for values of class files, verified by compiler tests and by `CastBesideLowerBound` and `ComparisonBesideLowerBound` in `corpus/divergences/`, which also verify that `javac` refuses the first cast and the comparison with the `Box<? super Integer>`.
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `1` with `error: incompatible types` for both casts. It also refuses `==` of a `Box<? super Integer>` and a `Box<String>`, and of a `Box<List<String>>` and a `Box<? extends List<Integer>>` (§15.21.3), and `+=` with a `String` to a field of the type `Comparable<? super Integer>` (§15.26.2), observed with library classes.
+- Required `njavac` behavior: accept both casts, which print `5` and `true`, the comparisons, and the `+=`. Both casts can succeed only for an object that unchecked code has put there, because an `Integer` is a `Comparable<Integer>` and a `TextLists` a `Box<List<String>>`. The specification still gives no error.
+- Current `njavac` status: implemented for values of class files, verified by compiler tests and by `CastBesideLowerBound`, `ComparisonBesideLowerBound` and `ConcatenationBesideLowerBound` in `corpus/divergences/`, which also verify that `javac` refuses the first cast, the comparison with the `Box<? super Integer>`, and the `+=`.
 
 #### Provably Distinct Type Arguments Accepted in Casts and Comparisons (JLS 25 §4.5, §4.5.1, §4.8, §5.1.6.1, §15.21.3)
 

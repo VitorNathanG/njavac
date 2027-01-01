@@ -25,7 +25,7 @@ use super::super::accessor::FieldUse;
 use super::super::constants::{ConcatFact, ConstantFact, decide_condition, eval_constant};
 use super::super::conversion::{
     Context, Converted, Holder, Phase, argument_relation, conversion, fits_after, is_below_by_path,
-    reference_comparison, step_of_permitted, unboxing_in_cast, with_cast,
+    permits_cast, reference_comparison, step_of_permitted, unboxing_in_cast, with_cast,
 };
 use super::super::exceptions::Thrower;
 use super::super::library_member::{
@@ -1696,36 +1696,24 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Ok((given, can_lack_class))
     }
 
-    /// Whether `String` is a subtype of the type of `target`, a reference type that is no type
-    /// variable and no array of one, also by a path through a lower bound (JLS 25 §5.5, §15.26.2).
-    fn is_string_below(&self, target: &ActiveTarget) -> Result<Certain, LibraryError> {
-        let string = SourceType::string();
-        let ty = self.target_type(target);
-        if self.is_below_by_class(string, ty)? {
-            return Ok(Ok(true));
-        }
-        let types = holder_of(target).types(self.class.classes, iter::once(string));
-        Ok(types.relation(string, ty)?.is_subtype())
-    }
-
-    /// Whether a `String` can be cast to the type of `target`, a type variable or an array of one
-    /// (JLS 25 §5.1.5, §5.1.6.1).
+    /// Whether a `String` can be cast to the reference type of `target`, also by a path through a
+    /// lower bound (JLS 25 §5.5, §15.26.2).
+    #[inline(never)]
     fn is_string_castable(&self, target: &ActiveTarget) -> Result<Certain, LibraryError> {
         let classes = self.class.classes;
         let ty = self.target_type(target);
-        let string = UpperType::erased(ClassType::String);
+        let string = SourceType::string();
         let upper = classes.upper(ty);
-        let is_castable = if is_reference_subtype(classes, string, upper)? {
-            match relation(classes, string, upper)?.is_subtype() {
-                Ok(true) => return Ok(Ok(true)),
-                Ok(false) => Err(Unknown::TypeArguments),
-                found => found,
-            }
-        } else {
-            Ok(false)
-        };
-        record_lower_bound(classes, ty)?;
-        let string = string.ty();
+        let is_castable = permits_cast(classes, string, upper)?;
+        // A subtype of the bound needs no narrowing conversion, which compares the type arguments.
+        if is_castable == Ok(true)
+            || relation(classes, classes.upper(string), upper)?.is_subtype() == Ok(true)
+        {
+            return Ok(Ok(true));
+        }
+        if ty.is_of_type_variable() {
+            record_lower_bound(classes, ty)?;
+        }
         let types = holder_of(target).types(classes, iter::once(string));
         let is_subtype = types.relation(string, ty)?.is_subtype();
         Ok(any_holds([is_castable, is_subtype]))
@@ -1878,27 +1866,21 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.require_target_writable(var, span)?;
         let target_ty = self.target_type(var);
         let source_ty = self.validate_expr_value(value, exprs)?;
-        let is_string = op == BinOp::Add && source_ty == SourceType::string();
-        let is_concat = if target_ty.is_of_type_variable() {
-            if is_string {
-                match self.is_string_castable(var)? {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        let span = exprs.span(value);
-                        return Err(self.incompatible(source_ty, target_ty, span).into());
-                    }
-                    Err(_) => return Err(self.unsupported_assignment(var, span).into()),
+        let is_concat = if op != BinOp::Add {
+            false
+        } else if target_ty == SourceType::string() {
+            true
+        } else if source_ty == SourceType::string() && target_ty.is_reference() {
+            match self.is_string_castable(var)? {
+                Ok(false) if target_ty.is_of_type_variable() => {
+                    let span = exprs.span(value);
+                    return Err(self.incompatible(source_ty, target_ty, span).into());
                 }
+                Ok(is_castable) => is_castable,
+                Err(_) => return Err(self.unsupported_assignment(var, span).into()),
             }
-            is_string
         } else {
-            op == BinOp::Add && target_ty == SourceType::string()
-                || is_string
-                    && target_ty.is_reference()
-                    && match self.is_string_below(var)? {
-                        Ok(is_below) => is_below,
-                        Err(_) => return Err(self.unsupported_assignment(var, span).into()),
-                    }
+            false
         };
         let attribution = if is_concat {
             self.take_concatenated(value, source_ty, exprs)?;

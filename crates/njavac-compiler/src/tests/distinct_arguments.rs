@@ -1,5 +1,5 @@
-//! Casts, `instanceof`, `==` and `!=` between types whose type arguments can be provably distinct
-//! (JLS 25 §4.5, §4.5.1, §5.1.6.1, §5.5, §15.20.2, §15.21.3).
+//! Casts, `instanceof`, `==`, `!=` and `+=` with a `String` between types whose type arguments can
+//! be provably distinct (JLS 25 §4.5, §4.5.1, §5.1.6.1, §5.5, §15.20.2, §15.21.3, §15.26.2).
 
 use super::class_path::references;
 use super::library_members::refusal;
@@ -37,7 +37,11 @@ const CLASSES: &str = "
     class Two = <A:{O}B:TA;>{O}
       second()Ljava/lang/Comparable; = (){P}<TB;>;
     class Num = <T:{N}>{O}
+      field compared Ljava/lang/Comparable; = {P}<TT;>;
       box()LBox; = ()LBox<TT;>;
+    class Held = <T::{P}<{I}>;>{O}
+      field v Ljava/lang/Comparable; = TT;
+      field array [Ljava/lang/Comparable; = [TT;
     class Hold = <A:{N}:{P}<TA;>;>{O}
       box()LBox; = ()LBox<TA;>;
       duo()LDuo; = ()LDuo<+LGone;TA;>;
@@ -54,13 +58,31 @@ const CLASSES: &str = "
       array()[LBox; = ()[LBox<TA;>;
     class Ints = <T::LBox<{I}>;>{O}
       get()LBox; = ()TT;
+    class Near = <A:{N}B::{P}<TA;>;>{O}
+      field v Ljava/lang/Comparable; = TB;
+    class Pair = <A:{N}B::{P}<+TA;>;>{O}
+      field v Ljava/lang/Comparable; = TB;
+    class Slot = <T:{O}>{O}
+      field v {O} = TT;
     class Table = <T:{O}>{O}
       row()LTable$Row; = ()LTable<TT;>.Row;
     class Table$Row in Table
+      field compared Ljava/lang/Comparable; = {P}<TT;>;
       ints()LInts; = ()LInts<-TT;>;
     class RawRuns : - Box Runs
     class TextRuns : - Box Runs = {O}LBox<{S}>;LRuns;
     class Use
+      field integer Ljava/lang/Comparable; = {P}<{I}>;
+      field text Ljava/lang/Comparable; = {P}<{S}>;
+      field above Ljava/lang/Comparable; = {P}<-{I}>;
+      field integers [Ljava/lang/Comparable; = [{P}<{I}>;
+      field texts [Ljava/lang/Comparable; = [{P}<{S}>;
+      held()LHeld; = ()LHeld<*>;
+      heldAboveText()LHeld; = ()LHeld<-{S}>;
+      near()LNear; = ()LNear<-{S}*>;
+      nearAboveText()LNear; = ()LNear<-{S}-{S}>;
+      pair()LPair; = ()LPair<-{S}*>;
+      goneSlot()LSlot; = ()LSlot<+{P}<+LGone;>;>;
       rawRuns()LRawRuns;
       textRuns()LTextRuns;
       listBox()LListBox;
@@ -270,5 +292,45 @@ fn a_comparison_of_types_with_distinct_arguments_is_refused() {
             assert_eq!(found.0, code, "{source}: {}", found.1);
             assert!(found.1.contains(message), "{source}: {}", found.1);
         }
+    }
+}
+
+#[test]
+fn a_concatenation_is_cast_like_another_string() {
+    let (_root, library) = library();
+    for code in [
+        "u.text += \"a\";",
+        "u.texts[0] += \"a\";",
+        // A lower bound is not compared.
+        "u.above += \"a\";",
+        // The type argument of the enclosing class is not known.
+        "u.table().row().compared += \"a\";",
+        // The bound `Comparable<Integer>` is distinct, but `String` is the lower bound.
+        "u.heldAboveText().v += \"a\";",
+        "u.heldAboveText().array[0] += \"a\";",
+        // The bound leaves the cast open, but `String` is the lower bound.
+        "u.nearAboveText().v += \"a\";",
+        // `String` is a subtype of `A`, and so of the bound `Comparable<? extends A>`.
+        "u.pair().v += \"a\";",
+        // The class of the bound in the type argument is missing.
+        "u.goneSlot().v += \"a\";",
+    ] {
+        references(&library, &in_method(code));
+    }
+    let operands = (SemanticError, "invalid compound assignment operands");
+    let cast = (SemanticError, "incompatible types");
+    let open = (UnsupportedSemantic, "an assignment to field");
+    for (code, (expected, message)) in [
+        ("u.integer += \"a\";", operands),
+        ("u.integers[0] += \"a\";", operands),
+        ("u.held().v += \"a\";", cast),
+        ("u.held().array[0] += \"a\";", cast),
+        // `String` is a subtype of the type variable, and this of its bound `Number`.
+        ("u.textNum().compared += \"a\";", open),
+        ("u.near().v += \"a\";", open),
+    ] {
+        let found = refusal(&library, &in_method(code));
+        assert_eq!(found.0, expected, "{code}: {}", found.1);
+        assert!(found.1.contains(message), "{code}: {}", found.1);
     }
 }

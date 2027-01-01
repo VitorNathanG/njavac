@@ -395,7 +395,7 @@ pub(super) fn unboxing_in_cast(
     }
     let wrapper = classes.class_type(target.wrapper_name())?;
     Ok(
-        match narrows(classes, source, UpperType::erased(wrapper))? {
+        match permits_cast(classes, source, UpperType::erased(wrapper))? {
             Ok(true) => unboxing(wrapper, target, true),
             Ok(false) => open_target.map_or(Converted::NO, open),
             Err(reason) => open(reason),
@@ -454,7 +454,7 @@ fn of_reference(
     }
     // The verifier gives `null` no class, so its cast is kept.
     if matches!(context, Context::Cast) && (found == Relation::NO || source == SourceType::Null) {
-        match narrows(classes, source, to)? {
+        match permits_cast(classes, source, to)? {
             Ok(true) => return Ok(Converted::by(UseConversion::Cast(target.erasure(classes)))),
             Ok(false) => {}
             Err(reason) => return Ok(Converted::without_step(Relation::unknown(reason))),
@@ -468,10 +468,11 @@ fn of_reference(
     Ok(Converted::without_step(found))
 }
 
-/// Whether a narrowing reference conversion leads from `source` to `target` (JLS 25 §5.1.6.1). It
-/// is permitted if the type arguments are not known. The virtual machine checks the class.
+/// Whether the classes and type arguments permit a cast of a reference from `source` to `target`
+/// (JLS 25 §5.1.6.1). They do if the type arguments are not known. The virtual machine checks the
+/// class.
 #[inline(never)]
-fn narrows(
+pub(super) fn permits_cast(
     classes: &ClassTable<'_>,
     source: SourceType,
     target: UpperType,

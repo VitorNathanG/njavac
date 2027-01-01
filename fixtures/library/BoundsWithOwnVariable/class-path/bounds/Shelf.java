@@ -31,6 +31,10 @@ public class Shelf<T extends Comparable<T>> {
         return shelf;
     }
 
+    public static Shelf<?> any() {
+        return texts();
+    }
+
     public static boolean isBelow(Comparable<? super Integer> value, int limit) {
         return value.compareTo(limit) < 0;
     }

@@ -20,6 +20,7 @@ public class BoundsWithOwnVariable {
         System.out.println(Shelf.texts().get().compareTo("sext"));
         System.out.println(Shelf.texts().get() + "s");
         System.out.println(Shelf.texts().value += "s");
+        System.out.println(Shelf.any().value += "s");
         System.out.println(Shelf.texts().kind(null, null));
 
         System.out.println(Node.leaves().next().twice());

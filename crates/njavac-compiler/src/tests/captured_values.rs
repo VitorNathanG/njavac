@@ -1247,8 +1247,8 @@ fn a_concatenation_is_cast_to_the_type_variable_of_the_field() {
             "u.sup().v += \"a\";",
             "u.sameTexts().v += \"a\";",
             "u.chars().v += \"a\";",
-            // The bound does not decide it, but the lower bound does.
-            "u.sortedAboveText().v += \"a\";",
+            // The bound `Comparable<T>` is compared without its type argument.
+            "u.sorted().v += \"a\";",
         ],
     );
     for code in [
@@ -1261,12 +1261,6 @@ fn a_concatenation_is_cast_to_the_type_variable_of_the_field() {
         assert_eq!(code_found, SemanticError, "{code}: {message}");
         assert!(message.contains("incompatible types"), "{message}");
     }
-    // Only the type arguments speak against the cast.
-    unsupported(
-        &library,
-        "an assignment to field `v` is unsupported",
-        &["u.sorted().v += \"a\";"],
-    );
     check(&[
         ("u.texts().v += \"a\"", "Ljava/lang/CharSequence;", Yes),
         ("u.texts().v += \"a\"", "{S}", No),
