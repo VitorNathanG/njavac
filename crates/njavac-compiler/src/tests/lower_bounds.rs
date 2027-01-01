@@ -769,7 +769,7 @@ fn refuse(library: &Library, source: &str) {
 }
 
 #[test]
-fn a_call_that_another_capture_of_the_expression_can_change_is_refused() {
+fn a_call_that_another_capture_of_the_statement_can_change_is_refused() {
     let (_root, library) = library();
     for call in [
         // The type of the argument names no type variable of the receiver before it.
@@ -786,6 +786,10 @@ fn a_call_that_another_capture_of_the_expression_can_change_is_refused() {
         "u.kept = u.pick(\"x\") == null ? null : null",
         // The statement in the class body has its own captures, and those around it count again.
         "u.both(u.num().toString() + new Object() { { u.num(); } }, u.pick(\"x\"))",
+        // The captures in the header of a loop count again after the body.
+        "for (Object o = u.num(); u == null; u.pick(\"x\")) { }",
+        // An equal capture in the header does not replace that in the body.
+        "for (Object o = u.num(); u == null; ) { u.both(u.num(), u.pick(\"x\")); }",
         // Only the class `Runs` is between the two type variables.
         "u.ofRuns().sink().self().put(5)",
     ] {
@@ -1259,20 +1263,16 @@ fn a_call_that_no_lower_bound_can_change_selects_a_method() {
     ] {
         select(&library, call, parameters);
     }
-    // The value with the wildcard comes after the selection.
     let is_selected = |it: &String| it.contains(&format!("Use.pick:({OBJECT})"));
     for call in [
-        "u.both(u.pick(\"x\"), u.num());",
         // The lower bound is within the declared one.
         "u.both(u.superTexts(), u.pick(\"x\"));",
+        // The captures in the body of a loop do not count after it.
+        "for (; u == null; u.pick(\"x\")) { u.num(); }",
     ] {
         let found = references(&library, &in_method(call));
         assert!(found.iter().any(is_selected), "{call}: {found:?}");
     }
-    // The statement in the class body has its own captures.
-    let body = "u.both(u.num(), new Object() { { u.pick(\"x\"); } });";
-    let found = references_of_classes(&library, &in_method(body));
-    assert!(found.iter().any(is_selected), "{found:?}");
     // The raw type is no subtype of the lower bound, so only an unchecked conversion is left.
     let (code, message) = refusal(
         &library,
@@ -1308,6 +1308,28 @@ fn a_call_that_no_lower_bound_can_change_selects_a_method() {
         &in_method("u.crossedObjects().pass(raw).get().length();"),
     );
     assert_eq!(code, SemanticError, "{message}");
+}
+
+/// The specification leaves open whether these captures count.
+#[test]
+fn captures_whose_effect_is_open_do_not_count() {
+    let (_root, library) = library();
+    let is_selected = |it: &String| it.contains(&format!("Use.pick:({OBJECT})"));
+    for body in [
+        // The value with the wildcard comes after the selection.
+        "u.both(u.pick(\"x\"), u.num());",
+        // It is in the code around the statement with the selection.
+        "u.both(u.num(), new Object() { { u.pick(\"x\"); } });",
+        "for (Object o = u.num(); u == null; ) { u.pick(\"x\"); }",
+        "u.both(u.num(), new Object() { Object f = u.pick(\"x\"); });",
+        // It is in a field initializer that is over.
+        "u.both(new Object() { Object f = u.num(); }, u.pick(\"x\"));",
+        // The expression of a rule counts like a statement in the `switch`.
+        "switch (u.num().hashCode()) { default -> u.pick(\"x\"); }",
+    ] {
+        let found = references_of_classes(&library, &in_method(body));
+        assert!(found.iter().any(is_selected), "{body}: {found:?}");
+    }
 }
 
 #[test]

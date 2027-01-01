@@ -283,9 +283,9 @@ pub(crate) struct TypeTable {
     lacks_arguments: Cell<bool>,
     /// The number of the next capture of an expression.
     next_capture: Cell<u32>,
-    /// For a capture, those of the statement whose type arguments mention one of its type
-    /// variables. They have wildcards, and can give this variable more subtypes and supertypes
-    /// (JLS 25 §4.10.2).
+    /// For a capture, those of the statement and of those around it whose type arguments mention
+    /// one of its type variables. They have wildcards, and can give this variable more subtypes
+    /// and supertypes (JLS 25 §4.10.2).
     later_captures: RefCell<FxHashMap<Capture, Vec<Capture>>>,
     /// The captures of the statement and of those around it that have, or can hide, a lower bound,
     /// by number.
@@ -303,10 +303,10 @@ pub(crate) struct LowerCapture {
     pub(crate) known: Result<Capture, Hidden>,
 }
 
-/// The numbers with which the code around a statement goes on.
+/// What the code around a statement needs again after it.
 pub(crate) struct StatementCaptures {
-    next: u32,
-    first: u32,
+    /// The number of the first capture of the statement around it.
+    first_around: u32,
 }
 
 fn is_selection_before(capture: &Capture, number: u32) -> bool {
@@ -592,8 +592,8 @@ impl TypeTable {
         self.lower_captures.borrow_mut().push(recorded);
     }
 
-    /// The captures of the statement whose type variables have or hide a lower bound. For a
-    /// statement of a class body in an expression, those of this expression are not among them.
+    /// The captures of the statement whose type variables have or hide a lower bound. Those of the
+    /// code around it are not among them.
     pub(crate) fn captures_with_lower_bound(&self) -> Ref<'_, [LowerCapture]> {
         let first = self.first_of_statement.get();
         Ref::map(self.lower_captures.borrow(), |recorded| {
@@ -601,26 +601,30 @@ impl TypeTable {
         })
     }
 
-    /// The captures of the statement that mention a type variable of `capture`.
+    /// The captures of the statement and of those around it that mention a type variable of
+    /// `capture`.
     pub(crate) fn captures_that_mention(&self, capture: &Capture) -> Vec<Capture> {
         let recorded = self.later_captures.borrow();
         recorded.get(capture).cloned().unwrap_or_default()
     }
 
-    /// Start a statement, or an expression outside of one, whose captures have numbers from `first`
-    /// on. Return what `end_statement` needs for the code around it.
-    pub(crate) fn start_statement(&self, first: u32) -> StatementCaptures {
-        self.forget_captures_from(first);
+    /// Start a statement, or an expression outside of one. The captures of the code around it do
+    /// not count inside. They count again after it, as in the update of a `for`, which is analyzed
+    /// after the body. Return what `end_statement` needs for that.
+    pub(crate) fn start_statement(&self) -> StatementCaptures {
+        let first = self.next_capture.get();
         StatementCaptures {
-            next: self.next_capture.replace(first),
-            first: self.first_of_statement.replace(first),
+            first_around: self.first_of_statement.replace(first),
         }
     }
 
+    /// Forget the captures of the statement. The next one uses their numbers again, so that the
+    /// types with a number stay few. Only the types that it throws get into another statement,
+    /// where they are compared without the captures of later selections.
     pub(crate) fn end_statement(&self, around: StatementCaptures) {
-        self.forget_captures_from(self.first_of_statement.get());
-        self.next_capture.set(around.next);
-        self.first_of_statement.set(around.first);
+        let first = self.first_of_statement.replace(around.first_around);
+        self.forget_captures_from(first);
+        self.next_capture.set(first);
     }
 
     fn forget_captures_from(&self, number: u32) {

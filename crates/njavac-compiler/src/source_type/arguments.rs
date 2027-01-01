@@ -43,7 +43,7 @@ pub(crate) struct TypeParameterId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum CaptureId {
     /// That of the type in which an expression selects a member, by its number among those of the
-    /// statement.
+    /// statement and of the code around it.
     Selection(u32),
     /// That of a type in a comparison, by its number there.
     Comparison(u32),

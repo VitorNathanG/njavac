@@ -28,7 +28,7 @@ use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::java_string::JavaString;
 use crate::library::{Access, is_behind_synthetic};
 use crate::primitive::PrimitiveType;
-use crate::source_type::{Capture, ClassId, ClassType, SourceType, StatementCaptures, UpperType};
+use crate::source_type::{Capture, ClassId, ClassType, SourceType, UpperType};
 use crate::span::Span;
 use crate::types::{CodeContext, SurroundingClass, Type};
 
@@ -211,7 +211,7 @@ pub(super) fn analyze_constructor(
             return Err(unreachable_statement(span).into());
         }
         Some((ConstructorCallee::This, _, args, span)) => {
-            let around = analyzer.start_captures();
+            let around = class.classes.types().start_statement();
             let (target, call) = analyzer.validate_alternate_call(args, span, exprs)?;
             class.classes.types().end_statement(around);
             (ConstructorCall::This(call), Some((target, span)))
@@ -221,7 +221,7 @@ pub(super) fn analyze_constructor(
                 Some((_, qualifier, args, span)) => (qualifier, args.as_slice(), span),
                 None => (None, &[][..], name_span),
             };
-            let around = analyzer.start_captures();
+            let around = class.classes.types().start_statement();
             let call = analyzer.validate_super_call(qualifier, args, span, exprs)?;
             class.classes.types().end_statement(around);
             analyzer.finish_early_construction();
@@ -360,9 +360,6 @@ struct MethodAnalyzer<'a, 'c, 'm> {
     /// The current position in the code.
     scope: scope::Scope<'c>,
     mode: AnalyzerMode,
-    /// The number of the first capture in a statement. The body of a class that is inside an
-    /// expression has other numbers than the captures before it in that expression.
-    first_capture: u32,
     /// Whether the code is in a constructor and not in an initializer, so that it has the
     /// enclosing instance of an inner class as a parameter.
     has_outer_parameter: bool,
@@ -393,7 +390,6 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             class,
             scope: class.scope.in_member(context),
             mode: AnalyzerMode::Method { return_type },
-            first_capture: class.classes.types().next_capture(),
             has_outer_parameter: false,
             is_omitted: false,
             locals: Vec::new(),
@@ -521,10 +517,10 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         self.mode = AnalyzerMode::Initializer {
             current_order: field.member_order,
         };
-        let around = self.start_captures();
-        self.validate_var_init(init, field.source_type, Holder::None, exprs)?;
+        let around = self.class.classes.types().start_statement();
+        let result = self.validate_var_init(init, field.source_type, Holder::None, exprs);
         self.class.classes.types().end_statement(around);
-        Ok(())
+        result
     }
 
     /// Whether the code can assign the blank `final` field `id`.
@@ -1068,20 +1064,10 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
 
     /// Validate a reachable statement. Return whether it can complete normally.
     fn validate_stmt(&mut self, stmt: &'m Stmt, exprs: &ExprArena) -> SemaResult<bool> {
-        let around = self.start_captures();
+        let around = self.class.classes.types().start_statement();
         let result = self.validate_stmt_with_label(stmt, exprs, None);
         self.class.classes.types().end_statement(around);
         result
-    }
-
-    /// Start the numbers of the captures again for a statement, or for an expression outside of
-    /// one. Only the types that it throws get into another one, where they are compared without
-    /// the captures of later selections. The types with a number stay few this way.
-    fn start_captures(&self) -> StatementCaptures {
-        self.class
-            .classes
-            .types()
-            .start_statement(self.first_capture)
     }
 
     /// Validate the statements of a scope. Return whether the last one can complete normally.
