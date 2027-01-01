@@ -25,7 +25,7 @@ use super::super::accessor::FieldUse;
 use super::super::constants::{ConcatFact, ConstantFact, decide_condition, eval_constant};
 use super::super::conversion::{
     Context, Converted, Holder, Phase, argument_relation, conversion, fits_after, is_below_by_path,
-    step_of_permitted, with_cast,
+    step_of_permitted, unboxing_in_cast, with_cast,
 };
 use super::super::exceptions::Thrower;
 use super::super::library_member::{
@@ -927,7 +927,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         if !self.is_converted(found, source, target, span)? {
             return Err(self.incompatible(source, target, span).into());
         }
-        self.record_narrowing(found.step, source, target, span);
+        self.record_cast(found.step, source, target, span);
         let can_lack_class = self.can_lack_class(inner, exprs);
         self.take(inner, Type::object(), exprs)?;
         // A cast that checks nothing succeeds for each object. Without such a value, the test of
@@ -956,7 +956,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let Some(found) = self.convert(source, target, Context::Cast, expr, exprs)? else {
             return Err(self.incompatible(source, target, exprs.span(expr)).into());
         };
-        self.record_narrowing(found.step, source, target, exprs.span(expr));
+        self.record_cast(found.step, source, target, exprs.span(expr));
         if found.step.is_some_and(UseConversion::begins_with_cast) {
             self.take(expr, Type::object(), exprs)?;
         }
@@ -2440,24 +2440,39 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Ok(())
     }
 
-    /// Record the cast of a reference with `step`, if it narrows. A cast of `null` does not, but
-    /// has a step, too.
+    /// Record a cast or `instanceof` of a reference with `step` if a later capture could change the
+    /// step. One of `null`, or of a wrapper class that is unboxed, is not checked again.
     /// Outside `validate_instance_of`, whose stack frame repeats for nested expressions.
     #[inline(never)]
-    fn record_narrowing(
+    fn record_cast(
         &mut self,
         step: Option<UseConversion>,
         source: SourceType,
         target: SourceType,
         span: Span,
     ) {
-        if matches!(step, Some(UseConversion::Cast(_))) && source != SourceType::Null {
-            self.record_use(RepeatableUse::Narrowing {
-                source,
-                target,
-                span,
-            });
-        }
+        let of = match step {
+            Some(UseConversion::Cast(_)) if source != SourceType::Null => {
+                RepeatableUse::Narrowing {
+                    source,
+                    target,
+                    span,
+                }
+            }
+            Some(step @ UseConversion::Unboxing { .. })
+                if source.has_members_of_bounds()
+                    || boxed_value(self.class.classes, source).is_none() =>
+            {
+                RepeatableUse::Unboxing {
+                    step,
+                    source,
+                    target,
+                    span,
+                }
+            }
+            _ => return,
+        };
+        self.record_use(of);
     }
 
     /// End a part of the program whose first recorded use is at `first`. Check each use again that
@@ -2486,6 +2501,22 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 let reason = match is_below_by_path(classes, source, target, seen)? {
                     Ok(false) => return Ok(()),
                     Ok(true) => Unknown::LowerBound,
+                    Err(reason) => reason,
+                };
+                Err(self
+                    .undecided_conversion(reason, source, target, span)
+                    .into())
+            }
+            RepeatableUse::Unboxing {
+                step,
+                source,
+                target,
+                span,
+            } => {
+                let found = unboxing_in_cast(classes, source, target.primitive(), seen)?;
+                let reason = match found.is_permitted() {
+                    Ok(_) if found.step == Some(step) => return Ok(()),
+                    Ok(_) => Unknown::LowerBound,
                     Err(reason) => reason,
                 };
                 Err(self
@@ -4471,6 +4502,14 @@ pub(super) enum RepeatableUse<'c> {
     Selection(MethodSelection<'c>),
     /// A cast or `instanceof` of a reference that is not known to be a subtype of the target.
     Narrowing {
+        source: SourceType,
+        target: SourceType,
+        span: Span,
+    },
+    /// A cast to a primitive type with this step, of a reference whose class does not tell the
+    /// wrapper class.
+    Unboxing {
+        step: UseConversion,
         source: SourceType,
         target: SourceType,
         span: Span,

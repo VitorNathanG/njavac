@@ -70,9 +70,16 @@ const CLASSES: &str = "
       a(){O} = ()TA;
     class Two = <A:{I}B:Ljava/lang/Short;>{O}
       a(){I} = ()TA;
+    class Wide = <T:Ljava/lang/Long;>{O}
     class Loop = <T::Ljava/lang/Iterable;>{O}
     class Open = <T::Ljava/lang/AutoCloseable;>{O}
+    class Table = <T:{O}>{O}
+      row()LTable$Row; = ()LTable<TT;>.Row;
+    class Table$Row in Table
+      duo()LDuo; = ()LDuo<*-TT;>;
     class Use
+      table()LTable; = ()LTable<{O}>;
+      wide()LWide; = ()LWide<-{O}>;
       final field open LOpen; = LOpen<-{O}>;
       field texts LNums; = LNums<-{S}>;
       field dual LDual; = LDual<*-{S}>;
@@ -300,10 +307,10 @@ fn a_cast_to_a_type_above_a_lower_bound_checks_only_what_a_use_needs() {
         ),
         // A narrowing conversion checks the class.
         ("o = (Runs) u.num();", vec![runs]),
-        // `Long` and the bound `Integer` are possible, and the class of the target comes first.
+        // A subtype of `Integer` cannot be cast to `Long`.
         (
             "long l = (long) u.duo().a();",
-            vec!["checkcast java/lang/Long"],
+            vec!["checkcast java/lang/Integer"],
         ),
         // The bound `Integer` of the value does not convert, but a path leads to `Short`.
         (
@@ -333,8 +340,15 @@ fn a_cast_to_a_type_above_a_lower_bound_checks_only_what_a_use_needs() {
             "Object a = (Number) null, c = u.num();",
             vec!["checkcast java/lang/Number"],
         ),
-        // The wrapper class is taken after a narrowing, whatever paths there are.
+        // The later value opens a way through the same class.
         ("Object a = (int) o, c = u.of();", vec![integer]),
+        // The value of an `Integer` does not widen to `char`.
+        (
+            "Object c = u.of(), a = (char) o;",
+            vec!["checkcast java/lang/Character"],
+        ),
+        // A value of a wrapper class is unboxed, whatever paths there are.
+        ("Integer i = 1; Object a = (long) i, c = u.two();", vec![]),
         // A path to `Close` begins only at the capture of the result.
         (
             "Object a = ((Close) o).under(), c = u.of();",
@@ -564,6 +578,43 @@ fn a_conversion_whose_path_is_not_known_or_not_used_yet_is_unsupported() {
         ),
         (
             "b = o instanceof Number & u.num() == null;",
+            UnsupportedSemantic,
+            cause,
+        ),
+        // `Integer` and `Short` are supertypes, and no rule gives them an order.
+        ("int i = (int) u.two().a();", UnsupportedSemantic, cause),
+        // A value before or after the cast can make `Object` a subtype of `Integer`.
+        (
+            "Object a = (long) o, c = u.of();",
+            UnsupportedSemantic,
+            cause,
+        ),
+        (
+            "Object c = u.of(), a = (long) o;",
+            UnsupportedSemantic,
+            cause,
+        ),
+        // `Integer` is a supertype, and the later value can add `Short`.
+        (
+            "Object a = (long) u.duo().a(), c = u.two();",
+            UnsupportedSemantic,
+            cause,
+        ),
+        // `Integer` is a supertype, and the later value can add the class of the target.
+        (
+            "Object a = (long) u.duo().a(), c = u.wide();",
+            UnsupportedSemantic,
+            cause,
+        ),
+        // Without the earlier value, the class of the operand permits no cast.
+        (
+            "Object c = u.of(), a = (int) u.num();",
+            UnsupportedSemantic,
+            cause,
+        ),
+        // The type arguments of the value are not known.
+        (
+            "int i = (int) u.table().row().duo().a();",
             UnsupportedSemantic,
             cause,
         ),

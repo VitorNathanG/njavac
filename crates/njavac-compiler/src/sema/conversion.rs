@@ -7,7 +7,7 @@ use super::subtyping::{
 use super::{Conversion, PrimitiveConstant, UseConversion, primitive_widens_to};
 use crate::library::LibraryError;
 use crate::primitive::PrimitiveType;
-use crate::source_type::{Capture, Certain, Seen, SourceType, UpperType};
+use crate::source_type::{Capture, Certain, Seen, SourceType, Unknown, UpperType};
 use crate::types::{ClassTable, Type};
 use std::iter;
 
@@ -306,8 +306,10 @@ fn unboxing(
     if let Context::Invocation(_, Phase::Strict) = context {
         return Ok(Converted::NO);
     }
-    let own = boxed_value(classes, source);
-    if let Some((wrapper, value)) = own
+    // A path can lead from a type variable to another wrapper class than that of its bound.
+    let asks_paths = matches!(context, Context::Cast) && source.has_members_of_bounds();
+    if !asks_paths
+        && let Some((wrapper, value)) = boxed_value(classes, source)
         && primitive_widens_to(value, target)
     {
         return Ok(Converted::by(UseConversion::Unboxing {
@@ -326,25 +328,13 @@ fn unboxing(
             unboxing_by_path(classes, source, target, holder)
         }
         Context::Cast if source != SourceType::Null => {
-            // A cast can narrow the reference to the wrapper class first. The rules have no order
-            // for this and a path to another wrapper class (JLS 25 §5.5).
-            let wrapper = classes.class_type(target.wrapper_name())?;
-            if own.is_none()
-                && is_castable(classes, classes.upper(source), UpperType::erased(wrapper))?
-            {
-                return Ok(Converted::by(UseConversion::Unboxing {
-                    wrapper,
-                    value: Conversion::identity(target),
-                    is_checked: true,
-                }));
-            }
-            unboxing_by_path(classes, source, target, Holder::None)
+            unboxing_in_cast(classes, source, target, Seen::All)
         }
         Context::Assignment(..) | Context::Invocation(..) | Context::Cast => Ok(Converted::NO),
     }
 }
 
-/// The conversion of `unboxing_after_path` for a value that a variable of `holder` or a cast takes.
+/// The conversion of `unboxing_after_path` for a value that a variable of `holder` takes.
 fn unboxing_by_path(
     classes: &ClassTable<'_>,
     source: SourceType,
@@ -357,8 +347,62 @@ fn unboxing_by_path(
     })
 }
 
+/// The cast of a reference to a primitive type (JLS 25 §5.5), with the captures that are `seen`. It
+/// widens to a wrapper class that is a supertype, or narrows to that of `target`. A subtype of a
+/// wrapper class does not narrow to another one, because their supertypes
+/// `Comparable` have distinct type arguments (§4.5.1, §5.1.6.1).
+#[inline(never)]
+pub(super) fn unboxing_in_cast(
+    classes: &ClassTable<'_>,
+    source: SourceType,
+    target: PrimitiveType,
+    seen: Seen,
+) -> Result<Converted, LibraryError> {
+    let unboxing = |wrapper, value, is_checked| {
+        Converted::by(UseConversion::Unboxing {
+            wrapper,
+            value: Conversion::new(value, target),
+            is_checked,
+        })
+    };
+    let own = boxed_value(classes, source).filter(|it| primitive_widens_to(it.1, target));
+    let mut found = own.map(|(wrapper, value)| unboxing(wrapper, value, false));
+    let open = |reason| Converted::without_step(Relation::unknown(reason));
+    // Why it is not known whether the class of `target` is a supertype.
+    let mut open_target = None;
+    let paths = Holder::None.types(classes, iter::once(source)).seeing(seen);
+    if paths.can_have_path(source) {
+        for value in PRIMITIVE_TYPES {
+            if !primitive_widens_to(value, target) || own.is_some_and(|it| it.1 == value) {
+                continue;
+            }
+            let wrapper = classes.class_type(value.wrapper_name())?;
+            let to = UpperType::erased(wrapper);
+            match paths.with_paths(Relation::NO, source, to).converts() {
+                Ok(false) => {}
+                Ok(true) if found.is_none() => found = Some(unboxing(wrapper, value, true)),
+                // The rules have no order for two classes.
+                Ok(true) => return Ok(open(Unknown::LowerBound)),
+                Err(reason) if value == target => open_target = Some(reason),
+                Err(reason) => return Ok(open(reason)),
+            }
+        }
+    }
+    if let Some(found) = found {
+        return Ok(open_target.map_or(found, open));
+    }
+    let wrapper = classes.class_type(target.wrapper_name())?;
+    Ok(
+        if is_castable(classes, classes.upper(source), UpperType::erased(wrapper))? {
+            unboxing(wrapper, target, true)
+        } else {
+            open_target.map_or(Converted::NO, open)
+        },
+    )
+}
+
 /// A widening reference conversion to a wrapper class, to which only a path leads, and then an
-/// unboxing conversion (JLS 25 §5.2, §5.3, §5.5). If the paths lead to several such classes, each
+/// unboxing conversion (JLS 25 §5.2, §5.3). If the paths lead to several such classes, each
 /// of them is permitted, and that of `target` comes first.
 #[inline(never)]
 fn unboxing_after_path(
