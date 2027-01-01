@@ -1,6 +1,14 @@
 package capture;
 
 public class Sink<T> {
+    public Sink<? super T> above() {
+        return new Sink<Object>();
+    }
+
+    public Sink<? super T[]> aboveArrays() {
+        return new Sink<Object>();
+    }
+
     public String put(T item) {
         return "T " + item;
     }

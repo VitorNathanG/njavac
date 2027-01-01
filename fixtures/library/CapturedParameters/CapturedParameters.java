@@ -19,6 +19,10 @@ public class CapturedParameters {
         System.out.println(Source.ordered().get());
         System.out.println(Source.states().put(Thread.State.NEW));
 
+        System.out.println(Source.sink().above().put(boxed) + " " + Source.sink().above().above().put(7));
+        System.out.println(Source.closed().above().put(null) + " " + Source.closed().above().narrow(5));
+        System.out.println(Source.sink().aboveArrays().array(new Integer[3][]));
+
         System.out.println(Source.sink().array(new Integer[2]));
         System.out.println(Source.sink().all(1, isEmpty ? 2 : boxed));
         System.out.println(Source.sink().rows(new Integer[0], null));

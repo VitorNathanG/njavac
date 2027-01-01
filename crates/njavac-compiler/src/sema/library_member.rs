@@ -591,9 +591,9 @@ impl Parameter {
     }
 }
 
-/// The lower bound of the captured type variable that `ty` is or has as array element, whose upper
-/// bounds are recorded. The lower bound is not known if it is another type variable or an array of
-/// one. It need not be within the upper bounds.
+/// The lower bound of the captured type variable that `ty` is or has as array element. If it is
+/// another type variable or an array of one, the lower bound of that one is recorded, too. It need
+/// not be within the upper bounds.
 fn lower_bound_of_variable(
     classes: &ClassTable<'_>,
     ty: SourceType,
@@ -603,6 +603,11 @@ fn lower_bound_of_variable(
     let Some(lower) = lower_bound(classes, &capture, position)? else {
         return Ok(None);
     };
+    if classes.types().captured_variable(lower).is_some() {
+        // Without a record, for example if a class file is missing, the next one is not known.
+        record_lower_bound(classes, lower).ok();
+        return Ok(Some(lower));
+    }
     let erasure = classes.types().erasure(lower, &[]);
     let erasure = erasure.ok_or(Unknown::LowerBound)?;
     let arguments = match lower.arguments() {

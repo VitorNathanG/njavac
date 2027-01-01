@@ -53,6 +53,7 @@ const CLASSES: &str = "
       beside(LCmp;)V
       sup()LBox; = ()LBox<-TT;>;
       supArray()LBox; = ()LBox<-[TT;>;
+      supNum()LNum; = ()LNum<-TT;>;
     class NumBox : Box = <U:Ljava/lang/Number;>LBox<TU;>;
     class Rows : Box = <U:{O}>LBox<[TU;>;
     interface PutOf = <T:{O}>{O}
@@ -82,6 +83,7 @@ const CLASSES: &str = "
     class Pair = <A:{O}B:Ljava/lang/Number;>{O}
       m({O})V = (TA;)V
       m(Ljava/lang/Number;)V = (TB;)V
+      ofSecond()LBox; = ()LBox<-TB;>;
     class Day : - Cmp = {O}LCmp<LDay;>;
     class Late : Day
     class Order = <T::LCmp<TT;>;>{O}
@@ -128,6 +130,7 @@ const CLASSES: &str = "
       object()LBox; = ()LBox<-{O}>;
       strings()LBox; = ()LBox<-LList<{S}>;>;
       supInts()LBox; = ()LBox<-[I>;
+      gone()LBox; = ()LBox<-LGone;>;
       rows()LRows; = ()LRows<-{I}>;
       puts()LPuts; = ()LPuts<-{I}>;
       num()LNum; = ()LNum<*>;
@@ -342,17 +345,58 @@ fn a_value_is_checked_against_the_erased_type_variable() {
 }
 
 #[test]
+fn a_lower_bound_can_be_a_type_variable() {
+    let (_root, library) = library();
+    select(
+        &library,
+        &[
+            // The type variable below the parameter has no lower bound itself.
+            ("u.ext().sup().set(null)", OBJECT),
+            ("u.ext().supArray().set(null)", OBJECT),
+            ("u.ext().sup().wide(integer)", "Ljava/lang/Number;"),
+            // It has one, which each step leads to.
+            ("u.sup().sup().set(5)", OBJECT),
+            // Only the second type argument has it.
+            ("u.pairSup().ofSecond().set(integer)", OBJECT),
+            // The class file of the lower bound of the other type variable is missing.
+            ("u.gone().sup().set(null)", OBJECT),
+            ("u.sup().sup().sup().set(integer)", OBJECT),
+            ("u.sup().sup().array(new Integer[0])", "[Ljava/lang/Object;"),
+            ("u.sup().supArray().set(new Integer[0])", OBJECT),
+            (
+                "u.sup().supArray().supArray().set(new Integer[0][])",
+                OBJECT,
+            ),
+            // The lower bound of the other type variable is outside the declared bound.
+            ("u.strings().supNum().set(names)", "Ljava/lang/Number;"),
+        ],
+    );
+    refuse(
+        &library,
+        SemanticError,
+        "no suitable overload found for method `set`",
+        &[
+            "u.ext().sup().set(integer)",
+            "u.ext().sup().set(u.ext().get())",
+            "u.sup().sup().set(object)",
+            "u.sup().sup().set(u.sup().get())",
+            "u.sup().supArray().set(integer)",
+            "u.sup().supArray().set(new Object[0])",
+            "u.sup().supArray().supArray().set(new Integer[0])",
+            "u.strings().supNum().set(integer)",
+            "u.pairSup().ofSecond().set(number)",
+        ],
+    );
+}
+
+#[test]
 fn parameters_with_unknown_bounds_are_refused() {
     let (_root, library) = library();
     refuse(
         &library,
         UnsupportedSemantic,
         "a lower bound whose effect is not known in a call of method",
-        &[
-            // The lower bound is a type variable of another capture, or an array of one.
-            "u.ext().sup().set(null)",
-            "u.ext().supArray().set(null)",
-        ],
+        &["u.gone().sup().set(integer)"],
     );
     refuse(
         &library,

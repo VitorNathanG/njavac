@@ -13,6 +13,7 @@ const NEVER_THROWN: &str = "the `try` block never throws `IOException`";
 const CLASSES: &str = "
     class A = <X:Ljava/lang/Exception;>{O}
       m()V throws java/lang/Exception = ()V^TX;
+      above()LA; = ()LA<-TX;>;
       two()V throws java/io/IOException,java/lang/Exception = ()V^Ljava/io/IOException;^TX;
       take(LA;)V throws java/lang/Exception = (LA<*>;)V^TX;
       hidden()V throws java/lang/Exception = <X:Ljava/lang/Exception;>()V^TX;
@@ -173,6 +174,7 @@ fn a_value_throws_what_its_type_arguments_give() {
     let handler = |exception: &str| format!("catch ({exception} e) {{ }}");
     let io = &handler("java.io.IOException");
     let interrupted_and_io = &format!("{} {io}", handler("InterruptedException"));
+    let io_and_all = &format!("{io} {}", handler("Exception"));
     for (call, handlers, expected) in [
         ("v.run().m()", "", None),
         ("v.runs()[0].m()", "", None),
@@ -198,6 +200,9 @@ fn a_value_throws_what_its_type_arguments_give() {
         ("v.lower().m()", io, None),
         ("v.any().m()", io, Some(UNREPORTED)),
         ("v.sup().m()", io, Some(UNREPORTED)),
+        // The lower bound is the type variable of the value, which has one itself or none.
+        ("v.sup().above().m()", io, Some(UNREPORTED)),
+        ("v.any().above().m()", io_and_all, Some(NEVER_THROWN)),
         // An unchecked conversion of an argument keeps the class, which has no type arguments.
         ("v.run().take(raw)", "", None),
         ("v.io().take(raw)", io, None),

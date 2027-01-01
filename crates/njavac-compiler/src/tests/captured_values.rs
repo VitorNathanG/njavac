@@ -1301,19 +1301,23 @@ fn a_field_takes_the_values_within_the_lower_bound() {
         &["Object o = (c ? u.secretAboveText().arr : null)[0];"],
     );
     accepted(&library, &["Object o = u.secretAboveText().arr[0];"]);
-    // The lower bound is another type variable, or the value can have a raw type.
     unsupported(
         &library,
         "an assignment to field `v` is unsupported",
         &[
-            "u.ints().sup().v = integer;",
+            // The value can have a raw type.
             "u.supList().v = (d ? raws : u.all())[0];",
+            // The lower bound of the type variable that is the lower bound has no class file.
+            "u.supGone().sup().v = integer;",
         ],
     );
     accepted(
         &library,
         &[
             "u.ints().sup().v = null;",
+            "u.supGone().sup().v = null;",
+            // The lower bound is another type variable, which has one itself.
+            "u.sup().sup().sup().v = integer;",
             "Object o = u.ints().sup().v;",
             "Object o = u.supGone().v;",
             "u.supGone().v += \"a\";",
@@ -1325,6 +1329,8 @@ fn a_field_takes_the_values_within_the_lower_bound() {
     );
     check(&[
         ("u.sup().v = 1", "{I}", No),
+        // Accepted, with the type of the field.
+        ("u.sup().sup().v = 1", "{I}", No),
         ("u.ints().v = null", "{I}", Yes),
     ]);
 }
