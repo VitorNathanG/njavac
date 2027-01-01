@@ -287,6 +287,8 @@ pub(crate) struct TypeTable {
     /// one of its type variables. They have wildcards, and can give this variable more subtypes
     /// and supertypes (JLS 25 §4.10.2).
     later_captures: RefCell<FxHashMap<Capture, Vec<Capture>>>,
+    /// Where the innermost expression that is analyzed began.
+    start_of_expression: Cell<ExpressionStart>,
     /// The captures of the statement and of those around it that have, or can hide, a lower bound,
     /// by number.
     lower_captures: RefCell<Vec<LowerCapture>>,
@@ -299,8 +301,51 @@ pub(crate) struct TypeTable {
 pub(crate) struct LowerCapture {
     /// The number of the capture after it.
     number: u32,
+    /// Where the last expression that brings it began.
+    start: ExpressionStart,
     /// What its type arguments hide if they are not known, or not all parts of them.
     pub(crate) known: Result<Capture, Hidden>,
+}
+
+/// The number of the next capture when the analysis of an expression began.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct ExpressionStart(u32);
+
+/// The place of the selection of a method among the captures, which takes a number of theirs.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SelectionPlace(u32);
+
+/// The captures that a selection sees.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Seen {
+    All,
+    /// Those that this selection has seen, and those of the expressions after it.
+    Again(SelectionPlace),
+}
+
+impl SelectionPlace {
+    /// Whether the expression with this `start` began after the selection.
+    pub(crate) fn precedes(self, start: ExpressionStart) -> bool {
+        start.0 > self.0
+    }
+}
+
+impl LowerCapture {
+    /// The start that decides which selections it follows. Unknown type arguments of an enclosing
+    /// class follow none. A value with a lower bound of its own records that, too.
+    fn effective_start(&self) -> Option<ExpressionStart> {
+        (!matches!(self.known, Err(Hidden::Enclosing))).then_some(self.start)
+    }
+
+    pub(crate) fn is_seen(&self, seen: Seen) -> bool {
+        match seen {
+            Seen::All => true,
+            Seen::Again(place) => {
+                let start = self.effective_start();
+                self.number <= place.0 || start.is_some_and(|it| place.precedes(it))
+            }
+        }
+    }
 }
 
 /// What the code around a statement needs again after it.
@@ -567,7 +612,7 @@ impl TypeTable {
         let is_same = |it: &Capture| (it.class, it.arguments) == (class, arguments);
         let is_recorded = |it: &LowerCapture| it.known.as_ref().is_ok_and(is_same);
         if arguments_of(&levels).any(|it| matches!(it, TypeArgument::Super(_)))
-            && !self.captures_with_lower_bound().iter().any(is_recorded)
+            && !self.record_again(is_recorded)
         {
             self.push_lower_capture(Ok(Capture {
                 id: CaptureId::Selection(self.take_capture_number()),
@@ -579,17 +624,58 @@ impl TypeTable {
 
     /// Remember that a value of the statement can hide a type variable with a lower bound.
     pub(crate) fn record_hidden(&self, hidden: Hidden) {
-        let is_recorded = |it: &LowerCapture| it.known.is_err_and(|it| it >= hidden);
-        if hidden != Hidden::Nothing && !self.captures_with_lower_bound().iter().any(is_recorded) {
+        let is_recorded = |it: &LowerCapture| it.known.is_err_and(|it| it == hidden);
+        if hidden != Hidden::Nothing && !self.record_again(is_recorded) {
             self.take_capture_number();
             self.push_lower_capture(Err(hidden));
         }
     }
 
+    /// Record the capture again if the statement has it already. It then counts for the calls
+    /// before this expression, too. Returns whether the statement has it.
+    fn record_again(&self, is_same: impl Fn(&LowerCapture) -> bool) -> bool {
+        let first = self.first_of_statement.get();
+        let mut recorded = self.lower_captures.borrow_mut();
+        let own = recorded.partition_point(|it| it.number <= first);
+        let Some(found) = recorded[own..].iter_mut().find(|it| is_same(it)) else {
+            return false;
+        };
+        found.start = found.start.max(self.start_of_expression.get());
+        true
+    }
+
+    /// The place of a selection that ends now.
+    pub(crate) fn end_selection(&self) -> SelectionPlace {
+        SelectionPlace(self.take_capture_number())
+    }
+
+    /// Start the analysis of an expression. `end_expression` needs the result.
+    pub(crate) fn start_expression(&self) -> ExpressionStart {
+        let start = ExpressionStart(self.next_capture.get());
+        self.start_of_expression.replace(start)
+    }
+
+    pub(crate) fn end_expression(&self, around: ExpressionStart) {
+        self.start_of_expression.set(around);
+    }
+
     fn push_lower_capture(&self, known: Result<Capture, Hidden>) {
         let number = self.next_capture.get();
-        let recorded = LowerCapture { number, known };
+        let recorded = LowerCapture {
+            number,
+            start: self.start_of_expression.get(),
+            known,
+        };
         self.lower_captures.borrow_mut().push(recorded);
+    }
+
+    /// The start of the last expression of the statement whose capture a selection can need again.
+    pub(crate) fn last_start(&self) -> Option<ExpressionStart> {
+        let recorded = self.captures_with_lower_bound();
+        recorded
+            .iter()
+            .filter_map(LowerCapture::effective_start)
+            .max()
     }
 
     /// The captures of the statement whose type variables have or hide a lower bound. Those of the
@@ -602,10 +688,16 @@ impl TypeTable {
     }
 
     /// The captures of the statement and of those around it that mention a type variable of
-    /// `capture`.
-    pub(crate) fn captures_that_mention(&self, capture: &Capture) -> Vec<Capture> {
+    /// `capture`. An expression after the one that made it cannot do so.
+    pub(crate) fn captures_that_mention(&self, capture: &Capture, seen: Seen) -> Vec<Capture> {
         let recorded = self.later_captures.borrow();
-        recorded.get(capture).cloned().unwrap_or_default()
+        let mentioning = recorded.get(capture).into_iter().flatten().copied();
+        match seen {
+            Seen::All => mentioning.collect(),
+            Seen::Again(place) => mentioning
+                .filter(|it| is_selection_before(it, place.0))
+                .collect(),
+        }
     }
 
     /// Start a statement, or an expression outside of one. The captures of the code around it do

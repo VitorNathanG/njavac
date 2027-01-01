@@ -280,6 +280,7 @@ const CLASSES: &str = "
     class Named : NamedBase = <E:{O}>LNamedBase;
     class Outer = <E:{O}>{O}
     class Outer$In in Outer
+      texts()LList; = ()LList<TE;>;
     class RawInner = <T:LOuter$In;>{O}
       over(LOuter$In;)V = (LOuter<{S}>.In;)V
       over({O})V
@@ -472,6 +473,8 @@ const CLASSES: &str = "
     class Use
       field kept LNum; = LNum<-{S}>;
       num()LNum; = ()LNum<-{S}>;
+      inOfText()LOuter$In; = ()LOuter<{S}>.In;
+      numOf({O}{O})LNum; = ({O}{O})LNum<-{S}>;
       numRuns()LNum; = ()LNum<-LRuns;>;
       superTexts()LList; = ()LList<-{S}>;
       cell()LOfCell; = ()LOfCell<-{S}>;
@@ -530,6 +533,8 @@ const CLASSES: &str = "
       looseBoth()LLooseBoth; = ()LLooseBoth<{O}*>;
       par()LPar; = ()LPar<*-{S}>;
       hold()LHold; = ()LHold<-{S}>;
+      first(LList;){N} = (LList<{S}>;){N}
+      texts(LList;)V = (LList<{S}>;)V
       either(LList;){N} = (LList<{S}>;){N}
       either({O}){N}
       pick({N}){N}
@@ -794,6 +799,117 @@ fn a_call_that_another_capture_of_the_statement_can_change_is_refused() {
         "u.ofRuns().sink().self().put(5)",
     ] {
         refuse(&library, &in_method(&format!("{call};")));
+    }
+}
+
+/// A selection also sees the captures of the expressions after it in the statement.
+#[test]
+fn a_call_that_a_later_capture_can_change_is_refused() {
+    let (_root, library) = library();
+    for (code, called) in [
+        (
+            "class In { In(Number n) { } In(Object o) { } } Object a = new In(\"x\"), b = u.num();",
+            "constructor `In`",
+        ),
+        // The results of several inherited methods count without an argument, too.
+        ("Object a = u.getAny().w(), b = u.getBoth();", "method `w`"),
+        // Calls that are statement expressions. The type argument `Integer` can be below `Runs`.
+        (
+            "for (;; u.runsLists(ints), u.run()) { }",
+            "method `runsLists`",
+        ),
+        (
+            "for (Object o = u.pick(\"x\");; u.num()) { }",
+            "method `pick`",
+        ),
+        // The expression around the call has an equal capture, which is made last.
+        ("u.numOf(u.pick(\"x\"), u.num()).get();", "method `pick`"),
+        // The chain around the call has an equal capture, which is made first.
+        (
+            "Object a = u.numOf(u.pick(\"x\"), u).get(), b = u.num();",
+            "method `pick`",
+        ),
+        // The type arguments of the result depend on whether the conversion is unchecked.
+        (
+            "Object a = u.rawListsOfInts().pass(raw), b = u.objectLists();",
+            "method `pass`",
+        ),
+        // Only a capture before the call and one after it together can change it.
+        (
+            "for (;; u.of(), u.isRuns(\"x\"), u.run()) { }",
+            "method `isRuns`",
+        ),
+        // The first one of two such calls is reported. An unchecked conversion can follow the raw
+        // bound.
+        (
+            "Object a = u.either(ints), b = u.pick(\"x\"), c = u.num(), d = u.rawListsOfInts();",
+            "method `either`",
+        ),
+        // The type of the list is a type argument of the enclosing class, which is not known.
+        (
+            "Object a = u.pick(\"x\"), b = u.inOfText().texts();",
+            "method `pick`",
+        ),
+    ] {
+        let (found, message) = refusal(&library, &in_method(code));
+        assert_eq!(found, UnsupportedSemantic, "{code}: {message}");
+        let expected = format!("in a call of {called} ");
+        assert!(message.contains(&expected), "{code}: {message}");
+    }
+    let constructor = "class X { X(Object a, Object b) { }";
+    for source in [
+        format!("{constructor} Object f = new X(new Use().pick(\"x\"), new Use().num()); }}"),
+        format!("{constructor} X(Use u) {{ this(u.pick(\"x\"), u.num()); }} }}"),
+        format!(
+            "{constructor} }} class Y extends X {{ Y(Use u) {{ super(u.pick(\"x\"), u.num()); }} }}"
+        ),
+    ] {
+        let (_, message) = refusal(&library, &source);
+        assert!(
+            message.contains("in a call of method `pick`"),
+            "{source}: {message}"
+        );
+    }
+}
+
+#[test]
+fn a_later_capture_that_cannot_change_a_call_does_not_matter() {
+    let (_root, library) = library();
+    for (body, selected) in [
+        // The chain around the call captures its result, and a later value has another capture.
+        (
+            "Object a = u.numOf(u.pick(\"x\"), u).get(), b = u.numRuns();",
+            "Use.pick:(Ljava/lang/Object;)",
+        ),
+        // Boxing certainly gives a subtype of `Number`.
+        (
+            "for (;; u.plain(5), u.num()) { }",
+            "Use.plain:(Ljava/lang/Number;)",
+        ),
+        // The capture is in the next statement, or in the body after the header.
+        ("u.pick(\"x\"); u.num();", "Use.pick:(Ljava/lang/Object;)"),
+        (
+            "for (Object o = u.pick(\"x\"); u == null; ) { u.num(); }",
+            "Use.pick:(Ljava/lang/Object;)",
+        ),
+        // The result has no type arguments that an unchecked conversion erases, or there is none.
+        (
+            "for (;; u.texts(raw), u.objectLists()) { }",
+            "Use.texts:(LList;)",
+        ),
+        (
+            "Object a = u.first(raw), b = u.objectLists();",
+            "Use.first:(LList;)",
+        ),
+        // Only the type argument of the enclosing class is not known.
+        (
+            "Object a = u.pick(\"x\"), b = u.inOfText();",
+            "Use.pick:(Ljava/lang/Object;)",
+        ),
+    ] {
+        let found = references_of_classes(&library, &in_method(body));
+        let is_selected = found.iter().any(|it| it.contains(selected));
+        assert!(is_selected, "{body}: {found:?}");
     }
 }
 
@@ -1316,12 +1432,14 @@ fn captures_whose_effect_is_open_do_not_count() {
     let (_root, library) = library();
     let is_selected = |it: &String| it.contains(&format!("Use.pick:({OBJECT})"));
     for body in [
-        // The value with the wildcard comes after the selection.
-        "u.both(u.pick(\"x\"), u.num());",
+        // The type with the wildcard does not depend on the call inside the expression.
+        "u.textNums()[u.pick(\"x\").hashCode()].get();",
         // It is in the code around the statement with the selection.
         "u.both(u.num(), new Object() { { u.pick(\"x\"); } });",
         "for (Object o = u.num(); u == null; ) { u.pick(\"x\"); }",
         "u.both(u.num(), new Object() { Object f = u.pick(\"x\"); });",
+        // The statement in the class body ends before the expression around it goes on.
+        "u.both(new Object() { { u.pick(\"x\"); } }, u.num());",
         // It is in a field initializer that is over.
         "u.both(new Object() { Object f = u.num(); }, u.pick(\"x\"));",
         // The expression of a rule counts like a statement in the `switch`.

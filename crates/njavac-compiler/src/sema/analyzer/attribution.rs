@@ -4,8 +4,9 @@ use crate::ast::{
 };
 use crate::primitive::PrimitiveType;
 use crate::source_type::{
-    Capture, Certain, ClassId, ClassType, ClassUse, Hidden, IntersectionId, JAVA_LANG_OBJECT,
-    SourceArray, SourceType, TypeArguments, Unknown, UpperType, all_hold, any_holds,
+    Capture, Certain, ClassId, ClassType, ClassUse, Hidden, IntersectionId, JAVA_LANG_OBJECT, Seen,
+    SelectionPlace, SourceArray, SourceType, TypeArguments, Unknown, UpperType, all_hold,
+    any_holds,
 };
 use crate::types::{ClassTable, CodeContext, Type};
 use std::borrow::Cow;
@@ -518,6 +519,20 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     fn validate_expr(
+        &mut self,
+        expr: ExprId,
+        expected: &Expected,
+        exprs: &ExprArena,
+    ) -> SemaResult<Option<SourceType>> {
+        let around = self.class.classes.types().start_expression();
+        let result = self.validate_expr_inside(expr, expected, exprs);
+        self.class.classes.types().end_expression(around);
+        result
+    }
+
+    /// Inside the stack frame of `validate_expr`, which repeats for nested expressions.
+    #[inline(always)]
+    fn validate_expr_inside(
         &mut self,
         expr: ExprId,
         expected: &Expected,
@@ -1056,7 +1071,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// Validate consecutive member selections and array accesses iteratively, so
-    /// chain length never adds native recursion.
+    /// chain length never adds native recursion. It shares the stack frame of
+    /// `validate_expr`, because an index can have a further access in it.
+    #[inline(always)]
     fn validate_postfix_chain(
         &mut self,
         root: ExprId,
@@ -2167,8 +2184,26 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let of_receiver = captures_of_receiver(&candidates);
         let classes = self.class.classes;
         let call = CallTypes::new(classes, receiver, of_receiver, types_of_operands);
-        let chosen = self.select_overload(candidates, callee, &call, &operands)?;
-        self.convert_arguments(&chosen, &call, args, &operands, exprs)?;
+        let chosen = self.select_overload(&candidates, callee, &call, &operands)?;
+        let conditional = self.convert_arguments(&chosen, &call, args, &operands, exprs)?;
+        // More subtypes do not change the selection of the only candidate if its arguments are
+        // certainly subtypes.
+        let is_certain = chosen.phase == Phase::Strict && chosen.conversion == Relation::SUBTYPE;
+        if candidates.len() > 1 || !is_certain || conditional.is_some() {
+            self.repeatable.push(Repeatable {
+                candidates,
+                operands,
+                receiver,
+                name: callee.name.clone(),
+                kind: callee.kind,
+                place: self.class.classes.types().end_selection(),
+                conditional,
+                chosen: chosen.method.place(),
+                phase: chosen.phase,
+                result: chosen.result,
+                conversion: chosen.conversion,
+            });
+        }
         Ok(chosen)
     }
 
@@ -2198,7 +2233,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// Convert the arguments for the chosen method. Reference conditional expressions among them
-    /// get their type.
+    /// get their type. Returns the place of one that is the only argument of a signature
+    /// polymorphic method.
     fn convert_arguments(
         &mut self,
         chosen: &Chosen<'_>,
@@ -2206,8 +2242,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         args: &[ExprId],
         operands: &[Operand],
         exprs: &ExprArena,
-    ) -> SemaResult<()> {
+    ) -> SemaResult<Option<Span>> {
         let classes = self.class.classes;
+        let mut conditional = None;
         let is_polymorphic = chosen.method.is_signature_polymorphic(classes)?;
         for operands in operands.chunk_by(|a, b| a.position == b.position) {
             let position = operands[0].position;
@@ -2221,23 +2258,17 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 // parameter, or of its components in an invocation with variable arity.
                 (true, true) => {
                     let objects = SourceType::with_dims(ClassType::Object.into(), 1);
-                    let mut is_array = Ok(args.len() == 1);
-                    for operand in operands {
-                        if is_array == Ok(false) {
-                            break;
-                        }
-                        let found = argument_relation(call, operand.ty, objects, Phase::Loose)?;
-                        is_array = all_hold([is_array, found.converts()]);
-                    }
+                    let is_array = if args.len() == 1 {
+                        conditional = Some(exprs.span(arg));
+                        is_array_argument(call, operands)?
+                    } else {
+                        Ok(false)
+                    };
                     match is_array {
                         Ok(true) => objects.into(),
                         Ok(false) => SourceType::object().into(),
                         Err(_) => {
-                            let message = "a conditional expression that perhaps is an array as \
-                                           the argument of a signature polymorphic method is \
-                                           unsupported";
-                            let span = exprs.span(arg);
-                            return Err(Diagnostic::unsupported_semantic(span, message).into());
+                            return Err(perhaps_an_array(exprs.span(arg)).into());
                         }
                     }
                 }
@@ -2262,7 +2293,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             let context = Context::Invocation(call, phase);
             self.convert_to_place(arg, operands, param.ty, context, place, exprs)?;
         }
-        Ok(())
+        Ok(conditional)
     }
 
     /// Convert the `operands` of `value`, which can be assigned to the type `ty` in `context`, and
@@ -2398,9 +2429,48 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.set_conditional_type(else_expr, ty, given, exprs);
     }
 
+    /// End a part of the program whose first repeatable selection is at `first`. Select each call
+    /// again that a later capture could change, and refuse it if this leaves a question open that
+    /// was answered.
+    #[inline(never)]
+    pub(super) fn check_calls(&mut self, first: usize) -> SemaResult<()> {
+        let classes = self.class.classes;
+        let last = classes.types().last_start();
+        let has_later = |it: &&Repeatable<'_>| last.is_some_and(|last| it.place.precedes(last));
+        for it in self.repeatable[first..].iter().take_while(has_later) {
+            let callee = Callee {
+                kind: it.kind,
+                name: &it.name,
+            };
+            let types = it.operands.iter().map(|it| it.ty);
+            let of_receiver = captures_of_receiver(&it.candidates);
+            let seen = Seen::Again(it.place);
+            let types = CallTypes::new(classes, it.receiver, of_receiver, types).seeing(seen);
+            let again = self.select_overload(&it.candidates, callee, &types, &it.operands)?;
+            // The type of the call depends only on whether the conversion is known to be unchecked.
+            let is_subtype = |it: Relation| it.is_subtype().ok();
+            let has_other_conversion = is_subtype(again.conversion) != is_subtype(it.conversion);
+            if again.method.place() != it.chosen
+                || again.phase != it.phase
+                || again.result != it.result
+                || (has_other_conversion && can_lose_arguments(&again, classes)?)
+            {
+                let reason = NoType::Unknown(Unknown::LowerBound);
+                return Err(undecided_call(callee, reason).into());
+            }
+            if let Some(span) = it.conditional
+                && is_array_argument(&types, &it.operands)?.is_err()
+            {
+                return Err(perhaps_an_array(span).into());
+            }
+        }
+        self.repeatable.truncate(first);
+        Ok(())
+    }
+
     fn select_overload(
         &self,
-        mut candidates: Vec<MethodCandidate<'c>>,
+        candidates: &[MethodCandidate<'c>],
         callee: Callee<'_>,
         call: &CallTypes<'_, '_>,
         operands: &[Operand],
@@ -2411,24 +2481,24 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         };
         let classes = self.class.classes;
         // The parameter `Object...` accepts all arguments, and no other method has the name.
-        if let [candidate] = &candidates[..]
+        if let [candidate] = candidates
             && candidate.is_signature_polymorphic(classes)?
         {
-            let method = candidates.swap_remove(0);
+            let method = candidate.clone();
             return Ok(Chosen::only(method, Phase::Strict, Relation::SUBTYPE));
         }
         let mut phase = Phase::Strict;
-        let mut selected = most_specific(classes, call, &candidates, operands, phase)?;
+        let mut selected = most_specific(classes, call, candidates, operands, phase)?;
         for next in [Phase::Loose, Phase::VariableArity] {
             if !matches!(selected, Err(OverloadError::NoneApplicable)) {
                 break;
             }
             phase = next;
-            selected = most_specific(classes, call, &candidates, operands, phase)?;
+            selected = most_specific(classes, call, candidates, operands, phase)?;
         }
         match selected {
             Ok((chosen, conversion)) => {
-                let method = candidates.swap_remove(chosen);
+                let method = candidates[chosen].clone();
                 self.require_accessible_component(&method, phase, callee)?;
                 Ok(Chosen::only(method, phase, conversion))
             }
@@ -2438,10 +2508,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             )
             .into()),
             Err(OverloadError::OverrideEquivalent(best)) => {
-                let is_best = |position| best.iter().any(|&(it, _)| it == position);
-                let kept = candidates.into_iter().enumerate();
-                let kept = kept.filter(|&(position, _)| is_best(position));
-                let mut candidates: Vec<_> = kept.map(|(_, candidate)| candidate).collect();
+                let positions = best.iter().map(|&(position, _)| position);
+                let mut candidates: Vec<_> = positions.map(|it| candidates[it].clone()).collect();
                 // Type arguments can make different signatures equivalent. Without exactly one
                 // concrete method, one is the most specific only if the declared parameters have
                 // equal erasures (JLS 25 §15.12.2.5).
@@ -4035,6 +4103,7 @@ fn usable_candidates<'c>(
 }
 
 /// A method that overload resolution can select.
+#[derive(Clone)]
 pub(super) struct MethodCandidate<'c> {
     /// The type from which it is selected, or `Object` for a method that this class declares.
     owner: ClassType,
@@ -4311,6 +4380,22 @@ struct Fitted {
     accepted: SourceType,
 }
 
+/// A selection that a later capture could change.
+pub(super) struct Repeatable<'c> {
+    candidates: Vec<MethodCandidate<'c>>,
+    operands: Vec<Operand>,
+    receiver: Option<SourceType>,
+    name: Name,
+    kind: CalleeKind,
+    place: SelectionPlace,
+    chosen: MethodPlace<'c>,
+    phase: Phase,
+    result: Option<SourceType>,
+    /// The place of a `?:` that is the only argument of a signature polymorphic method.
+    conditional: Option<Span>,
+    conversion: Relation,
+}
+
 /// An expression whose value an argument can have.
 struct Operand {
     /// The position of the argument.
@@ -4571,7 +4656,7 @@ fn preferred_candidate(
         let arguments = results[it].arguments();
         matches!(arguments, TypeArguments::Given(_) | TypeArguments::Known(_))
     };
-    let hidden = hidden_in(classes, possible.iter().map(|&it| results[it]));
+    let hidden = call.hidden_in(possible.iter().map(|&it| results[it]));
     let arguments = if possible.iter().all(has_arguments) {
         TypeArguments::Given(hidden)
     } else {
@@ -4656,6 +4741,39 @@ fn relation_of_results(
     } else {
         Relation::unknown(Unknown::LowerBound)
     })
+}
+
+/// Whether an unchecked conversion changes the type of the call (JLS 25 §15.12.2.6).
+fn can_lose_arguments(chosen: &Chosen<'_>, classes: &ClassTable<'_>) -> Result<bool, LibraryError> {
+    let result = match chosen.result {
+        Some(result) => Ok(result),
+        None => chosen.method.found.result(classes)?,
+    };
+    Ok(result.map_or(true, |it| it.is_reference() && it.has_arguments()))
+}
+
+/// Whether a `?:` with these `operands` is the array of the arguments of a signature polymorphic
+/// method.
+fn is_array_argument(
+    call: &CallTypes<'_, '_>,
+    operands: &[Operand],
+) -> Result<Certain, LibraryError> {
+    let objects = SourceType::with_dims(ClassType::Object.into(), 1);
+    let mut is_array = Ok(true);
+    for operand in operands {
+        if is_array == Ok(false) {
+            break;
+        }
+        let found = argument_relation(call, operand.ty, objects, Phase::Loose)?;
+        is_array = all_hold([is_array, found.converts()]);
+    }
+    Ok(is_array)
+}
+
+fn perhaps_an_array(span: Span) -> Diagnostic {
+    let message = "a conditional expression that perhaps is an array as the argument of a signature \
+                   polymorphic method is unsupported";
+    Diagnostic::unsupported_semantic(span, message)
 }
 
 /// Why none of several methods with equivalent signatures is preferred.

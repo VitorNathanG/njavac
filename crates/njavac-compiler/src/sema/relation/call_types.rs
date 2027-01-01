@@ -25,8 +25,8 @@ use crate::library::{
 use crate::sema::library_member::record_lower_bound;
 use crate::sema::subtyping::{class_of, is_interface, is_reference_subtype, parts};
 use crate::source_type::{
-    ArgumentsId, Capture, CaptureId, Certain, Hidden, SourceElement, SourceType, TypeArgument,
-    TypeArguments, Unknown, UpperType, any_holds, take_work,
+    ArgumentsId, Capture, CaptureId, Certain, Hidden, Seen, SourceElement, SourceType,
+    TypeArgument, TypeArguments, Unknown, UpperType, any_holds, take_work,
 };
 use crate::types::ClassTable;
 
@@ -39,6 +39,8 @@ pub(in crate::sema) struct CallTypes<'c, 'l> {
     receiver: Option<SourceType>,
     /// The captures of the receiver whose type variables the types of the methods name.
     of_receiver: Vec<Capture>,
+    /// Which captures of the statement count.
+    seen: Seen,
     /// The pairs of the captures of these types, of those that they mention, and of those that
     /// mention one of these, and then of the other captures of the statement. For the receiver,
     /// those of its bounds are among them. Those of the declared bounds in the pairs count only
@@ -71,8 +73,18 @@ impl<'c, 'l> CallTypes<'c, 'l> {
             captured: types.filter(|&it| can_have_wildcards(it)).collect(),
             receiver,
             of_receiver,
+            seen: Seen::All,
             pairs: OnceCell::new(),
         }
+    }
+
+    pub(in crate::sema) fn seeing(self, seen: Seen) -> Self {
+        Self { seen, ..self }
+    }
+
+    /// What a type can hide that has parts of `types` as type arguments that are not known.
+    pub(in crate::sema) fn hidden_in(&self, types: impl IntoIterator<Item = SourceType>) -> Hidden {
+        most_hidden(&Pairs::of_types(self.classes, types, self.seen))
     }
 
     pub(in crate::sema) fn classes(&self) -> &'c ClassTable<'l> {
@@ -246,6 +258,7 @@ impl<'c, 'l> CallTypes<'c, 'l> {
     fn known_pairs(&self) -> &(Pairs, Vec<(SourceType, SourceType)>) {
         self.pairs.get_or_init(|| {
             let mut pairs = Pairs::none();
+            pairs.seen = self.seen;
             let captures = self.of_receiver.iter().map(|&it| Open::Capture(it));
             pairs.add_open(self.classes, captures.collect());
             let mut captured = Vec::new();
@@ -747,6 +760,7 @@ pub(super) struct Pairs {
     extent: Extent,
     /// Whether the captures that are added are connected with the types of the question.
     is_connected: bool,
+    seen: Seen,
     /// The work that is left for the search.
     work: usize,
 }
@@ -767,8 +781,13 @@ impl Pairs {
     }
 
     /// The pairs of the captures of `types`.
-    fn of_types(classes: &ClassTable<'_>, types: impl IntoIterator<Item = SourceType>) -> Self {
+    fn of_types(
+        classes: &ClassTable<'_>,
+        types: impl IntoIterator<Item = SourceType>,
+        seen: Seen,
+    ) -> Self {
         let mut pairs = Self::new(Extent::All);
+        pairs.seen = seen;
         for ty in types {
             pairs.add(classes, ty);
         }
@@ -790,6 +809,7 @@ impl Pairs {
         Self {
             extent,
             is_connected: true,
+            seen: Seen::All,
             found: Vec::new(),
             visited: Vec::new(),
             bounds: Vec::new(),
@@ -904,7 +924,9 @@ impl Pairs {
     /// Add the pairs of the other captures of the statement. Equal ones bring the same steps.
     fn add_unconnected(&mut self, classes: &ClassTable<'_>) {
         self.is_connected = false;
-        for recorded in &*classes.types().captures_with_lower_bound() {
+        let recorded = classes.types().captures_with_lower_bound();
+        let seen = self.seen;
+        for recorded in recorded.iter().filter(|it| it.is_seen(seen)) {
             match recorded.known {
                 Ok(capture) if self.visited.iter().any(|it| is_same_type(it, &capture)) => {}
                 Ok(capture) => self.add_open(classes, vec![Open::Capture(capture)]),
@@ -1111,7 +1133,7 @@ impl Pairs {
             // The comparison of a lower bound with a declared one asks what holds without the
             // variable that has both. Captures that mention this one can lead through it.
             if self.extent != Extent::OfBound {
-                let above = table.captures_that_mention(&capture).into_iter();
+                let above = table.captures_that_mention(&capture, self.seen).into_iter();
                 open.extend(above.map(Open::Capture));
             }
             let levels = table.arguments(capture.arguments);
@@ -1265,7 +1287,10 @@ pub(in crate::sema) fn hidden_in(
     classes: &ClassTable<'_>,
     types: impl IntoIterator<Item = SourceType>,
 ) -> Hidden {
-    let pairs = Pairs::of_types(classes, types);
+    most_hidden(&Pairs::of_types(classes, types, Seen::All))
+}
+
+fn most_hidden(pairs: &Pairs) -> Hidden {
     let hidden = pairs.found.iter().map(|it| match *it {
         Pair::Known { .. } => Hidden::LowerBound,
         Pair::Unknown(hidden) => hidden,
@@ -1285,7 +1310,7 @@ pub(in crate::sema) fn can_be_below_lower_bound(
     if ty == other && !can_have_own_wildcard(classes, ty) {
         return false;
     }
-    let mut pairs = Pairs::of_types(classes, types);
+    let mut pairs = Pairs::of_types(classes, types, Seen::All);
     pairs.add_unconnected(classes);
     let is_below = |ty| pairs.can_have_path(classes, Some(classes.upper(ty)), false);
     types.into_iter().any(is_below)
@@ -1298,7 +1323,7 @@ pub(in crate::sema) fn can_reach_other_class(classes: &ClassTable<'_>, ty: Sourc
     if !ty.is_type_variable() && !matches!(ty, SourceType::Intersection(_)) {
         return false;
     }
-    let mut pairs = Pairs::of_types(classes, [ty]);
+    let mut pairs = Pairs::of_types(classes, [ty], Seen::All);
     pairs.add_unconnected(classes);
     !pairs.is_empty() && pairs.lead_to_other_class(classes, ty).unwrap_or(true)
 }
