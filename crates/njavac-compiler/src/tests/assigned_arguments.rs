@@ -25,6 +25,7 @@ const CLASSES: &str = "
     class Outer$In
     class Use
       field strings LList; = LList<{S}>;
+      field typeOfLists Ljava/lang/Class; = Ljava/lang/Class<LList<{S}>;>;
       field integers LList; = LList<{I}>;
       field any LList; = LList<*>;
       field chars LList; = LList<+{C}>;
@@ -86,8 +87,6 @@ fn a_value_whose_type_arguments_can_fit_is_assigned_without_a_cast() {
         "u.textNum().wide = u.strings;",
         // `Integer` is a subtype of the type variable, and this of raw `Comparable`.
         "u.aboveInteger().string = 5;",
-        // The type arguments of a class literal are not known.
-        "u.type = String.class;",
         // The class of the type argument is missing.
         "u.chars = u.gone;",
         // The array of the raw type is between them.
@@ -107,6 +106,9 @@ fn a_value_with_other_type_arguments_is_refused() {
     let (_root, library) = library();
     for code in [
         "u.strings = u.integers;",
+        "u.type = Integer.class;",
+        // The literal has the raw type `List` as its type argument.
+        "u.typeOfLists = List.class;",
         "u.ofTexts = u.ofIntegers;",
         "u.integers = u.texts;",
         "u.chars = u.integers;",

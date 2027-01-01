@@ -1543,8 +1543,8 @@ pub(super) fn is_known_subtype(
     ty == other || is_subtype().is_ok_and(|it: bool| it)
 }
 
-/// The erased type `ty`, whose class a class file names, after the class is read. There is none for
-/// a source class that it cannot mean.
+/// The erased type `ty` after its class is read. There is none for a source class that a class file
+/// cannot mean, because `ty` can come from one.
 fn type_in_file(
     classes: &ClassTable<'_>,
     ty: SourceType,

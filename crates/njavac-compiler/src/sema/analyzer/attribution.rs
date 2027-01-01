@@ -4,9 +4,9 @@ use crate::ast::{
 };
 use crate::primitive::PrimitiveType;
 use crate::source_type::{
-    AnswerPlace, Capture, Certain, ClassId, ClassType, ClassUse, Hidden, IntersectionId,
-    JAVA_LANG_OBJECT, Seen, SourceArray, SourceType, TypeArguments, Unknown, UpperType, all_hold,
-    any_holds, known_if,
+    AnswerPlace, Capture, Certain, ClassId, ClassType, ClassUse, IntersectionId, JAVA_LANG_OBJECT,
+    LevelArguments, Seen, SourceArray, SourceType, TypeArgument, TypeArguments, Unknown, UpperType,
+    all_hold, any_holds, known_if,
 };
 use crate::types::{ClassTable, CodeContext, Type};
 use std::borrow::Cow;
@@ -15,9 +15,9 @@ use std::iter;
 
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::{
-    ACC_PRIVATE, ACC_STATIC, Access, CLONEABLE, ClassFileRecord, JAVA_LANG_CLASS, JvmMethod,
-    LibraryError, MethodPlace, MethodRecord, NamedMethods, Origin, SERIALIZABLE, Selection,
-    Supertype, is_inherited, is_supertype,
+    ACC_PRIVATE, ACC_STATIC, Access, CLONEABLE, ClassFileRecord, JAVA_LANG_CLASS, JAVA_LANG_VOID,
+    JvmMethod, LibraryError, MethodPlace, MethodRecord, NamedMethods, Origin, SERIALIZABLE,
+    Selection, Supertype, is_inherited, is_supertype,
 };
 use crate::span::Span;
 
@@ -676,7 +676,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
     }
 
-    /// Validate a class literal (JLS 25 §15.8.2). Its type is `Class` with an argument.
+    /// Validate a class literal (JLS 25 §15.8.2). Its type is `Class` with the type that it names,
+    /// the class that boxes a primitive type, or `Void`.
     #[inline(never)]
     fn validate_class_literal(
         &mut self,
@@ -688,13 +689,27 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             ReturnTypeSyntax::Void(_) => SourceType::Void,
             ReturnTypeSyntax::Type(ty) => resolve_type(&ty.base, ty.dims, ty.span, self.scope)?,
         };
-        let class = self.class.classes.class_type(JAVA_LANG_CLASS)?;
-        let class = SourceType::Class(class, TypeArguments::Given(Hidden::Nothing));
+        let classes = self.class.classes;
+        // The class file of the type argument is not needed here.
+        let boxed = |name| SourceType::erased(classes.types().class_named(name));
+        let argument = match named {
+            SourceType::Void => boxed(JAVA_LANG_VOID),
+            SourceType::Primitive(ty) => boxed(ty.wrapper_name()),
+            _ => named,
+        };
+        let level = LevelArguments {
+            name_length: JAVA_LANG_CLASS.len(),
+            arguments: vec![TypeArgument::Exact(argument)],
+        };
+        let class = SourceType::Class(
+            classes.class_type(JAVA_LANG_CLASS)?,
+            classes.types().type_arguments(vec![level]),
+        );
         self.record_expr_facts(
             expr,
             exprs,
             class,
-            DirectAttribution::ClassLiteral(named.erasure(self.class.classes)),
+            DirectAttribution::ClassLiteral(named.erasure(classes)),
         );
         Ok(class)
     }
@@ -3060,7 +3075,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         for &arg in args {
             let ty = self.expr_facts.expr_type(arg);
             let param = if ty == SourceType::Null {
-                SourceType::erased(classes.class_type("java/lang/Void")?)
+                SourceType::erased(classes.class_type(JAVA_LANG_VOID)?)
             } else {
                 let named = named_type(classes, ty)?;
                 named.ok_or_else(|| {

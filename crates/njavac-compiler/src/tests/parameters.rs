@@ -67,6 +67,8 @@ const CLASSES: &str = "
       objects()LList; = ()LList<{O}>;
       wild()LList; = ()LList<+{S}>;
       mid()LMid; = ()LMid<{I}>;
+      integerTypes()[Ljava/lang/Class; = ()[Ljava/lang/Class<{I}>;
+      textTypes()[Ljava/lang/Class; = ()[Ljava/lang/Class<{S}>;
       mids()[LMid; = ()[LMid<{I}>;
       rawMids()[LMid;
       boundedByBoth()LOfMidAndRaw; = ()LOfMidAndRaw<*>;
@@ -222,35 +224,41 @@ fn other_type_arguments_are_refused() {
         ("new Bag(u.ints());", SemanticError, no_method),
         ("u.map().put(\"a\", u.strings());", SemanticError, no_method),
         ("u.strings().put(u.ints());", SemanticError, no_method),
-        // One argument is certainly wrong, whatever the other one is.
+        // The type argument of `(c ? .. : ..)[0]` is not known, as this is no operand of the call.
+        // But one argument is certainly wrong, whatever the other one is.
         (
-            "Take.mix(String.class, u.ints());",
+            "Take.mix((c ? u.textTypes() : u.integerTypes())[0], u.ints());",
             SemanticError,
             no_method,
         ),
         (
-            "Take.mixed(u.ints(), String.class);",
+            "Take.mixed(u.ints(), (c ? u.textTypes() : u.integerTypes())[0]);",
             SemanticError,
             no_method,
         ),
         (
-            "Take.mix(String.class, u.strings());",
+            "Take.mix((c ? u.textTypes() : u.integerTypes())[0], u.strings());",
             UnsupportedSemantic,
             type_argument,
         ),
         (
-            "Take.mixed(u.strings(), String.class);",
+            "Take.mixed(u.strings(), (c ? u.textTypes() : u.integerTypes())[0]);",
             UnsupportedSemantic,
             type_argument,
+        ),
+        // The supertypes of a local class are not compared with a type argument of a class file.
+        (
+            "class Own { } Take.mix(Own.class, u.strings());",
+            UnsupportedSemantic,
+            mismatch,
         ),
         // An unchecked conversion makes no method more specific.
         ("Take.two(raw);", SemanticError, is_ambiguous),
         ("Take.two(null);", SemanticError, is_ambiguous),
         ("Take.spec(raw);", SemanticError, is_ambiguous),
         ("Take.spec(names);", SemanticError, is_ambiguous),
-        // The type arguments of a class literal are not known.
         (
-            "Take.kind(String.class);",
+            "Take.kind((c ? u.textTypes() : u.integerTypes())[0]);",
             UnsupportedSemantic,
             type_argument,
         ),
@@ -381,6 +389,8 @@ fn the_first_method_without_an_answer_gives_the_reason() {
         "interface Coll = <E:{O}>{O}
          interface List : - Coll = <E:{O}>{O}LColl<TE;>;
          class Use
+           integerTypes()[Ljava/lang/Class; = ()[Ljava/lang/Class<{I}>;
+           textTypes()[Ljava/lang/Class; = ()[Ljava/lang/Class<{S}>;
            strings()LList; = ()LList<{S}>;
          class ArgumentFirst
            static m(Ljava/lang/Class;LList;)V = (Ljava/lang/Class<{S}>;LList<{S}>;)V
@@ -395,8 +405,9 @@ fn the_first_method_without_an_answer_gives_the_reason() {
         ("ArgumentFirst", "a type argument whose effect is not known"),
         ("FileFirst", "a missing or damaged class file"),
     ] {
-        let source =
-            format!("class X {{ void f(Use u) {{ {class}.m(String.class, u.strings()); }} }}");
+        let source = format!(
+            "class X {{ void f(Use u, boolean c) {{ {class}.m((c ? u.textTypes() : u.integerTypes())[0], u.strings()); }} }}"
+        );
         let message = format!("{reason} in a call of method `m` is unsupported");
         assert_eq!(refusal(&library, &source), (UnsupportedSemantic, message));
     }

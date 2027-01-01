@@ -51,6 +51,7 @@ pub(crate) use signature::{Element, ErasedType, MethodSignature, TypeParameter, 
 pub(crate) use used::UsedClasses;
 
 pub(crate) const JAVA_LANG_CLASS: &str = "java/lang/Class";
+pub(crate) const JAVA_LANG_VOID: &str = "java/lang/Void";
 pub(crate) const JAVA_LANG_ASSERTION_ERROR: &str = "java/lang/AssertionError";
 pub(crate) const JAVA_LANG_AUTO_CLOSEABLE: &str = "java/lang/AutoCloseable";
 pub(crate) const JAVA_LANG_ITERABLE: &str = "java/lang/Iterable";

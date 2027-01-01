@@ -4,7 +4,7 @@ use super::variable::FieldReference;
 use crate::ast::{BinOp, ExprId, ExprKind};
 use crate::desugar::{LibraryMethod, VariablePlace, variable_place};
 use crate::java_string::JavaString;
-use crate::library::JAVA_LANG_THROWABLE;
+use crate::library::{JAVA_LANG_THROWABLE, JAVA_LANG_VOID};
 use crate::primitive::PrimitiveType;
 use crate::sema::{
     CompileConstant, Conversion, FieldRoute, InvocationMode, LocalId, ParameterRole,
@@ -134,7 +134,7 @@ impl<'m> Gen<'_, 'm> {
         self.emit_with(|g| {
             let value = stack_value(g.analysis.expr_type(expr));
             let wrapper = match g.analysis.class_literal_type(expr) {
-                Type::Void => "java/lang/Void",
+                Type::Void => JAVA_LANG_VOID,
                 Type::Primitive(ty) => ty.wrapper_name(),
                 ty => return Ok(load_constant(g.class_index(ty)?, value)),
             };

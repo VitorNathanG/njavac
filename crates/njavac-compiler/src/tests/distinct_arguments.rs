@@ -248,8 +248,12 @@ fn a_comparison_of_types_without_distinct_arguments_is_valid() {
         // `TextNested` is a subtype of `Nested<?>`, whose wildcard is taken as written. That of its
         // capture would make the type arguments of `Box` distinct.
         ["u.nested()", "u.textNested()"],
+        ["u.textType()", "String.class"],
+        // A literal of a primitive type has the class that boxes it as its type argument.
+        ["int.class", "Integer.class"],
+        ["void.class", "Void.class"],
         // The upper bound `Object` permits each type argument, also one that is not known.
-        ["u.aboveIntegerType()", "String.class"],
+        ["u.aboveIntegerType()", "(b ? String.class : Integer.class)"],
         // It is not known whether the part `Box` is raw.
         ["(b ? u.rawRuns() : u.textRuns())", "u.intBoxes()"],
         // The type argument is not known, and neither class is a supertype of the other.
@@ -281,8 +285,11 @@ fn a_comparison_of_types_with_distinct_arguments_is_refused() {
         (["u.nums()", "u.strings()"], invalid),
         // Neither class is a supertype of the other.
         (["u.intFace()", "u.textBox()"], invalid),
-        // The type arguments of a class literal are not known.
-        (["u.textType()", "String.class"], open),
+        (["u.textType()", "Integer.class"], invalid),
+        (["long.class", "int.class"], invalid),
+        (["int[].class", "long[].class"], invalid),
+        // The type argument of a `?:` over two parameterizations is not known.
+        (["u.textType()", "(b ? String.class : Integer.class)"], open),
         (["u.textNum().box()", "u.strings()"], open),
         // It is not known whether the lower bound is `TextBox`.
         (["u.table().row().ints().get()", "u.textBox()"], open),

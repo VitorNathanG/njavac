@@ -189,7 +189,8 @@ impl MemberView<'_> {
     }
 }
 
-/// Read the class of `ty`, which a class file names, if this compiler lets its values pass.
+/// Read the class of `ty` if this compiler lets its values pass. A local class is refused, because
+/// `ty` can come from a class file, which cannot name one.
 /// Values of inaccessible classes are valid too, but those of the JDK are unsupported.
 fn require_supported(classes: &ClassTable<'_>, ty: UpperType) -> Result<(), TypeError> {
     let Some(class) = class_of(ty) else {
@@ -212,7 +213,7 @@ fn require_supported(classes: &ClassTable<'_>, ty: UpperType) -> Result<(), Type
     Ok(classes.read(class)?)
 }
 
-/// The erasure of `ty`, which a class file names, after its class is read.
+/// The erasure of `ty` after its class is read.
 pub(super) fn read_erasure(classes: &ClassTable<'_>, ty: SourceType) -> Result<Type, LibraryError> {
     if let Some(class) = UpperType::of(ty).and_then(class_of) {
         classes.read(class)?;

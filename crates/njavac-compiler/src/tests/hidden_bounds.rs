@@ -201,7 +201,6 @@ fn an_unknown_type_without_a_lower_bound_changes_no_call() {
     let object = "Take.num:(Ljava/lang/Object;Ljava/lang/Object;)V";
     let calls = [
         ("u.num().new In().over(\"\")", "over:(Ljava/lang/Object;)V"),
-        ("Take.num(String.class, \"\")", object),
         ("Take.num((c ? raw : u.num()).self(), \"\")", object),
         ("Take.num((c ? u.num() : u.num()).self(), \"\")", object),
         (
