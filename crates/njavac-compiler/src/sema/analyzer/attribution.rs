@@ -4,9 +4,9 @@ use crate::ast::{
 };
 use crate::primitive::PrimitiveType;
 use crate::source_type::{
-    AnswerPlace, Capture, Certain, ClassId, ClassType, ClassUse, IntersectionId, JAVA_LANG_OBJECT,
-    LevelArguments, Seen, SourceArray, SourceType, TypeArgument, TypeArguments, Unknown, UpperType,
-    all_hold, any_holds, known_if,
+    AnswerPlace, Capture, Certain, ClassId, ClassType, ClassUse, Hidden, IntersectionId,
+    JAVA_LANG_OBJECT, LevelArguments, Seen, SourceArray, SourceType, TypeArgument, TypeArguments,
+    Unknown, UpperType, all_hold, any_holds, known_if,
 };
 use crate::types::{ClassTable, CodeContext, Type};
 use std::borrow::Cow;
@@ -697,14 +697,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             SourceType::Primitive(ty) => boxed(ty.wrapper_name()),
             _ => named,
         };
-        let level = LevelArguments {
-            name_length: JAVA_LANG_CLASS.len(),
-            arguments: vec![TypeArgument::Exact(argument)],
-        };
-        let class = SourceType::Class(
-            classes.class_type(JAVA_LANG_CLASS)?,
-            classes.types().type_arguments(vec![level]),
-        );
+        let class = self.type_class_of(TypeArgument::Exact(argument))?;
         self.record_expr_facts(
             expr,
             exprs,
@@ -712,6 +705,43 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             DirectAttribution::ClassLiteral(named.erasure(classes)),
         );
         Ok(class)
+    }
+
+    /// The type `Class` with this type argument.
+    fn type_class_of(&self, argument: TypeArgument) -> Result<SourceType, LibraryError> {
+        let classes = self.class.classes;
+        let level = LevelArguments {
+            name_length: JAVA_LANG_CLASS.len(),
+            arguments: vec![argument],
+        };
+        let arguments = classes.types().type_arguments(vec![level]);
+        Ok(SourceType::Class(
+            classes.class_type(JAVA_LANG_CLASS)?,
+            arguments,
+        ))
+    }
+
+    /// The type of a call of `getClass()` of `Object`, which is found in `searched` (JLS 25
+    /// §4.3.2).
+    /// Outside `resolve_method_call`, whose stack frame repeats for nested calls.
+    #[inline(never)]
+    fn type_of_get_class(
+        &self,
+        qualifier: MethodQualifier,
+        searched: ClassUse,
+    ) -> Result<SourceType, LibraryError> {
+        let erasure = match qualifier {
+            MethodQualifier::Expression(ty) => self.erasure_of_searched(ty)?,
+            _ => Some(SourceType::erased(searched.class)),
+        };
+        Ok(match erasure {
+            Some(ty) => self.type_class_of(TypeArgument::extending(ty))?,
+            // An erased type hides no lower bound.
+            None => {
+                let class = self.class.classes.class_type(JAVA_LANG_CLASS)?;
+                SourceType::Class(class, TypeArguments::Given(Hidden::Nothing))
+            }
+        })
     }
 
     fn validate_cast_operand(
@@ -3003,13 +3033,6 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 return Err(missing_instance(callee, "from a static context").into());
             }
         };
-        if chosen.method.is_get_class() {
-            return Err(Diagnostic::unsupported_semantic(
-                name.span,
-                format!("`java.lang.Object` {callee} is unsupported"),
-            )
-            .into());
-        }
         let classes = self.class.classes;
         self.check_resolution(qualifier, name, &chosen, part)?;
         self.record_exceptions(&chosen, searched, callee)?;
@@ -3017,6 +3040,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let call_type = chosen.result;
         let conversion = chosen.conversion;
         let mut result = call_type.unwrap_or(result);
+        if chosen.method.is_get_class() {
+            result = self.type_of_get_class(qualifier, searched)?;
+        }
         let is_erased = conversion.is_subtype() != Ok(true);
         if result.is_of_type_variable() && is_erased {
             return Err(Diagnostic::unsupported_semantic(
@@ -4344,11 +4370,10 @@ impl<'c> MethodCandidate<'c> {
         self.place() == found.place()
     }
 
-    /// Whether this is the method `getClass()` of `Object`, which no class or interface can
-    /// declare itself.
+    /// Whether this is the method `getClass()` of `Object`. A class file can have another method
+    /// of that name.
     fn is_get_class(&self) -> bool {
-        let method = self.record();
-        method.name == "getClass" && method.signature.parameters.is_empty()
+        self.record().name == "getClass" && self.place().declaring().name == JAVA_LANG_OBJECT
     }
 
     /// Why the type of a parameter is missing, if one is.

@@ -587,14 +587,6 @@ fn names_follow_scopes_and_imports() {
                 "void f() { ¦java.x.y(); }",
             ],
         ),
-        (
-            UnsupportedSemantic,
-            "`java.lang.Object` method `getClass` is unsupported",
-            &[
-                "void f(Sub s) { s.¦getClass(); }",
-                "void f(Low l) { l.¦getClass(); }",
-            ],
-        ),
         // Only a field can follow an expression.
         (
             SemanticError,

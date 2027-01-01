@@ -203,9 +203,31 @@ public class CastToNestedArgument {
 ```
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and the program prints `true`. The supertypes `Bar<List<X>>`, where `X` is the captured type variable, and `Bar<List<String>>` are provably distinct, because neither `List<X>` nor `List<String>` is a type variable or wildcard.
-- `instanceof` with these types is accepted, too, and so is a cast of a `Range<?>` to `IntRange` with `class Range<T> implements Comparable<Range<T>>` and `class IntRange extends Range<Integer>`. Other accepted casts with provably distinct type arguments, observed with library classes: the cast of a `Box<String>` to the raw type of `interface G<X> extends IntBox` with `interface IntBox extends Box<Integer>`, which keeps the type arguments of the supertypes of `IntBox` (§4.8), the cast of a `Comparable<B>` of a `Two<String, ?>` with `class Two<A, B extends A>` to `Integer`, where the bound of `B` is `String`, and the cast of the `Box<A>` of a `Hold<?>` with `class Hold<A extends Number & Comparable<A>>` to a class below `Box<Runnable>` or `Box<String>`. `==` is also accepted for provably distinct type arguments (§15.21.3), observed with library classes: for the `entrySet()` of two values of the type `Map<?, ?>`, because each call has a capture of its own and the two types `Map.Entry<K, V>` in the sets are not the same, for a `Box<? extends Runnable>` and a `Box<? extends Comparable<String>>`, and for the `Box<A>` of a `Hold<?>` and a `Box<Runnable>` or `Box<String>`.
+- `instanceof` with these types is accepted, too, and so is a cast of a `Range<?>` to `IntRange` with `class Range<T> implements Comparable<Range<T>>` and `class IntRange extends Range<Integer>`. Other accepted casts with provably distinct type arguments, observed with library classes: the cast of a `Box<String>` to the raw type of `interface G<X> extends IntBox` with `interface IntBox extends Box<Integer>`, which keeps the type arguments of the supertypes of `IntBox` (§4.8), the cast of a `Comparable<B>` of a `Two<String, ?>` with `class Two<A, B extends A>` to `Integer`, where the bound of `B` is `String`, and the cast of the `Box<A>` of a `Hold<?>` with `class Hold<A extends Number & Comparable<A>>` to a class below `Box<Runnable>` or `Box<String>`. `==` is also accepted for provably distinct type arguments (§15.21.3), observed with library classes: for the `entrySet()` of two values of the type `Map<?, ?>`, because each call has a capture of its own and the two types `Map.Entry<K, V>` in the sets are not the same, for a `Box<? extends Runnable>` and a `Box<? extends Comparable<String>>`, and for the `Box<A>` of a `Hold<?>` and a `Box<Runnable>` or `Box<String>`. It is accepted without a library for `task.getClass() == text.getClass()` with a `Runnable task` and a `CharSequence text`.
 - Required `njavac` behavior: refuse these uses. The casts of a `Foo<?>` and a `Range<?>` can succeed when they run, and the comparison of two `entrySet()` can be `true`. A variable of the raw type, or a cast through `Object`, avoids the error, and for a comparison a cast of one operand to `Object`.
-- Current `njavac` status: implemented for values of class files with `NJS0001`, verified by compiler tests and by `CastToNestedArgument` and `ComparisonOfCaptures` in `corpus/divergences/`. `==` and `!=` of a `Foo<?>` and a `TextFoo`, and of a `Stream<?>` and a `Stream<String>`, are errors, too, but both compilers accept them (see [Known Issues](KNOWN-ISSUES.md#conversions-and-comparisons-between-parameterizations-not-refused)).
+- Current `njavac` status: implemented for values of class files with `NJS0001`, verified by compiler tests and by `CastToNestedArgument`, `ComparisonOfCaptures` and `CompareClassesOfInterfaces` in `corpus/divergences/`. `==` and `!=` of a `Foo<?>` and a `TextFoo`, and of a `Stream<?>` and a `Stream<String>`, are errors, too, but both compilers accept them (see [Known Issues](KNOWN-ISSUES.md#conversions-and-comparisons-between-parameterizations-not-refused)).
+
+#### Type Arguments Taken as Distinct Although One Bound Is a Subtype (JLS 25 §4.5.1, §5.1.6.1, §15.21.3)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: a wildcard with the upper bound `S` and a type argument `T` that is neither a type variable nor a wildcard are provably distinct only if neither `|S|` nor `|T|` is a subtype of the other (JLS 25 §4.5.1). `Integer` is a subtype of `Number`, so `Class<? extends Integer>` and `Class<Number>` are not provably distinct, and `==` between them is valid (§15.21.3), although no type is in both.
+- Minimal reproducer (`CompareClassWithSuperclass.java`):
+
+```java
+public class CompareClassWithSuperclass {
+    static boolean isNumber(Integer value) {
+        return value.getClass() == Number.class;
+    }
+
+    public static void main(String[] args) {
+        System.out.println(isNumber(1));
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `1` with `incomparable types: Class<CAP#1> and Class<Number>`. So it does for `getClass() == Base.class` in a subclass of `Base`, and for two library fields of the types `Comparable<? extends Integer>` and `Comparable<Number>`.
+- Required `njavac` behavior: accept the comparison. The program prints `false`.
+- Current `njavac` status: implemented (`corpus/divergences/CompareClassWithSuperclass.java`). If the class is a local or anonymous one, the comparison returns `NJS1001` (see [Known Issues](KNOWN-ISSUES.md#conversions-and-comparisons-between-parameterizations-not-refused)).
 
 #### Cast to a Bound of a Type Variable Refused Beside a `final` Class (JLS 25 §4.10.2, §5.1.5, §5.5, §15.20.2, §15.21.3)
 
@@ -1413,7 +1435,8 @@ public class ArrayOfLeftmostBound {
 - The cast of an operand of a `?:` to its type is wrong for a correct array, too: with `class Nums<T extends Number>`, `T[] all(T... items)` and a `Nums<? extends Runnable> nums`, `(c ? nums.all(null, null) : new Runnable[1]).length` throws a `ClassCastException`, because `javac` creates a `Number[]` and casts it to `Runnable[]`. `njavac` prints 2, because `length` needs no class of the elements.
 - Required `njavac` behavior: create a `Runnable[]` in each case with `Runnable` as the leftmost bound, unless the descriptor has a class such as `Number`, a `Collection[]` for `? extends Collection<String>`, a `Cloneable[]` for the `Near`, and an `AutoCloseable[]` in the last case. A cast of the array to the erased type of the parameter in the called method, as after `items.clone()`, can then throw a `ClassCastException`, as it does with `javac` for `? extends AutoCloseable` and `T extends Comparable<T>`.
 - The bound that counts must be accessible (§15.12.3). For `? extends Runnable` and `T extends Hidden` with an inaccessible interface `Hidden`, `javac` therefore refuses a call that `njavac` accepts.
-- Current `njavac` status: implemented for classes on the class path (`corpus/divergences/ArrayOfLeftmostBound`).
+- Same cause for `getClass()`: the call on a value of the type `T` of a `Held<? extends Runnable>` with `class Held<T extends Comparable<T>>` has the type `Class<? extends Comparable>` with `javac`, so a call with it selects a `kind(Object)` and not a `kind(Class<? extends Runnable>)`. The type argument is the erasure of the upper bound (§4.3.2, §15.12.1). §4.6 permits two readings, `Runnable` and `Runnable & Comparable<T>`, and `kind(Class<? extends Runnable>)` is the right method with both. `njavac` returns `NJS1001` (`corpus/unsupported/ClassOfLeftmostBound`, see [Known Issues](KNOWN-ISSUES.md#conversions-and-comparisons-between-parameterizations-not-refused)).
+- Current `njavac` status: the arrays are implemented for classes on the class path (`corpus/divergences/ArrayOfLeftmostBound`).
 
 #### Specificity of Variable Arity Methods With More Parameters (JLS 25 §15.12.2.5)
 

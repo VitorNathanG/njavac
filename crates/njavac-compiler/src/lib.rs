@@ -198,6 +198,7 @@ mod tests {
     mod captured_values;
     mod casts;
     mod class_literals;
+    mod class_of_value;
     mod class_path;
     mod classes;
     mod concat;
@@ -3951,27 +3952,10 @@ public class MethodOps {
             compile(src, file).unwrap_or_else(|err| panic!("{src}: {}", err.message));
         }
 
-        // NJS1001: deferred calls/switch.
-        for (file, src) in [
-            (
-                "Negative.java",
-                wrap_main("Object o = \"a\"; o.getClass();"),
-            ),
-            (
-                "Negative.java",
-                wrap_main("Object o = null; switch (o) { default: break; }"),
-            ),
-        ] {
-            let err =
-                compile(&src, file).expect_err(&format!("expected NJS1001 for {file}: {src}"));
-            assert_eq!(
-                err.code,
-                DiagnosticCode::UnsupportedSemantic,
-                "wrong code for {file}: {src} -> {:?}: {}",
-                err.code,
-                err.message
-            );
-        }
+        assert_code(
+            &wrap_main("Object o = null; switch (o) { default: break; }"),
+            DiagnosticCode::UnsupportedSemantic,
+        );
 
         // NJC0001: 65,536-byte ConstantValue string.
         assert_code(

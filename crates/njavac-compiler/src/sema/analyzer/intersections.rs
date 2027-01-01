@@ -14,7 +14,8 @@ use crate::sema::member::{Denied, Found, FoundField, undecided_methods};
 use crate::sema::relation::{member_bounds, written_erasures};
 use crate::sema::subtyping::{is_erased_subtype, is_interface};
 use crate::source_type::{
-    CaptureId, Certain, ClassType, ClassUse, Intersection, IntersectionId, SourceType, UpperType,
+    CaptureId, Certain, ClassType, ClassUse, Intersection, IntersectionId, SourceElement,
+    SourceType, TypeArguments, UpperType,
 };
 use crate::types::Type;
 
@@ -455,6 +456,40 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     ) -> Result<ClassType, LibraryError> {
         let part = self.part_with_field(id, field, name, access)?;
         Ok(part.named_class())
+    }
+
+    /// The erasure of the type `ty` of a value, whose members are searched (JLS 25 §4.6, §15.12.1).
+    ///
+    /// For a type variable, that is the erasure of its upper bound. With several bounds, the bound
+    /// is an intersection type, which is its own erasure, but the erasure of the type variable is
+    /// that of the leftmost one. There is an answer if the erasure of the leftmost bound is a
+    /// subtype of those of the others, so that both readings permit the same uses. There is none
+    /// for another intersection type and for an unknown bound.
+    pub(super) fn erasure_of_searched(
+        &self,
+        ty: SourceType,
+    ) -> Result<Option<SourceType>, LibraryError> {
+        let classes = self.class.classes;
+        if ty.is_of_type_variable() {
+            let Some(bounds) = self.written_bounds(ty)? else {
+                return Ok(None);
+            };
+            let leftmost = bounds[0].ty();
+            // The erasure of an array type has that of its element type.
+            if !ty.is_array() {
+                for bound in &bounds[1..] {
+                    let bound = bound.ty().erasure(classes);
+                    if !is_erased_subtype(classes, leftmost.erasure(classes), bound)? {
+                        return Ok(None);
+                    }
+                }
+            }
+            return Ok(leftmost.array(ty.dims()).ok());
+        }
+        Ok(match ty.element().0 {
+            SourceElement::Intersection(_) | SourceElement::Unknown(_) => None,
+            _ => Some(ty.with_arguments(TypeArguments::None)),
+        })
     }
 
     /// The erasures of the bounds of the type variable that `ty` is or has as array element, as they

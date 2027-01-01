@@ -657,13 +657,6 @@ fn inherited_object_methods_take_part_in_overload_resolution() {
             ),
         ],
     );
-    assert_rejections(
-        UnsupportedSemantic,
-        &[(
-            "`java.lang.Object` method `getClass` is unsupported",
-            &["void f(Negative c) { Object o = c.getClass(); }"],
-        )],
-    );
     let class = compile_body(
         "boolean equals(String s) { return s == null; } \
          static boolean f(C c) { return c.equals(null); } \

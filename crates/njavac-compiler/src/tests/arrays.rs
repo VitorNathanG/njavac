@@ -371,25 +371,6 @@ fn array_definite_assignment_and_forward_reference_negatives() {
     }
 }
 
-#[test]
-fn array_unsupported_semantics() {
-    for (file, source) in [
-        ("Negative.java", with_locals("a.getClass();")),
-        (
-            "Negative.java",
-            with_locals("switch (a) { default: break; }"),
-        ),
-    ] {
-        let err = compile(&source, file).expect_err(&source);
-        assert_eq!(
-            err.code,
-            DiagnosticCode::UnsupportedSemantic,
-            "{source}: {}",
-            err.message
-        );
-    }
-}
-
 fn brackets(count: usize) -> String {
     "[]".repeat(count)
 }
