@@ -200,6 +200,7 @@ public class Cells {
     public static class Turned<A, B> extends Two<B, A> {}
     public static class Pair extends Turned<String, Integer> {}
     public static class Listed<T> extends Cell<java.util.List<T>> {}
+    public static class Kept<T> extends Cell<T> {}
     // Of two methods with one signature for `String`, one is concrete.
     public static abstract class Exact<T> {
         public abstract String m(T value);
@@ -214,7 +215,7 @@ public class Cells {
     public interface AnyOne extends Any, One {}
     public interface OneAny extends One, Any {}
     @SuppressWarnings("rawtypes")
-    public interface Bare { Listed cell(); }
+    public interface Bare { Kept cell(); }
     // The raw result is the only one that converts to the other.
     public interface OneBare extends One, Bare {}
     public static class Step<X extends Exception> implements AutoCloseable {
@@ -252,7 +253,8 @@ public class Cells {
         public Generic<String> generic = new Generic<>() { public String m(String value) { return "generic " + value; } };
         public AnyOne anyOne = () -> text;
         public OneAny oneAny = () -> text;
-        public OneBare oneBare = () -> listed;
+        public Kept<String> kept = new Kept<>();
+        public OneBare oneBare = () -> kept;
         public java.util.List<Integer> numbers = new java.util.ArrayList<>(java.util.List.of(5, 6, 7));
         public java.util.Map<String, java.util.List<Integer>> map = new java.util.TreeMap<>(java.util.Map.of("k", numbers));
         public java.util.List<Num<?>> bounded = new java.util.ArrayList<>();
@@ -262,6 +264,7 @@ public class Cells {
             text.fill(value);
             count.fill(value);
             nested.fill(text);
+            kept.fill(value);
             listed.fill(new java.util.ArrayList<>(java.util.Arrays.asList(value)));
             pair.first = 1;
             pair.second = "second";

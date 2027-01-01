@@ -15,8 +15,8 @@ use std::iter;
 use self::chain::{raw_array, raw_type};
 use super::{
     MAX_WORK, Paths, Question, Relation, Start, can_be_named, can_have_own_wildcard, captured_form,
-    class_use, erased, has_lower_bound, has_variable_bound, known_class, relation, upper_bounds,
-    wildcard, written_bounds_of,
+    class_use, converts_unchecked, erased, has_lower_bound, has_variable_bound, known_class,
+    relation, upper_bounds, wildcard, written_bounds_of,
 };
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::library::{
@@ -262,6 +262,47 @@ impl<'c, 'l> CallTypes<'c, 'l> {
             || !self.of_receiver.is_empty()
             || can_have_wildcards(from)
             || !self.classes.types().captures_with_lower_bound().is_empty()
+    }
+
+    /// The relation `found` of the results `own` and `other` of two methods, where an unchecked
+    /// conversion has to start at `own` itself and lead to a subtype of `other` (JLS 25 §8.4.5,
+    /// §5.1.9). If this is not certain, `found` stays, but a "no" becomes open.
+    pub(in crate::sema) fn with_own_conversion(
+        &self,
+        found: Relation,
+        own: SourceType,
+        other: SourceType,
+    ) -> Result<Relation, LibraryError> {
+        let classes = self.classes;
+        let SourceElement::Class(own_use) = own.element().0 else {
+            return Ok(found);
+        };
+        if !other.has_arguments()
+            || !is_reference_subtype(classes, classes.upper(own), classes.upper(other))?
+        {
+            return Ok(found);
+        }
+        let is_no_subtype = found.is_subtype() == Ok(false);
+        if classes.own_view(own_use)? == View::NotRaw {
+            return Ok(if is_no_subtype { Relation::NO } else { found });
+        }
+        let is_of_one_class = own.erasure(classes) == other.erasure(classes);
+        let converts = if is_of_one_class && !own.has_arguments() {
+            Ok(true)
+        } else {
+            converts_unchecked(classes, own, other)?
+        };
+        // A lower bound of the call could make a type that `own` converts to a subtype.
+        let has_pairs = || !self.known_pairs().0.found.is_empty();
+        Ok(match converts {
+            Ok(true) => Relation {
+                converts: Ok(true),
+                ..found
+            },
+            Ok(false) if is_no_subtype && !has_pairs() => Relation::NO,
+            Err(reason) if found == Relation::NO => Relation::with_open_conversion(reason),
+            _ => found,
+        })
     }
 
     /// The value of `pairs`.

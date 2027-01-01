@@ -3,7 +3,7 @@ use super::decode_full_class;
 use super::inheritance::bridges;
 use super::library_members::refusal;
 use crate::diagnostic::DiagnosticCode::{self, SemanticError, UnsupportedSemantic};
-use crate::test_library::class_files::class_path;
+use crate::test_library::class_files::{class_path, erased};
 
 /// `L` has one type parameter and `M` has two. The other classes give them types.
 const TYPES: &str = "
@@ -33,6 +33,14 @@ const TYPES: &str = "
     class OfFlat : Outer$Flat
     interface OneWay : - L = <T:{O}U:{O}>{O}LL<TT;>;
     class Ways : - L OneWay = <T:{O}U:{O}>{O}LL<TU;>;LOneWay<TT;TU;>;
+    class SubBound : Free = <T::LL<{S}>;>LFree;
+    class OverRaw : OfRaw = <T::LL<{S}>;>LOfRaw;
+    class SubText : Text = <T::LL<{I}>;>LText;
+    class Limit = <X:Ljava/lang/Number;>{O}
+    class Limit$In : Free = <T:{O}>LFree;
+    static class Limit$Alone : Free = <T:{O}>LFree;
+    class Outer$OfRaw : Free = <T:{O}>LFree;
+    class Gone$In : Free = <T:{O}>LFree;
     interface Was
     class OfWas : - Was = <T:{O}>{O}LWas;";
 
@@ -95,6 +103,13 @@ fn a_method_overrides_one_whose_result_its_own_converts_to() {
         ("OfRaw", "LL<{S}>;", refused),
         ("OfRaw", "LL<*>;", refused),
         ("SubRaw", "LL<{S}>;", refused),
+        // `Box<? super Box<?>>` is below the bound of the type parameter, which a comparison of
+        // type arguments does not find. The same holds if a supertype of the class is raw.
+        ("Box", "LL<{S}>;", accepted),
+        ("Box", "LL<{I}>;", open),
+        ("Box", "LL<+LL<{I}>;>;", open),
+        ("SubBound", "LL<{S}>;", open),
+        ("OverRaw", "LL<{S}>;", open),
         // A type argument is a subtype through its own lower bound.
         ("Wrap", "LL<+Ljava/lang/Number;>;", accepted),
         ("Text", "LL<{S}>;", accepted),
@@ -253,6 +268,32 @@ fn inherited_results_follow_the_same_rule() {
             accepted,
         ),
         ("LOuter$In;", "()LOuter$In;", "LL;", "()LL<{S}>;", open),
+        // The bound of a type parameter of an enclosing instance counts, and the class file of one
+        // can be missing.
+        ("LLimit$In;", "()LLimit$In;", "LL;", "()LL<{S}>;", open),
+        (
+            "LLimit$Alone;",
+            "()LLimit$Alone;",
+            "LL;",
+            "()LL<{S}>;",
+            refused,
+        ),
+        (
+            "LOuter$OfRaw;",
+            "()LOuter$OfRaw;",
+            "LL;",
+            "()LL<{S}>;",
+            refused,
+        ),
+        ("LGone$In;", "()LGone$In;", "LL;", "()LL<{S}>;", open),
+        // A bound adds no supertype to a type with type arguments.
+        (
+            "LSubBound;",
+            "()LSubBound<LText;>;",
+            "LL;",
+            "()LL<{S}>;",
+            refused,
+        ),
         // A type parameter is no raw type.
         (
             "LFree;",
@@ -345,6 +386,8 @@ const RESULTS: &str = "
     interface G = <E:{O}>{O}
       abstract names()LList; = ()LList<{S}>;
     interface Rows : - Coll = <E:{O}>{O}LColl<LList<TE;>;>;
+    interface Sub : - List = <E::LList<{S}>;>{O}LList;
+      abstract item()LList; = ()TE;
     class Use
       k()LK; = ()LK<*>;";
 
@@ -354,10 +397,7 @@ fn parameter_for(results: &[&str], use_: &str) -> Result<String, String> {
     let mut classes = RESULTS.to_owned();
     let (mut names, mut supertypes) = (String::new(), String::new());
     for (position, result) in results.iter().enumerate() {
-        let erased = match result.split_once('<') {
-            Some((class, _)) => format!("{class};"),
-            None => (*result).to_owned(),
-        };
+        let erased = erased(result);
         classes += &format!(
             "\n interface I{position} = <T:{{O}}>{{O}}\n abstract m(){erased} = (){result}"
         );
@@ -411,10 +451,97 @@ fn the_type_of_a_call_covers_the_result_of_each_method_that_can_be_preferred() {
         // The results are one type, or one is possible.
         (&["LMap<{S}TT;>;", "LMap<{S}TT;>;"], ".key()", &text),
         (&["LHash<{S}TT;>;", "LMap<{S}TT;>;"], ".key()", &text),
-        // `Rows<String>` is a `Coll<List<String>>`.
-        (&["LRows<{S}>;", "LRows;", "LColl<{S}>;"], ".get()", &object),
-        (&["LList;", "LMap;"], "", &conflict),
+        // `Rows<String>` is a `Coll<List<String>>`, and so the raw type converts to no
+        // `Coll<String>`.
+        (&["LRows<{S}>;", "LRows;", "LColl<{S}>;"], "", &conflict),
+        // `Sub<List<String>>` has only the raw `Coll` as a supertype, so the raw array is left.
+        (
+            &["[LSub;", "[LSub<LList<{S}>;>;", "[LColl<{S}>;"],
+            "[0].item().get()",
+            &object,
+        ),
+        (&["LList;", "LMap<{S}{S}>;"], "", &conflict),
     ] {
         assert_eq!(parameter_for(results, use_), *expected, "{results:?}");
+    }
+}
+
+/// Whether the call of `r` in `call` is accepted, with `own` as its type. The type that declares
+/// it inherits one method with the result `own` and one with the result `other`.
+fn is_preferred(own: &str, other: &str, call: &str) -> bool {
+    let (own_erased, other_erased) = (erased(own), erased(other));
+    let (_root, library) = class_path(
+        &format!(
+            "{TYPES}
+             interface First
+               abstract r(){own_erased} = (){own}
+             interface Second
+               abstract r(){other_erased} = (){other}
+             interface Both : - First Second = <U:{{N}}>{{O}}LFirst;LSecond;
+             class Use
+               any()LBoth; = ()LBoth<*>;
+               above()LBoth; = ()LBoth<-{{S}}>;"
+        )
+        .replace("{N}", "Ljava/lang/Number;"),
+    );
+    let source =
+        format!("class X {{ void two(Object a, Object b) {{}} void f(Use u) {{ {call}; }} }}");
+    if compile(&library, &[&source]).is_ok() {
+        let found = references(&library, &source);
+        let expected = format!("interface Both.r:(){own_erased}");
+        assert!(found.contains(&expected), "{own} for {other}: {found:?}");
+        return true;
+    }
+    let (code, message) = refusal(&library, &source);
+    assert_eq!(code, SemanticError, "{own} for {other}: {message}");
+    assert_eq!(message, "reference to method `r` is ambiguous");
+    false
+}
+
+#[test]
+fn only_a_raw_result_converts_to_one_with_type_arguments() {
+    for (own, other, expected) in [
+        ("LFree;", "LL<{S}>;", true),
+        ("[LFree;", "[LL<{S}>;", true),
+        ("LFixed;", "LL<{S}>;", true),
+        ("LFixed;", "LL<{I}>;", false),
+        ("LRows;", "LL<{S}>;", false),
+        // A class without type parameters and a type with type arguments are not raw.
+        ("LOfRaw;", "LL<{S}>;", false),
+        ("[LSubRaw<{I}>;", "[LL<{S}>;", false),
+        // No type arguments pass a raw supertype.
+        ("LSubRaw;", "LL<{S}>;", false),
+        ("LSubRaw;", "LL<*>;", false),
+        ("[LSubRaw;", "[LL<{S}>;", false),
+        // The type can be below the bound of its type parameter.
+        ("LBox;", "LL<{I}>;", true),
+        ("LBox;", "LL<+LL<{I}>;>;", true),
+        ("LSubBound;", "LL<{S}>;", true),
+        // `L<Integer>` is no supertype of `Text`, which has no type parameters.
+        ("LSubText;", "LL<{I}>;", true),
+        // Whether the raw type converts is open.
+        ("LRows;", "LL<[{S}>;", true),
+        ("LBound;", "LL<{S}>;", true),
+        ("LOuter$Flat;", "LOuter<{S}>.Flat;", true),
+    ] {
+        let found = is_preferred(own, other, "u.any().r()");
+        assert_eq!(found, expected, "{own} for {other}");
+    }
+}
+
+#[test]
+fn a_raw_result_can_convert_to_a_type_below_a_lower_bound() {
+    // `String` is below the type variable of `Both<? super String>`, and this one below `Number`.
+    let (raw, other) = ("LFixed;", "LL<+Ljava/lang/Number;>;");
+    for (own, call, expected) in [
+        (raw, "u.above().r()", true),
+        (raw, "u.any().r()", false),
+        // The bound counts from its capture on.
+        (raw, "two(u.above(), u.any().r())", true),
+        (raw, "two(u.any().r(), u.above())", false),
+        // A class without type parameters does not convert.
+        ("LOfRaw;", "two(u.above(), u.any().r())", false),
+    ] {
+        assert_eq!(is_preferred(own, other, call), expected, "{own} in {call}");
     }
 }

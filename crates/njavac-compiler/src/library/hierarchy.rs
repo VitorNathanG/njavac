@@ -55,6 +55,13 @@ impl Supertype {
         Ok(table.type_arguments(levels))
     }
 
+    /// Whether a type parameter in scope in the class has a bound other than `Object`, or this is
+    /// not known because a class file is missing.
+    pub(crate) fn has_bounded_parameter(&self) -> bool {
+        let mut bounds = self.scope.parameters().flat_map(|it| &it.bounds);
+        self.scope.missing.is_some() || bounds.any(|it| !it.is_object())
+    }
+
     /// Whether `ty` is a type parameter in scope in the class that has no bound but `Object`.
     pub(crate) fn is_unbounded_parameter(&self, table: &TypeTable, ty: SourceType) -> bool {
         let Some(parameter) = table.type_parameter(ty) else {

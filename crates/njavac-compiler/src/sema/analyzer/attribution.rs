@@ -4867,9 +4867,6 @@ fn relation_of_results(
             Relation::converting(Unknown::TypeArguments)
         });
     }
-    if found == Relation::NO {
-        return Ok(found);
-    }
     if result.is_of_type_variable() || other.is_of_type_variable() {
         // No unchecked conversion starts or ends there, and one before a path is not looked for.
         return Ok(match found.is_subtype() {
@@ -4883,13 +4880,14 @@ fn relation_of_results(
         result.arguments(),
         TypeArguments::Known(_) | TypeArguments::Given(_)
     );
-    Ok(if by_class != Relation::NO {
+    let found = if by_class != Relation::NO || found == Relation::NO {
         found
     } else if has_arguments && found.is_subtype() == Ok(false) {
         Relation::NO
     } else {
         Relation::unknown(Unknown::LowerBound)
-    })
+    };
+    call.with_own_conversion(found, result, other)
 }
 
 /// Whether an unchecked conversion changes the type of the call (JLS 25 §15.12.2.6).

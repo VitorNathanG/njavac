@@ -805,16 +805,26 @@ impl<'c, 'l> Question<'c, 'l> {
             Ok(both) => both,
             Err(reason) => return Ok(Err(reason)),
         };
+        // The type with type arguments can be below the lower bound of a type variable of its
+        // capture, and so a subtype of the bounds of the type parameter (JLS 25 §4.10.2, §5.1.10).
+        let has_more_supertypes = is_raw && types[0].has_bounded_parameter();
+        let without_bounds = |found: Certain| {
+            if has_more_supertypes && found == Ok(false) {
+                Err(Unknown::TypeArguments)
+            } else {
+                found
+            }
+        };
         let Some(seen) = seen else {
             // The text leaves open what holds if only an enclosing class has type parameters.
             let is_generic = other_levels
                 .iter()
                 .any(|it| it.name_length == other_name.len());
-            return Ok(known_if(is_generic, false));
+            return Ok(without_bounds(known_if(is_generic, false)));
         };
         let seen: Vec<_> = seen.types().zip(arguments).collect();
         if is_raw {
-            return Ok(self.can_be_contained(&types[0], &seen));
+            return Ok(without_bounds(self.can_be_contained(&types[0], &seen)));
         }
         Ok(all_hold(
             seen.into_iter()
