@@ -262,6 +262,22 @@ impl Lexer<'_> {
         u
     }
 
+    /// Skip the units from here on that `is_skipped` accepts. It must not accept a line terminator,
+    /// because the lines are not counted here.
+    #[inline(always)]
+    fn skip_while(&mut self, is_skipped: impl Fn(u16) -> bool) {
+        self.pos += match &self.buf {
+            SourceBuf::Ascii(bytes) => {
+                let rest = bytes[self.pos..].iter();
+                rest.take_while(|&&it| is_skipped(u16::from(it))).count()
+            }
+            SourceBuf::Translated { units, .. } => {
+                let rest = units[self.pos..].iter();
+                rest.take_while(|&&it| is_skipped(it)).count()
+            }
+        };
+    }
+
     fn run(mut self) -> CompileResult<Vec<Token>> {
         // Presize at roughly one token per 3 units to avoid repeated Vec reallocations.
         let mut tokens = Vec::with_capacity(self.buf.len() / 3 + 8);
@@ -323,19 +339,15 @@ impl Lexer<'_> {
     /// Skip JLS 25 §3.6 whitespace (SP, HT, FF, CR, LF) and `//` / `/* */` comments.
     fn skip_trivia(&mut self) -> CompileResult<()> {
         loop {
+            self.skip_while(|unit| unit == u16::from(b' '));
             match self.peek().and_then(ascii_byte) {
-                Some(b' ' | b'\t' | b'\x0c' | b'\r' | b'\n') => {
+                Some(b'\t' | b'\x0c' | b'\r' | b'\n') => {
                     self.bump();
                 }
                 Some(b'/') if self.peek2() == Some(u16::from(b'/')) => {
                     self.bump();
                     self.bump();
-                    while let Some(u) = self.peek() {
-                        if matches!(ascii_byte(u), Some(b'\r' | b'\n')) {
-                            break;
-                        }
-                        self.bump();
-                    }
+                    self.skip_while(|unit| !matches!(ascii_byte(unit), Some(b'\r' | b'\n')));
                 }
                 Some(b'/') if self.peek2() == Some(u16::from(b'*')) => {
                     let start = self.pos;
@@ -371,6 +383,10 @@ impl Lexer<'_> {
     fn ident_or_keyword(&mut self) -> (TokenKind, Option<ContextualKeyword>) {
         let start = self.pos;
         let mut has_ignored = false;
+        self.skip_while(|unit| {
+            ascii_byte(unit)
+                .is_some_and(|it| it.is_ascii_alphanumeric() || matches!(it, b'_' | b'$'))
+        });
         while let Some(c) = self.peek_char() {
             let ends_source = c == SUB && self.peek2().is_none();
             if ends_source || !identifier::is_part(c) {
@@ -646,7 +662,7 @@ mod tests {
         // SourceBuf::Ascii fast path and SourceBuf::Translated match token-for-token
         // across LF, CRLF, bare CR, repeated CR, and form feed.
         let ascii_src = "public class X {\r\n    String\x0cs = \"hi\";\r    Object o = null;\r\r    int k = 1;\n    \
-                         String i\x01f = \"\"\" \t\x0c\r\n  a\r   b \\\r\n  c\n  \\\r  d\"\"\"; int l;}\n";
+                         String i\x01f = \"\"\" \t\x0c\r\n  a\r   b \\\r\n  c\n  \\\r  d\"\"\"; int l;}\n// End";
         let translated_src = format!("{ascii_src}/* \\u0041 */");
         let ascii_toks = lex(ascii_src).unwrap();
         let trans_toks = lex(&translated_src).unwrap();

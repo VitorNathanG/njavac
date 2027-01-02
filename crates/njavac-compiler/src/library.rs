@@ -16,7 +16,6 @@ mod members;
 mod signature;
 mod used;
 
-use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -24,6 +23,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use class_path::{ClassPath, FoundClass};
 use image::Image;
 
+use crate::fxhash::FxHashMap;
 use crate::source_type::{JAVA_LANG_OBJECT, TypeTable};
 
 pub(crate) use access::{Access, Body, MemberClass, Selection};
@@ -101,7 +101,7 @@ type Lookup<T, E = String> = Result<T, E>;
 
 /// The answers that were already found, by name.
 #[derive(Debug)]
-struct Known<T, E = String>(Mutex<HashMap<String, Lookup<T, E>>>);
+struct Known<T, E = String>(Mutex<FxHashMap<String, Lookup<T, E>>>);
 
 impl<T, E> Default for Known<T, E> {
     fn default() -> Self {
@@ -120,7 +120,7 @@ impl<T: Clone, E: Clone> Known<T, E> {
         })
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<String, Lookup<T, E>>> {
+    fn lock(&self) -> MutexGuard<'_, FxHashMap<String, Lookup<T, E>>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
