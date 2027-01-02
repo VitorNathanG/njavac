@@ -2587,12 +2587,7 @@ fn resolve_declared_type(
     scope: Scope<'_>,
 ) -> SemaResult<SourceType> {
     let dims = ty.dims.saturating_add(extra_dims as usize);
-    let resolved = resolve_type(&ty.base, dims, ty.span, scope)?;
-    if resolved.is_array() && resolved.has_arguments() {
-        let message = "an array of a parameterized type is unsupported";
-        return Err(Diagnostic::unsupported_semantic(ty.span, message).into());
-    }
-    Ok(resolved)
+    resolve_type(&ty.base, dims, ty.span, scope)
 }
 
 /// Resolve a base type with `dims` array dimensions. An unsupported base is

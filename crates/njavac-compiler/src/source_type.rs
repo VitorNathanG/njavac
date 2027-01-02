@@ -436,6 +436,13 @@ impl TypeTable {
         }
     }
 
+    /// Whether the type `ty` of a declaration or a creation is reifiable (JLS 25 §4.7). One whose
+    /// type arguments had no place ends the compilation, so the answer for it does not matter.
+    pub(crate) fn is_reifiable(&self, ty: SourceType) -> bool {
+        let levels = self.levels_of(ty.arguments()).unwrap_or_default();
+        arguments_of(&levels).all(|it| it == TypeArgument::Unbounded)
+    }
+
     /// The identifier `id` of a list of type arguments or of a type variable, if it has a place.
     fn placed<T>(&self, id: Option<T>) -> Option<T> {
         if id.is_none() {

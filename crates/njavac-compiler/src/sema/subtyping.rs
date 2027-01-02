@@ -441,6 +441,10 @@ pub(super) fn type_of_two_values(
     classes: &ClassTable<'_>,
     ty: UpperType,
 ) -> Result<UpperType, LibraryError> {
+    // An array is not captured (JLS 25 §5.1.10), so the operands have the same type arguments.
+    if ty.is_array() {
+        return Ok(ty);
+    }
     // Two parts with one supertype must hide the same, or its type arguments are lost.
     let hidden = || hidden_in(classes, [ty.ty()]);
     let without_variables = |ty: UpperType| {

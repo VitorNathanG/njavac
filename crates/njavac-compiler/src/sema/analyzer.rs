@@ -1023,11 +1023,24 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             .into());
         };
         let component = array.component_type();
+        if !self.class.classes.types().is_reifiable(component) {
+            return Err(self.not_reifiable(component, init.span).into());
+        }
         for &element in &init.elements {
             self.validate_var_init(element, component, Holder::ArrayOf(component), exprs)?;
         }
         self.expr_facts.record_array_init(id, array_type);
         Ok(())
+    }
+
+    /// The error for the creation of an array whose elements have the element type of `ty`, or `ty`
+    /// itself if it is no array.
+    fn not_reifiable(&self, ty: SourceType, span: Span) -> Diagnostic {
+        let element = SourceType::with_dims(ty.element().0, 0);
+        let name = element.source_name(self.class.classes);
+        let message =
+            format!("an array of `{name}` with a type argument other than `?` cannot be created");
+        Diagnostic::semantic(span, message)
     }
 
     fn validate_stmt_expr(&mut self, expr: ExprId, exprs: &ExprArena) -> SemaResult<()> {

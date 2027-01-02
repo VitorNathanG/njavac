@@ -4551,7 +4551,7 @@ class BoundedWildcardReif {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac -Xlint:unchecked` rejects `new Box<? extends Number>[1]` and `new BoxL<? extends List<String>>[1]` with `error: generic array creation` (treating both types as non-reifiable per §4.7 and §15.10.1), while accepting all four narrowing casts from `Object` and raw `Box`/`BoxL` with zero `[unchecked]` warnings and accepting both `instanceof` checks.
 - Required `njavac` behavior: unconditionally reject generic array creation on `Box<? extends Number>` and `BoxL<? extends List<String>>` with `NJS0001` per JLS 25 §4.7 and §15.10.1, reject `o instanceof Box<? extends Number>` and `o instanceof BoxL<? extends List<String>>` with `NJS0001` per §5.1.6.2 and §15.20.2, and emit `[unchecked]` warnings on all four narrowing and raw casts per §5.1.6.2 and §5.5, unless direct confirmation of published JLS 25 §5.1.6.2 and §5.5 wording establishes a type-parameter upper-bound exception (see Verification Limits).
-- Current `njavac` status: affects Parameterized types in source; Generic declarations; Diagnostics and warnings (`[unchecked]`) in [Roadmap](ROADMAP.md).
+- Current `njavac` status: rejects the array creations as required, verified by a compiler test. The rest affects Parameterized types in source; Generic declarations; Diagnostics and warnings (`[unchecked]`) in [Roadmap](ROADMAP.md).
 
 ### `exports` Rejects Packages Containing Only `package-info.java` (JLS 25 §7.7.2, §7.4.1)
 
@@ -4984,9 +4984,9 @@ public class ArrayChain {
 }
 ```
 
-- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and `java -Xverify:all ArrayChain` prints `Object`, `Object, Object...` and `ArrayList<Integer>[]`. It refuses the assignment of a `List<Integer>[]` to a `List<String>[]` and the call of a single method with that parameter, and the same for an `Integer[]` and `Comparable<String>[]`.
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and `java -Xverify:all ArrayChain` prints `Object`, `Object, Object...` and `ArrayList<Integer>[]`. It refuses the assignment of a `List<Integer>[]` or a `new List<?>[1]` to a `List<String>[]` and the call of a single method with that parameter, and the same for an `Integer[]` and `Comparable<String>[]`.
 - Required `njavac` behavior: select `over(List<String>[])`, and `all(List<String>...)` in the first phase (§15.12.2.2), accept the assignments, and return `NJS0001` for `pick(values)`. Both methods apply there, and neither parameter type is a subtype of the other (§15.12.2.5).
-- Current `njavac` status: with methods and fields from class files this is so, verified by compiler tests and by `ArrayOfOtherArguments` and `ArraysOfUnrelatedArguments` in `corpus/divergences/`. The declarations in the reproducer return `NJS1001`.
+- Current `njavac` status: this is so, verified by compiler tests and by `ArrayOfOtherArguments` and `ArraysOfUnrelatedArguments` in `corpus/divergences/`.
 
 ## Paired JDK `25.0.2` Runtime, Reflection, CLI, and Spec-Gap Divergences
 

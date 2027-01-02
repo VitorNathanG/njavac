@@ -866,6 +866,14 @@ impl Parser {
         Ok(ty)
     }
 
+    /// Parse the type after `new`. Only the element type of an array can have type arguments.
+    fn created_type(&mut self) -> CompileResult<TypeBase> {
+        if TypeLookahead::new(&self.tokens, self.pos).match_element_of_array() {
+            return self.class_type_with_arguments().map(TypeBase::Class);
+        }
+        self.parse_type_base()
+    }
+
     /// Parse a primitive keyword or a class type.
     fn parse_type_base(&mut self) -> CompileResult<TypeBase> {
         if is_primitive_type(self.peek()) {

@@ -63,18 +63,48 @@ fn each_member_takes_type_arguments_that_fit() {
 }
 
 #[test]
-fn a_member_cannot_have_an_array_of_a_parameterized_type() {
-    assert_refusals(
-        UnsupportedSemantic,
-        "an array of a parameterized type is unsupported",
-        &[
-            "class X { L<String>[] f; }",
-            "class X { L<String> f, g[]; }",
-            "class X { void f(L<String>... x) { } }",
-            "class X { void f(L<String> x[]) { } }",
-            "abstract class X { abstract L<String> f()[]; }",
-        ],
-    );
+fn each_member_takes_an_array_of_a_parameterized_type() {
+    let (_root, library) = library();
+    let take = "Sink.take(x[0].get())";
+    for source in [
+        format!("class X {{ L<String>[] x; void f() {{ {take}; }} }}"),
+        format!("class X {{ L<String> y, x[]; void f() {{ {take}; }} }}"),
+        format!("interface X {{ L<String>[] x = null; default void f() {{ {take}; }} }}"),
+        format!("class X {{ void f(L<String>[] x) {{ {take}; }} }}"),
+        format!("class X {{ void f(L<String> x[]) {{ {take}; }} }}"),
+        format!("class X {{ void f(L<String>... x) {{ {take}; }} }}"),
+        format!("class X {{ void f(int n, final L<String>... x) {{ {take}; }} }}"),
+        "abstract class X { abstract L<String>[] g(); void f() { Sink.take(g()[0].get()); } }"
+            .to_owned(),
+        "abstract class X { abstract L<String> g()[]; void f() { Sink.take(g()[0].get()); } }"
+            .to_owned(),
+    ] {
+        let found = references(&library, &source);
+        let expected = "static Sink.take:(Ljava/lang/String;)V";
+        assert_eq!(found.last().unwrap(), expected, "{source}");
+    }
+}
+
+#[test]
+fn a_call_by_variable_arity_compares_each_argument_with_the_element_type() {
+    let (_root, library) = library();
+    let source = |args: &str| {
+        format!(
+            "class X {{ static void g(L<String>... x) {{ }} \
+             void f(L<String> a, L<Integer> b, L<String>[] c, L raw) {{ g({args}); }} }}"
+        )
+    };
+    for args in ["", "a", "a, raw, null", "c", "null"] {
+        assert_eq!(
+            references(&library, &source(args)).last().unwrap(),
+            "static X.g:([LL;)V",
+            "{args}"
+        );
+    }
+    for args in ["b", "a, b", "a, c"] {
+        let found = refusal(&library, &source(args));
+        assert_eq!(found.0, SemanticError, "{args}");
+    }
 }
 
 #[test]
@@ -207,6 +237,11 @@ fn methods_of_one_class_differ_in_their_erasure() {
     );
     assert_refused(
         SemanticError,
+        "duplicate method signature `m`",
+        &["class X { void m(Comparable<String>[] x) { } void ¦m(Comparable<Integer>... x) { } }"],
+    );
+    assert_refused(
+        SemanticError,
         "duplicate constructor signature",
         &["class X { X(Comparable<String> x) { } ¦X(Comparable x) { } }"],
     );
@@ -216,12 +251,17 @@ fn methods_of_one_class_differ_in_their_erasure() {
 fn a_method_overrides_one_with_its_signature_or_the_erasure() {
     let over_strings = |own: &str| {
         format!(
-            "class P {{ void m(L<String> x) {{ }} static void s(L<String> x) {{ }} }} \
+            "class P {{ void m(L<String> x) {{ }} static void s(L<String> x) {{ }} \
+             void m(L<String>... x) {{ }} }} \
              class X extends P {{ {own} }}"
         )
     };
     let clash = "`m` has the erased parameters of a method of `P` that it does not override";
-    for own in ["void m(L<Integer> x) { }", "void m(L<?> x) { }"] {
+    for own in [
+        "void m(L<Integer> x) { }",
+        "void m(L<?> x) { }",
+        "void m(L<Integer>[] x) { }",
+    ] {
         assert_refusals(SemanticError, clash, &[&over_strings(own)]);
     }
     assert_refusals(
@@ -243,6 +283,8 @@ fn a_method_overrides_one_with_its_signature_or_the_erasure() {
     for own in [
         "@Override void m(L<String> x) { } static void s(L<String> x) { }",
         "@Override void m(L x) { }",
+        "@Override void m(L<String>[] x) { }",
+        "@Override void m(L... x) { }",
     ] {
         assert_compiles(&library, &over_strings(own));
     }
@@ -273,6 +315,15 @@ fn a_result_can_take_the_place_of_the_overridden_one() {
         }
         for own in ["L<String>", "Arr<String>", "L", "Arr"] {
             assert_compiles(&library, &source(modifier, own));
+        }
+        let arrays = |own| source(modifier, own).replace("L<String> m()", "L<String>[] m()");
+        assert_refusals(
+            SemanticError,
+            message,
+            &[&arrays("Arr<Integer>[]"), &arrays("L")],
+        );
+        for own in ["Arr<String>[]", "L[]"] {
+            assert_compiles(&library, &arrays(own));
         }
     }
 }
@@ -357,6 +408,7 @@ fn a_member_with_type_arguments_has_a_signature() {
         ("L<? super String[][]>", "LL<-[[Ljava/lang/String;>;"),
         ("L<int[]>", "LL<[I>;"),
         ("L<L<String>[]>", "LL<[LL<Ljava/lang/String;>;>;"),
+        ("L<String>[][]", "[[LL<Ljava/lang/String;>;"),
         ("Map<L<L<?>>, X.In>", "LMap<LL<LL<*>;>;LX$In;>;"),
         (
             "Map.Entry<String, L<X>[]>",

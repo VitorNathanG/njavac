@@ -1,11 +1,11 @@
-//! Local variables with type arguments: their syntax and their use (JLS 25 §3.5, §4.3, §4.5.1,
-//! §6.5.6.1).
+//! Local variables with type arguments, their syntax and their use, and the creation of arrays with
+//! such elements (JLS 25 §3.5, §4.3, §4.5.1, §4.7, §6.5.6.1, §10.6, §15.10.1).
 
 use super::class_path::references;
 use super::library_members::refusal;
 use super::units::assert_refused;
 use crate::diagnostic::DiagnosticCode::{
-    CodegenError, ParseError, SemanticError, UnsupportedSemantic, UnsupportedSyntax,
+    CodegenError, ParseError, SemanticError, UnsupportedSyntax,
 };
 use crate::library::Library;
 use crate::test_library::class_files::{Root, class_path};
@@ -17,6 +17,7 @@ const CLASSES: &str = "
       get(){O} = ()TT;
       all()LL; = ()LL<LL<TT;>;>;
     interface M = <A:{O}B:{O}>{O}
+    class Num = <N:Ljava/lang/Number;>{O}
     class Use
       field ints LL; = LL<{I}>;
       field lists [LL; = [LL<{I}>;
@@ -127,12 +128,16 @@ fn errors_in_type_arguments_have_a_position() {
         (UnsupportedSyntax, BEFORE_DOT, "L<L<Q>¦.In> x;"),
         (
             UnsupportedSyntax,
-            "parameterized type is unsupported",
+            UNSUPPORTED,
             "Object x = this.new ¦In<Q>();",
         ),
+        (UnsupportedSyntax, UNSUPPORTED, "Object x = new ¦L<Q>();"),
+        (UnsupportedSyntax, UNSUPPORTED, "Object x = new ¦L<>();"),
+        (UnsupportedSyntax, UNSUPPORTED, "Object x = new ¦L<>[1];"),
+        (UnsupportedSyntax, BEFORE_DOT, "Object x = new L<Q>¦.In[1];"),
         (
             UnsupportedSyntax,
-            "parameterized type is unsupported",
+            UNSUPPORTED,
             "Object x = this.new ¦In<>();",
         ),
     ] {
@@ -141,6 +146,7 @@ fn errors_in_type_arguments_have_a_position() {
 }
 
 const PRIMITIVE: &str = "a primitive type cannot be a type argument or its bound";
+const UNSUPPORTED: &str = "parameterized type is unsupported";
 const BEFORE_DOT: &str = "type arguments before a `.` are unsupported";
 
 #[test]
@@ -157,18 +163,105 @@ fn a_divided_token_does_not_change_the_next_file() {
 }
 
 #[test]
-fn arrays_of_a_parameterized_type_are_unsupported() {
+fn an_array_keeps_the_type_arguments_of_its_elements() {
     let (_root, library) = library();
-    let message = "an array of a parameterized type is unsupported";
     for code in [
-        "L<Q>[] x;",
-        "L<Q> x[];",
-        "L<Q> x, y[];",
-        "for (L<Q>[] x : (L[][]) null) { }",
+        "L<String>[] x = null; Use.take(x[0].get());",
+        "L<String> x[] = null; Use.take(x[0].get());",
+        "L<String> y, x[] = null; Use.take(x[0].get());",
+        "L<String>[] x[] = null; Use.take(x[0][0].get());",
+        "for (L<String>[] x = null; ; ) Use.take(x[0].get());",
+        "for (L<String>[] x : (L[][]) null) Use.take(x[0].get());",
+        "L<String>[] x = null; for (L<String> y : x) Use.take(y.get());",
+        "L<String>[] x = null; Use.take(x.clone()[0].get());",
+        "L<String>[] x = null, y = null; Use.take((n > 0 ? x : y)[0].get());",
     ] {
-        let found = refusal(&library, &in_method(code));
-        assert_eq!(found, (UnsupportedSemantic, message.to_owned()), "{code}");
+        assert_eq!(called(&library, code), "(Ljava/lang/String;)V", "{code}");
     }
+    for code in [
+        "L<String>[] x = null; x[0] = u.ints;",
+        "L<String>[] x = null; for (L<Integer> y : x) { }",
+    ] {
+        assert_eq!(
+            refusal(&library, &in_method(code)).0,
+            SemanticError,
+            "{code}"
+        );
+    }
+    // The type of two equal operands is their type, which is an array and so not captured.
+    let code = |ty| format!("L<? super String>[] x = null; {ty} y = (n > 0 ? x : x)[0];");
+    references(&library, &in_method(&code("L<? super String>")));
+    let found = refusal(&library, &in_method(&code("L<Integer>")));
+    assert_eq!(found.0, SemanticError);
+}
+
+#[test]
+fn only_an_array_of_a_reifiable_type_can_be_created() {
+    let message =
+        |ty| format!("an array of `{ty}` with a type argument other than `?` cannot be created");
+    let (_root, library) = library();
+    for (ty, creation) in [
+        ("L<?>[]", "new L<?>[1]"),
+        ("L<?>[][]", "new L<?>[1][]"),
+        ("L<?>[]", "new L<?>[] {u.ints, null}"),
+        ("L<?>[][]", "{{u.ints}, {}, null}"),
+        ("L<?>[]", "new L<? extends Object>[1]"),
+        ("M<?, ?>[]", "new M<?, ?>[n]"),
+        ("p.Far<?>[]", "new p.Far<?>[] {}"),
+        ("L[]", "{u.ints}"),
+        ("Q[]", "{null}"),
+        ("L<String>[]", "new L[1]"),
+        // An array of each type of the class `L` converts to an array of the raw type.
+        ("L<String>[]", "new L<?>[1]"),
+    ] {
+        references(&library, &in_method(&format!("{ty} x = {creation};")));
+    }
+    for statement in [
+        "Object x = new ¦Comparable<X>[1];",
+        "Object x = new ¦Comparable<X>[1][];",
+        "Object x = new ¦Comparable<X>[] {};",
+        "Object x = new ¦Comparable<? extends X>[1];",
+        "Object x = new ¦Comparable<? super Object>[1];",
+        "Object x = new ¦Comparable<Comparable<?>>[1];",
+        "Object x = new ¦Comparable<X[]>[1];",
+        // The error in the type comes before those in the dimensions and the elements.
+        "Object x = new ¦Comparable<X>[\"\"];",
+        "Object x = new ¦Comparable<X>[] {1};",
+        "Comparable<X>[] x = ¦{};",
+        "Comparable<X>[] x = ¦{1};",
+        "Comparable<X> x[] = ¦{null};",
+        "Comparable<X>[][] x = ¦{null};",
+        "Comparable<X>[][] x = ¦{{null}};",
+        "for (Comparable<X>[] x = ¦{}; ; ) { }",
+    ] {
+        assert_refused(
+            SemanticError,
+            &message("Comparable"),
+            &[&format!("class X {{ void f() {{ {statement} }} }}")],
+        );
+    }
+    for (class, arguments) in [
+        ("M", "?, Q"),
+        ("M", "Q, ?"),
+        ("M", "?, M<?, ?>"),
+        // The bound of the type parameter does not make the wildcard an unbounded one.
+        ("Num", "? extends Number"),
+    ] {
+        let statement = format!("Object x = new {class}<{arguments}>[1];");
+        let found = refusal(&library, &in_method(&statement));
+        assert_eq!(found, (SemanticError, message(class)), "{statement}");
+    }
+    let many = format!("Object x = new L<?>{};", "[1]".repeat(256));
+    assert_eq!(refusal(&library, &in_method(&many)).0, CodegenError);
+}
+
+#[test]
+fn an_element_has_the_wildcards_of_the_created_array() {
+    let (_root, library) = library();
+    let code = |ty| format!("{ty} x = new L<?>[] {{u.ints}}[0];");
+    references(&library, &in_method(&code("L<?>")));
+    let found = refusal(&library, &in_method(&code("L<Integer>")));
+    assert_eq!(found.0, SemanticError);
 }
 
 #[test]

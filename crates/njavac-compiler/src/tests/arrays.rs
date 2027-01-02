@@ -112,11 +112,7 @@ fn array_syntax_negatives() {
         assert_code(&with_locals(body), DiagnosticCode::ParseError);
     }
 
-    for body in [
-        "Object x = new List<?>[1];",
-        "int[] _ = {1, 2};",
-        "switch (o) { case int[] e: break; }",
-    ] {
+    for body in ["int[] _ = {1, 2};", "switch (o) { case int[] e: break; }"] {
         assert_code(&with_locals(body), DiagnosticCode::UnsupportedSyntax);
     }
 }

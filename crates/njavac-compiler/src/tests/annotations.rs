@@ -195,6 +195,7 @@ fn annotations_of_variables_and_types_are_unsupported() {
         "Object x = new p.¦@A X();",
         "Object x = new ¦@A int[1];",
         "Object x = new int ¦@A [1];",
+        "Object x = new p.X<?> ¦@A [1];",
         "Object x = new int[1] ¦@A [2];",
         "Object x = new int[1][] ¦@A [];",
         "Object x = o.new ¦@A In();",

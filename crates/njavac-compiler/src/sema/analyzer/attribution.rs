@@ -1273,6 +1273,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             NewArrayKind::Init { dims, .. } => *dims as usize,
         };
         let ty = resolve_type(&new_array.base, dims, new_array.base_span, self.scope)?;
+        if !self.class.classes.types().is_reifiable(ty) {
+            return Err(self.not_reifiable(ty, new_array.base_span).into());
+        }
         match &new_array.kind {
             NewArrayKind::Dims { dim_exprs, .. } => {
                 for &dim in dim_exprs {

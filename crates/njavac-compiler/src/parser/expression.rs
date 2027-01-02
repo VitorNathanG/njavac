@@ -508,7 +508,7 @@ impl Parser {
     #[inline(never)]
     fn creation(&mut self, anchor: Anchor) -> CompileResult<ExprId> {
         let start = self.span();
-        let base = self.parse_type_base()?;
+        let base = self.created_type()?;
         let base_span = start.join(self.previous_span());
         let base = match base {
             TypeBase::Class(class) if matches!(self.peek(), TokenKind::LParen) => {
