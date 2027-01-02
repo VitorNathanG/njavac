@@ -4194,7 +4194,7 @@ class GuardAssignsField {
 #### Switch `when` Guard Omits Checked-Exception and Reachability Checks (JLS 25 §11.2.1, §11.2.2, §11.2.3, §14.22)
 
 - OpenJDK JBS: `JDK-8391610` / `JDK-8390759`.
-- Specification rule: guard expressions in `switch` labels are ordinary boolean expressions subject to checked-exception handling (JLS 25 §11.2.1–§11.2.3) and reachability checking (§14.22).
+- Specification rule: an exception of a guard leaves the `switch`: "If evaluation of the guard or the subsequent unboxing conversion (if any) completes abruptly for some reason, then the whole process of determining which switch label applies completes abruptly for the same reason" (JLS 25 §14.11.1.2), and §11.2 requires "handlers for checked exceptions which can result from execution of a method or constructor". The lists in §11.2.1 and §11.2.2 of what makes a `switch` throw leave out the guard. OpenJDK treats this as an omission of the JLS (`JDK-8391736`) and has corrected `javac` for JDK 28. Statements inside a guard are subject to reachability checking (§14.22).
 - Minimal reproducers (`SwitchGuardEx.java` and `SwitchGuardReach.java`):
 
 ```java
