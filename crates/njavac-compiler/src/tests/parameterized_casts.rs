@@ -55,7 +55,6 @@ fn a_cast_tests_the_class_where_the_type_of_the_operand_does_not_tell_it() {
         ("(Comparable<Integer>) 5", None),
         // An unchecked conversion to a supertype of the erasure.
         ("(Box<String>) raw", None),
-        ("(Num<? extends Number>) new Num()", None),
         ("(Box<Integer>) number", None),
         // The type arguments of the conditional expression are not known.
         ("(Box<String>) (o == raw ? text : number)", None),
@@ -67,6 +66,7 @@ fn a_cast_tests_the_class_where_the_type_of_the_operand_does_not_tell_it() {
         ("(Box<? extends Comparable<?>>) u.hold().box()", None),
         // A checked conversion, although each object has the class.
         ("(Box<?>) raw", Some("Box")),
+        ("(Num<? extends Number>) new Num()", Some("Num")),
         ("(Box<String>[]) new Item[1]", Some("[LBox;")),
     ] {
         let found = references(&library, &in_method(&format!("o = {cast};")));

@@ -1382,6 +1382,19 @@ pub(in crate::sema) fn can_reach_other_class(classes: &ClassTable<'_>, ty: Sourc
     !pairs.is_empty() && pairs.lead_to_other_class(classes, ty).unwrap_or(true)
 }
 
+/// Whether a value of the type `ty` can lack the upper bounds of `ty`, a type variable of a capture
+/// or an array of one: a lower bound is not known to be within those of its type variable (JLS 25
+/// §4.10.2). Each other capture that `ty` names or that its expression has counts, too, because the
+/// specification does not say which ones matter.
+pub(in crate::sema) fn can_exceed_upper_bounds(classes: &ClassTable<'_>, ty: SourceType) -> bool {
+    if classes.types().captured_variable(ty).is_none() {
+        return false;
+    }
+    let types = CallTypes::new(classes, None, Vec::new(), iter::once(ty));
+    let (pairs, _) = types.known_pairs();
+    pairs.found.iter().any(|it| !it.is_within())
+}
+
 /// Whether an object that is no instance of the erasure of `ty` can have this type, because `ty` is
 /// a type variable of a capture or an array of one, and a path leads to it, or to a type variable
 /// above it, from a lower bound whose class is outside. An open answer counts as "yes", because the

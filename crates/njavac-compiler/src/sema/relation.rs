@@ -1,13 +1,16 @@
 //! How reference types convert to types with type arguments (JLS 25 §4.5.1, §4.10.2, §5.1.9).
 
 mod call_types;
+mod checked;
 mod distinct;
 mod well_formed;
 
 pub(super) use self::call_types::{
-    CallTypes, can_be_below_lower_bound, can_reach_other_class, hidden_in, permits_other_classes,
+    CallTypes, can_be_below_lower_bound, can_exceed_upper_bounds, can_reach_other_class, hidden_in,
+    permits_other_classes,
 };
 use self::call_types::{Mark, Pairs, Search, can_be_before_unchecked, known_erasure};
+pub(super) use self::checked::is_checked;
 pub(super) use self::distinct::{Distinctness, compare_parameterizations};
 pub(super) use self::well_formed::{IllFormed, check_type_arguments};
 use super::library_member::{NoType, TypeError};

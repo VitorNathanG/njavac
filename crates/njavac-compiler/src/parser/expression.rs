@@ -83,7 +83,7 @@ impl Parser {
         if matches!(self.peek(), TokenKind::Final) {
             return pattern(self.span());
         }
-        let ty = self.parse_type_syntax()?;
+        let ty = self.type_with_arguments()?;
         match self.peek() {
             TokenKind::LParen => return pattern(self.span()),
             TokenKind::Ident(_) | TokenKind::Underscore => return pattern(self.span()),

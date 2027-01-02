@@ -230,6 +230,10 @@ fn a_name_in_parentheses_is_a_type_only_before_an_operand() {
         "boolean x = !(boolean) !b;",
         "Object x = (Object) (Object) o;",
         "Object x = (Comparable<Comparable<?>>[]) o;",
+        // The `>` that end type arguments are no part of the operator.
+        "boolean x = o instanceof Comparable<?>==true;",
+        "boolean x = null instanceof Comparable<Comparable<?>>==true;",
+        "boolean x = null instanceof Comparable<Comparable<Comparable<?>>>==true;",
     ] {
         let source =
             format!("class C {{ void f(int i, int[] a, boolean b, Object o) {{ {body} }} }}");
@@ -254,9 +258,14 @@ fn a_name_in_parentheses_is_a_type_only_before_an_operand() {
             &["Object x = (¦String) + 1;"],
         ),
         (
-            UnsupportedSyntax,
-            "parameterized type is unsupported",
-            &["boolean x = o instanceof ¦Comparable<?>;"],
+            SemanticError,
+            "`instanceof` cannot test the type arguments of `Comparable` for a value of the type `Object`",
+            &["boolean x = ¦o instanceof Comparable<String>;"],
+        ),
+        (
+            ParseError,
+            "expected an expression, found `=`",
+            &["boolean x = o instanceof Comparable<?>= ¦= b;"],
         ),
         (
             UnsupportedSyntax,
@@ -266,6 +275,7 @@ fn a_name_in_parentheses_is_a_type_only_before_an_operand() {
                 "boolean x = o instanceof String ¦_;",
                 "boolean x = o instanceof ¦final String s;",
                 "boolean x = o instanceof Point¦(int a);",
+                "boolean x = o instanceof Comparable<?> ¦c;",
                 "boolean x = i instanceof int ¦j;",
             ],
         ),

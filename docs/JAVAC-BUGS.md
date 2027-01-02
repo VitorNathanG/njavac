@@ -108,6 +108,47 @@ public class Ascii65534Plus1 {
 - Required `njavac` behavior: enforce the exact 65,535 Modified UTF-8 byte boundary (accept 65,535-byte ASCII constant strings, concatenations, and text blocks; reject 65,536 bytes or more).
 - Current `njavac` status: 65,535-byte ASCII constant string literals, constant string concatenations, and `static final String` `ConstantValue` fields are implemented and verified in `njavac` (accepting 65,535 Modified UTF-8 bytes and rejecting 65,536+ bytes with `NJC0001`, verified by classfile/compiler unit tests and live `-Xverify:all` boundary checks `AsciiString65535`, `AsciiConstantValue65535`, and `AsciiConcat65535`). A text block has the same limit, because it is a string literal after the lexer.
 
+#### `==` After Type Arguments Refused (JLS 25 §3.2, §3.5, §15.20.2, §15.21)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: a `>` that is part of a type "is always reduced to the numerical comparison operator >" (JLS 25 §3.5), and §3.2 names §3.5 as an exception from the longest translation, although it speaks of "adjacent `>` characters". After `List<?>` the characters `==` are left, which are an operator of their own.
+- Minimal reproducer (`InstanceofBeforeEquals.java`):
+
+```java
+import java.util.ArrayList;
+import java.util.List;
+
+public class InstanceofBeforeEquals {
+    public static void main(String[] args) {
+        Object value = new ArrayList<String>();
+        System.out.println(value instanceof List<?>==true);
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `1` with `illegal start of expression`. The same happens with `==` right after `>>` and `>>>`. A space before `==` avoids it.
+- Required `njavac` behavior: accept the program, which prints `true`.
+- Current `njavac` status: implemented, verified by compiler tests and by `InstanceofBeforeEquals` in `corpus/divergences/`.
+
+#### `instanceof` Accepted as the Left Operand of `+` (JLS 25 §15.18, §15.20)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: the left operand of `+` is an *AdditiveExpression* (JLS 25 §15.18), and an `instanceof` expression is a *RelationalExpression* (§15.20), which needs parentheses there.
+- Minimal reproducer (`InstanceofBeforePlus.java`):
+
+```java
+public class InstanceofBeforePlus {
+    public static void main(String[] args) {
+        Object value = "text";
+        System.out.println(value instanceof String + "s");
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and the program prints `trues`.
+- Required `njavac` behavior: refuse the program with `NJP0001`.
+- Current `njavac` status: follows `javac` (see [Known Issues](KNOWN-ISSUES.md#operators-after-instanceof)).
+
 ### Constant Expressions and Conversions
 
 #### Constant Expression Folding for `long >>> long` (JLS 25 §15.29, §15.19)
@@ -228,6 +269,140 @@ public class CompareClassWithSuperclass {
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `1` with `incomparable types: Class<CAP#1> and Class<Number>`. So it does for `getClass() == Base.class` in a subclass of `Base`, and for two library fields of the types `Comparable<? extends Integer>` and `Comparable<Number>`.
 - Required `njavac` behavior: accept the comparison. The program prints `false`.
 - Current `njavac` status: implemented (`corpus/divergences/CompareClassWithSuperclass.java`).
+
+#### `instanceof` Compares Only the Last of Several Bounds (JLS 25 §4.4, §4.10.2, §5.5, §15.20.2)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: a type variable is a subtype of each of its bounds (JLS 25 §4.10.2), and `instanceof` permits each cast that widens (§5.5, §15.20.2). "The order of types in a bound is only significant in that the erasure of a type variable is determined by the first type in its bound, and that a class type or type variable may only appear in the first position" (§4.4). So the order cannot decide a test that narrows either.
+- Minimal reproducer (`InstanceofFirstBound.java`):
+
+```java
+import java.util.List;
+
+public class InstanceofFirstBound {
+    static class Job<T extends List<String> & Runnable> {
+        T list;
+    }
+
+    static boolean isList(Job<?> job) {
+        return job.list instanceof List<String>;
+    }
+
+    public static void main(String[] args) {
+        System.out.println(isList(new Job()));
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `1` with `CAP#1 cannot be safely cast to List<String>`. It accepts the test with the bounds `Runnable & List<String>`. The same holds for `ArrayList<String>`, for `Box<? extends Number>` and the bounds `Box & Runnable` with the raw type of `interface Box<T extends Number>`, and for `List<String>` and a `?:` over `new ArrayList<String>()` and `new LinkedList<String>()`, observed with library classes.
+- Required `njavac` behavior: accept the test in each order of the bounds. The program prints `false`, because the field is `null`.
+- Current `njavac` status: implemented, verified by compiler tests and by `InstanceofFirstBound` in `corpus/divergences/`. If only two bounds together tell the type arguments, `instanceof` returns `NJS1001`, and so it does for the `?:`, whose type arguments `njavac` does not know.
+
+#### `instanceof` Accepted Although Nothing Tells a Type Argument (JLS 25 §5.1.6.2, §5.5, §15.20.2)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: a narrowing reference conversion that the Java Virtual Machine cannot validate is unchecked (JLS 25 §5.1.6.2), and `instanceof` permits none (§15.20.2). An object of the type `Entry<Integer, String>` can be a `Holder<Integer, Long>`: the two interfaces only have the supertype `Source<Integer>` in common.
+- Minimal reproducer (`InstanceofFreeArgument.java`):
+
+```java
+public class InstanceofFreeArgument {
+    interface Source<T> { }
+    interface Entry<A, B> extends Source<A> { }
+    interface Holder<A, B> extends Source<A> { B value(); }
+    static class Both implements Entry<Integer, String>, Holder<Integer, Long> {
+        public Long value() { return 1L; }
+    }
+
+    public static void main(String[] args) {
+        Entry<Integer, String> entry = new Both();
+        if (entry instanceof Holder<Integer, String>) {
+            String value = ((Holder<Integer, String>) entry).value();
+            System.out.println(value);
+        }
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac -Xlint:unchecked` exits `0` without a warning, and the program throws a `ClassCastException` for the assignment to `value`. A cast of `entry` gives no warning either. The same holds if the common interface is raw in both types or has no type parameters, as for a test of a `Plain` against `Tagged<Integer>` with `interface Plain extends Tag` and `interface Tagged<T extends Number> extends Tag`, observed with library classes.
+- Required `njavac` behavior: refuse the test with `NJS0001`, also for arrays of these types. The cast is valid, with a warning.
+- Current `njavac` status: implemented, verified by compiler tests and by `InstanceofFreeArgument` in `corpus/divergences/`. The warning follows with Diagnostics and warnings in [Roadmap](ROADMAP.md).
+
+#### `instanceof` Refused Although the Class Tells the Type Arguments (JLS 25 §4.5, §5.1.6.2, §5.5, §15.20.2)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: each type of the class that an object of the type of the operand can have is a subtype of the tested type, so the conversion is checked (JLS 25 §5.1.6.2). A `RowOf<T>` that is a `Pair<? extends Object[], ? extends Number>` has a `T` below `Number`. A type whose arguments are not within the bounds of the type parameters is not well-formed (§4.5) and does not count. The tested type is a subtype of the type of the operand, and the type arguments of each other `RowOf` are contained in its own, so the list in §5.1.6.2 agrees.
+- Minimal reproducer (`InstanceofArrayOfParameter.java`):
+
+```java
+public class InstanceofArrayOfParameter {
+    interface Pair<A, B> { }
+    static class RowOf<T> implements Pair<T[], T> { }
+
+    static boolean isRow(Pair<? extends Object[], ? extends Number> pair) {
+        return pair instanceof RowOf<? extends Number>;
+    }
+
+    public static void main(String[] args) {
+        System.out.println(isRow(new RowOf<Integer>()));
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `1` with `cannot be safely cast to RowOf<? extends Number>`. The same happens with the two type arguments of `Pair` exchanged, for a `Pair<? extends Integer, ? extends Number>` and `Twin<? extends Integer>` with `class Twin<T> implements Pair<T, T>`, and where a bound names another type parameter: a `Source<Integer>` and `Two<? super Integer, Integer>` with `class Two<A, B extends A> implements Source<B>`, and a `Source<ArrayList<String>>` and `Repo<ArrayList<String>, String>` with `class Repo<E extends List<Q>, Q> implements Source<E>`, observed with library classes.
+- Required `njavac` behavior: accept these tests. The program prints `true`.
+- Current `njavac` status: implemented for the program, verified by compiler tests and by `InstanceofArrayOfParameter` in `corpus/divergences/`. The test with `Twin` is accepted, too. Those with `Two` and `Repo` return `NJS1001`, and so does that with `Twin` if the type arguments of `Pair` are exchanged (see [Known Issues](KNOWN-ISSUES.md#instanceof-with-type-arguments-not-decided)).
+
+#### Two Type Arguments for One Type Parameter Taken as Distinct (JLS 25 §4.5.1, §5.1.6.1, §5.5)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: a cast exists unless supertypes of both types are provably distinct (JLS 25 §5.1.6.1). `Pair<Integer, ? extends Number>` and `Pair<Integer, Integer>` are not: the first type arguments are the same type, and `Number` is a supertype of `Integer` (§4.5.1).
+- Minimal reproducer (`InstanceofRepeatedParameter.java`):
+
+```java
+public class InstanceofRepeatedParameter {
+    interface Pair<A, B> { }
+    static class Twin<T> implements Pair<T, T> { }
+
+    static boolean isTwin(Pair<Integer, ? extends Number> pair) {
+        return pair instanceof Twin<Integer>;
+    }
+
+    public static void main(String[] args) {
+        System.out.println(isTwin(new Twin<Integer>()));
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `1` with `incompatible types`, also for a cast, with the two type arguments exchanged, and with a type variable of a capture in place of the wildcard, observed with library classes.
+- Required `njavac` behavior: accept the test and the cast. The program prints `true`.
+- Current `njavac` status: implemented, verified by compiler tests and by `InstanceofRepeatedParameter` in `corpus/divergences/`.
+
+#### Cast Below the Bound of a Wildcard Refused (JLS 25 §4.5.1, §5.1.6.1, §5.5)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: a cast exists unless supertypes of both types are provably distinct (JLS 25 §5.1.6.1). `Source<? extends List<String>>` and the supertype `Source<List<String>>` of `Lists<String>` are not, because the bound of the wildcard and the other type argument are the same type (§4.5.1).
+- Minimal reproducer (`CastBelowWildcardBound.java`):
+
+```java
+import java.util.List;
+
+public class CastBelowWildcardBound {
+    interface Source<T> { }
+    static class Lists<T> implements Source<List<T>> { }
+
+    static Lists<String> lists(Source<? extends List<String>> source) {
+        return (Lists<String>) source;
+    }
+
+    public static void main(String[] args) {
+        System.out.println(lists(new Lists<String>()) != null);
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `1` with `incompatible types`. The same happens for `instanceof`, for a `Source<? super List<String>>`, and for a `Source<? extends Number[]>` and `Arrays<? extends Number>` with `class Arrays<T> implements Source<T[]>`. It accepts the cast to a class that extends `Source<List<String>>` and does not use its type parameter, or has none. Observed with library classes.
+- Required `njavac` behavior: accept the cast. The program prints `true`.
+- Current `njavac` status: implemented, verified by compiler tests and by `CastBelowWildcardBound` in `corpus/divergences/`. `instanceof` returns `NJS1001` for the `Source<? super List<String>>`.
 
 #### Cast to a Bound of a Type Variable Refused Beside a `final` Class (JLS 25 §4.10.2, §5.1.5, §5.5, §15.20.2, §15.21.3)
 
@@ -1062,7 +1237,7 @@ public class SuperObjectAsObject {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and `java -Xverify:all SuperObjectAsObject` prints `Comparator<Object>`. With the methods `items()` of the type `List<T>`, `put(List<T>)` and `put(Object)` in `Bin`, the call `bin.put(bin.items())` runs `put(List<T>)` (`CaptureAboveItsBound.java`).
 - Required `njavac` behavior: select `over(Object)` and `put(Object)`, and reject the call of `nested` with `NJS0001`.
-- Same cause, other effects, each observed with library classes: `javac` accepts a class that inherits `List<Comparator<Object>> v()` and `List<Comparator<? super Object>> v()` and a call of `v()`, which is ambiguous (§15.12.2.5), and a method with the result `Comparator<? super Object>` that overrides one with the result `Comparator<Object>` (§8.4.5). It selects `eat(List<T>)` and not `eat(Object)` for a `List<Object>` on a `Box<? super Object>`, selects `pick(List<? super Object>)` for a `List<Object>` where `pick(Collection<Object>)` makes the call ambiguous, and accepts `box.v = l` for a field of the type `T`, a `Box<? super List<Comparator<Object>>>` and a `List<Comparator<? super Object>>`.
+- Same cause, other effects, each observed with library classes: `javac` accepts a class that inherits `List<Comparator<Object>> v()` and `List<Comparator<? super Object>> v()` and a call of `v()`, which is ambiguous (§15.12.2.5), and a method with the result `Comparator<? super Object>` that overrides one with the result `Comparator<Object>` (§8.4.5). It selects `eat(List<T>)` and not `eat(Object)` for a `List<Object>` on a `Box<? super Object>`, selects `pick(List<? super Object>)` for a `List<Object>` where `pick(Collection<Object>)` makes the call ambiguous, and accepts `box.v = l` for a field of the type `T`, a `Box<? super List<Comparator<Object>>>` and a `List<Comparator<? super Object>>`. It accepts the cast and `instanceof` from a `List<Comparator<? super Object>>` to `ArrayList<Comparator<Object>>` (§5.1.6.1), and `instanceof` from a `List<? extends Comparator<? super Object>>` to `ArrayList<? extends Comparator<Object>>` and from `Object` to `Box<? extends List<Object>>` with `class Box<T extends List<? super Object>>` (§15.20.2): an `ArrayList<Comparator<? super Object>>` and a `Box<List<? super Object>>` have the first type and not the second. `njavac` returns `NJS0001` for the first and `NJS1001` for the other two.
 - Current `njavac` status: implemented, verified by compiler tests and corpus programs. The compiler tests cover the invalid calls.
 
 #### Capture With Unrelated Array Bounds Accepted (JLS 25 §4.9, §5.1.10)
@@ -1085,7 +1260,7 @@ public class UnrelatedArrays {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and the program prints `true`. It also accepts `Comparable<?>[]` beside `Runnable[]`. It refuses a declaration with arrays of two unrelated classes, as `Number[]` and `String[]`, with an array beside an unrelated class, or with two unrelated classes.
 - Required `njavac` behavior: reject each expression with such a type, also if no member of the value is used, and each assignment to a field or array element with it (§15.26). Type arguments do not count, as in §5.1.10, so `Base<?>[]` beside `Base<String>[]` is valid. For `Base<Integer>[]` beside `Base<String>[]`, the open question on two parameterizations of one class in [Spec-Gap Divergences](#paired-jdk-2502-runtime-reflection-cli-and-spec-gap-divergences) applies. Without the wildcard, as in `Near<Number[], Integer[]>`, the program is valid.
-- Current `njavac` status: implemented for members of class files (`corpus/divergences/UnrelatedArrayBounds`), for the types of fields (`corpus/divergences/UnrelatedArraysInField`), parameters, results, local variables, created objects and arrays, and casts. Compiler tests verify it for class files and local variables.
+- Current `njavac` status: implemented for members of class files (`corpus/divergences/UnrelatedArrayBounds`), for the types of fields (`corpus/divergences/UnrelatedArraysInField`), parameters, results, local variables, created objects and arrays, casts, and `instanceof`. Compiler tests verify it for class files and local variables.
 
 #### Argument Outside a Bound That Names an Argument With a Wildcard Accepted (JLS 25 §4.5, §5.1.10)
 
@@ -1107,7 +1282,7 @@ public class BoundNamesWildcard {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and `java -Xverify:all BoundNamesWildcard` prints `null`. It accepts `Table<?, List<?>>`, too. These answers fit a comparison with the bound `List<?>`, in which the written argument replaces `A`.
 - Required `njavac` behavior: reject the type. The capture of `Table<?, List<String>>` is `Table<X, List<String>>` with a fresh type variable `X`, and `List<String>` is no subtype of `List<X>`.
-- Current `njavac` status: implemented for fields, parameters, results, local variables, created objects and arrays, and casts with `NJS0001`, verified for local variables by compiler tests and by `BoundWithCapture` in `corpus/divergences/`.
+- Current `njavac` status: implemented for fields, parameters, results, local variables, created objects and arrays, casts, and `instanceof` with `NJS0001`, verified for local variables by compiler tests and by `BoundWithCapture` in `corpus/divergences/`.
 
 #### Wildcard Bound Refused Although No Two Classes Conflict (JLS 25 §4.5, §5.1.10)
 
@@ -1127,7 +1302,7 @@ public class WildcardBoundBesideFinal {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `1` with `error: type argument ? extends Runnable is not within bounds of type-variable T`. It gives this error also for `Seals<? extends Runnable>` with `class Seals<T extends Seal>` and a `sealed` interface `Seal` whose only permitted class is `final`, for `Runs<? extends String[]>` with `class Runs<T extends Runnable>`, and for `Two<?, ? extends Number>` with `class Two<A, B extends A>`. In each case but the last one, a cast between the two bounds is an error, too.
 - Required `njavac` behavior: accept these types. No object can have the type `Integer & Runnable`, but the text makes that no error. The entry "Cast to a Bound of a Type Variable Refused Beside a `final` Class" has the use of such a type variable.
-- Current `njavac` status: implemented for fields, parameters, results, local variables, created objects and arrays, and casts, verified for local variables by compiler tests and by `WildcardBesideFinalBound` in `corpus/divergences/`.
+- Current `njavac` status: implemented for fields, parameters, results, local variables, created objects and arrays, casts, and `instanceof`, verified for local variables by compiler tests and by `WildcardBesideFinalBound` in `corpus/divergences/`.
 
 #### Lower Bound of a Captured Type Variable Not Used With Its Bounds (JLS 25 §4.10.2, §5.1.10)
 
@@ -1207,7 +1382,7 @@ public class LowerBoundOutsideBound {
 - Same cause where a use needs no class of the receiver, observed in the same way: `num.get().toString()` on the `Num<? super String>` casts to `Number`, also in a `?:` and for `hashCode()` on an array, although `Object` declares the method and is the class that the call names (§13.1). The object before a `static` member is cast, too, as in `whole.get().parseInt("7")` and `whole.get().MAX_VALUE` for a `Whole<? super String>` with `class Whole<T extends Integer> extends Box<T>`, although it is evaluated and then discarded (§15.11.1, §15.12.4.1). `Integer.toString()` and a method of an interface as the bound need the class.
 - Same cause for an array, observed in the same way: with `class Items<T> { T[] items; }` and `class Nums<T extends Number> extends Items<T>`, `nums.items.length`, `nums.items[0]`, a store to it, and `for (Object o : nums.items)` on a `Nums<? super String>` cast the array to `Number[]` and throw for a `String[]`, although this is a `T[]`. Each array has a length and elements (§10.7, §15.10.4). For the loop the text is not clear: it assigns the array to a variable of its type (§14.14.2), where §5.2 permits a `ClassCastException`, but names heap pollution (§4.12.2) as its only cause, which is absent here. An assignment to an element throws for the cast of the array, too, before the store, as in `"a" + (((Integer[]) whole.items)[0] = ((Integer[]) whole.items)[1])` on a `Whole<? super Object>` with `class Whole<T extends Integer> extends Items<T>`, although its value is that of the variable (§15.26) and only the store checks the object (§15.26.1). `instanceof` for the value of an assignment to a field with the type `T` is `false` for an object that only the lower bound permits (§15.20.2). `javac` also refuses to store a `Mixed<? super Object>` with `class Mixed<T extends Red & Blue>` in an element of the type `Red & Blue`, that of `(c ? apples : berries)[0]`.
 - Required `njavac` behavior: select `over(List<Integer>)` and `over(Number)`, and accept the call of `set`. A concatenation gives the text of the object, a `public` method that `Object` declares runs for it, a `static` member selected through it is used without a check of the object, an array of another class has its length and elements, and the value of an assignment is the stored object. The calls of `over(Number)` and `set` throw a `ClassCastException`, so that the program prints `List<Integer>`, `over` and `set`.
-- Current `njavac` status: a field, parameter, result, local variable, created object or array, and cast can have such a type. With classes from class files, the call of `set` compiles and throws the `ClassCastException`, also for an interface as the bound and for an assignment to a field, verified by compiler tests and by `CastOutsideBound` and `CastToInterfaceBound` in `corpus/divergences/`. `throw num` compiles, and the value of a `throw` statement is cast only to `Throwable` if a lower bound permits objects without the class of its bound, verified by compiler tests and by `ThrowThroughLowerBound`. The call that throws `IOException` needs a handler, and the `catch` clause for it compiles, verified by compiler tests and by `ThrownThroughLowerBound`. Both calls of `over` select the required method, verified by compiler tests and by `SelectedThroughLowerBound` in `corpus/divergences/`. So do such calls on the object of `num.new In()`, verified by compiler tests. The concatenations give the text, verified by compiler tests and by `ConcatenationThroughLowerBound`. The object is not cast for these calls and `static` members, verified by compiler tests and by `CalledThroughLowerBound`. The array is not cast to the class of its type for its length, its elements, and the loop, but an element is where its use needs the class. The same holds for the value of an assignment to an element, or to a field with the type `T` or `T[]`. An operand of a `?:` that can lack the class of its type is cast only to the class that the use of a field or method of the `?:` needs. If the lower bound can change the type of the `?:`, as `? super Object` does for `subs.items` and `new Twin[1]`, it returns `NJS1001`. This is verified by compiler tests and by `ArrayThroughLowerBound`, `StoredThroughLowerBound`, and `UsesThroughLowerBound`. `h.invokeExact(c ? q : null)` has the parameter `Object[]`, and the value is cast to it. `all(1)` throws an `ArrayStoreException`, and `put(texts, builder)` passes the `StringBuilder`, because the parameter has the type `Object` in the declaration. `num.value += "x"` throws a `ClassCastException`. All four are verified by such cases in `CastToDeclaredParameter` there. `m("x")` selects `m(int)` and throws a `ClassCastException` before the unboxing, verified by compiler tests and by the calls of `count` in `SelectedThroughLowerBound`. `each(List<? extends Number>)` is selected before `each(Object)` for a `List<String>` on a `Num<? super String>`, verified by the call of `each` in `SelectedThroughLowerBound`; the reference compiler selects `each(Object)`. `over("x")` on the `Raws<? super String>` selects `over(List<String>)`, verified by compiler tests. `m(null)` selects `m(G<T, ? super S>)` with one bound and is ambiguous with both, verified by compiler tests. `w()` has the type `List<String>`, verified by compiler tests and by `ResultThroughLowerBound` in `corpus/divergences/`. A class that inherits a method with the result `Num<? super Num<?>>` implements one with the result `Number`, and the bridge casts the result, verified by compiler tests and by `InheritedThroughLowerBound` there; the reference compiler refuses the class (§8.4.5). `Number n = num` and the `return` compile and throw a `ClassCastException`, unless the object is an instance of the class or interface, and such a store to an array element throws an `ArrayStoreException`, verified by compiler tests and by `AssignedThroughLowerBound` in `corpus/divergences/`. The cast checks nothing, `==` compiles, `instanceof` is true for each object, and `num.number += "x"` throws a `ClassCastException`, verified by compiler tests and by `CastThroughLowerBound` and `InterfaceCastThroughLowerBound` there. The ambiguous calls `over(1)`, `p(num)`, `two("x")` and `m(integer)` return `NJS0001`. The other calls and conditionals named above return `NJS1001`, and so do calls with a value whose type is not known completely and could hide such a lower bound, as described in [Known Issues](KNOWN-ISSUES.md#values-whose-type-is-a-type-variable-of-a-capture). Parameterized types in source, Generic declarations, Captured type variables and least upper bounds, and Rare calls through lower bounds in [Roadmap](ROADMAP.md) replace the refusals by the required selections.
+- Current `njavac` status: a field, parameter, result, local variable, created object or array, cast, and `instanceof` can have such a type. With classes from class files, the call of `set` compiles and throws the `ClassCastException`, also for an interface as the bound and for an assignment to a field, verified by compiler tests and by `CastOutsideBound` and `CastToInterfaceBound` in `corpus/divergences/`. `throw num` compiles, and the value of a `throw` statement is cast only to `Throwable` if a lower bound permits objects without the class of its bound, verified by compiler tests and by `ThrowThroughLowerBound`. The call that throws `IOException` needs a handler, and the `catch` clause for it compiles, verified by compiler tests and by `ThrownThroughLowerBound`. Both calls of `over` select the required method, verified by compiler tests and by `SelectedThroughLowerBound` in `corpus/divergences/`. So do such calls on the object of `num.new In()`, verified by compiler tests. The concatenations give the text, verified by compiler tests and by `ConcatenationThroughLowerBound`. The object is not cast for these calls and `static` members, verified by compiler tests and by `CalledThroughLowerBound`. The array is not cast to the class of its type for its length, its elements, and the loop, but an element is where its use needs the class. The same holds for the value of an assignment to an element, or to a field with the type `T` or `T[]`. An operand of a `?:` that can lack the class of its type is cast only to the class that the use of a field or method of the `?:` needs. If the lower bound can change the type of the `?:`, as `? super Object` does for `subs.items` and `new Twin[1]`, it returns `NJS1001`. This is verified by compiler tests and by `ArrayThroughLowerBound`, `StoredThroughLowerBound`, and `UsesThroughLowerBound`. `h.invokeExact(c ? q : null)` has the parameter `Object[]`, and the value is cast to it. `all(1)` throws an `ArrayStoreException`, and `put(texts, builder)` passes the `StringBuilder`, because the parameter has the type `Object` in the declaration. `num.value += "x"` throws a `ClassCastException`. All four are verified by such cases in `CastToDeclaredParameter` there. `m("x")` selects `m(int)` and throws a `ClassCastException` before the unboxing, verified by compiler tests and by the calls of `count` in `SelectedThroughLowerBound`. `each(List<? extends Number>)` is selected before `each(Object)` for a `List<String>` on a `Num<? super String>`, verified by the call of `each` in `SelectedThroughLowerBound`; the reference compiler selects `each(Object)`. `over("x")` on the `Raws<? super String>` selects `over(List<String>)`, verified by compiler tests. `m(null)` selects `m(G<T, ? super S>)` with one bound and is ambiguous with both, verified by compiler tests. `w()` has the type `List<String>`, verified by compiler tests and by `ResultThroughLowerBound` in `corpus/divergences/`. A class that inherits a method with the result `Num<? super Num<?>>` implements one with the result `Number`, and the bridge casts the result, verified by compiler tests and by `InheritedThroughLowerBound` there; the reference compiler refuses the class (§8.4.5). `Number n = num` and the `return` compile and throw a `ClassCastException`, unless the object is an instance of the class or interface, and such a store to an array element throws an `ArrayStoreException`, verified by compiler tests and by `AssignedThroughLowerBound` in `corpus/divergences/`. The cast checks nothing, `==` compiles, `instanceof` is true for each object if the cast widens, and `num.number += "x"` throws a `ClassCastException`, verified by compiler tests and by `CastThroughLowerBound` and `InterfaceCastThroughLowerBound` there. The ambiguous calls `over(1)`, `p(num)`, `two("x")` and `m(integer)` return `NJS0001`. The other calls and conditionals named above return `NJS1001`, and so do calls with a value whose type is not known completely and could hide such a lower bound, as described in [Known Issues](KNOWN-ISSUES.md#values-whose-type-is-a-type-variable-of-a-capture). Parameterized types in source, Generic declarations, Captured type variables and least upper bounds, and Rare calls through lower bounds in [Roadmap](ROADMAP.md) replace the refusals by the required selections.
 
 #### Raw Type Above a Bound of a Type Variable Not Used (JLS 25 §4.10.2, §5.1.10, §5.2, §5.3)
 
@@ -1263,7 +1438,7 @@ public class VariableHidesBound {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and `java -Xverify:all VariableHidesBound` prints `Object`. It rejects `Supplier<String> supplier = pair.second();` with `error: incompatible types: CAP#1 cannot be converted to Supplier<String>`, although its message lists `Supplier<String>` in the bound of `CAP#1`.
 - Required `njavac` behavior: select `take(Supplier<String>)`, and accept the assignment.
-- Current `njavac` status: follows the specification for classes from class files, verified by compiler tests. As the type of a field, parameter, result, local variable or cast, or in that of a created object or array, `Pair<?, ? extends Supplier<String>>` returns `NJS1001` (see [Known Issues](KNOWN-ISSUES.md#types-with-two-parameterizations-of-one-class-in-a-capture)).
+- Current `njavac` status: follows the specification for classes from class files, verified by compiler tests. As the type of a field, parameter, result, local variable or cast, after `instanceof`, or in that of a created object or array, `Pair<?, ? extends Supplier<String>>` returns `NJS1001` (see [Known Issues](KNOWN-ISSUES.md#types-with-two-parameterizations-of-one-class-in-a-capture)).
 
 #### `?` Taken as the Type Argument `? extends B` With the Bound of the Type Parameter (JLS 25 §4.5.1, §4.10.2)
 
@@ -1312,7 +1487,7 @@ public class RawThroughPlain {
 }
 ```
 
-- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and the program prints `object` twice. With `Mid` as the type of the variable it prints `string` twice.
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and the program prints `object` twice. With `Mid` as the type of the variable it prints `string` twice. It also refuses `names instanceof ArrayList<String>` for a raw `Names` with `interface Texts extends List<String>` and `interface Names<T> extends Texts`, which is valid, because the raw type is a `List<String>` (§15.20.2), observed with library classes.
 - Required `njavac` behavior: give the members of `Base<String>` their types with `String`, so that the program prints `string` twice.
 - Current `njavac` status: members of class files have these types, verified by compiler tests. The program itself needs Generic declarations in [Roadmap](ROADMAP.md).
 
@@ -1822,7 +1997,7 @@ public class PolySigCast {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0` and writes no `checkcast`, and `java -Xverify:all PolySigCast` prints `text`. The same holds for `(List<String>)` and `(List<?>)`. The verifier takes each reference for one of an interface (JVMS 25 §4.10.1.2), so only a cast to a class or an array needs no instruction.
 - Required `njavac` behavior: throw a `ClassCastException` at the cast.
-- Current `njavac` status: follows `javac`, except for a type with only unbounded wildcards as type arguments, such as `List<?>`, which it tests. The rest follows with Generics in [Roadmap](ROADMAP.md) (see [Known Issues](KNOWN-ISSUES.md#checks-of-values-that-do-not-have-their-declared-type)).
+- Current `njavac` status: follows `javac`, except for a type whose type arguments the class of each object tells, such as `List<?>`, or `Box<? extends Number>` with `interface Box<T extends Number>`, which it tests. The rest follows with Generics in [Roadmap](ROADMAP.md) (see [Known Issues](KNOWN-ISSUES.md#checks-of-values-that-do-not-have-their-declared-type)).
 
 #### Indirect Cyclic Type-Variable Bound Through an Array Type Crashes `javac` With `StackOverflowError` (JLS 25 §4.4)
 
@@ -4595,34 +4770,6 @@ public class ShortCircuitDivZero {
 - Required `njavac` behavior: fold short-circuit constant expressions whose unevaluated arm is syntactically constant without parenthesizing an abrupt subexpression (accepting `(true || 1 / 0 == 0)` and `true ? 1 : 1 / 0`, rejecting `true || (1 / 0 == 0)` and `true ? 1 : (1 / 0)` as non-constant per published Oracle JLS 25 §15.29), while keeping evaluated integral `/ 0` and `% 0`, non-short-circuit `/ 0` and `% 0`, and runtime operands non-constant and keeping floating-point `/ 0.0` and `% 0.0` as constant values.
 - Current `njavac` status: `&&`, `||`, and ternary `?:` short-circuit folding and `Paren` downgrade are implemented in `njavac` across all currently supported JLS 25 §15.29 consumers (implicit constant narrowing, definite assignment, `final` constant locals, `static final` `ConstantValue` fields, constant `String` `+`, ternary `?:`, `while`/`for`/`do` reachability and conditions, and integral and `String` `switch` `case` labels, verified by compiler unit and negative tests and live `-Xverify:all` boundary checks `JlsFirstStaticConstantValue` and `JlsFirstSwitchAndLoopFolding`); remaining unimplemented JLS 25 §15.29 consumers (annotations) inherit `sema/constants.rs` folding when their roadmap rung lands.
 
-### Non-`Object` Bounded Wildcards Matching a Type Parameter's Upper Bound Accepted as Checked Narrowing Conversions Without Warning (JLS 25 §4.5.1, §4.7, §5.1.6.2, §5.5, §15.10.1, §15.20.2)
-
-- OpenJDK JBS: None confirmed (related to closed `JDK-6559175` for `? extends Object`; no open bug confirmed for the non-`Object` bound cases).
-- Specification rule: JLS 25 §4.7 defines a parameterized type as reifiable only when all type arguments are unbounded wildcards, so `Box<? extends Number>` and `BoxL<? extends List<String>>` are non-reifiable and illegal in generic array creation (§15.10.1). Under JLS 25 §5.5 casting contexts, narrowing reference conversions from `Object` or raw `Box` / `BoxL` to a parameterized type `T` are governed by §5.1.6.2 and §5.5 (not §5.1.9 unchecked conversion, which applies only to assignment and invocation contexts): a narrowing reference conversion from `S` to `T` is unchecked unless either all type arguments of `T` are unbounded wildcards (§4.5.1), or `T <: S` and `S` has no subtype `X` other than `T` that is a parameterization of the same generic type whose type arguments are not contained (§4.5.1) in the type arguments of `T`. Neither `? extends Number` nor `? extends List<String>` is an unbounded wildcard (unlike `? extends Object` under §4.5.1's equivalence rule), and capture subtyping (§4.10.2) does not satisfy §4.5.1 containment for `?` or `? super Integer` against `Box<? extends Number>`, nor for `?` or `? super ArrayList<String>` against `BoxL<? extends List<String>>`. Consequently, JLS 25 §15.20.2 rejects `o instanceof Box<? extends Number>` and `o instanceof BoxL<? extends List<String>>`, and §5.1.6.2 / §5.5 require `[unchecked]` warnings on all four narrowing and raw casts (see Verification Limits, and see the paired spec-gap note below for the separate `List<? extends Object>` §4.5.1-versus-§4.7 tension).
-- Minimal reproducer (`BoundedWildcardReif.java`):
-
-```java
-import java.util.*;
-class BoundedWildcardReif {
-    static class Box<T extends Number> {}
-    static class BoxL<T extends List<String>> {}
-    void f(Object o, Box braw, BoxL blraw) {
-        Box<? extends Number> b1 = (Box<? extends Number>) o;
-        Box<? extends Number> b2 = (Box<? extends Number>) braw;
-        boolean bb1 = o instanceof Box<? extends Number>;
-        Box<? extends Number>[] ab1 = new Box<? extends Number>[1];
-        BoxL<? extends List<String>> x1 = (BoxL<? extends List<String>>) o;
-        BoxL<? extends List<String>> x2 = (BoxL<? extends List<String>>) blraw;
-        boolean bx1 = o instanceof BoxL<? extends List<String>>;
-        BoxL<? extends List<String>>[] ax1 = new BoxL<? extends List<String>>[1];
-    }
-}
-```
-
-- Observed pinned GraalVM CE `25.0.2` behavior: `javac -Xlint:unchecked` rejects `new Box<? extends Number>[1]` and `new BoxL<? extends List<String>>[1]` with `error: generic array creation` (treating both types as non-reifiable per §4.7 and §15.10.1), while accepting all four narrowing casts from `Object` and raw `Box`/`BoxL` with zero `[unchecked]` warnings and accepting both `instanceof` checks.
-- Required `njavac` behavior: unconditionally reject generic array creation on `Box<? extends Number>` and `BoxL<? extends List<String>>` with `NJS0001` per JLS 25 §4.7 and §15.10.1, reject `o instanceof Box<? extends Number>` and `o instanceof BoxL<? extends List<String>>` with `NJS0001` per §5.1.6.2 and §15.20.2, and emit `[unchecked]` warnings on all four narrowing and raw casts per §5.1.6.2 and §5.5, unless direct confirmation of published JLS 25 §5.1.6.2 and §5.5 wording establishes a type-parameter upper-bound exception (see Verification Limits).
-- Current `njavac` status: rejects the array creations as required, and accepts the casts, verified by compiler tests (for the casts only those of `Box`). The rest affects Parameterized types in source; Generic declarations; Diagnostics and warnings (`[unchecked]`) in [Roadmap](ROADMAP.md).
-
 ### `exports` Rejects Packages Containing Only `package-info.java` (JLS 25 §7.7.2, §7.4.1)
 
 - OpenJDK JBS: `JDK-8347912` (reported closed in JBS; resolution unconfirmed).
@@ -5066,7 +5213,18 @@ Items below are not classified as standalone JLS 25 / JVMS 25 `javac` bytecode-l
 - Source-parameter-indexed `RuntimeVisibleParameterAnnotations` and `RuntimeVisibleTypeAnnotations` on local-class and enum constructors breaking JDK `25.0.2` reflection (`JDK-8303112`, `JDK-8284333`; JVMS 25 §4.7.18 and §4.7.20.1 explicitly permit source-parameter-indexed layouts that omit synthetic leading `$enum$name`, `$enum$ordinal`, `this$0` and trailing captured `val$x` parameters rather than using descriptor-parameter indices): on GraalVM CE `25.0.2`, member inner-class reflection applies a +1 offset matching source-parameter-indexed layouts (a member inner-class constructor with parameter and `TYPE_USE` annotations on `List<String>` and `int` parameters returns exact parameter annotations and type annotations), while under the same source-parameter-indexed layout local-class constructors in instance methods return short `getParameterAnnotations()` (throwing `ArrayIndexOutOfBoundsException` on `getParameters()[1].getAnnotations()`) and map `getAnnotatedParameterTypes()` onto `this$0`, local-class constructors in `static` methods with trailing captured `val$x` parameters return length 2 from `getParameterAnnotations()` for 3 parameters (2 source parameters plus 1 trailing captured `val$x` parameter) and drop both the generic type argument of `List<java.lang.String>` and nested `TYPE_USE` annotations in `getAnnotatedParameterTypes()`, and enum constructors pad `getParameterAnnotations()` by +2 but map `getAnnotatedParameterTypes()` onto `$enum$name`/`$enum$ordinal` (dropping nested `TYPE_USE` annotations); `njavac` emits source-parameter-indexed layouts matching `Signature` and member inner-class reflection.
 - `SwitchBootstraps.enumSwitch` and `typeSwitch` omitting null checks (`JDK-8363917`, reported fixed in JDK 26): passing `null` for `lookup` or `invocationName` to `SwitchBootstraps.enumSwitch`, or `null` for `invocationName` to `SwitchBootstraps.typeSwitch`, returns `ConstantCallSite` rather than throwing `NullPointerException` (JDK 25 `invocationName` javadoc wording for `typeSwitch` unconfirmed; see Verification Limits); `njavac` bytecode emission is unaffected because emitted `invokedynamic` call sites always supply a non-null `invocationName` and a JVM-supplied `lookup`.
 - `java.lang.classfile` `BoundTableSwitchInstruction.cases()` signed 32-bit overflow when `high == Integer.MAX_VALUE` (no confirmed OpenJDK JBS ID; JVMS 25 §6.5 permits `tableswitch` with `low <= high == 2147483647`): on GraalVM CE `25.0.2`, calling `TableSwitchInstruction.cases()` (and `javap -v -c`) on any valid `tableswitch` whose `high == 2147483647` — including `javac 25.0.2`'s own bytecode for an 8-case contiguous switch `2147483640..=2147483647` — overflows the signed `int` case-index loop in `jdk.internal.classfile.impl.AbstractInstruction$BoundTableSwitchInstruction.cases(AbstractInstruction.java:328)` and reads trailing bytecode as jump offsets, throwing `java.lang.IllegalArgumentException: Bytecode offset out of range` while `ClassFile.of().verify(...)` and `java -Xverify:all` succeed cleanly; `njavac` continues to emit standard JVMS 25 `tableswitch` instructions and `tools/Observe.java` validates raw `tableswitch` and `lookupswitch` bytes directly (including zero-padding and signed key ordering) alongside `ClassFile.of().verify(...)`.
-- `List<? extends Object>` and explicit-`Object`-bounded wildcard reifiability tension (JLS 25 §4.5.1 versus §4.7): `javac 25.0.2` treats `? extends Object` as equivalent to `?` across casts, `instanceof`, and `new List<? extends Object>[1]` (including on generic classes declaring `<T extends Object>`, with zero unchecked warnings), reflecting JLS 25 §4.5.1's equivalence rule against literal §4.7 "unbounded wildcard" wording (distinct from the non-`Object` upper-bound narrowing entry `BoundedWildcardReif` above); `njavac` matches `javac 25.0.2` by treating `? extends Object` as equivalent to `?` across casts, `instanceof`, and `new List<? extends Object>[1]` unless direct confirmation of published JLS 25 §4.7 and §15.10.1 requires rejecting generic array creation on `? extends Object` (see Verification Limits).
+- `List<? extends Object>` and explicit-`Object`-bounded wildcard reifiability tension (JLS 25 §4.5.1 versus §4.7): `javac 25.0.2` treats `? extends Object` as equivalent to `?` across casts, `instanceof`, and `new List<? extends Object>[1]` (including on generic classes declaring `<T extends Object>`, with zero unchecked warnings), reflecting JLS 25 §4.5.1's equivalence rule against literal §4.7 "unbounded wildcard" wording (distinct from the next item, on other bounds); `njavac` matches `javac 25.0.2` by treating `? extends Object` as equivalent to `?` across casts, `instanceof`, and `new List<? extends Object>[1]` unless direct confirmation of published JLS 25 §4.7 and §15.10.1 requires rejecting generic array creation on `? extends Object` (see Verification Limits).
+- Unchecked narrowing reference conversions (JLS 25 §5.1.6.2, §5.5, §15.20.2; related to the closed `JDK-6559175` on `? extends Object`): the text gives a definition, "the ability of the Java Virtual Machine to validate, or not, the type correctness of the conversion", and a list: a conversion from `S` to a parameterized type `T` is unchecked unless all type arguments of `T` are unbounded wildcards, or `T <: S` and `S` has no subtype `X` other than `T` whose type arguments are not contained in those of `T`. By its words the list calls nearly each conversion unchecked, also the one from `List<Integer>` to `ArrayList<Integer>` in an example of §15.20.2, because a class `Foo<A, B>` that implements `List<A>` is such an `X`. Read with an `X` of the class of `T` only, the two still differ. `njavac` then follows `javac`: a test is valid if all type arguments of `T` are unbounded wildcards, or if both of these conditions hold. Each type of the class of `T` that an object of the type `S` can have is a subtype of `T`. And the two are related: `S` is `Object`, or `S` and the class of `T` have another class or interface in common. If one of them is a supertype of the other, only this one counts, and `S` is a raw type, or it is raw for both or for neither. Otherwise none of the common ones is raw in `S` only. `javac` and `njavac` behave alike, except where an item or an entry on `instanceof` above says something else:
+  - Only the definition permits the conversion, and it is accepted: from `List<Integer>` to `ArrayList<? extends Number>` and to `Set<Integer>`, and from `Object` or a raw type to a wildcard with the bound of the type parameter, as `Box<? extends Number>` with `class Box<T extends Number>`. `new Box<? extends Number>[1]` stays an error, because the type is not reifiable (§4.7, §15.10.1). The same holds for a `? super B` where `B` is that bound or `Object`, as from `List<? super Object>` to `ArrayList<Object>`, for which `njavac` returns `NJS1001`.
+  - Only the definition permits it, and it is refused: from `Runnable`, or a class that extends the raw `Box`, to `Box<? extends Number>`; from `Source<String>` to `RawSource<? extends Number>` with `class RawSource<T extends Number> implements Source`; from a raw `List` to `Small<? extends Number>` with `interface Small<T extends Number> extends Collection<T>`; where only an `enum` type or a sealed interface leaves no other type, as from `Set<? extends TimeUnit>` to `EnumSet<TimeUnit>`; and where two bounds together tell the type arguments, for which `njavac` returns `NJS1001`, as it does where only a path through a type variable of a capture leads to `T`.
+  - Only the list permits it, and it is refused: from a type variable with the lower bound `List<Integer>` to `ArrayList<Integer>`.
+  - Only the definition permits the conversion from a raw `Names` to `ArrayList<String>` with `interface Texts extends List<String>` and `interface Names<T> extends Texts`. `njavac` accepts it, because the supertypes of `Texts` are not erased (§4.8), and `javac` refuses it (see the entry on members above a non-generic superclass).
+  - The list has no arrays. Both compilers compare the elements. An `Object`, or an array with fewer dimensions, is refused for an array of a type that is not reifiable, although the definition permits `Box<? extends Number>[]`.
+  - The conversion from a raw `List` to `List<Integer>` is an unchecked conversion (§5.1.9), which the list of §5.5 does not have. Both compilers refuse the test.
+  - For a class with another bound, as the raw `Box & Runnable`, `javac` refuses `Box<? extends Number>`, and `njavac` accepts it, as with an interface in place of `Box`.
+  - If no object can have both types, each answer is harmless. `njavac` accepts such a test or refuses it, as from `Source<? extends List<Integer>>` to a `Fixed<String>` with `class Fixed<T> implements Source<List<String>>`.
+  - The conversions that `instanceof` permits count as checked for a cast, too: it tests the class, and throws for an object that lacks it, also where the type of the operand has this class (§5.5). `javac` gives no unchecked warning for the casts from `Object` and the raw `Box` to `Box<? extends Number>`.
+- Types after `instanceof` in §4.11 and §15.20.2: §4.11 lists "the type that follows the instanceof relational operator (§15.20.2)" among the places that ask for "only unbounded wildcard type arguments". §15.20.2 permits other ones, and its example uses `ArrayList<Integer>`. Both compilers follow §15.20.2.
 - Simple expression-name capture conversion tension in standalone `?:`, standalone `switch`, and wildcard `switch` selectors (JLS 25 §6.5.6.1, §14.11.1, §15.25.3, §15.28.1, §4.10.4): JLS 25 §6.5.6.1's normative sentence applies capture conversion (§5.1.10) to a simple expression name only in an assignment, invocation, or casting context, whereas its accompanying gloss states that any expression name appearing on the right-hand side undergoes capture conversion. Following the right-hand-side rule, `javac 25.0.2` captures `List<? super Integer> a` inside standalone `f ? a : a`, `f ? exact : a`, and `switch (i) { case 0 -> a; default -> a; }` (yielding `List<CAP#1>` from `? extends Object`, rejecting assignment to `List<? super Integer>` and `.add(1)` while accepting poly `List<? super Integer> poly = f ? a : a;`) and rejects simple-name wildcard `switch` selectors `switch (e) { case E.A -> 1; default -> 2; }` for `Enum<?> e` and `Comparable<? super E> c` with `E cannot be converted to Enum<CAP#1>` / `Comparable<CAP#1>` (distinct from cast selectors `switch ((Enum<?>) e)` and method-call selectors `switch (get())`, which are unconditionally captured at expression level under JLS 25 §15.16 and §15.12.3); `njavac` matches `javac 25.0.2` by applying right-hand-side capture conversion to simple expression names in standalone `?:` and `switch` operands and simple-name `switch` selectors unless direct confirmation of published JLS 25 §6.5.6.1 and §14.11.1 establishes uncaptured evaluation in those positions (see Verification Limits).
 - Automatic module JAR containing an unnamed-package `.class` file (`JDK-8396674`): `javac -p root-lib.jar` exits `0` when the root-package class is unreferenced, while `java -p root-lib.jar:...` fails with `InvalidModuleDescriptorException: ... found in top-level directory (unnamed package not allowed in module)` (JLS 25 §7.2 and §7.7 defer automatic-module derivation to the host system, while runtime module derivation follows `java.lang.module.ModuleFinder`); `njavac` matches `javac 25.0.2` unless `JDK-8396674` tightens compile-time automatic-module validation (see Verification Limits).
 - JAR files that `javac` and the class loader read differently: `javac 25.0.2` ignores the version directories of a multi-release archive if its name does not end in `.jar` or if the only manifest has a name in another case, such as `meta-inf/manifest.mf`, while `java -cp` uses them in both cases, so a program can be compiled against another class than the one that is loaded. In the opposite direction, `javac` takes a directory that `Class-Path` names without a slash at the end, and `META-INF/versions/7`, `09`, and `+21` as versions, and `java` takes neither. Observed with a class that has a constant and a method for each version; `njavac` reads the classes that `java` loads. If `Class-Path` has a URL with the scheme `http`, `https`, or `ftp`, `java 25.0.2` searches the archive only after the later entries of the class path, although the JAR specification says that such a URL is ignored; `njavac` and `javac` keep the order.
@@ -5105,8 +5263,8 @@ Items below are not classified as standalone JLS 25 / JVMS 25 `javac` bytecode-l
 ## Verification Limits
 
 - All minimal reproducers in the first two sections are verified against the pinned GraalVM CE `25.0.2` Docker image via `javac`, `javap`, and `java -Xverify:all`; supplementary controls, variant sweeps, and paired observations in the third section were verified empirically against the same pinned image.
-- Direct verification against the published Oracle JLS 25 / JVMS 25 specification text and official OpenJDK JBS issue records remains pending across all entries except published Oracle JLS 25 §14.20.3.1, §16.2.7, §16.2.8, §16.2.10, §16.2.12, §16.2.13, and §16.2.15 (covering assignments to blank `final` variables in dead branches), §3.8 and §3.9 (covering ignorable characters), §11.2.1, §11.2.3, §14.18, and §15.9.5.1 (covering the exceptions of anonymous classes), §15.29 (covering `ShortCircuitDivZero` and the §15.29 constant-expression rules in `LongUshrConst` and `BoolCastDa`), §4.9 (covering the `?:` over array types and the members of intersection types), §8.2, §8.3, §8.4.8, and §13.1 (covering these members), §8.4.8.3, §9.2, §9.4.1.2, and §15.12.3 (covering interface methods, `I.super.m()`, and signature polymorphic calls), §5.3, §15.12.2.2 to §15.12.2.5, §5.1.8, §15.25, and §15.25.3 (covering `?:` arguments, wrapper-bounded type variables in `?:`, and variable arity), §4.5, §4.5.1, §4.8, §5.1.6.1, and §15.21.3 (covering provably distinct type arguments in casts and comparisons), and §15.8.3 (covering early-construction `this.staticField = expr`; other cited JLS/JVMS clauses and OpenJDK JBS records remain pending, and cited JBS open/closed statuses and fix versions are point-in-time summaries subject to change).
+- Direct verification against the published Oracle JLS 25 / JVMS 25 specification text and official OpenJDK JBS issue records remains pending across all entries except published Oracle JLS 25 §14.20.3.1, §16.2.7, §16.2.8, §16.2.10, §16.2.12, §16.2.13, and §16.2.15 (covering assignments to blank `final` variables in dead branches), §3.8 and §3.9 (covering ignorable characters), §11.2.1, §11.2.3, §14.18, and §15.9.5.1 (covering the exceptions of anonymous classes), §15.29 (covering `ShortCircuitDivZero` and the §15.29 constant-expression rules in `LongUshrConst` and `BoolCastDa`), §4.9 (covering the `?:` over array types and the members of intersection types), §8.2, §8.3, §8.4.8, and §13.1 (covering these members), §8.4.8.3, §9.2, §9.4.1.2, and §15.12.3 (covering interface methods, `I.super.m()`, and signature polymorphic calls), §5.3, §15.12.2.2 to §15.12.2.5, §5.1.8, §15.25, and §15.25.3 (covering `?:` arguments, wrapper-bounded type variables in `?:`, and variable arity), §4.5, §4.5.1, §4.8, §5.1.6.1, and §15.21.3 (covering provably distinct type arguments in casts and comparisons), §3.2, §3.5, §4.4, §4.11, §5.1.6.2, §5.1.6.3, §5.5, §15.16, §15.18, and §15.20.2 (covering `instanceof` and casts with type arguments, and the operators after them), and §15.8.3 (covering early-construction `this.staticField = expr`; other cited JLS/JVMS clauses and OpenJDK JBS records remain pending, and cited JBS open/closed statuses and fix versions are point-in-time summaries subject to change).
 - Polarity-pending clauses, javadocs, and JBS resolutions needing direct official verification:
-  - JLS 25 and JVMS 25 clauses: JLS 25 §4.5.1 / §4.7 / §15.10.1 (`? extends Object` reifiability and generic array creation), §4.12.4 (dead-branch assignments and effectively-final status), §5.1.6.2 and §5.5 (narrowing reference conversion from `Object` and raw types to `G<? extends U>` matching `G`'s declared upper bound `U`), §5.3 / §15.28.1 (boxing in poly `switch` arguments of signature polymorphic calls, and `switch` arguments of the null type), §6.5.6.1 and §14.11.1 (normative three-context list versus right-hand-side gloss for simple expression-name capture conversion in standalone `?:` / `switch` operands and simple-name wildcard `switch` selectors), §7.7.2 (`package-info.java`-only `exports`), §8.9.1 / §8.9.2 (qualified static field forward references in enum constant arguments), §9.6.4.2 and JVMS 25 §4.7.20.1 (binary retention and `localvar_target` representation of unnamed pattern `LOCAL_VARIABLE` type annotations; `catch` `EXCEPTION_PARAMETER` `0x42` is unconditionally required), §15.13.3 / §15.27.2 (void-targeted `@PolymorphicSignature` method references versus expression lambdas), and §16.1.6 (`finally` updates on exiting `yield` across `switch` expression types).
+  - JLS 25 and JVMS 25 clauses: JLS 25 §4.5.1 / §4.7 / §15.10.1 (`? extends Object` reifiability and generic array creation), §4.12.4 (dead-branch assignments and effectively-final status), §5.3 / §15.28.1 (boxing in poly `switch` arguments of signature polymorphic calls, and `switch` arguments of the null type), §6.5.6.1 and §14.11.1 (normative three-context list versus right-hand-side gloss for simple expression-name capture conversion in standalone `?:` / `switch` operands and simple-name wildcard `switch` selectors), §7.7.2 (`package-info.java`-only `exports`), §8.9.1 / §8.9.2 (qualified static field forward references in enum constant arguments), §9.6.4.2 and JVMS 25 §4.7.20.1 (binary retention and `localvar_target` representation of unnamed pattern `LOCAL_VARIABLE` type annotations; `catch` `EXCEPTION_PARAMETER` `0x42` is unconditionally required), §15.13.3 / §15.27.2 (void-targeted `@PolymorphicSignature` method references versus expression lambdas), and §16.1.6 (`finally` updates on exiting `yield` across `switch` expression types).
   - OpenJDK JBS and JDK javadoc records: `JDK-8347912` (`package-info.java`-only `exports`), `JDK-8294461` / `JDK-8299849` (dead-branch effectively-final assignments), `JDK-8373719` (early-construction `this`/`super` field-access specification clarification), `JDK-8396674` (automatic module JAR containing an unnamed-package class), and JDK 25 `SwitchBootstraps.typeSwitch` `invocationName` javadoc (distinct from confirmed `JDK-8363917` on `SwitchBootstraps.enumSwitch`).
 - Confirmed-polarity entries awaiting verbatim wording verification: JLS 25 §14.11.1 (parenthesized qualified enum case constants), §15.10.3 (capture conversion on array access expressions), §15.11.2 (early-construction `super.Identifier` prohibition for `static` fields in `PrologueSuperStatic`), and JVMS 25 §4.10.1.9 (`putfield` predicate wording).

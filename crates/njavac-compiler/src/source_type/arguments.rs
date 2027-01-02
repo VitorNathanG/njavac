@@ -81,7 +81,7 @@ pub(crate) enum TypeArgument {
 
 impl TypeArgument {
     /// The type of the argument or the bound of the wildcard.
-    pub(super) fn bound(self) -> Option<SourceType> {
+    pub(crate) fn bound(self) -> Option<SourceType> {
         match self {
             Self::Exact(ty) | Self::Extends(ty) | Self::Super(ty) => Some(ty),
             Self::Unbounded => None,

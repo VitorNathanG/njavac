@@ -60,6 +60,9 @@ const CLASSES: &str = "
     class GenRuns : Holds = <T::LGen;:LRuns;>LHolds<TT;>;
     class ThroughVariable : Holds = <A::LGen;T:TA;>LHolds<TT;>;
     class ObjectGen : Holds = <T:{O}:LGen;>LHolds<TT;>;
+    class GenText : Holds = <T::LGen<{S}>;>LHolds<TT;>;
+    interface Few = <T:{N}>{O}
+    class RawFew : Holds = <T::LFew;>LHolds<TT;>;
     class Lib : Gone
     interface Tag
     interface Low : - Tag
@@ -105,6 +108,8 @@ const CLASSES: &str = "
       field genRuns LGenRuns; = LGenRuns<-{S}>;
       field throughVariable LThroughVariable; = LThroughVariable<*-{S}>;
       field objectGen LObjectGen; = LObjectGen<-{S}>;
+      field genText LGenText; = LGenText<-{S}>;
+      field rawFew LRawFew; = LRawFew<-{S}>;
       field libs LNums; = LNums<-LLib;>;
       field outer LOuter; = LOuter<-{O}>;
       step()LStep; = ()LStep<*{S}>;
@@ -354,6 +359,15 @@ fn a_cast_to_a_type_above_a_lower_bound_checks_only_what_a_use_needs() {
             "o = (java.io.Serializable) u.integers.v;",
             vec!["checkcast java/io/Serializable"],
         ),
+        // A conversion that narrows, also after one that widens.
+        (
+            "o = (Few<? extends Number>) u.rawFew.v;",
+            vec!["checkcast Few"],
+        ),
+        (
+            "o = (Few<? extends Number>) (Few) u.rawFew.v;",
+            vec!["checkcast Few"],
+        ),
         // A value with a lower bound is outside of the cast.
         ("Object c = u.num(), a = (Number) o;", vec![number]),
         ("Object a = (Number) o, c = u.num();", vec![number]),
@@ -469,7 +483,16 @@ fn instanceof_is_true_for_each_object_whose_cast_checks_nothing() {
             "b = (b ? new Integer[1] : new String[1])[0] instanceof java.io.Serializable;",
             "instanceof java/io/Serializable",
         ),
+        // The bound has the type arguments.
+        (
+            "b = u.genText.v instanceof Gen<String>;",
+            "instanceof java/lang/Object",
+        ),
         // The lower bound is within the bound, or the conversion narrows.
+        (
+            "b = (Few) u.rawFew.v instanceof Few<? extends Number>;",
+            "instanceof Few",
+        ),
         (
             "b = u.within().next().v instanceof Number;",
             "instanceof java/lang/Number",

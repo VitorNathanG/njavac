@@ -77,7 +77,7 @@ struct Parser {
     unit: usize,
     tokens: Vec<Token>,
     pos: usize,
-    /// The position of the last `>>` or `>>>` of which a part has closed type arguments, and the
+    /// The position of the last operator of which a `>` has closed type arguments, and the
     /// span of that part. What is left of it is the token there.
     divided: Option<(usize, Span)>,
     exprs: ExprArena,
@@ -837,12 +837,6 @@ impl Parser {
         Ok(ReturnTypeSyntax::Type(self.type_with_arguments()?))
     }
 
-    fn parse_type_syntax(&mut self) -> CompileResult<TypeSyntax> {
-        let start = self.span();
-        let base = self.parse_type_base()?;
-        self.array_type(start, base)
-    }
-
     /// Parse a type whose last name can have type arguments.
     fn type_with_arguments(&mut self) -> CompileResult<TypeSyntax> {
         let start = self.span();
@@ -878,14 +872,6 @@ impl Parser {
         }
         let arguments = self.type_arguments()?;
         Ok(TypeBase::Class(ClassTypeSyntax { name, arguments }))
-    }
-
-    /// Parse a primitive keyword or a class type.
-    fn parse_type_base(&mut self) -> CompileResult<TypeBase> {
-        if is_primitive_type(self.peek()) {
-            return Ok(TypeBase::Primitive(self.primitive_type()?));
-        }
-        self.class_type().map(TypeBase::Class)
     }
 
     fn class_type(&mut self) -> CompileResult<ClassTypeSyntax> {
@@ -974,17 +960,38 @@ impl Parser {
     }
 
     /// Consume the `>` after type arguments. Each `>` is a token of its own there (JLS 25 §3.5), so
-    /// one at the start of a `>>` or `>>>` leaves the rest of it as the next token.
+    /// one at the start of a longer operator leaves the rest of it as the next token.
     fn end_type_arguments(&mut self) -> CompileResult<()> {
         let rest = match self.peek() {
             TokenKind::Shr => TokenKind::Gt,
             TokenKind::UShr => TokenKind::Shr,
+            TokenKind::ShrEq => TokenKind::Ge,
+            TokenKind::UShrEq => TokenKind::ShrEq,
+            TokenKind::Ge => return self.divide_greater_or_equal(),
             _ => return self.expect(&TokenKind::Gt),
         };
         let token = &mut self.tokens[self.pos];
         let Span { start, end } = token.span;
         token.kind = rest;
         token.span = Span::new(start + 1, end);
+        self.divided = Some((self.pos, Span::new(start, start + 1)));
+        Ok(())
+    }
+
+    /// Consume the `>` at the start of a `>=`. The `=` forms a `==` with one that follows it.
+    fn divide_greater_or_equal(&mut self) -> CompileResult<()> {
+        let Span { start, end } = self.span();
+        let mut rest = Span::new(start + 1, end);
+        let mut kind = TokenKind::Assign;
+        let next = &self.tokens[self.pos + 1];
+        if matches!(next.kind, TokenKind::Assign) && next.span.start == end {
+            rest = Span::new(start + 1, next.span.end);
+            kind = TokenKind::EqEq;
+            self.bump();
+        }
+        let token = &mut self.tokens[self.pos];
+        token.kind = kind;
+        token.span = rest;
         self.divided = Some((self.pos, Span::new(start, start + 1)));
         Ok(())
     }

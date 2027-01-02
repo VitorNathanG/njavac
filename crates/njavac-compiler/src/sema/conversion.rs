@@ -2,7 +2,7 @@
 
 use super::library_member::TypeError;
 use super::relation::{
-    CallTypes, Distinctness, Relation, compare_parameterizations, written_erasures,
+    CallTypes, Distinctness, Relation, compare_parameterizations, is_checked, written_erasures,
 };
 use super::subtyping::{
     PRIMITIVE_TYPES, boxed_value, is_castable, is_comparable_by_class, is_reference_subtype, parts,
@@ -513,6 +513,11 @@ fn cast_to_arguments(
             }
             Err(TypeError::NoType(_)) => {}
         }
+    }
+    // A value need not have the class of its type, but a checked conversion tests the class. A
+    // class file that only this question needs may be missing.
+    if !is_tested && narrows == Ok(true) {
+        is_tested = matches!(is_checked(classes, source, target), Ok(Ok(true)));
     }
     Ok(Converted {
         relation: Relation::of_subtype(any_holds([is_subtype, narrows])),

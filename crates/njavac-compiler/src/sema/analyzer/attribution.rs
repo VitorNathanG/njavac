@@ -35,8 +35,8 @@ use super::super::library_member::{
 };
 use super::super::member::{Denied, Found, FoundMethod, undecided_methods};
 use super::super::relation::{
-    CallTypes, Relation, can_be_below_lower_bound, conflict_in_capture, hidden_in,
-    permits_other_classes, position_in, relation,
+    CallTypes, Relation, can_be_below_lower_bound, can_exceed_upper_bounds, conflict_in_capture,
+    hidden_in, is_checked, permits_other_classes, position_in, relation,
 };
 use super::super::subtyping::{
     boxed_value, is_castable, is_erased_subtype, is_interface, is_of_interface,
@@ -965,7 +965,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Ok(())
     }
 
-    /// Validate `inner instanceof ty` (JLS 25 §15.20.2).
+    /// Validate `inner instanceof ty`, where `ty` can have type arguments (JLS 25 §15.20.2).
     #[inline(never)]
     fn validate_instance_of(
         &mut self,
@@ -982,7 +982,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let classes = self.class.classes;
         let found = conversion(classes, source, target, Context::Cast)?;
         if !self.is_converted(found, source, target, span)? {
-            return Err(self.incompatible(source, target, span).into());
+            let error = self.incompatible(source, target, span);
+            return Err(self.with_cause(error, source, target)?.into());
+        }
+        if !classes.types().is_reifiable(target) {
+            self.require_checked(source, target, span)?;
         }
         let can_lack_class = self.can_lack_class(inner, exprs);
         self.take(inner, Type::object(), exprs)?;
@@ -996,6 +1000,45 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             Type::object()
         };
         Ok(DirectAttribution::InstanceOf(tested))
+    }
+
+    /// An error if the virtual machine cannot validate the conversion of `source` to `target`,
+    /// which exists (JLS 25 §5.5, §15.20.2). `target` is not reifiable: the class of a value tells
+    /// each other type.
+    #[inline(never)]
+    fn require_checked(
+        &self,
+        source: SourceType,
+        target: SourceType,
+        span: Span,
+    ) -> SemaResult<()> {
+        let classes = self.class.classes;
+        if source == SourceType::Null {
+            return Ok(());
+        }
+        let types = Holder::None.types(classes, iter::once(source));
+        let is_subtype = types.relation(source, target)?.is_subtype();
+        if is_subtype == Ok(true) {
+            return Ok(());
+        }
+        let is_checked = match is_checked(classes, source, target)? {
+            Ok(true) if can_exceed_upper_bounds(classes, source) => Err(Unknown::LowerBound),
+            answer => answer,
+        };
+        match any_holds([is_subtype, is_checked]) {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                let message = format!(
+                    "`instanceof` cannot test the type arguments of `{}` for a value of the type `{}`",
+                    target.source_name(classes),
+                    source.source_name(classes)
+                );
+                Err(Diagnostic::semantic(span, message).into())
+            }
+            Err(reason) => Err(self
+                .undecided_conversion(reason, source, target, span)
+                .into()),
+        }
     }
 
     /// Convert the operand `expr`, of the type `source`, of a cast to `target` (JLS 25 §5.5).

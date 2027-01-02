@@ -213,7 +213,8 @@ pub(crate) fn class_path(text: &str) -> (Root, Library) {
     (root, library)
 }
 
-/// The descriptor of the type with the signature `signature`.
+/// The descriptor of the type with the signature `signature`, or the erasure of a type as the source
+/// has it.
 pub(crate) fn erased(signature: &str) -> String {
     let mut depth = 0;
     let mut erased = String::new();
