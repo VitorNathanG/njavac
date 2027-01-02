@@ -834,7 +834,7 @@ impl Parser {
             }
             return Ok(ReturnTypeSyntax::Void(span));
         }
-        Ok(ReturnTypeSyntax::Type(self.parse_type_syntax()?))
+        Ok(ReturnTypeSyntax::Type(self.type_with_arguments()?))
     }
 
     fn parse_type_syntax(&mut self) -> CompileResult<TypeSyntax> {
@@ -1050,7 +1050,7 @@ impl Parser {
         loop {
             let start = self.span();
             let is_final = self.final_modifier();
-            let mut ty = self.parse_type_syntax()?;
+            let mut ty = self.type_with_arguments()?;
             let is_variable_arity = matches!(self.peek(), TokenKind::Ellipsis);
             if is_variable_arity {
                 ty.add_dims(1, self.span());

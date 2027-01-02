@@ -61,6 +61,7 @@ pub enum AttributeKind {
     NestHost,
     NestMembers,
     MethodParameters,
+    Signature,
 }
 
 impl AttributeKind {
@@ -78,6 +79,7 @@ impl AttributeKind {
             Self::NestHost => "NestHost",
             Self::NestMembers => "NestMembers",
             Self::MethodParameters => "MethodParameters",
+            Self::Signature => "Signature",
         }
     }
 }

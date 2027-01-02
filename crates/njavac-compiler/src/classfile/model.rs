@@ -213,6 +213,8 @@ pub enum Attribute {
     /// The flags of the parameters of a method, whose names are not told. There are at most
     /// 255.
     MethodParameters(Vec<u16>),
+    /// The type of a field or a method with its type arguments.
+    Signature(String),
 }
 
 impl Attribute {
@@ -230,6 +232,7 @@ impl Attribute {
             Self::NestHost(_) => AttributeKind::NestHost,
             Self::NestMembers(_) => AttributeKind::NestMembers,
             Self::MethodParameters(_) => AttributeKind::MethodParameters,
+            Self::Signature(_) => AttributeKind::Signature,
         }
     }
 }

@@ -119,11 +119,12 @@ impl Printer<'_> {
             access,
             name,
             descriptor,
+            signature,
             exceptions,
             parameter_flags,
             body,
         } = method;
-        assert!(exceptions.is_empty());
+        assert!(exceptions.is_empty() && signature.is_none());
         let mut head = format!("{access:#x} {name}{descriptor}");
         if !parameter_flags.is_empty() {
             head.push_str(&format!(" {parameter_flags:x?}"));

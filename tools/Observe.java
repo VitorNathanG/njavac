@@ -15,11 +15,12 @@
 //
 // The candidate must have the classes of the reference, with the same access flags,
 // supertypes, fields, methods with their exceptions and the flags of their parameters,
-// member classes, and nest; a static initializer is exempt because reflection cannot
-// observe it. If the reference keeps the assertion status of an interface in a class of
-// its own, the candidate must keep it in a field of the interface instead. The numbers in
-// the names of anonymous classes can differ: in the comparison and in the description of
-// an exception, a class of the candidate has the name of the corresponding one of the reference.
+// generic types of all these, member classes, and nest; a static initializer is exempt
+// because reflection cannot observe it. If the reference keeps the assertion status of an
+// interface in a class of its own, the candidate must keep it in a field of the interface
+// instead. The numbers in the names of anonymous classes can differ: in the comparison and in
+// the description of an exception, a class of the candidate has the name of the corresponding
+// one of the reference.
 // Candidate classes undergo structural and bytecode verification via java.lang.classfile before
 // loading. An observation is int status, stdout evidence, stderr evidence, and framed
 // UTF-8 detail. Stream evidence is framed bounded prefix, int64 total length, framed
@@ -41,6 +42,7 @@ import java.io.PrintStream;
 import java.io.StringWriter;
 import java.io.UncheckedIOException;
 import java.lang.classfile.Attribute;
+import java.lang.classfile.AttributedElement;
 import java.lang.classfile.Attributes;
 import java.lang.classfile.ClassFile;
 import java.lang.classfile.ClassHierarchyResolver;
@@ -137,6 +139,9 @@ public final class Observe {
     private static final Comparator<String> OUTER_FIRST =
             Comparator.comparingInt(String::length).thenComparing(Comparator.naturalOrder());
     private static final Pattern CLASS_TYPE = Pattern.compile("L([^;]+);");
+    private static final Pattern CLASS_IN_SIGNATURE = Pattern.compile("L([^;<.]+)");
+    private static final Pattern ERASED_METHOD_SIGNATURE = Pattern.compile(
+            "\\((\\[*([BCDFIJSZ]|L[^;<]+;))*\\)(V|\\[*([BCDFIJSZ]|L[^;<]+;))");
     /** The key of the declaration of the field in which a class keeps its assertion status. */
     private static final String ASSERTION_FIELD = "synthetic field $assertionsDisabled Z";
     private static final int INTERFACE_ASSERTION_FIELD_FLAGS =
@@ -650,11 +655,12 @@ public final class Observe {
 
     /**
      * Access flags of the class, with its supertypes, and of every member except
-     * {@code <clinit>} and accessors. The key of a method has the exceptions that it declares, and
-     * the flags of its parameters if the class file has them. The reference compiler differs there
-     * from JLS 25 §13.1 and JVMS 25 §4.7.24: it marks hidden parameters as final, and in the
-     * constructors of local and anonymous classes, and of classes in them, it gives some the wrong
-     * mark or none. So neither this final nor the parameter flags of these constructors count.
+     * {@code <clinit>} and accessors. The keys have the generic types. The key of a method has the
+     * exceptions that it declares, and the flags of its parameters if the class file has them. The
+     * reference compiler differs there from JLS 25 §13.1 and JVMS 25 §4.7.24: it marks hidden
+     * parameters as final, and in the constructors of local and anonymous classes, and of classes
+     * in them, it gives some the wrong mark or none. So neither this final nor the parameter flags
+     * of these constructors count.
      * The classes of the nest have no flags of their own there.
      * The order of the captured variables of a local or anonymous class is left to the compiler,
      * so it does not count. The class file of a class does not tell how many of them the
@@ -670,11 +676,12 @@ public final class Observe {
                 + model.superclass().map(type -> className(type, names)).orElse("nothing")
                 + model.interfaces().stream()
                         .map(type -> " implements " + className(type, names))
-                        .collect(Collectors.joining());
+                        .collect(Collectors.joining())
+                + signature(model, names);
         flags.put(header, model.flags().flagsMask());
         int captured = 0;
         for (FieldModel field : model.fields()) {
-            String key = declarationKey(field, names);
+            String key = declarationKey(field, names) + signature(field, names);
             if (isCapturedVariable(field)) {
                 captured++;
                 // Variables with the same name have a number, which depends on the order.
@@ -692,6 +699,7 @@ public final class Observe {
                 flags.put(
                         "method " + name
                                 + ("<init>".equals(name) ? sortLastParameters(type, captured) : type)
+                                + signature(method, names)
                                 + parameterFlags(method, model) + exceptions(method, isAnonymous(model), names),
                         method.flags().flagsMask());
             }
@@ -739,6 +747,26 @@ public final class Observe {
     private static String renameTypes(String descriptor, TreeMap<String, String> names) {
         return CLASS_TYPE.matcher(descriptor).replaceAll(type -> Matcher.quoteReplacement(
                 "L" + rename(type.group(1).replace('/', '.'), names).replace('.', '/') + ";"));
+    }
+
+    /**
+     * The generic types of a class or member (JVMS 25 §4.7.9). A bound {@code Object} of a wildcard
+     * can be written or left out (JLS 25 §4.5.1). The reference compiler also writes a signature
+     * without a type argument or type variable for some constructors with hidden parameters. JVMS 25
+     * §4.7.9 does not ask for it, so it does not count.
+     */
+    private static String signature(AttributedElement element, TreeMap<String, String> names) {
+        boolean isConstructor = element instanceof MethodModel method
+                && "<init>".equals(method.methodName().stringValue());
+        return element.findAttribute(Attributes.signature())
+                .map(attribute -> attribute.signature().stringValue())
+                .filter(text -> !isConstructor || !ERASED_METHOD_SIGNATURE.matcher(text).matches())
+                .map(text -> text.replace("+Ljava/lang/Object;", "*"))
+                .map(text -> CLASS_IN_SIGNATURE.matcher(text).replaceAll(
+                        type -> Matcher.quoteReplacement("L"
+                                + rename(type.group(1).replace('/', '.'), names).replace('.', '/'))))
+                .map(text -> " with signature " + text)
+                .orElse("");
     }
 
     private static boolean isCapturedVariable(FieldModel field) {

@@ -3,6 +3,8 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.Parameter;
+import java.util.Arrays;
+import java.util.List;
 
 public class AnonymousClassReflection {
     static final Object IN_FIELD = new Object() {
@@ -18,12 +20,12 @@ public class AnonymousClassReflection {
     }
 
     static class Base {
-        protected Base(int first, String second) throws IOException, IllegalStateException {
+        protected Base(int first, List<String> second) throws IOException, IllegalStateException {
         }
     }
 
     AnonymousClassReflection(long wide) throws IOException, ClassNotFoundException {
-        inConstructor = new Base(1, "") {
+        inConstructor = new Base(1, null) {
             {
                 if (wide > 5) {
                     throw new ClassNotFoundException();
@@ -69,6 +71,7 @@ public class AnonymousClassReflection {
         for (int i = 0; i < constructors.length; i++) {
             System.out.println(constructors[i].toString().replaceAll("throws.*", ""));
             System.out.println(constructors[i].getExceptionTypes().length);
+            System.out.println(Arrays.toString(constructors[i].getGenericParameterTypes()));
             Parameter[] parameters = constructors[i].getParameters();
             for (int j = 0; j < parameters.length; j++) {
                 System.out.println(parameters[j].getType());

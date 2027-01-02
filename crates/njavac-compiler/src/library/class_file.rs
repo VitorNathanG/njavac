@@ -197,12 +197,12 @@ impl DeclaredException {
 }
 
 impl FieldRecord {
-    /// A field that the source declares with the type that `descriptor` has.
-    pub(crate) fn declared(flags: u16, name: String, descriptor: String, ty: ErasedType) -> Self {
+    /// A field that the source declares with the type `ty`, whose erasure `descriptor` has.
+    pub(crate) fn declared(flags: u16, name: String, descriptor: String, ty: TypeUse) -> Self {
         Self {
             flags,
             name,
-            ty: TypeUse::erased(ty),
+            ty,
             descriptor,
             constant: None,
             preview: false,
@@ -215,7 +215,8 @@ impl FieldRecord {
 }
 
 impl MethodRecord {
-    /// A method or constructor that the source declares with the types that `descriptor` has.
+    /// A method or constructor that the source declares with the types of `signature`, whose
+    /// erasures `descriptor` has.
     pub(crate) fn declared(
         flags: u16,
         name: String,

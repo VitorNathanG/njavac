@@ -240,6 +240,7 @@ mod tests {
     mod objects;
     mod packages;
     mod parameterized_locals;
+    mod parameterized_members;
     mod parameters;
     mod polymorphic_calls;
     mod raw_types;
@@ -785,12 +786,14 @@ mod tests {
         name: String,
         descriptor: String,
         constant_value: Option<u16>,
+        signature: Option<String>,
     }
 
     struct DecodedMethod {
         access_flags: u16,
         name: String,
         descriptor: String,
+        signature: Option<String>,
         exceptions: Option<Vec<String>>,
         /// The flags in `MethodParameters`, whose entries have no names.
         parameters: Option<Vec<u16>>,
@@ -845,6 +848,11 @@ mod tests {
         count
     }
 
+    fn decode_signature(attribute: &[u8], pool: &classfile::DecodedPool) -> String {
+        let index = attribute.try_into().expect("one constant");
+        pool.utf8(u16::from_be_bytes(index)).to_string()
+    }
+
     fn decode_full_class(bytes: &[u8]) -> DecodedFullClass {
         let mut c = classfile::Cursor::new(bytes);
         assert_eq!(c.u32(), 0xCAFE_BABE);
@@ -867,6 +875,7 @@ mod tests {
             let descriptor = pool.utf8(c.u16()).to_string();
             let attrs = usize::from(c.u16());
             let mut constant_value = None;
+            let mut signature = None;
             for _ in 0..attrs {
                 let attr_name = pool.utf8(c.u16());
                 let attr_len = usize::try_from(c.u32()).expect("field attr len");
@@ -879,6 +888,12 @@ mod tests {
                     assert_eq!(attr_len, 2);
                     let idx = u16::from_be_bytes([attr_bytes[0], attr_bytes[1]]);
                     constant_value = Some(idx);
+                } else if attr_name == "Signature" {
+                    let previous = signature.replace(decode_signature(attr_bytes, &pool));
+                    assert!(
+                        previous.is_none(),
+                        "duplicate Signature attribute on {name}"
+                    );
                 }
             }
             fields.push(DecodedField {
@@ -886,6 +901,7 @@ mod tests {
                 name,
                 descriptor,
                 constant_value,
+                signature,
             });
         }
 
@@ -896,6 +912,7 @@ mod tests {
             let name = pool.utf8(c.u16()).to_string();
             let descriptor = pool.utf8(c.u16()).to_string();
             let attrs = usize::from(c.u16());
+            let mut signature = None;
             let mut exceptions = None;
             let mut parameters = None;
             let mut code = None;
@@ -950,6 +967,12 @@ mod tests {
                         }
                     }
                     assert_eq!(cc.pos, attr_bytes.len());
+                } else if attr_name == "Signature" {
+                    let previous = signature.replace(decode_signature(attr_bytes, &pool));
+                    assert!(
+                        previous.is_none(),
+                        "duplicate Signature attribute on {name}"
+                    );
                 } else if attr_name == "Exceptions" {
                     let mut ec = classfile::Cursor::new(attr_bytes);
                     let count = ec.u16();
@@ -973,6 +996,7 @@ mod tests {
                 access_flags,
                 name,
                 descriptor,
+                signature,
                 exceptions,
                 parameters,
                 code: code.unwrap_or_default(),
@@ -3401,8 +3425,6 @@ public class MethodOps {
             "static class Inner<T> {}",
             "static enum E {}",
             "static record R(int x) {}",
-            "static List<String> x;",
-            "static java.util.List<String> x;",
             "static <T> void f() {}",
         ] {
             assert_code(

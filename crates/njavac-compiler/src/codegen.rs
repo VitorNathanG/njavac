@@ -256,7 +256,10 @@ fn field(field: &LoweredField<'_>, classes: &ClassTable<'_>) -> Field {
     field.ty.write_descriptor(classes, &mut descriptor);
     let name = field.name.to_owned();
     let Some(constant) = field.constant else {
-        return Field::new(field.flags, name, descriptor);
+        let mut emitted = Field::new(field.flags, name, descriptor);
+        let signature = field.signature.clone().map(Attribute::Signature);
+        emitted.attributes.extend(signature);
+        return emitted;
     };
     let value = match constant {
         CompileConstant::Primitive(constant) => match *constant {

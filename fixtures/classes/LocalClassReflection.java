@@ -2,6 +2,8 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.Parameter;
+import java.util.Arrays;
+import java.util.List;
 
 public class LocalClassReflection {
     static final Class IN_INITIALIZER;
@@ -16,7 +18,9 @@ public class LocalClassReflection {
 
     LocalClassReflection(long wide) {
         class Early {
-            Early(final int own) {
+            List<Early> others;
+
+            Early(final int own, List<Integer> numbers) {
             }
 
             long read() {
@@ -77,10 +81,13 @@ public class LocalClassReflection {
         }
     }
 
-    public static void main(String[] args) {
+    public static void main(String[] args) throws NoSuchFieldException {
         LocalClassReflection object = new LocalClassReflection(2L);
         show(IN_INITIALIZER);
         show(object.inConstructor);
+        Constructor constructor = object.inConstructor.getDeclaredConstructors()[0];
+        System.out.println(Arrays.toString(constructor.getGenericParameterTypes()));
+        System.out.println(object.inConstructor.getDeclaredField("others").getGenericType());
         Class local = object.inMethod("text", new int[3]);
         show(local);
         show(local.getDeclaredClasses()[0]);

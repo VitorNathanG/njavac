@@ -608,7 +608,59 @@ fn verify_nests(
     let expected = "SetStatus$A: declaration mismatch: \
         method f(I)Ljava/lang/Object; (expected flags=none";
     let candidate = with(&candidate, "SetStatus$A", &without);
-    require_refused(observer, &reference, &candidate, expected)
+    require_refused(observer, &reference, &candidate, expected)?;
+    verify_signatures(cfg, observer, directory)
+}
+
+/// A class file needs the generic types that the reference has. The reference compiler also writes
+/// a signature without type arguments for the constructor of a local class with a captured
+/// variable, which the other one can leave out.
+fn verify_signatures(
+    cfg: &Config,
+    observer: &mut LazyObserver<'_>,
+    directory: &Path,
+) -> Result<(), String> {
+    let program = |field: &str, result: &str, parameter: &str| {
+        format!(
+            "class SetStatus {{ java.util.List<{field}> f; \
+             java.util.List<{result}> m() {{ return null; }} \
+             SetStatus(java.util.List<{parameter}> x) {{ }} \
+             public static void main(String[] args) {{ \
+             class Local {{ Object g() {{ return args; }} }} new Local().g(); }} }}"
+        )
+    };
+    let every = "? extends Object";
+    let source = program(every, every, every);
+    let (reference, same) = compile_both(cfg, observer, directory, &source)?;
+    let pair = observer.observe_pair("SetStatus", &reference, &same)?;
+    require(pair.is_conclusive_match(), || {
+        format!("equal signatures were not accepted: {pair:?}")
+    })?;
+    let bytes = renamed_attribute(class(&same, "SetStatus")?, "Signature", "Signaturf")?;
+    let field = "field f Ljava/util/List;";
+    let expected = format!("SetStatus: declaration mismatch: {field}");
+    require_refused(
+        observer,
+        &reference,
+        &with(&same, "SetStatus", &bytes),
+        &expected,
+    )?;
+    for (source, member) in [
+        (program("String", every, every), field),
+        (
+            program(every, "String", every),
+            "method m()Ljava/util/List;",
+        ),
+        (
+            program(every, every, "String"),
+            "method <init>(Ljava/util/List;)V",
+        ),
+    ] {
+        let (_, other) = compile_both(cfg, observer, directory, &source)?;
+        let expected = format!("SetStatus: declaration mismatch: {member}");
+        require_refused(observer, &reference, &other, &expected)?;
+    }
+    Ok(())
 }
 
 /// The class file `bytes` with another name of the same length for `attribute`.

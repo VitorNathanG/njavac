@@ -106,6 +106,10 @@ pub(super) fn gen_method(
         };
         emitted.attributes.push(Attribute::Code(code));
     }
+    if let Some(signature) = &method.signature {
+        let signature = Attribute::Signature(signature.clone());
+        emitted.attributes.push(signature);
+    }
     if !method.parameter_flags.is_empty() {
         let parameters = Attribute::MethodParameters(method.parameter_flags.clone());
         emitted.attributes.push(parameters);

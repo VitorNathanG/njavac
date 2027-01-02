@@ -9,14 +9,14 @@ use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::java_string::JavaString;
 use crate::library::{
     ACC_ABSTRACT, ACC_FINAL, ACC_NATIVE, Access, ClassFileRecord, ConstantRecord, Element,
-    ErasedType, FieldRecord, GenericType, InnerClassRecord, LibraryError, MethodRecord,
-    MethodSignature, Origin, Supertype, TypeUse, View, is_inherited, types_of_parameters,
-    unknown_types,
+    ErasedType, FieldRecord, GenericElement, GenericType, InnerClassRecord, LibraryError,
+    MethodRecord, MethodSignature, Origin, ParsedLevelArguments, ParsedTypeArgument, Supertype,
+    TypeUse, View, is_inherited, types_of_parameters, unknown_types,
 };
 use crate::primitive::PrimitiveType;
 use crate::source_type::{
-    Capture, CaptureId, ClassType, ClassUse, Hidden, SourceType, Substitution, TypeArguments,
-    Unknown, UpperType,
+    Capture, CaptureId, ClassType, ClassUse, Hidden, SourceType, Substitution, TypeArgument,
+    TypeArguments, Unknown, UpperType,
 };
 use crate::span::Span;
 use crate::types::{ArrayElement, ClassTable, Type, erased_type};
@@ -98,6 +98,66 @@ pub(super) fn erased_signature(
     let params = params.iter().map(|&it| erased_type(classes, it));
     let result = (result != Type::Void).then(|| erased_type(classes, result));
     MethodSignature::erased(params.collect(), result)
+}
+
+/// The signature of a method of the source with the declared types `params` and `result`.
+pub(super) fn declared_signature(
+    classes: &ClassTable<'_>,
+    params: impl Iterator<Item = SourceType>,
+    result: SourceType,
+) -> MethodSignature {
+    let result = (result != SourceType::Void).then(|| type_use(classes, result));
+    let params = params.map(|it| type_use(classes, it)).collect();
+    MethodSignature::of_types(params, result)
+}
+
+/// How a class file has the declared type `ty`, which names no type variable.
+pub(super) fn type_use(classes: &ClassTable<'_>, ty: SourceType) -> TypeUse {
+    let erased = erased_type(classes, ty.erasure(classes));
+    if !ty.has_arguments() {
+        return TypeUse::erased(erased);
+    }
+    let generic = generic_type(classes, ty);
+    let has_type_argument = match &generic.element {
+        GenericElement::Class { arguments, .. } => {
+            let mut arguments = arguments.iter().flat_map(|it| &it.arguments);
+            arguments.any(|it| *it != ParsedTypeArgument::Unbounded)
+        }
+        _ => false,
+    };
+    TypeUse {
+        erased,
+        generic: Some(Box::new(generic)),
+        has_type_argument,
+    }
+}
+
+fn generic_type(classes: &ClassTable<'_>, ty: SourceType) -> GenericType {
+    let mut generic = GenericType::of_erased(&erased_type(classes, ty.erasure(classes)));
+    if let GenericElement::Class { arguments, .. } = &mut generic.element {
+        // The type arguments are missing only if there are too many, which ends the compilation.
+        let levels = classes
+            .types()
+            .levels_of(ty.arguments())
+            .unwrap_or_default();
+        let levels = levels.iter().map(|level| ParsedLevelArguments {
+            name_length: level.name_length,
+            arguments: level
+                .arguments
+                .iter()
+                .map(|&it| match it {
+                    TypeArgument::Exact(ty) => ParsedTypeArgument::Exact(generic_type(classes, ty)),
+                    TypeArgument::Unbounded => ParsedTypeArgument::Unbounded,
+                    TypeArgument::Extends(ty) => {
+                        ParsedTypeArgument::Extends(generic_type(classes, ty))
+                    }
+                    TypeArgument::Super(ty) => ParsedTypeArgument::Super(generic_type(classes, ty)),
+                })
+                .collect(),
+        });
+        arguments.extend(levels);
+    }
+    generic
 }
 
 /// The erased type `ty`, as a type of the source language.

@@ -96,6 +96,31 @@ impl GenericType {
         None
     }
 
+    /// Add the type in the form of a signature, which a type of the source has without type
+    /// variables (JVMS 25 §4.7.9.1).
+    pub(super) fn write_signature(&self, signature: &mut String) {
+        signature.extend(std::iter::repeat_n('[', self.dims.into()));
+        match &self.element {
+            GenericElement::Primitive(primitive) => signature.push_str(primitive.descriptor_str()),
+            GenericElement::Class { name, arguments } => {
+                signature.push('L');
+                signature.push_str(name);
+                for level in arguments {
+                    assert_eq!(level.name_length, name.len(), "an enclosing class has none");
+                    signature.push('<');
+                    for argument in &level.arguments {
+                        argument.write_signature(signature);
+                    }
+                    signature.push('>');
+                }
+                signature.push(';');
+            }
+            GenericElement::Named(_) | GenericElement::OfMethod(_) => {
+                unreachable!("the source declares no type variables")
+            }
+        }
+    }
+
     /// Whether the type is a type parameter or an array of one.
     pub(crate) fn is_of_parameter(&self) -> bool {
         matches!(
@@ -132,6 +157,24 @@ impl GenericType {
             }
             GenericElement::Primitive(_) | GenericElement::OfMethod(_) => {}
         }
+    }
+}
+
+impl ParsedTypeArgument {
+    fn write_signature(&self, signature: &mut String) {
+        let ty = match self {
+            Self::Unbounded => return signature.push('*'),
+            Self::Exact(ty) => ty,
+            Self::Extends(ty) => {
+                signature.push('+');
+                ty
+            }
+            Self::Super(ty) => {
+                signature.push('-');
+                ty
+            }
+        };
+        ty.write_signature(signature);
     }
 }
 

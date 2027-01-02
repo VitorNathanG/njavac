@@ -365,7 +365,7 @@ public class Ground {
 );
 
 /// Files that both compilers compile.
-const PLAIN: [(&str, &str); 6] = [
+const PLAIN: [(&str, &str); 7] = [
     (
         "r/Counter.java",
         r#"package r;
@@ -412,6 +412,19 @@ public class Tree {
 }
 "#,
     ),
+    (
+        "r/Names.java",
+        r#"package r;
+import java.util.*;
+public class Names {
+    public List<Integer> sizes = new ArrayList();
+    public Names(Map<String, ? super Integer> sink) { sink.put("made", 1); sizes.add(3); }
+    public List<String> texts() { List<String> a = new ArrayList(); a.add("text"); return a; }
+    public static Integer kind(Collection<Integer> a) { return 4; }
+    public static String kind(List<String> a) { return "strings"; }
+}
+"#,
+    ),
     GROUND,
 ];
 
@@ -439,6 +452,8 @@ class Main {
         Object hidden = leaf.hidden;
         System.out.println(hidden + " " + leaf.NAME + " " + kind(4) + kind(5) + kind(6));
         System.out.println(java.lang.Math.max(1, 2) + " " + p.Inside.all() + " " + r.Near.own() + r.Roof.all() + q.Score.all() + r.Card.all());
+        r.Names names = new r.Names(new java.util.HashMap());
+        System.out.println(r.Names.kind(names.sizes).intValue() + r.Names.kind(names.texts()).length() + names.sizes.get(0).intValue());
         System.out.println(Contents.all());
         System.out.println(Values.all());
         System.out.println(Captures.all());

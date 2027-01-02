@@ -250,6 +250,7 @@ fn write_attribute_body(
             }
         }
         Attribute::SourceFile(source_file) => buf.u16(cp.utf8(source_file)?),
+        Attribute::Signature(signature) => buf.u16(cp.utf8(signature)?),
         Attribute::BootstrapMethods(methods) => {
             buf.u16(checked_u16_count(
                 TableKind::BootstrapMethods,

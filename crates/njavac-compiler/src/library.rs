@@ -35,7 +35,7 @@ pub(crate) use class_file::{
 };
 pub(crate) use dispatch::JvmMethod;
 pub(crate) use field_search::is_behind_synthetic;
-pub(crate) use generic::GenericType;
+pub(crate) use generic::{GenericElement, GenericType, ParsedLevelArguments, ParsedTypeArgument};
 pub(crate) use hierarchy::{
     CapturedParameter, InducedPart, InducedTypes, NestedClass, SeenSupertype, SourceClasses,
     Supertype, View, Way, arguments_in_scope, bounds_of_parameter, bounds_with_types,

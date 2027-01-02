@@ -68,6 +68,8 @@ pub(crate) struct LoweredField<'a> {
     pub(crate) flags: u16,
     pub(crate) name: &'a str,
     pub(crate) ty: Type,
+    /// The type with its type arguments, if the source declares it with some.
+    pub(crate) signature: Option<String>,
     /// The value of a constant variable.
     pub(crate) constant: Option<&'a CompileConstant>,
 }
@@ -84,6 +86,8 @@ pub(crate) struct LoweredMethod<'a> {
     pub(crate) access: u16,
     pub(crate) name: &'a str,
     pub(crate) descriptor: &'a str,
+    /// The types with their type arguments, if the source declares the method with some.
+    pub(crate) signature: Option<String>,
     /// The types of the exceptions that the method declares.
     pub(crate) exceptions: &'a [SourceType],
     /// The flags of the parameters, if one of them is synthetic or mandated (JLS 25 §13.1).
@@ -227,6 +231,12 @@ fn desugar_class<'a>(
     assert_eq!(info.method_headers.len(), info.methods.len());
     let mut constructors = info.constructors.iter();
     let mut bodies = info.method_headers.iter().zip(&info.methods);
+    let record = analysis.classes().source_record(info.id);
+    let (method_records, constructor_records) = record.methods().split_at(info.methods.len());
+    let mut constructor_signatures = constructor_records
+        .iter()
+        .map(|it| it.signature.attribute());
+    let mut method_signatures = method_records.iter().map(|it| it.signature.attribute());
     let mut fields = analysis.class_fields(info);
     let mut methods = Vec::with_capacity(info.constructors.len() + info.methods.len() + 1);
     let mut instance_initializers = Vec::new();
@@ -258,11 +268,17 @@ fn desugar_class<'a>(
             ClassMember::Constructor(decl) => {
                 let constructor = constructors.next();
                 let constructor = constructor.expect("declared constructor analysis");
-                methods.push(declared_constructor(class, info, decl, constructor));
+                methods.push(LoweredMethod {
+                    signature: constructor_signatures.next().expect("constructor record"),
+                    ..declared_constructor(class, info, decl, constructor)
+                });
             }
             ClassMember::Method(decl) => {
                 let (header, info) = bodies.next().expect("method analysis");
-                methods.push(declared_method(decl, header, info));
+                methods.push(LoweredMethod {
+                    signature: method_signatures.next().expect("method record"),
+                    ..declared_method(decl, header, info)
+                });
             }
             ClassMember::StaticInit(block) => {
                 static_initializers.push(Statement::StaticInitializer(Initializer::Block(block)));
@@ -285,6 +301,7 @@ fn desugar_class<'a>(
             access: ACC_STATIC,
             name: "<clinit>",
             descriptor: "()V",
+            signature: None,
             exceptions: &[],
             parameter_flags: Vec::new(),
             body: Some(Body {
@@ -331,10 +348,13 @@ fn fields_of<'a>(
     info: &'a ClassAnalysis,
     analysis: &'a Analysis<'_>,
 ) -> Vec<LoweredField<'a>> {
-    let declared = analysis.class_fields(info).map(|it| LoweredField {
+    let records = analysis.classes().source_record(info.id).fields().iter();
+    let declared = analysis.class_fields(info).zip(records);
+    let declared = declared.map(|(it, record)| LoweredField {
         flags: it.flags(),
         name: &it.name,
         ty: it.ty,
+        signature: record.ty.attribute(),
         constant: it.constant_value(),
     });
     let generated = generated::generated_fields(class, info, analysis);
@@ -342,6 +362,7 @@ fn fields_of<'a>(
         flags: it.flags,
         name: it.name,
         ty: it.ty,
+        signature: None,
         constant: None,
     });
     declared.chain(generated).collect()
@@ -568,6 +589,7 @@ fn method<'a>(header: &'a MethodHeader, body: Option<Body<'a>>) -> LoweredMethod
         access: header.flags(),
         name: &header.name,
         descriptor: &header.descriptor,
+        signature: None,
         exceptions: &header.exceptions,
         parameter_flags: Vec::new(),
         body,
@@ -607,6 +629,7 @@ fn synthetic_method<'a>(
         access: access | ACC_SYNTHETIC,
         name: method.member(),
         descriptor: method.method_descriptor(),
+        signature: None,
         exceptions: &[],
         parameter_flags: vec![ACC_SYNTHETIC; method.parameter_types().len()],
         body: Some(Body {

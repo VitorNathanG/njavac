@@ -81,11 +81,6 @@ fn a_unit_is_a_package_then_imports_then_classes() {
             "`import module` is unsupported",
             &["import ¦module java.base;"],
         ),
-        (
-            UnsupportedSyntax,
-            "parameterized type is unsupported",
-            &["class A { ¦java.util.ArrayList<String> x; }"],
-        ),
     ]);
     for source in [
         "",

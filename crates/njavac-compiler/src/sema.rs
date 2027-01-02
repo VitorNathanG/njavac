@@ -86,7 +86,7 @@ use crate::source_type::{
 use crate::span::Span;
 use crate::types::{
     ArrayType, ClassTable, ClassTableError, CodeContext, InducedClass, LocalScope, Type,
-    erased_type, join_package,
+    join_package,
 };
 use accessor::Accessors;
 use added_fields::{assertion_field, captured_field, outer_field};
@@ -95,7 +95,7 @@ pub(crate) use capture::CapturedVariable;
 use capture::{AnonymousCreation, Captures, Environment};
 use completion::{Bodies, Completion, Group, Sources, error_in_group, member_places};
 use fields::Fields;
-use library_member::{LibraryField, Parameter, erased_signature};
+use library_member::{LibraryField, Parameter, declared_signature, type_use};
 use locals::LocalInfo;
 pub(crate) use locals::{LocalId, Locals};
 use member::{FoundField, Members};
@@ -1649,12 +1649,13 @@ fn record_members(classes: &ClassTable<'_>, members: &ClassMembers, fields: &Fie
     let fields = fields.at(members.fields.clone()).map(|field| {
         let mut descriptor = String::new();
         field.ty.write_descriptor(classes, &mut descriptor);
-        let ty = erased_type(classes, field.ty);
+        let ty = type_use(classes, field.source_type);
         FieldRecord::declared(field.flags(), field.name.clone(), descriptor, ty)
     });
     let methods = members.headers.all().iter().map(|header| {
         let (name, descriptor) = (header.name.clone(), header.descriptor.clone());
-        let signature = erased_signature(classes, header.parameters.declared(), header.return_type);
+        let params = header.source_params.iter().map(|it| it.ty);
+        let signature = declared_signature(classes, params, header.source_return_type);
         let names = header
             .exceptions
             .iter()

@@ -127,8 +127,8 @@ impl<'a> FoundMethod<'a> {
         other: Self,
     ) -> Result<bool, LibraryError> {
         let (TypeSource::Record(own), TypeSource::Record(other)) = (self.types, other.types) else {
-            // The types of a source class are not compared.
-            return Ok(false);
+            // A class of the source has no type parameters, so each type sees the same ones.
+            return Ok(true);
         };
         let signature = &self.record().signature;
         for ty in signature.parameters.iter().chain(&signature.result) {

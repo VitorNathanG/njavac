@@ -69,10 +69,16 @@ pub(super) struct ParsedMethod {
 impl MethodSignature {
     /// The signature of a method whose types have no type arguments and type variables.
     pub(crate) fn erased(parameters: Vec<ErasedType>, result: Option<ErasedType>) -> Self {
+        let parameters = parameters.into_iter().map(TypeUse::erased).collect();
+        Self::of_types(parameters, result.map(TypeUse::erased))
+    }
+
+    /// The signature of a method without type parameters.
+    pub(crate) fn of_types(parameters: Vec<TypeUse>, result: Option<TypeUse>) -> Self {
         Self {
             type_parameters: Vec::new(),
-            parameters: parameters.into_iter().map(TypeUse::erased).collect(),
-            result: result.map(TypeUse::erased),
+            parameters,
+            result,
             unmatched: None,
         }
     }
@@ -135,6 +141,24 @@ impl MethodSignature {
             && self.unmatched.is_none()
             && types.all(|it| it.generic.is_none())
     }
+
+    /// The text of the `Signature` attribute of a method in the source, if it has one. It does not
+    /// need the exceptions, among which is no type variable (JVMS 25 §4.7.9.1).
+    pub(crate) fn attribute(&self) -> Option<String> {
+        if self.is_erased() {
+            return None;
+        }
+        let mut signature = String::from("(");
+        for ty in &self.parameters {
+            ty.write_signature(&mut signature);
+        }
+        signature.push(')');
+        match &self.result {
+            Some(ty) => ty.write_signature(&mut signature),
+            None => signature.push('V'),
+        }
+        Some(signature)
+    }
 }
 
 impl TypeUse {
@@ -143,6 +167,21 @@ impl TypeUse {
             erased,
             generic: None,
             has_type_argument: false,
+        }
+    }
+
+    /// The text of the `Signature` attribute of a field in the source, if it has one.
+    pub(crate) fn attribute(&self) -> Option<String> {
+        self.generic.as_ref()?;
+        let mut signature = String::new();
+        self.write_signature(&mut signature);
+        Some(signature)
+    }
+
+    fn write_signature(&self, signature: &mut String) {
+        match &self.generic {
+            Some(generic) => generic.write_signature(signature),
+            None => GenericType::of_erased(&self.erased).write_signature(signature),
         }
     }
 
