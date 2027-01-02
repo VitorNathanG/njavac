@@ -17,8 +17,8 @@ use crate::library::{
     types_of_parameters,
 };
 use crate::source_type::{
-    ClassId, ClassType, ClassUse, LevelArguments, SourceType, Substitution, TypeArgument,
-    TypeArguments,
+    CaptureId, ClassId, ClassType, ClassUse, LevelArguments, SourceType, Substitution,
+    TypeArgument, TypeArguments,
 };
 use crate::span::Span;
 use crate::types::{ClassTable, CodeContext, SurroundingClass, join_package};
@@ -491,8 +491,9 @@ impl<'a> Scope<'a> {
         }
     }
 
-    /// The member class `name` of `owner` that an object creation expression names (JLS 25
-    /// §15.9.1), and the entry of the class file that describes it.
+    /// The member class `name` that an expression creates in a value of the class `owner` (JLS 25
+    /// §15.9.1) or that a type names after one of this class (§4.3), and the entry of the class
+    /// file that describes it.
     pub(super) fn created_member(
         self,
         owner: ClassType,
@@ -521,11 +522,28 @@ impl<'a> Scope<'a> {
     ) -> SemaResult<ClassUse> {
         let classes = self.classes;
         let name = created.simple_name();
-        let arguments = &created.arguments;
-        if !classes.is_in_generic_class(class)? {
+        let around = if classes.is_in_generic_class(class)? {
+            Some(self.arguments_around(owner, member, |it| classes.new_capture(it))?)
+        } else {
+            None
+        };
+        self.inner_with_arguments(class, around, name, &created.arguments)
+    }
+
+    /// The type of the inner class `class`, whose name `name` has `arguments`, if it is well-formed
+    /// (JLS 25 §4.5, §4.8). `around` has the type arguments of a generic class around it.
+    fn inner_with_arguments(
+        self,
+        class: ClassType,
+        around: Option<TypeArguments>,
+        name: &Name,
+        arguments: &[TypeArgumentSyntax],
+    ) -> SemaResult<ClassUse> {
+        let classes = self.classes;
+        let Some(around) = around else {
             return self.parameterized_type(class, Vec::new(), arguments, name.span);
-        }
-        let levels = match self.arguments_around(owner, member)? {
+        };
+        let levels = match around {
             TypeArguments::Known(id) => classes.types().arguments(id).to_vec(),
             TypeArguments::None => {
                 let message = format!(
@@ -559,16 +577,18 @@ impl<'a> Scope<'a> {
         if classes.is_generic(class)? || !classes.has_raw_type(class)? {
             return Ok(ClassUse::erased(class));
         }
-        let arguments = self.arguments_around(owner, member)?;
+        let arguments = self.arguments_around(owner, member, |it| classes.new_capture(it))?;
         Ok(ClassUse { class, arguments })
     }
 
     /// The type arguments that `owner` gives to the class that declares `member`, or `None` if it
-    /// sees that class as raw (JLS 25 §4.8).
+    /// sees that class as raw (JLS 25 §4.8). `capture` gives the identity of the capture of
+    /// `owner`, which counts for the expression only if it has a value of this type.
     fn arguments_around(
         self,
         owner: ClassUse,
         member: &InnerClassRecord,
+        capture: impl FnOnce(ClassUse) -> CaptureId,
     ) -> SemaResult<TypeArguments> {
         let classes = self.classes;
         let outer = member.outer.as_deref();
@@ -588,7 +608,7 @@ impl<'a> Scope<'a> {
             View::NotRaw => {
                 let own_types = match owner.arguments {
                     TypeArguments::None => Ok(Substitution::new()),
-                    it => types_of_parameters(table, &types[0], it, classes.new_capture(owner)),
+                    it => types_of_parameters(table, &types[0], it, capture(owner)),
                 };
                 own_types.and_then(|own_types| {
                     let given = seen.substitution.as_ref().map_err(|it| *it)?;
@@ -914,11 +934,107 @@ impl<'a> Scope<'a> {
         ty: &ClassTypeSyntax,
         span: Span,
     ) -> SemaResult<ClassUse> {
+        if !ty.outer.is_empty() {
+            return self.member_of_parameterized_type(ty, span);
+        }
         let class = self.resolve_class(&ty.name, span)?;
         if ty.arguments.is_empty() {
             return Ok(ClassUse::erased(class));
         }
         self.parameterized_type(class, Vec::new(), &ty.arguments, span)
+    }
+
+    /// `resolve_class_type` for a type with type arguments before a dot.
+    #[inline(never)]
+    fn member_of_parameterized_type(
+        self,
+        ty: &ClassTypeSyntax,
+        span: Span,
+    ) -> SemaResult<ClassUse> {
+        let outer = ty.outer.iter().map(|it| (&it.name, &*it.arguments));
+        let mut parts = outer.chain([(&ty.name, &*ty.arguments)]);
+        let (name, arguments) = parts.next().expect("the type has a name");
+        let class = self.resolve_class(name, name.span())?;
+        let mut owner = self.parameterized_type(class, Vec::new(), arguments, span)?;
+        for (names, arguments) in parts {
+            for name in &names.qualifier {
+                owner = self.member_of_type(owner, name, &[])?;
+            }
+            owner = self.member_of_type(owner, &names.name, arguments)?;
+        }
+        Ok(owner)
+    }
+
+    /// The type `owner.name<arguments>` (JLS 25 §4.3, §4.5.2, §4.8).
+    fn member_of_type(
+        self,
+        owner: ClassUse,
+        name: &Name,
+        arguments: &[TypeArgumentSyntax],
+    ) -> SemaResult<ClassUse> {
+        let classes = self.classes;
+        let member = self.created_member(owner.class, name)?;
+        let (class, member) = member.ok_or_else(|| missing(name.span, &name.text))?;
+        if classes.enclosing_instance(class)?.is_none() {
+            self.check_static_member(owner, member, name)?;
+        }
+        if arguments.is_empty() && classes.is_generic(class)? {
+            require_raw_member(owner, name)?;
+            return Ok(ClassUse::erased(class));
+        }
+        let is_own = member.outer.as_deref() == Some(owner.class.internal_name(classes));
+        let around = if !classes.is_in_generic_class(class)? {
+            None
+        } else if is_own {
+            // Only the type of a value is captured, so wildcards stay.
+            Some(owner.arguments)
+        } else {
+            Some(self.arguments_around(owner, member, |_| {
+                CaptureId::Selection(classes.types().take_capture_number())
+            })?)
+        };
+        let is_known = match around {
+            None | Some(TypeArguments::None) => true,
+            Some(TypeArguments::Known(id)) => {
+                classes.types().can_be_declared(id) && classes.has_names_of_outer_classes(class)?
+            }
+            Some(TypeArguments::Given(_) | TypeArguments::Perhaps(_)) => false,
+        };
+        if !is_known {
+            let message = format!(
+                "the type arguments that `{}` gets from the type before it are unsupported",
+                name.text
+            );
+            return Err(Diagnostic::unsupported_semantic(name.span, message).into());
+        }
+        if !arguments.is_empty() {
+            return self.inner_with_arguments(class, around, name, arguments);
+        }
+        let arguments = around.unwrap_or(TypeArguments::None);
+        Ok(ClassUse { class, arguments })
+    }
+
+    /// Check that the type `owner` can stand before the name of the static class `member` (JLS 25
+    /// §4.5.2).
+    fn check_static_member(
+        self,
+        owner: ClassUse,
+        member: &InnerClassRecord,
+        name: &Name,
+    ) -> SemaResult<()> {
+        let classes = self.classes;
+        let outer = member.outer.as_deref().expect("a member class has one");
+        if owner.arguments == TypeArguments::None
+            || !classes.is_generic(classes.class_type(outer)?)?
+        {
+            return Ok(());
+        }
+        let message = format!(
+            "the static class `{}` of a generic class cannot be selected from a type with type \
+             arguments",
+            name.text
+        );
+        Err(Diagnostic::semantic(name.span, message).into())
     }
 
     /// The type of `class` with `arguments`, if it is well-formed (JLS 25 §4.5). The classes around
@@ -955,6 +1071,8 @@ impl<'a> Scope<'a> {
             };
             return Err(Diagnostic::semantic(span, message).into());
         }
+        let mut around = levels.iter().flat_map(|it| &it.arguments);
+        let has_wildcard_around = around.any(|it| !matches!(it, TypeArgument::Exact(_)));
         levels.push(LevelArguments {
             name_length: declared.record.name.len(),
             arguments: types,
@@ -971,6 +1089,12 @@ impl<'a> Scope<'a> {
             arguments: classes.types().type_arguments(levels),
         };
         check_type_arguments(classes, ty).map_err(|(position, reason)| {
+            // The specification does not say what a type parameter of a class around means in a
+            // bound if it has a wildcard as type argument.
+            let reason = match reason {
+                IllFormed::OutsideBound if has_wildcard_around => IllFormed::NotKnown,
+                reason => reason,
+            };
             let parameter = declared.own_parameters().nth(position);
             let parameter = &parameter.expect("each type argument has one").name;
             let span = arguments[position].span;
@@ -1075,4 +1199,25 @@ fn preview(span: Span, name: &str) -> Diagnostic {
         span,
         format!("`{name}` is a preview class, which is unsupported"),
     )
+}
+
+/// Check that the generic member class `name` of the type `owner` can be used without type
+/// arguments, as one of a parameterized type cannot (JLS 25 §4.8).
+pub(super) fn require_raw_member(owner: ClassUse, name: &Name) -> SemaResult<()> {
+    let name_text = &name.text;
+    match owner.arguments {
+        TypeArguments::None => Ok(()),
+        TypeArguments::Given(_) | TypeArguments::Known(_) => {
+            let message =
+                format!("`{name_text}` needs type arguments as a member of a parameterized type");
+            Err(Diagnostic::semantic(name.span, message).into())
+        }
+        TypeArguments::Perhaps(_) => {
+            let message = format!(
+                "`{name_text}` without type arguments in a value that can have a raw type is \
+                 unsupported"
+            );
+            Err(Diagnostic::unsupported_semantic(name.span, message).into())
+        }
+    }
 }

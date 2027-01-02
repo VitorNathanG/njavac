@@ -11,6 +11,10 @@ use crate::source_type::{
     all_hold, any_holds, take_work,
 };
 
+/// Gives the length of the binary name of the class whose instance encloses one of the class with a
+/// binary name, if that is known.
+pub(crate) type OuterLength<'a> = &'a dyn Fn(&str) -> Option<usize>;
+
 /// A type as a signature has it, with names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct GenericType {
@@ -98,20 +102,35 @@ impl GenericType {
 
     /// Add the type in the form of a signature, which a type of the source has without type
     /// variables (JVMS 25 §4.7.9.1).
-    pub(super) fn write_signature(&self, signature: &mut String) {
+    pub(super) fn write_signature(&self, outer: OuterLength<'_>, signature: &mut String) {
         signature.extend(std::iter::repeat_n('[', self.dims.into()));
         match &self.element {
             GenericElement::Primitive(primitive) => signature.push_str(primitive.descriptor_str()),
             GenericElement::Class { name, arguments } => {
                 signature.push('L');
-                signature.push_str(name);
-                for level in arguments {
-                    assert_eq!(level.name_length, name.len(), "an enclosing class has none");
-                    signature.push('<');
-                    for argument in &level.arguments {
-                        argument.write_signature(signature);
+                let first = arguments.first().map_or(name.len(), |it| it.name_length);
+                let mut inner = Vec::new();
+                let mut end = name.len();
+                while end > first {
+                    inner.push(end);
+                    let mut around = arguments.iter().rev().map(|it| it.name_length);
+                    let around = around.find(|&it| it < end).unwrap_or(first);
+                    end = outer(&name[..end]).map_or(around, |it| it.max(around));
+                }
+                signature.push_str(&name[..end]);
+                let mut levels = arguments.iter().peekable();
+                loop {
+                    if let Some(level) = levels.next_if(|it| it.name_length == end) {
+                        signature.push('<');
+                        for argument in &level.arguments {
+                            argument.write_signature(outer, signature);
+                        }
+                        signature.push('>');
                     }
-                    signature.push('>');
+                    let Some(next) = inner.pop() else { break };
+                    signature.push('.');
+                    signature.push_str(&name[end + 1..next]);
+                    end = next;
                 }
                 signature.push(';');
             }
@@ -161,7 +180,7 @@ impl GenericType {
 }
 
 impl ParsedTypeArgument {
-    fn write_signature(&self, signature: &mut String) {
+    fn write_signature(&self, outer: OuterLength<'_>, signature: &mut String) {
         let ty = match self {
             Self::Unbounded => return signature.push('*'),
             Self::Exact(ty) => ty,
@@ -174,7 +193,7 @@ impl ParsedTypeArgument {
                 ty
             }
         };
-        ty.write_signature(signature);
+        ty.write_signature(outer, signature);
     }
 }
 

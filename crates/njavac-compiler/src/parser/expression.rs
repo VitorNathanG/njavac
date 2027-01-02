@@ -330,6 +330,7 @@ impl Parser {
         let span = first.span.join(name.name.span);
         self.class_literal_of_type(
             TypeBase::Class(ClassTypeSyntax {
+                outer: Vec::new(),
                 name,
                 arguments: Vec::new(),
             }),
@@ -425,6 +426,7 @@ impl Parser {
         check_type_name(&name)?;
         let arguments = self.created_arguments(name.span)?;
         let class = ClassTypeSyntax {
+            outer: Vec::new(),
             name: QualifiedName {
                 qualifier: Vec::new(),
                 name,
@@ -519,6 +521,12 @@ impl Parser {
         let base_span = start.join(self.previous_span());
         let base = match base {
             TypeBase::Class(class) if matches!(self.peek(), TokenKind::LParen) => {
+                if let Some(outer) = class.outer.first() {
+                    return Err(Diagnostic::parse(
+                        outer.name.span(),
+                        "only the last name of a created class can have type arguments",
+                    ));
+                }
                 return self.new_object(None, class, anchor);
             }
             base => base,

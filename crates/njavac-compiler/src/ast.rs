@@ -60,6 +60,10 @@ impl QualifiedName {
 /// cannot have type arguments, is a `QualifiedName` instead.
 #[derive(Clone, Debug)]
 pub struct ClassTypeSyntax {
+    /// The parts of the type before a dot that end with type arguments, as `a.C<X>` and `D<Y>` in
+    /// `a.C<X>.D<Y>.E.F`.
+    pub outer: Vec<OuterTypeSyntax>,
+    /// The identifiers after these, such as `E.F` there.
     pub name: QualifiedName,
     /// The type arguments after the last identifier. The types of fields, parameters, results,
     /// local variables, created objects and arrays, casts and `instanceof`, and the types inside
@@ -67,10 +71,19 @@ pub struct ClassTypeSyntax {
     pub arguments: Vec<TypeArgumentSyntax>,
 }
 
+/// A part of a type that stands before a dot and ends with type arguments.
+#[derive(Clone, Debug)]
+pub struct OuterTypeSyntax {
+    pub name: QualifiedName,
+    pub arguments: Vec<TypeArgumentSyntax>,
+}
+
 impl ClassTypeSyntax {
-    /// The span of the name.
+    /// The span from the first identifier to the last one.
     pub fn span(&self) -> Span {
-        self.name.span()
+        let name = self.name.span();
+        let outer = self.outer.first();
+        outer.map_or(name, |it| it.name.span().join(name))
     }
 
     /// The last identifier.

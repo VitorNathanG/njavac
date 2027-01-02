@@ -246,6 +246,13 @@ impl TypeTable {
         self.facts(ty).has_type_parameter
     }
 
+    /// Whether a declaration can have the type arguments: each part is known and none is a type
+    /// variable of a capture, which the source cannot name.
+    pub(crate) fn can_be_declared(&self, arguments: ArgumentsId) -> bool {
+        let facts = self.facts_of_arguments(arguments);
+        !facts.has_unknown && !facts.has_captured_variable
+    }
+
     /// What the parts of the type arguments that are not known can hide.
     pub(crate) fn hidden_in_arguments(&self, arguments: ArgumentsId) -> Hidden {
         self.facts_of_arguments(arguments).hidden

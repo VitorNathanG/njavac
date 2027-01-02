@@ -1469,6 +1469,7 @@ mod tests {
                         },
                         ty: TypeSyntax {
                             base: TypeBase::Class(ClassTypeSyntax {
+                                outer: Vec::new(),
                                 name: QualifiedName {
                                     qualifier: Vec::new(),
                                     name: Name {

@@ -26,10 +26,10 @@ use crate::ast::{
     Annotation, ArrayInit, ArrayInitArena, ArrayInitId, Class, ClassKind, ClassMember,
     ClassModifiers, ClassPlace, ClassTypeSyntax, ConstructorDecl, ExprArena, ExprId, ExprKind,
     FieldDecl, FieldDeclarator, FieldModifiers, Import, InitializerBlock, LocalKind, LocalPlace,
-    MethodBody, MethodDecl, MethodKind, MethodModifiers, Modifier, ModifierKind, Name, Param,
-    Program, QualifiedName, ReturnTypeSyntax, Stmt, StmtKind, TypeArgumentKind, TypeArgumentSyntax,
-    TypeBase, TypeSyntax, Unit, VarInit, Visibility, validate_constructor_modifiers,
-    validate_no_duplicate_or_conflicting_access,
+    MethodBody, MethodDecl, MethodKind, MethodModifiers, Modifier, ModifierKind, Name,
+    OuterTypeSyntax, Param, Program, QualifiedName, ReturnTypeSyntax, Stmt, StmtKind,
+    TypeArgumentKind, TypeArgumentSyntax, TypeBase, TypeSyntax, Unit, VarInit, Visibility,
+    validate_constructor_modifiers, validate_no_duplicate_or_conflicting_access,
 };
 use crate::diagnostic::{CompileResult, Diagnostic, UnitDiagnostic};
 use crate::lexer::{ContextualKeyword, Token, TokenKind};
@@ -837,7 +837,7 @@ impl Parser {
         Ok(ReturnTypeSyntax::Type(self.type_with_arguments()?))
     }
 
-    /// Parse a type whose last name can have type arguments.
+    /// Parse a type in which each name of a class can have type arguments.
     fn type_with_arguments(&mut self) -> CompileResult<TypeSyntax> {
         let start = self.span();
         let base = if is_primitive_type(self.peek()) {
@@ -865,10 +865,8 @@ impl Parser {
         if is_primitive_type(self.peek()) {
             return Ok(TypeBase::Primitive(self.primitive_type()?));
         }
-        let start = self.span();
-        let name = self.class_type_name()?;
-        let arguments = self.created_arguments(start)?;
-        Ok(TypeBase::Class(ClassTypeSyntax { name, arguments }))
+        let class = self.dotted_class_type(Self::created_arguments)?;
+        Ok(TypeBase::Class(class))
     }
 
     /// Parse the type arguments of a created class, whose name begins at `start`.
@@ -884,6 +882,7 @@ impl Parser {
         let name = self.class_type_name()?;
         self.refuse_type_arguments(start)?;
         Ok(ClassTypeSyntax {
+            outer: Vec::new(),
             name,
             arguments: Vec::new(),
         })
@@ -901,9 +900,34 @@ impl Parser {
     }
 
     fn class_type_with_arguments(&mut self) -> CompileResult<ClassTypeSyntax> {
-        let name = self.class_type_name()?;
-        let arguments = self.type_arguments()?;
-        Ok(ClassTypeSyntax { name, arguments })
+        self.dotted_class_type(|parser, _| parser.type_arguments())
+    }
+
+    /// Parse a class type whose names can have the type arguments that `arguments` parses. It gets
+    /// the start of the names before them.
+    fn dotted_class_type(
+        &mut self,
+        arguments: impl Fn(&mut Self, Span) -> CompileResult<Vec<TypeArgumentSyntax>>,
+    ) -> CompileResult<ClassTypeSyntax> {
+        let mut outer = Vec::new();
+        loop {
+            let start = self.span();
+            let name = self.class_type_name()?;
+            // No package can follow type arguments.
+            if !outer.is_empty() {
+                name.qualifier.iter().try_for_each(check_type_name)?;
+            }
+            let arguments = arguments(self, start)?;
+            if arguments.is_empty() || !matches!(self.peek(), TokenKind::Dot) {
+                return Ok(ClassTypeSyntax {
+                    outer,
+                    name,
+                    arguments,
+                });
+            }
+            self.bump();
+            outer.push(OuterTypeSyntax { name, arguments });
+        }
     }
 
     /// Parse the type arguments after the name of a class, if there are any.
@@ -919,12 +943,6 @@ impl Parser {
                 self.bump();
             }
             self.end_type_arguments()?;
-            if matches!(self.peek(), TokenKind::Dot) {
-                return Err(Diagnostic::unsupported_syntax(
-                    self.span(),
-                    "type arguments before a `.` are unsupported",
-                ));
-            }
         }
         Ok(arguments)
     }

@@ -208,6 +208,7 @@ mod tests {
     mod definite_assignment;
     mod desugar;
     mod distinct_arguments;
+    mod dotted_types;
     mod enclosing_arguments;
     mod enhanced_for;
     mod evident_arguments;
@@ -2298,7 +2299,6 @@ public class LoopLines {
         // NJP1001 matrix of unsupported Java 25 syntax.
         for body in [
             "for (int[] _ : arr) {}",
-            "for (Outer<A>.Inner<B> x : list) {}",
             "switch (1) { case null: break; }",
             "switch (1) { case null, default: break; }",
             "switch (1) { case null -> {} }",

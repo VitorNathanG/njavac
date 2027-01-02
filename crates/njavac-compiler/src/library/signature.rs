@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use super::class_file::MAX_NESTING;
-use super::generic::{GenericElement, GenericType, ParsedLevelArguments, ParsedTypeArgument};
+use super::generic::{
+    GenericElement, GenericType, OuterLength, ParsedLevelArguments, ParsedTypeArgument,
+};
 use crate::primitive::PrimitiveType;
 use crate::source_type::{JAVA_LANG_OBJECT, SourceType, TypeTable};
 
@@ -144,17 +146,17 @@ impl MethodSignature {
 
     /// The text of the `Signature` attribute of a method in the source, if it has one. It does not
     /// need the exceptions, among which is no type variable (JVMS 25 §4.7.9.1).
-    pub(crate) fn attribute(&self) -> Option<String> {
+    pub(crate) fn attribute(&self, outer: OuterLength<'_>) -> Option<String> {
         if self.is_erased() {
             return None;
         }
         let mut signature = String::from("(");
         for ty in &self.parameters {
-            ty.write_signature(&mut signature);
+            ty.write_signature(outer, &mut signature);
         }
         signature.push(')');
         match &self.result {
-            Some(ty) => ty.write_signature(&mut signature),
+            Some(ty) => ty.write_signature(outer, &mut signature),
             None => signature.push('V'),
         }
         Some(signature)
@@ -171,17 +173,17 @@ impl TypeUse {
     }
 
     /// The text of the `Signature` attribute of a field in the source, if it has one.
-    pub(crate) fn attribute(&self) -> Option<String> {
+    pub(crate) fn attribute(&self, outer: OuterLength<'_>) -> Option<String> {
         self.generic.as_ref()?;
         let mut signature = String::new();
-        self.write_signature(&mut signature);
+        self.write_signature(outer, &mut signature);
         Some(signature)
     }
 
-    fn write_signature(&self, signature: &mut String) {
+    fn write_signature(&self, outer: OuterLength<'_>, signature: &mut String) {
         match &self.generic {
-            Some(generic) => generic.write_signature(signature),
-            None => GenericType::of_erased(&self.erased).write_signature(signature),
+            Some(generic) => generic.write_signature(outer, signature),
+            None => GenericType::of_erased(&self.erased).write_signature(outer, signature),
         }
     }
 

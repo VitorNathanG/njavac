@@ -10,26 +10,27 @@ Evidence: static inspection across `crates/njavac-compiler/src/{ast.rs,parser/,s
 
 | Shape | Release | Debug |
 | --- | --- | --- |
-| Chain `e.new In() { }.self().new In() { }` | 1,940 | 210 |
 | Concatenation in nested call arguments `q(q("s" + 1) + 1)` | 1,660 | 170 |
+| Chain `e.new In() { }.self().new In() { }` | 1,940 | 210 |
 | Plain nested calls `q(q(s))` | 2,290 | 260 |
 | Nested anonymous classes `new X(new X(null) { }) { }` | 2,360 | 300 |
 | Nested object creations `new X(new X(null))` | 2,850 | 420 |
-| Nested `try` statements with `catch` and `finally` | 3,670 | 260 |
-| Nested blocks | 3,670 | 540 |
-| Nested `synchronized` statements | 3,670 | 540 |
-| Nested `try` statements with `catch`, `finally`, or a resource; each resource of a list counts | 3,670 | 420 |
+| Nested type arguments after a dot `Outer<X>.Gen<Outer<X>.Gen<X>>` | 3,280 | 660 |
+| Nested `try` statements with `catch` and `finally` | 3,500 | 260 |
+| Nested blocks | 3,500 | 470 |
+| Nested `synchronized` statements | 3,500 | 470 |
+| Nested `try` statements with `catch`, `finally`, or a resource; each resource of a list counts | 3,500 | 380 |
 | Nested array creations `new int[]{new int[]{1}[0]}[0]` | 3,850 | 330 |
 | Flat `a.clone().clone()` chain | 4,880 | 450 |
-| `else if` chain | 5,280 | 520 |
+| `else if` chain | 4,970 | 450 |
+| Nested type arguments `List<List<String>>` | 5,230 | 1,070 |
 | Nested parenthesized `(a - (a - ...))` | 5,670 | 870 |
-| Nested type arguments `List<List<String>>` | 6,930 | 1,310 |
 | Nested indexing `a[a[0]]` | 8,030 | 660 |
 | Flat `&&` chain | 8,430 | 680 |
 | Chained assignments to a field `i = i = 1` | 10,230 | 610 |
 | Chained `?:` | 11,980 | 630 |
-| Flat `a + a + ...` | 24,890 | 4,640 |
 | Flat chain of field selections `n.n.n` | 21,800 | 3,360 |
+| Flat `a + a + ...` | 24,890 | 4,640 |
 | Nested array initializer braces `{{...}}` | 37,300 | 4,860 |
 
 A `finally` block whose jump runs the next outer `finally` block adds up the depth of all of them. `try` statements whose `finally` blocks hold a `return` in 20 nested blocks abort from about 620 nested statements on in a release build, and from about 110 in a debug build.
@@ -373,17 +374,19 @@ Mitigation: programs without unchecked casts and unchecked conversions are not a
 
 ## Inner classes that a subclass of a generic class names
 
-Affected scope and observable limit: if `Sub` extends `Outer<String>`, the name `Sub.Inner` of an inner class of `Outer<T>` is the type `Outer<String>.Inner` (JLS 25 §4.8, §8.5). The compiler does not give the name of a member class the type arguments of the class around it, so these valid programs return `NJS1001`:
+Affected scope and observable limit: if `Sub` extends `Outer<String>`, the name `Sub.Inner` of an inner class of `Outer<T>` is the type `Outer<String>.Inner` (JLS 25 §4.8, §8.5). The compiler does not give such a name the type arguments of the class around it. With type arguments before the dot, as in `Outer<String>.Inner`, it does, but not in each case. So these programs, which are valid unless an item says something else, return `NJS1001`:
 
 - Each use of such a name as a type, also as `Inner` in a subclass of `Sub` or after `import p.Sub.*;`, even beside `import p.Outer.*;`, and before a dot, as in `Sub.Inner.make()` (Impact 4, Frequency 1). `Outer.Inner` names the raw type instead, unless only `Sub` is accessible.
 - `new Inner()`, and `new Inner<Integer>()` for an `Inner<S>`, in a subclass of `Sub` (Impact 4, Frequency 1).
-- A name with type arguments for an inner class of a generic class, as `Sub.Inner<Integer>` with `class Inner<S>` (`corpus/unsupported/InnerClassThroughSubclass`; Impact 4, Frequency 1). `Outer<String>.Inner` returns `NJP1001`.
+- A name with type arguments for an inner class of a generic class, as `Sub.Inner<Integer>` with `class Inner<S>` (`corpus/unsupported/InnerClassThroughSubclass`; Impact 4, Frequency 1).
+- A member class that the type before it inherits, if its type arguments depend on a wildcard, as `Sub<?>.Inner` with `class Sub<X> extends Outer<X>`. §4.5.2 gives the types of inherited members only for type arguments that are types, and the reference compiler takes `Outer<?>.Inner` (Impact 4, Frequency 1).
+- `Outer<?>.ByList<ArrayList<String>>` with `class ByList<U extends List<T>>` in `class Outer<T>`. No rule says what `T` means in the bound if it has a wildcard as type argument. The reference compiler puts the wildcard itself in its place. Each type argument outside the bound of its type parameter returns `NJS1001` after such a type, also if the bound does not name `T` and the program is invalid (Impact 4, Frequency 1).
+- An inner class that the type before it inherits, as `Sub<Map<...>>.Inner`, if the type that it has in the superclass would have more than 1,024 types as type arguments (Impact 4, Frequency 1), or if the class files do not fit together, as in [Rare class paths](#rare-class-paths) (Impact 4, Frequency 1).
+- An inner class after a type with type arguments, if its binary name, or that of an inner class around it, is not the one of its outer class, a `$` and a further name. The `Signature` attribute could not name it (JVMS 25 §4.7.9.1). No compiler that writes such class files was examined (Impact 4, Frequency 1, an estimate).
 
-An invalid program is accepted (Impact 2, Frequency 1): a name such as `Sub.Inner.Nested` in `extends` or `implements`, where `Nested` is a `static` class or an interface. A type with type arguments cannot stand before it (§4.5.2, §6.5.5.2).
+Evidence: executed reproducers with both compilers, and compiler tests. Frequencies are estimates over supported compilations.
 
-Evidence: executed reproducers with both compilers, and a static trace for `implements`. Frequencies are estimates over supported compilations.
-
-Mitigation: no wrong class file is written. Remove the items when the name of a member class has the type arguments of the class around it.
+Mitigation: no wrong class file is written. Remove the items on `Sub.Inner` and `new Inner()` when the name of a member class has the type arguments of the class around it, that on `Sub<?>.Inner` when it has a type, and that on `ByList` when a bound outside the written type argument is decided with a wildcard around it. The items on the number of types and on class files stay.
 
 ## Type variables in class files that name another declaration
 
@@ -395,7 +398,7 @@ Mitigation: none for the wrong selection, because the class file does not show t
 
 ## Bounds of captures that name a type parameter of a class around their own
 
-Affected scope and observable limit: if the bound of a type parameter of an inner class names a type parameter of a class around it, as in `class ByT<U extends T>` or `class Pick<R extends Row>` in `class Table<T>`, the bound of a capture of that parameter is not known. JLS 25 §5.1.10 puts only the new type variables in the place of the type parameters of the class itself, so the outer name stays in the bound, and the compiler has no type for it yet. A use of a `Table<String>.ByT<?>` or `Table<String>.Pick<?>` value returns `NJS1001` if it depends on the type of such a value of the type `U` or `R`, as `over(byT.get())` or a field of the type `T` of `Row` on a value of the type `R`. A wildcard such as `? extends Integer` changes nothing. A `Chars<String>.ByT<?>` does not convert to `Chars<String>.ByT<? extends CharSequence>` with `class Chars<T extends CharSequence>`, as in a call with such a parameter. A member that does not depend on it is accepted. A type argument in `table.new ByT<Integer>()` is compared with the type that `table` gives `T`.
+Affected scope and observable limit: if the bound of a type parameter of an inner class names a type parameter of a class around it, as in `class ByT<U extends T>` or `class Pick<R extends Row>` in `class Table<T>`, the bound of a capture of that parameter is not known. JLS 25 §5.1.10 puts only the new type variables in the place of the type parameters of the class itself, so the outer name stays in the bound, and the compiler has no type for it yet. A program can declare such a type, as `Table<?>.ByT<?>`. A use of a `Table<String>.ByT<?>` or `Table<String>.Pick<?>` value returns `NJS1001` if it depends on the type of such a value of the type `U` or `R`, as `over(byT.get())` or a field of the type `T` of `Row` on a value of the type `R`. A wildcard such as `? extends Integer` changes nothing. A `Chars<String>.ByT<?>` does not convert to `Chars<String>.ByT<? extends CharSequence>` with `class Chars<T extends CharSequence>`, as in a call with such a parameter. A member that does not depend on it is accepted. A type argument in `table.new ByT<Integer>()` is compared with the type that `table` gives `T`.
 
 Evidence: compiler tests and executed comparisons. The reference compiler accepts these uses, and gives the outer name no type argument in the bound of a capture either. Impact 4: a valid program is refused. Frequency 1 (estimate over supported compilations): it needs a bound across two levels of classes and a wildcard for its type parameter.
 

@@ -122,17 +122,12 @@ fn errors_in_type_arguments_have_a_position() {
         ),
         (ParseError, PRIMITIVE, "final L<¦int> x;"),
         (ParseError, PRIMITIVE, "final L<? extends ¦int> x;"),
-        // The first error in the text counts.
-        (ParseError, PRIMITIVE, "final L<¦int>.In x;"),
-        (UnsupportedSyntax, BEFORE_DOT, "L<Q>¦.In x;"),
-        (UnsupportedSyntax, BEFORE_DOT, "L<L<Q>¦.In> x;"),
         (
             UnsupportedSyntax,
             "an anonymous class whose supertype has type arguments is unsupported",
             "Object x = this.new ¦In<Q>() { };",
         ),
         (UnsupportedSyntax, UNSUPPORTED, "Object x = new ¦L<>();"),
-        (UnsupportedSyntax, BEFORE_DOT, "Object x = new L<Q>¦.In();"),
         (
             UnsupportedSyntax,
             UNSUPPORTED,
@@ -145,7 +140,6 @@ fn errors_in_type_arguments_have_a_position() {
 
 const PRIMITIVE: &str = "a primitive type cannot be a type argument or its bound";
 const UNSUPPORTED: &str = "parameterized type is unsupported";
-const BEFORE_DOT: &str = "type arguments before a `.` are unsupported";
 
 #[test]
 fn a_divided_token_does_not_change_the_next_file() {

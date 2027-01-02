@@ -893,6 +893,31 @@ impl<'l> ClassTable<'l> {
         outer.map(|it| self.class_type(it)).transpose()
     }
 
+    /// Whether the binary name of `class` and of each inner class around it is that of the
+    /// enclosing class, a `$` and a further name (JLS 25 §13.1). A signature can name no other
+    /// ones.
+    pub(crate) fn has_names_of_outer_classes(
+        &self,
+        mut class: ClassType,
+    ) -> Result<bool, LibraryError> {
+        while let Some(outer) = self.enclosing_instance(class)? {
+            if !begins_with_class(class.internal_name(self), outer.internal_name(self)) {
+                return Ok(false);
+            }
+            class = outer;
+        }
+        Ok(true)
+    }
+
+    /// The length of the binary name of the class whose instance encloses one of the class `name`,
+    /// if that is known and `name` begins with it. The class file of a class that only another one
+    /// names can be missing.
+    pub(crate) fn outer_length(&self, name: &str) -> Option<usize> {
+        let outer = self.enclosing_instance(self.class_type(name).ok()?);
+        let outer = outer.ok()??.internal_name(self);
+        begins_with_class(name, outer).then_some(outer.len())
+    }
+
     /// The place of `class`, if it is a local or anonymous class.
     pub(crate) fn local_scope(&self, class: ClassId) -> Option<LocalScope> {
         match self.entries[class.index()].place {
@@ -1095,6 +1120,12 @@ impl<'l> ClassTable<'l> {
     pub(crate) fn is_interface(&self, id: ClassId) -> bool {
         self.entries[id.index()].flags & ACC_INTERFACE != 0
     }
+}
+
+/// Whether the binary name `name` is that of the class `outer`, a `$` and a further name.
+fn begins_with_class(name: &str, outer: &str) -> bool {
+    let rest = name.strip_prefix(outer).and_then(|it| it.strip_prefix('$'));
+    rest.is_some_and(|it| !it.is_empty())
 }
 
 #[cfg(test)]

@@ -231,12 +231,16 @@ fn desugar_class<'a>(
     assert_eq!(info.method_headers.len(), info.methods.len());
     let mut constructors = info.constructors.iter();
     let mut bodies = info.method_headers.iter().zip(&info.methods);
-    let record = analysis.classes().source_record(info.id);
+    let classes = analysis.classes();
+    let outer_length = &|name: &str| classes.outer_length(name);
+    let record = classes.source_record(info.id);
     let (method_records, constructor_records) = record.methods().split_at(info.methods.len());
     let mut constructor_signatures = constructor_records
         .iter()
-        .map(|it| it.signature.attribute());
-    let mut method_signatures = method_records.iter().map(|it| it.signature.attribute());
+        .map(|it| it.signature.attribute(outer_length));
+    let mut method_signatures = method_records
+        .iter()
+        .map(|it| it.signature.attribute(outer_length));
     let mut fields = analysis.class_fields(info);
     let mut methods = Vec::with_capacity(info.constructors.len() + info.methods.len() + 1);
     let mut instance_initializers = Vec::new();
@@ -349,12 +353,14 @@ fn fields_of<'a>(
     analysis: &'a Analysis<'_>,
 ) -> Vec<LoweredField<'a>> {
     let records = analysis.classes().source_record(info.id).fields().iter();
+    let classes = analysis.classes();
+    let outer_length = &|name: &str| classes.outer_length(name);
     let declared = analysis.class_fields(info).zip(records);
     let declared = declared.map(|(it, record)| LoweredField {
         flags: it.flags(),
         name: &it.name,
         ty: it.ty,
-        signature: record.ty.attribute(),
+        signature: record.ty.attribute(outer_length),
         constant: it.constant_value(),
     });
     let generated = generated::generated_fields(class, info, analysis);
