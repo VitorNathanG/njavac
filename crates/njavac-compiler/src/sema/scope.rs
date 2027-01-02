@@ -10,8 +10,10 @@ use crate::ast::{
 };
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::fxhash::FxHashMap;
-use crate::library::{ACC_STATIC, Access, Body, InnerClassRecord, Library, Selection, View};
-use crate::source_type::{ClassId, ClassType, ClassUse, TypeArguments};
+use crate::library::{
+    ACC_STATIC, Access, Body, InnerClassRecord, Library, Selection, View, types_of_parameters,
+};
+use crate::source_type::{ClassId, ClassType, ClassUse, Substitution, TypeArguments};
 use crate::span::Span;
 use crate::types::{ClassTable, CodeContext, SurroundingClass, join_package};
 
@@ -484,7 +486,7 @@ impl<'a> Scope<'a> {
     }
 
     /// The type of the member class `name` that an object of the type `owner` can create
-    /// (JLS 25 §15.9.1).
+    /// (JLS 25 §15.9.1, §15.9.3).
     pub(super) fn created_member(
         self,
         owner: ClassUse,
@@ -501,34 +503,49 @@ impl<'a> Scope<'a> {
     }
 
     /// The type that `class`, which `member` describes, has as a member of `owner`. An inner
-    /// class has the type arguments that `owner` gives to its enclosing class (JLS 25 §4.8, §8.5),
-    /// unless its own are left out, which makes it raw.
+    /// class has the type arguments that `owner` gives to its enclosing class (JLS 25 §4.5.2, §4.8,
+    /// §8.5), unless its own are left out, which makes it raw.
     fn member_use(
         self,
         owner: ClassUse,
         member: &InnerClassRecord,
         class: ClassType,
     ) -> SemaResult<ClassUse> {
+        let classes = self.classes;
         let raw = ClassUse::erased(class);
-        if self.classes.is_generic(class)? || !self.classes.has_raw_type(class)? {
+        if classes.is_generic(class)? || !classes.has_raw_type(class)? {
             return Ok(raw);
         }
         let outer = member.outer.as_deref();
-        // The class files of the supertypes can be missing.
-        let view = if outer == Some(owner.class.internal_name(self.classes)) {
-            self.classes.own_view(owner)?
-        } else {
-            let mut types = self.classes.supertypes(owner.class)?.iter();
-            let position = types.position(|it| outer == Some(it.record.name.as_str()));
-            let position = position.expect("a class around the member is a supertype");
-            self.classes.seen(owner, position)?.0
+        // The class files of the supertypes of a raw type can be missing.
+        let is_own = outer == Some(owner.class.internal_name(classes));
+        if is_own && classes.own_view(owner)? == View::Raw {
+            return Ok(raw);
+        }
+        let types = classes.supertypes(owner.class)?;
+        let mut names = types.iter().map(|it| it.record.name.as_str());
+        let position = names.position(|it| outer == Some(it));
+        let position = position.expect("a class around the member is a supertype");
+        let (view, seen) = classes.seen(owner, position)?;
+        let table = classes.types();
+        let arguments = match view {
+            View::Raw => return Ok(raw),
+            View::NotRaw => {
+                let own_types = match owner.arguments {
+                    TypeArguments::None => Ok(Substitution::new()),
+                    it => types_of_parameters(table, &types[0], it, classes.new_capture(owner)),
+                };
+                own_types.and_then(|own_types| {
+                    let given = seen.substitution.as_ref().map_err(|it| *it)?;
+                    types[position].arguments_with(table, &given.replaced_by(table, &own_types))
+                })
+            }
+            View::Undecided(reason) => Err(reason),
         };
-        Ok(match view {
-            View::Raw => raw,
-            View::NotRaw | View::Undecided(_) => ClassUse {
-                class,
-                arguments: TypeArguments::Perhaps(hidden_in(self.classes, [owner.into()])),
-            },
+        let unknown = |_| TypeArguments::Perhaps(hidden_in(classes, [owner.into()]));
+        Ok(ClassUse {
+            class,
+            arguments: arguments.unwrap_or_else(unknown),
         })
     }
 

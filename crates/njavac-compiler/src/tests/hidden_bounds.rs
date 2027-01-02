@@ -38,6 +38,8 @@ const CLASSES: &str = "
       over({N})V
       over({O})V
     class Num$In
+      <init>(LNum;{N})V
+      <init>(LNum;{O})V
       over({N})V
       over({O})V
     class Num$Sub : Num$In = LNum<TT;>.In;
@@ -159,9 +161,6 @@ fn a_lower_bound_counts_if_the_type_that_has_it_is_not_known() {
     let calls = [
         // The type argument of the class around the member is not known.
         "u.nums().lost().over(\"\")",
-        // Nor is that of a created object.
-        "u.nums().new In().over(\"\")",
-        "Take.num(u.nums().new Sub().list(), \"\")",
         // The type of a conditional.
         "(c ? u.nums() : u.num()).self().over(\"\")",
         "(c ? u.nums() : u.nums()).self().over(\"\")",
@@ -187,6 +186,13 @@ fn a_type_brings_the_lower_bounds_of_all_that_it_is_made_of() {
     let calls = [
         ("u.nums().in().over(\"\")", "over:(Ljava/lang/Number;)V"),
         ("u.above.over(\"\")", "over:(Ljava/lang/Number;)V"),
+        // A created object has the type arguments of its enclosing instance.
+        ("u.nums().new In().over(\"\")", "over:(Ljava/lang/Number;)V"),
+        (
+            "u.nums().new In(\"\")",
+            "In.<init>:(LNum;Ljava/lang/Number;)V",
+        ),
+        ("Take.num(u.nums().new Sub().list(), \"\")", number),
         ("Take.num(u.pair().self(), \"\")", number),
         // The type variable is that of a type whose other type argument has the lower bound.
         ("Take.num(u.pair().two().first(), \"\")", number),

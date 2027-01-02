@@ -1,5 +1,6 @@
 package tables;
 
+import java.io.FileNotFoundException;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -23,6 +24,10 @@ public class Table<K, V> {
 
     public static Table<String, Integer>.Group<Long>.Entry entry() {
         return new Table<>("a", 1).new Group<>(9L).new Entry();
+    }
+
+    public static Table<String, Integer>.Group<Long> entryGroup() {
+        return new Table<>("b", 2).new Group<>(8L);
     }
 
     public Row first() {
@@ -80,6 +85,52 @@ public class Table<K, V> {
                 return label;
             }
         }
+    }
+
+    /** A part whose constructors tell which of them made it. */
+    public class Note extends Part {
+        public final String origin;
+
+        public Note(List<K> keys) {
+            origin = "keys";
+        }
+
+        public Note(Object other) {
+            origin = "other";
+        }
+    }
+
+    public static List<String> texts() {
+        return new ArrayList<>();
+    }
+
+    public static List<Integer> numbers() {
+        return new ArrayList<>();
+    }
+
+    /** Something that can fail with an exception of the type that it is given. */
+    public static class Source<E extends Exception> {
+        private final E failure;
+
+        public Source(E failure) {
+            this.failure = failure;
+        }
+
+        public class Reader {
+            public Reader(boolean fails) throws E {
+                if (fails) {
+                    throw failure;
+                }
+            }
+
+            public void read() throws E {
+                throw failure;
+            }
+        }
+    }
+
+    public static Source<FileNotFoundException> missing() {
+        return new Source<>(new FileNotFoundException("gone"));
     }
 
     /** A class outside the table that gives a row its type arguments. */

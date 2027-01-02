@@ -1,7 +1,6 @@
 //! Names of inner classes of generic classes, the objects that `e.new In()` creates, and the
 //! parameters of the constructors.
 
-use super::class_path::compile;
 use super::inheritance::{accept, refuse};
 use super::library_members::refusal;
 use super::library_rules::references_of;
@@ -11,8 +10,8 @@ use crate::test_library::class_files::class_path;
 
 const NAME: &str = "a type with type arguments from its enclosing class is unsupported";
 
-/// `D` extends `Outer` with a type argument and `R` extends the raw type. The files of `Gone`
-/// and of the superclass of `Half` are missing.
+/// `D` extends `Outer` with a type argument and `R` extends the raw type. The file of `Gone`
+/// is missing.
 const CLASSES: &str = "
     class p/Outer = <T:{O}>{O}
     class p/Outer$In
@@ -40,8 +39,6 @@ const CLASSES: &str = "
       get(){O} = ()TT;
     class p/Gone$Mid$Deep
     class p/OfGone : p/Gone$Mid = Lp/Gone<{S}>.Mid;
-    class p/Half : gone/Base = <T:{O}>Lgone/Base;
-    class p/Half$In
     class p/Use
       ints()Lp/Outer$In; = ()Lp/Outer<{I}>.In;
       texts()Lp/Outer; = ()Lp/Outer<{S}>;
@@ -127,15 +124,15 @@ fn a_created_object_has_the_type_arguments_of_its_enclosing_instance() {
         assert_eq!(found.last().unwrap(), expected);
     }
     accept(&library, &program("p.Outer.In i = new p.D().new In();"));
+    // `D` has the type argument also below a raw type.
+    for outer in ["new p.D()", "new p.LowD()", "new p.Use().texts()"] {
+        let found = used(&library, &program(&format!("o({outer}.new In().get());")));
+        assert_eq!(found.last().unwrap(), "virtual X.o:(Ljava/lang/String;)V");
+        let found = used(&library, &program(&format!("{outer}.new Choice(\"x\");")));
+        let expected = "special p/Outer$Choice.<init>:(Lp/Outer;Ljava/lang/Object;)V";
+        assert_eq!(found.last().unwrap(), expected);
+    }
     for (body, message) in [
-        (
-            "o(new p.D().new In().get());",
-            "a type argument whose effect is not known in the result of method `get` is unsupported",
-        ),
-        (
-            "new p.Use().texts().new Choice(\"x\");",
-            "a type argument whose effect is not known in a call of constructor `Choice` is unsupported",
-        ),
         // It is not known whether the type is raw.
         (
             "new p.Use().gone().get();",
@@ -149,13 +146,6 @@ fn a_created_object_has_the_type_arguments_of_its_enclosing_instance() {
         let expected = (UnsupportedSemantic, message.to_owned());
         assert_eq!(refusal(&library, &program(body)), expected, "{body}");
     }
-}
-
-#[test]
-fn creating_a_declared_inner_class_needs_no_supertype() {
-    let (_root, library) = class_path(CLASSES);
-    let source = "class X { void f(p.Half o) { o.new In(); } }";
-    compile(&library, &[source]).unwrap_or_else(|error| panic!("{error:?}"));
 }
 
 /// The signatures leave out the enclosing instance, except that of the second constructor of
@@ -204,7 +194,7 @@ fn a_constructor_has_the_parameter_types_of_its_signature() {
         ),
         // The class file of the superclass is missing.
         (
-            "u.num().new Orphan(u.raw());",
+            "raw.new Orphan(u.raw());",
             "p/Num$Orphan.<init>:(Lp/Num;Lp/List;)V",
         ),
         // The raw type has the erasure of the bound.
@@ -234,13 +224,14 @@ fn a_constructor_has_the_parameter_types_of_its_signature() {
         assert_eq!(refusal(&library, &program(body)), expected, "{body}");
     }
     let mismatch = "a mismatch in the class files";
-    let type_argument = "a type argument whose effect is not known";
+    // The constructor has types with type arguments where the raw type has erasures.
+    let ambiguous = "reference to constructor `Pair` is ambiguous".to_owned();
+    let found = refusal(&library, &program("u.num().new Pair(u.raw(), \"\");"));
+    assert_eq!(found, (SemanticError, ambiguous));
     for (body, class, reason) in [
         ("o.new Odd(u.strings(), 1);", "Odd", mismatch),
         ("o.new Odd(u.strings());", "Odd", mismatch),
         ("raw.new Odd(u.strings(), 1);", "Odd", mismatch),
-        // The types of a class in a type with type arguments are not known.
-        ("u.num().new Pair(u.raw(), \"\");", "Pair", type_argument),
     ] {
         let message = format!("{reason} in a call of constructor `{class}` is unsupported");
         let expected = (UnsupportedSemantic, message);

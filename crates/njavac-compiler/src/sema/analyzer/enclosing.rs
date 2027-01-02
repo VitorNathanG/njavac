@@ -9,7 +9,7 @@ use crate::library::InnerClassRecord;
 use crate::sema::EnclosingInstance;
 use crate::sema::library_member::member_classes;
 use crate::sema::subtyping::is_reference_subtype;
-use crate::source_type::{ClassId, ClassType, ClassUse, SourceType, UpperType};
+use crate::source_type::{ClassId, ClassType, ClassUse, SourceType, TypeArguments, UpperType};
 use crate::span::Span;
 use crate::types::{CodeContext, SurroundingClass};
 
@@ -127,6 +127,13 @@ impl MethodAnalyzer<'_, '_, '_> {
             let message = format!("`{}` is static and takes no enclosing instance", name.text);
             return Err(Diagnostic::semantic(name.span, message).into());
         }
+        // A type variable is no parameterized type, but its bound can be one (JLS 25 §4.3, §4.4).
+        if !ty.is_type_variable()
+            && let Some(owner) = upper.as_class()
+            && self.class.classes.is_generic(member.class)?
+        {
+            require_raw_member(owner, name)?;
+        }
         Ok((ty, member))
     }
 
@@ -226,6 +233,27 @@ impl MethodAnalyzer<'_, '_, '_> {
             return Err(Diagnostic::semantic(span, message).into());
         }
         Ok((Some(EnclosingInstance::Qualifier), Some(ty)))
+    }
+}
+
+/// Check that the generic member class `name` of the type `owner` can be used without type
+/// arguments, as one of a parameterized type cannot (JLS 25 §4.8).
+fn require_raw_member(owner: ClassUse, name: &Name) -> SemaResult<()> {
+    let name_text = &name.text;
+    match owner.arguments {
+        TypeArguments::None => Ok(()),
+        TypeArguments::Given(_) | TypeArguments::Known(_) => {
+            let message =
+                format!("`{name_text}` needs type arguments as a member of a parameterized type");
+            Err(Diagnostic::semantic(name.span, message).into())
+        }
+        TypeArguments::Perhaps(_) => {
+            let message = format!(
+                "`{name_text}` without type arguments in a value that can have a raw type is \
+                 unsupported"
+            );
+            Err(Diagnostic::unsupported_semantic(name.span, message).into())
+        }
     }
 }
 

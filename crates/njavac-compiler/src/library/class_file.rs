@@ -155,7 +155,8 @@ pub(crate) struct MethodRecord {
 pub(crate) struct DeclaredException {
     /// The binary name of the class, or of the erasure of the type parameter.
     pub(crate) class: String,
-    /// The type parameter of a class that the declaration of an instance method names.
+    /// The type parameter of a class that the declaration of an instance method or constructor
+    /// names.
     parameter: Option<Arc<str>>,
 }
 
@@ -186,8 +187,8 @@ impl DeclaredException {
         }
     }
 
-    /// The type parameter of a class that the declaration of an instance method names. The type
-    /// arguments of the class can give it another class.
+    /// The type parameter of a class that the declaration of an instance method or constructor
+    /// names. The type arguments of the class can give it another class.
     pub(crate) fn type_parameter(&self) -> Option<GenericType> {
         let name = Arc::clone(self.parameter.as_ref()?);
         let element = GenericElement::Named(name);
@@ -1059,10 +1060,8 @@ fn read_method<'a>(
     }
     let exceptions = exceptions.into_iter().map(DeclaredException::of_class);
     let mut exceptions: Vec<DeclaredException> = exceptions.collect();
-    // A signature can leave the thrown types out. No subclass inherits a constructor, and a
-    // static method keeps its types in each class.
-    let is_inherited = !is_static && name != "<init>";
-    if is_inherited && thrown.len() == exceptions.len() {
+    // A signature can leave the thrown types out. A static method keeps its types in each class.
+    if !is_static && thrown.len() == exceptions.len() {
         for (exception, parameter) in exceptions.iter_mut().zip(thrown) {
             exception.parameter = parameter;
         }

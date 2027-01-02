@@ -806,9 +806,6 @@ fn inner_class_files() -> (Root, Library) {
         .method(PUBLIC, "<init>", "(Ll/Box;)V")
         .method(PUBLIC, "<init>", "(Ll/Box;Ljava/lang/Object;)V")
         .signed("(TT;)V"),
-        ClassSpec::new(PUBLIC, "l/Words")
-            .extends("l/Box")
-            .signed("Ll/Box<Ljava/lang/String;>;"),
         member(
             member(
                 ClassSpec::new(PUBLIC, "l/Box$Item$Leaf"),
@@ -975,12 +972,6 @@ fn uses_of_inner_classes_of_class_files_are_checked() {
                 UnsupportedSemantic,
                 "a mismatch in the class files in a call of constructor `Bare` is unsupported",
                 &["class X { void f(l.Room o) { o.new ¦Bare(1); } }"],
-            ),
-            // The object of `o.new` does not have the type arguments of `o`.
-            (
-                UnsupportedSemantic,
-                "a type argument whose effect is not known in a call of constructor `Item` is unsupported",
-                &["class X { void f(l.Words o) { o.new ¦Item(\"\"); } }"],
             ),
             (
                 UnsupportedSemantic,

@@ -1,3 +1,4 @@
+import java.io.FileNotFoundException;
 import tables.Table;
 
 /** Members of inner classes whose types name the type parameters of the classes around them. */
@@ -40,6 +41,42 @@ public class EnclosingArguments {
         System.out.println(sum);
         System.out.println(Table.ofTexts().first().name() == "key");
         new Shouting().run();
+        created();
+        failing();
+    }
+
+    /** Objects that take the type arguments of their enclosing instance. */
+    static void created() {
+        System.out.println(kind(Table.ofTexts().new Row().name()));
+        System.out.println(kind(Table.ofTexts().new Row().cell));
+        System.out.println(kind(Table.ofNumbers().new Row().name()));
+        System.out.println(kind(Table.ofNumbers().new Row().cell));
+        System.out.println(kind(new Table("raw", 3).new Row().name()));
+        System.out.println(kind(Table.entryGroup().new Entry().key()));
+        System.out.println(kind(Table.entryGroup().new Entry().label()));
+        System.out.println(Table.ofTexts().new Note(Table.texts()).origin);
+        System.out.println(Table.ofTexts().new Note(Table.numbers()).origin);
+        System.out.println(new Table("raw", 3).new Note(Table.numbers()).origin);
+        System.out.println(Table.ofTexts().new Row() == Table.ofTexts().first());
+        Table.Row row = (Table.Row) (Table.Part) Table.ofTexts().new Row();
+        System.out.println(kind(row.cell));
+        // A value with a wildcard, a known type argument and a cast in one expression.
+        System.out.println(
+                kind(Table.ofNumbers().new Row().name()) + Table.ofTexts().new Row().name().length()
+                        + (int) Table.ofTexts().new Row().cell);
+    }
+
+    static void failing() {
+        try {
+            Table.missing().new Reader(false).read();
+        } catch (FileNotFoundException e) {
+            System.out.println("read " + e.getMessage());
+        }
+        try {
+            Table.missing().new Reader(true);
+        } catch (FileNotFoundException e) {
+            System.out.println("created " + e.getMessage());
+        }
     }
 
     /** Overrides a method whose parameter has the type argument of the table. */

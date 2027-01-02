@@ -27,6 +27,19 @@ const CLASSES: &str = "
       take(LList;)V = (LList<TA;>;)V
       take({O})V
     class Outer$Swapped : Outer$Base = LOuter<TB;TA;>.Base;
+    class Outer$Flat$Deep = <S:{O}>{O}
+    class Outer$Bare : - List
+    class Outer$Alone : Lost
+      <init>(LOuter;LList;)V = (LList<TA;>;)V
+    class Outer$Make
+      <init>(LOuter;LList;{O})V = (LList<TA;>;TB;)V
+      <init>(LOuter;{O}{O})V
+    class OfOuter : Outer = LOuter<{S}{I}>;
+    class LowOuter : OfOuter = <X:{O}>LOfOuter;
+    class RawOuter : Outer = <X:{O}>LOuter;
+    class PassOuter : Outer = <X:{O}>LOuter<{I}TX;>;
+    class Has = <Z:LOuter<{S}{I}>;>{O}
+      get()LOuter; = ()TZ;
     class Outer$Mid = <C:{O}>{O}
     class Outer$Mid$In
       first(){O} = ()TA;
@@ -47,6 +60,7 @@ const CLASSES: &str = "
       get()LBound$Base; = ()TU;
     class Throws = <E:Ljava/lang/Exception;>{O}
     class Throws$In
+      <init>(LThrows;I)V throws java/lang/Exception = (I)V^TE;
       run()V throws java/lang/Exception = ()V^TE;
     class Mine : java/lang/Exception
     class Top = <T:{O}>{O}
@@ -68,7 +82,16 @@ const CLASSES: &str = "
       get(){O} = ()TT;
     class Top$Below : Lost
       field list LList; = LList<TT;>;
+    class Orphan : Lost = <T:{O}>LLost;
+    class Orphan$In
     class Use
+      mid()LOuter$Mid; = ()LOuter<{S}{I}>.Mid<Ljava/lang/Long;>;
+      rawOuter()LRawOuter; = ()LRawOuter<{S}>;
+      passOuter()LPassOuter; = ()LPassOuter<{S}>;
+      has()LHas; = ()LHas<*>;
+      thrower()LThrows; = ()LThrows<LMine;>;
+      anyThrower()LThrows; = ()LThrows<*>;
+      orphan()LOrphan; = ()LOrphan<{S}>;
       outer()LOuter; = ()LOuter<{S}{I}>;
       numbers()LOuter; = ()LOuter<+{N}*>;
       flat()LOuter$Flat; = ()LOuter<{S}{I}>.Flat;
@@ -133,6 +156,25 @@ fn a_name_in_a_member_means_the_argument_of_its_declaration() {
         // The bound of a type parameter names the one of its own class.
         ("u.boundIn().get()", &integer),
         ("u.own().get()", &integer),
+        // A created object has the arguments of the value that encloses it.
+        ("u.outer().new Flat().first()", &string),
+        ("u.outer().new Flat().second()", &integer),
+        ("u.outer().new Swapped().inherited()", &integer),
+        ("u.numbers().new Flat().first()", &number),
+        ("u.mid().new In().first()", &string),
+        ("u.mid().new In().third()", &long),
+        ("u.mid().new Turned().first()", &integer),
+        ("new OfOuter().new Flat().second()", &integer),
+        // `OfOuter` has type arguments also below a raw type, and `RawOuter` has none for `Outer`.
+        ("new LowOuter().new Flat().second()", &integer),
+        ("u.rawOuter().new Flat().first()", &object),
+        ("new Outer().new Flat().first()", &object),
+        ("u.passOuter().new Flat().second()", &string),
+        ("new PassOuter().new Flat().first()", &object),
+        // A type variable has the members of its bound.
+        ("u.has().get().new Flat().first()", &string),
+        // Without its own type arguments, the class is raw.
+        ("new OfOuter().new Mid().new In().first()", &object),
         // A type argument needs no bound.
         ("u.byString().get()", &string),
     ] {
@@ -149,6 +191,24 @@ fn a_name_in_a_member_means_the_argument_of_its_declaration() {
             "list:(Ljava/lang/Object;)V",
         ),
         ("u.byBase().get().size()", "size:()I"),
+        // The raw supertype converts only below a raw type.
+        (
+            "Take.list(u.outer().new Bare())",
+            "list:(Ljava/lang/Object;)V",
+        ),
+        ("Take.list(new Outer().new Bare())", "list:(LList;)V"),
+        (
+            "u.outer().new Make(u.strings(), 1)",
+            "(LOuter;LList;Ljava/lang/Object;)V",
+        ),
+        (
+            "u.outer().new Make(u.strings(), \"\")",
+            "(LOuter;Ljava/lang/Object;Ljava/lang/Object;)V",
+        ),
+        (
+            "u.outer().new Make(u.integers(), 1)",
+            "(LOuter;Ljava/lang/Object;Ljava/lang/Object;)V",
+        ),
     ] {
         let found = references(&library, &in_method(&format!("{call};")));
         assert!(
@@ -163,9 +223,50 @@ fn an_inner_class_throws_the_exception_that_the_type_argument_names() {
     let (_root, library) = library();
     let handled = "try { u.throwing().run(); } catch (Mine e) { }";
     references(&library, &in_method(handled));
-    let (code, message) = refusal(&library, &in_method("u.throwing().run();"));
+    let handled = "try { u.thrower().new In(1); } catch (Mine e) { }";
+    references(&library, &in_method(handled));
+    for code in [
+        "u.throwing().run();",
+        "u.thrower().new In(1);",
+        // The erasure and the bound are `Exception`.
+        "try { new Throws().new In(1); } catch (Mine e) { }",
+        "try { u.anyThrower().new In(1); } catch (Mine e) { }",
+    ] {
+        let (found, message) = refusal(&library, &in_method(code));
+        assert_eq!(found, SemanticError, "{code}: {message}");
+        assert!(message.contains("unreported"), "{code}: {message}");
+    }
+}
+
+#[test]
+fn a_generic_member_of_a_parameterized_type_needs_type_arguments() {
+    let (_root, library) = library();
+    for value in [
+        "new Outer()",
+        "new OfOuter()",
+        "new LowOuter()",
+        "new PassOuter()",
+        "u.has().get()",
+    ] {
+        references(&library, &in_method(&format!("{value}.new Mid();")));
+    }
+    let raw_or_not = "(u == null ? u.outer() : new Outer())";
+    for (value, expected) in [
+        ("u.outer()", SemanticError),
+        ("u.numbers()", SemanticError),
+        // The superclass is raw, but not the type.
+        ("u.rawOuter()", SemanticError),
+        ("u.passOuter()", SemanticError),
+        (raw_or_not, UnsupportedSemantic),
+    ] {
+        let (code, message) = refusal(&library, &in_method(&format!("{value}.new Mid();")));
+        assert_eq!(code, expected, "{value}: {message}");
+        assert!(message.contains("`Mid`"), "{value}: {message}");
+    }
+    // `Flat` has no type parameters, but the type of the value has type arguments.
+    let (code, message) = refusal(&library, &in_method("u.flat().new Deep();"));
     assert_eq!(code, SemanticError, "{message}");
-    assert!(message.contains("unreported"), "{message}");
+    references(&library, &in_method("new Outer().new Flat().new Deep();"));
 }
 
 #[test]
@@ -211,6 +312,14 @@ fn a_name_without_a_type_is_refused() {
 #[test]
 fn a_member_with_a_type_parameter_needs_the_supertypes_of_its_class() {
     let (_root, library) = library();
-    let (_, reason) = library_failure(&library, &in_method("Take.of(u.below().list);"));
-    assert!(reason.contains("Lost"), "{reason}");
+    for code in [
+        "Take.of(u.below().list);",
+        "u.orphan().new In();",
+        "u.outer().new Alone(u.strings());",
+    ] {
+        let (_, reason) = library_failure(&library, &in_method(code));
+        assert!(reason.contains("Lost"), "{code}: {reason}");
+    }
+    references(&library, &in_method("new Orphan().new In();"));
+    references(&library, &in_method("new Outer().new Alone(u.strings());"));
 }

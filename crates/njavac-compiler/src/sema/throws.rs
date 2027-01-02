@@ -374,6 +374,11 @@ fn given_exception(
     parameter: &GenericType,
     erased: SourceType,
 ) -> Result<Option<Exception>, LibraryError> {
+    // The class files of the supertypes of a raw type can be missing.
+    let is_own = classes.record(receiver.class)?.is_same(place.declaring());
+    if is_own && classes.own_view(receiver)? == View::Raw {
+        return Ok(Some(Exception::of_class(erased)));
+    }
     let position = Supertype::position_of(classes.supertypes(receiver.class)?, place.declaring());
     let (view, seen) = classes.seen(receiver, position)?;
     match view {
