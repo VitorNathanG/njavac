@@ -66,8 +66,8 @@ pub struct ClassTypeSyntax {
     /// The identifiers after these, such as `E.F` there.
     pub name: QualifiedName,
     /// The type arguments after the last identifier. The types of fields, parameters, results,
-    /// local variables, created objects and arrays, casts and `instanceof`, and the types inside
-    /// them, can have some.
+    /// local variables, exceptions, created objects and arrays, casts and `instanceof`, and the
+    /// types inside them, can have some.
     pub arguments: Vec<TypeArgumentSyntax>,
 }
 
@@ -89,6 +89,11 @@ impl ClassTypeSyntax {
     /// The last identifier.
     pub fn simple_name(&self) -> &Name {
         &self.name.name
+    }
+
+    /// Whether a name of the type has type arguments (JLS 25 §4.3).
+    pub fn has_arguments(&self) -> bool {
+        !self.outer.is_empty() || !self.arguments.is_empty()
     }
 }
 

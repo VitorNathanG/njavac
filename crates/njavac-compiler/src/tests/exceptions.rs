@@ -2,7 +2,7 @@ use super::inheritance::{accept, method, refuse};
 use super::{DecodedFrame, DecodedFullClass};
 use crate::classfile::VerificationType;
 use crate::codegen::decode_instructions_with_pc;
-use crate::diagnostic::DiagnosticCode::{ParseError, SemanticError, UnsupportedSyntax};
+use crate::diagnostic::DiagnosticCode::{ParseError, SemanticError};
 use crate::library::Library;
 use crate::test_library::class_files::{Root, jdk};
 use crate::test_library::{ClassSpec, PUBLIC};
@@ -142,9 +142,13 @@ fn only_throwables_are_thrown() {
                 ],
             ),
             (
-                UnsupportedSyntax,
-                "parameterized type is unsupported",
-                &["class X { void f() throws ¦Exception<String> {} }"],
+                SemanticError,
+                "the type of an exception cannot have type arguments",
+                &[
+                    "class X { void f() throws ¦Exception<String> {} }",
+                    "class X { X() throws Exception, ¦Comparable<String> {} }",
+                    "interface X { void f() throws ¦Comparable<X>.Missing; }",
+                ],
             ),
             (
                 ParseError,
@@ -531,6 +535,14 @@ fn a_try_statement_has_clauses_with_one_parameter_each() {
         &[
             "try { } catch (¦int x) { }",
             "try { } catch (Error|¦int x) { }",
+        ],
+    );
+    refused(
+        SemanticError,
+        "the type of an exception cannot have type arguments",
+        &[
+            "try { } catch (¦Comparable<String> x) { }",
+            "try { } catch (Error|¦Missing<?>.In x) { }",
         ],
     );
     refused(

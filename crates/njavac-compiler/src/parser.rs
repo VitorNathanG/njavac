@@ -800,15 +800,15 @@ impl Parser {
         })
     }
 
-    // throws_clause -> [ 'throws' class_type (',' class_type)* ]
+    // throws_clause -> [ 'throws' class_type_with_arguments (',' class_type_with_arguments)* ]
     fn throws_clause(&mut self) -> CompileResult<Vec<ClassTypeSyntax>> {
         let mut classes = Vec::new();
         if matches!(self.peek(), TokenKind::Throws) {
             self.bump();
-            classes.push(self.class_type()?);
+            classes.push(self.class_type_with_arguments()?);
             while matches!(self.peek(), TokenKind::Comma) {
                 self.bump();
-                classes.push(self.class_type()?);
+                classes.push(self.class_type_with_arguments()?);
             }
         }
         Ok(classes)
@@ -877,6 +877,7 @@ impl Parser {
         self.type_arguments()
     }
 
+    /// Parse a type in an `extends` or `implements` clause, and refuse type arguments.
     fn class_type(&mut self) -> CompileResult<ClassTypeSyntax> {
         let start = self.span();
         let name = self.class_type_name()?;

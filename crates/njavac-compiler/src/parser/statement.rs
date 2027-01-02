@@ -332,16 +332,16 @@ impl Parser {
         Ok((self.next_local_decl_id(), Resource::Variable(expr)))
     }
 
-    // `catch ([final] <class_type> {| <class_type>} name) <block>`
+    // `catch ([final] <class> {| <class>} name) <block>`
     fn catch_clause(&mut self) -> CompileResult<CatchClause> {
         let line = self.line();
         self.bump();
         self.expect(&TokenKind::LParen)?;
         let is_final = self.final_modifier();
-        let mut classes = vec![self.class_type()?];
+        let mut classes = vec![self.class_type_with_arguments()?];
         while matches!(self.peek(), TokenKind::Pipe) {
             self.bump();
-            classes.push(self.class_type()?);
+            classes.push(self.class_type_with_arguments()?);
         }
         let name = self.local_name(&TokenKind::RParen)?;
         self.expect(&TokenKind::RParen)?;

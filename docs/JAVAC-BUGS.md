@@ -3214,6 +3214,56 @@ public class CreationAfterTypeArguments {
 - Required `njavac` behavior: reject the expression with `NJP0001`.
 - Current `njavac` status: implemented for class files, verified by a compiler test and by `CreationAfterTypeArguments` in `corpus/divergences/`. The reproducer itself returns `NJP1001`, because it declares a generic class.
 
+#### Type Arguments Accepted in the Type of a `catch` Parameter (JLS 25 §4.3, §4.11, §14.20)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: "If type arguments appear anywhere in a class or interface type, it is a parameterized type" (JLS 25 §4.3). An exception parameter declaration and a `throws` clause "disallow a parameterized reference type altogether" (§4.11). This is about the written type, also if the class that it names gets no type arguments.
+- Minimal reproducer (`CatchWithTypeArguments.java`):
+
+```java
+public class CatchWithTypeArguments {
+    static class Plain {
+        class Fault extends Exception { }
+    }
+
+    static class Sub<X> extends Plain { }
+
+    public static void main(String[] args) {
+        try {
+            throw new Plain().new Fault();
+        } catch (Sub<String>.Fault e) {
+            System.out.println("caught");
+        }
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and the program prints `caught`. It refuses `Exception<String>` and a `static` member class after type arguments there. In `throws Sub<String>.Fault` it reports a syntax error at the `<`.
+- Required `njavac` behavior: reject the type in both clauses with `NJS0001`.
+- Current `njavac` status: implemented, verified by compiler tests and by `CatchWithTypeArguments` in `corpus/divergences/`. The reproducer itself returns `NJP1001`, because it declares a generic class.
+
+#### Inner Class of a Generic Class Cannot Extend `Throwable` (JLS 25 §8.1.2)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: JLS 25 §8.1.2 makes it an error "if a generic class is a direct or indirect subclass of Throwable", and a class is generic "if the class declaration declares one or more type variables". An inner class without type parameters of its own is not generic, also in a generic class. §4.11 gives as a reason that "the type of an exception is non-generic", but the rule there only concerns types in which type arguments appear, and the type of `new Outer<String>().new Fault()` stands in neither clause.
+- Minimal reproducer (`InnerException.java`):
+
+```java
+public class InnerException {
+    static class Outer<T> {
+        class Fault extends Exception { }
+    }
+
+    public static void main(String[] args) {
+        System.out.println(new Outer<String>().new Fault().getMessage());
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` reports `a generic class may not extend java.lang.Throwable` at `Exception`.
+- Required `njavac` behavior: accept the class. The program then prints `null`.
+- Current `njavac` status: needs Generic declarations in [Roadmap](ROADMAP.md). With such a class in a class file, a name such as `D.Fault` with `class D extends Outer<String>` returns `NJS1001` in `throws` and `catch`; see [Known Issues](KNOWN-ISSUES.md#inner-classes-that-a-subclass-of-a-generic-class-names).
+
 #### `static` Member of a Class Without Type Parameters Refused After Type Arguments (JLS 25 §4.3, §4.5.2)
 
 - OpenJDK JBS: None confirmed.
@@ -5259,7 +5309,7 @@ Items below are not classified as standalone JLS 25 / JVMS 25 `javac` bytecode-l
 - Type parameters of a class around in a bound (JLS 25 §4.5, §4.5.2): for `class Table<T>` with an inner class `ByT<U extends T>`, §4.5 compares the type argument in `table.new ByT<Integer>()` with "S[F1:=T1,...,Fn:=Tn]", where F1 to Fn are the type parameters of `ByT` itself. No sentence says what `T` means there. Both compilers take the type argument that the type of `table` gives `T`, after capture conversion. So `ByT<Integer>` is valid on a `Table<Number>` and not on a `Table<String>` or `Table<? extends Number>`. In the written type `Table<?>.ByList<ArrayList<String>>` with `class ByList<U extends List<T>>`, `javac` puts the wildcard itself in the place of `T` and accepts the type. `njavac` uses the type variable of the capture, outside whose bound the type argument is, and returns `NJS1001`.
 - Type arguments of a class around with wildcards (JLS 25 §4.5.2, §6.5.6.1): for a variable `table` of the type `Table<?>`, §6.5.6.1 applies capture conversion to an expression name only in an assignment, invocation, or casting context, which the `table` of `table.new Gen<Integer>()` is not in. §4.5.2 gives the types of the members of `Table<?>` from its capture conversion, and for a generic class `D` in it says "all type arguments are unbounded wildcards", which does not fit the written `Integer`. Both compilers capture the type of `table` and keep `Integer`. In a type, as `Table<?>.Gen<Integer>`, both keep the written type arguments of both classes, as §4.3 permits them after each name. `Table<?>.Gen` is an error for both (§4.8). For a member class that the type inherits, as `Sub<?>.In` with `class Sub<X> extends Table<X>`, §4.5.2 has a rule only for type arguments that are types. `javac` takes `Table<?>.In`, and `njavac` returns `NJS1001`.
 - Reifiable types with a generic class around (JLS 25 §4.3, §4.7, §4.11): for a class `In` without type parameters in `class Outer<T>`, §4.7 calls `Outer<String>.In` reifiable, because one item is enough: "It refers to a non-generic class or interface type declaration". The item for nested types asks that each part is reifiable, and `Outer<String>` is not. §4.11 explains for the element type of an array creation that a parameterized type has "only unbounded wildcard type arguments (i.e. it is a reifiable type)", and §4.3 says: "If type arguments appear anywhere in a class or interface type, it is a parameterized type". Both compilers refuse `new Outer<String>.In[1]` and an array initializer for an `Outer<String>.In[]`, and accept `new Outer<?>.In[1]`.
-- Type arguments that the named member does not keep (JLS 25 §4.3, §4.5.2, §4.8): with `class Sub<X> extends Plain` and an inner class `In` of `Plain`, `Sub<Integer>.In` "denotes that member type", the class `Plain.In` without type arguments, but §4.3 also calls a type parameterized if type arguments appear anywhere in it. Then `new Sub<Integer>.In[1]` and a raw `Sub<Integer>.In.Gen` would be errors. The same holds below a raw superclass, as `class Sub<X> extends Outer`, where `Sub<Integer>.In` is the raw `Outer.In`. Both compilers take the denoted type and accept these, and they write no `Signature` attribute for such a field. In the other direction, `class Sub<X> extends Outer<String>` makes `Sub<?>.In` the type `Outer<String>.In`. Both refuse an array of it and a test of an `Object` for it.
+- Type arguments that the named member does not keep (JLS 25 §4.3, §4.5.2, §4.8): with `class Sub<X> extends Plain` and an inner class `In` of `Plain`, `Sub<Integer>.In` "denotes that member type", the class `Plain.In` without type arguments, but §4.3 also calls a type parameterized if type arguments appear anywhere in it. §15.10.1 asks whether the element type "denotes" a reifiable type, and §4.7 calls one reifiable that "refers to a non-generic class or interface type declaration", while §4.11 explains this as a type with only unbounded wildcards. If the written type counts, `new Sub<Integer>.In[1]` and a raw `Sub<Integer>.In.Gen` would be errors. The same holds below a raw superclass, as `class Sub<X> extends Outer`, where `Sub<Integer>.In` is the raw `Outer.In`. Both compilers take the denoted type and accept these, and they write no `Signature` attribute for such a field. In `throws` and `catch` no rule asks for the denoted type. §4.3 and §4.11 speak of the written one, which is an error, see [Type Arguments Accepted in the Type of a `catch` Parameter](#type-arguments-accepted-in-the-type-of-a-catch-parameter-jls-25-43-411-1420). In the other direction, `class Sub<X> extends Outer<String>` makes `Sub<?>.In` the type `Outer<String>.In`. Both refuse an array of it and a test of an `Object` for it.
 - Raw member class below a class without type parameters (JLS 25 §4.8): with `class Texts extends Outer<String>`, §4.8 forbids to use "a member class or interface of a parameterized type as a raw type", but does not say whether `Gen` in `Texts.Gen` is a member of `Texts` or of `Outer<String>`. Both compilers accept the raw `Texts.Gen`.
 - Inherited inner class through an import on demand (JLS 25 §6.5.5.1, §7.5.2): with `class Texts extends Outer<String>` and an inner class `In` of `Outer<T>`, `import p.Texts.*;` imports the class `In`. §6.5.5.1 says only that the meaning of the name is "the in-scope class, interface, or type parameter", and not whether its type is the raw `Outer.In` or `Outer<String>.In`. `javac` does not find the class, see [Type Import on Demand Omits Inherited Member Classes](#type-import-on-demand-omits-inherited-member-classes-jls-25-752-82). If `import p.Outer.*;` stands beside it, `javac` takes the raw type, and so does `njavac`, which returns `NJS1001` for the import of `Texts` alone.
 - Simple name that two classes around inherit (JLS 25 §6.3, §6.4.1): if `class X extends Texts` contains `class Y extends Numbers`, with `Numbers extends Outer<Integer>`, the scopes of the same declaration `In` overlap in `Y`. No sentence says whether `In` is `Outer<String>.In` or `Outer<Integer>.In` there. Both compilers take the innermost class, as §15.9.2 does for the enclosing instance of `new In()`.
@@ -5303,7 +5353,7 @@ Items below are not classified as standalone JLS 25 / JVMS 25 `javac` bytecode-l
 ## Verification Limits
 
 - All minimal reproducers in the first two sections are verified against the pinned GraalVM CE `25.0.2` Docker image via `javac`, `javap`, and `java -Xverify:all`; supplementary controls, variant sweeps, and paired observations in the third section were verified empirically against the same pinned image.
-- Direct verification against the published Oracle JLS 25 / JVMS 25 specification text and official OpenJDK JBS issue records remains pending across all entries except published Oracle JLS 25 §14.20.3.1, §16.2.7, §16.2.8, §16.2.10, §16.2.12, §16.2.13, and §16.2.15 (covering assignments to blank `final` variables in dead branches), §3.8 and §3.9 (covering ignorable characters), §11.2.1, §11.2.3, §14.18, and §15.9.5.1 (covering the exceptions of anonymous classes), §4.3, §4.5.2, §4.8, §4.11, §8.1.2, §15.9, and §15.10.1 (covering type arguments before a dot), §15.29 (covering `ShortCircuitDivZero` and the §15.29 constant-expression rules in `LongUshrConst` and `BoolCastDa`), §4.9 (covering the `?:` over array types and the members of intersection types), §8.2, §8.3, §8.4.8, and §13.1 (covering these members), §8.4.8.3, §9.2, §9.4.1.2, and §15.12.3 (covering interface methods, `I.super.m()`, and signature polymorphic calls), §5.3, §15.12.2.2 to §15.12.2.5, §5.1.8, §15.25, and §15.25.3 (covering `?:` arguments, wrapper-bounded type variables in `?:`, and variable arity), §4.5, §4.5.1, §4.8, §5.1.6.1, and §15.21.3 (covering provably distinct type arguments in casts and comparisons), §3.2, §3.5, §4.4, §4.11, §5.1.6.2, §5.1.6.3, §5.5, §15.16, §15.18, and §15.20.2 (covering `instanceof` and casts with type arguments, and the operators after them), and §15.8.3 (covering early-construction `this.staticField = expr`; other cited JLS/JVMS clauses and OpenJDK JBS records remain pending, and cited JBS open/closed statuses and fix versions are point-in-time summaries subject to change).
+- Direct verification against the published Oracle JLS 25 / JVMS 25 specification text and official OpenJDK JBS issue records remains pending across all entries except published Oracle JLS 25 §14.20.3.1, §16.2.7, §16.2.8, §16.2.10, §16.2.12, §16.2.13, and §16.2.15 (covering assignments to blank `final` variables in dead branches), §3.8 and §3.9 (covering ignorable characters), §11.2.1, §11.2.3, §14.18, and §15.9.5.1 (covering the exceptions of anonymous classes), §4.3, §4.5.2, §4.8, §4.11, §8.1.2, §15.9, and §15.10.1 (covering type arguments before a dot), §8.4.6 and §14.20 (covering, with these, type arguments of exceptions), §15.29 (covering `ShortCircuitDivZero` and the §15.29 constant-expression rules in `LongUshrConst` and `BoolCastDa`), §4.9 (covering the `?:` over array types and the members of intersection types), §8.2, §8.3, §8.4.8, and §13.1 (covering these members), §8.4.8.3, §9.2, §9.4.1.2, and §15.12.3 (covering interface methods, `I.super.m()`, and signature polymorphic calls), §5.3, §15.12.2.2 to §15.12.2.5, §5.1.8, §15.25, and §15.25.3 (covering `?:` arguments, wrapper-bounded type variables in `?:`, and variable arity), §4.5, §4.5.1, §4.8, §5.1.6.1, and §15.21.3 (covering provably distinct type arguments in casts and comparisons), §3.2, §3.5, §4.4, §4.11, §5.1.6.2, §5.1.6.3, §5.5, §15.16, §15.18, and §15.20.2 (covering `instanceof` and casts with type arguments, and the operators after them), and §15.8.3 (covering early-construction `this.staticField = expr`; other cited JLS/JVMS clauses and OpenJDK JBS records remain pending, and cited JBS open/closed statuses and fix versions are point-in-time summaries subject to change).
 - Polarity-pending clauses, javadocs, and JBS resolutions needing direct official verification:
   - JLS 25 and JVMS 25 clauses: JLS 25 §4.5.1 / §4.7 / §15.10.1 (`? extends Object` reifiability and generic array creation), §4.12.4 (dead-branch assignments and effectively-final status), §5.3 / §15.28.1 (boxing in poly `switch` arguments of signature polymorphic calls, and `switch` arguments of the null type), §6.5.6.1 and §14.11.1 (normative three-context list versus right-hand-side gloss for simple expression-name capture conversion in standalone `?:` / `switch` operands and simple-name wildcard `switch` selectors), §7.7.2 (`package-info.java`-only `exports`), §8.9.1 / §8.9.2 (qualified static field forward references in enum constant arguments), §9.6.4.2 and JVMS 25 §4.7.20.1 (binary retention and `localvar_target` representation of unnamed pattern `LOCAL_VARIABLE` type annotations; `catch` `EXCEPTION_PARAMETER` `0x42` is unconditionally required), §15.13.3 / §15.27.2 (void-targeted `@PolymorphicSignature` method references versus expression lambdas), and §16.1.6 (`finally` updates on exiting `yield` across `switch` expression types).
   - OpenJDK JBS and JDK javadoc records: `JDK-8347912` (`package-info.java`-only `exports`), `JDK-8294461` / `JDK-8299849` (dead-branch effectively-final assignments), `JDK-8373719` (early-construction `this`/`super` field-access specification clarification), `JDK-8396674` (automatic module JAR containing an unnamed-package class), and JDK 25 `SwitchBootstraps.typeSwitch` `invocationName` javadoc (distinct from confirmed `JDK-8363917` on `SwitchBootstraps.enumSwitch`).

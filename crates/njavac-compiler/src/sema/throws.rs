@@ -26,8 +26,13 @@ pub(super) fn resolve_clause(
     types.map(|it| it.map(SourceType::erased)).collect()
 }
 
-/// The class of exceptions that `ty` denotes.
+/// The class of exceptions that `ty` denotes. No type arguments can appear in `ty` (JLS 25 §4.3,
+/// §4.11).
 pub(super) fn resolve_exception(ty: &ClassTypeSyntax, scope: Scope<'_>) -> SemaResult<ClassType> {
+    if ty.has_arguments() {
+        let message = "the type of an exception cannot have type arguments";
+        return Err(Diagnostic::semantic(ty.span(), message).into());
+    }
     let ClassUse { class, arguments } = scope.resolve_class_type(ty, ty.span())?;
     if !is_throwable(scope.classes, UpperType::erased(class))? {
         let message = format!(
