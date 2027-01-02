@@ -100,52 +100,35 @@ fn the_class_needs_as_many_type_parameters() {
     let (_root, library) = library();
     accept(
         &library,
-        &["Plain<Text>", "Near<Base, Mid>", "Top.Gen<Text>"],
+        &[
+            "Plain<Text>",
+            "Near<Base, Mid>",
+            "Top.Gen<Text>",
+            "Outer.St<Text>",
+            "Ext.St<Text>",
+        ],
     );
     for (message, ty) in [
-        ("`Base` has no type parameters", "¦Base<Text>¦"),
-        ("`X` has no type parameters", "¦X<Text>¦"),
-        ("`Outer.Pl` has no type parameters", "¦Outer.Pl<Text>¦"),
+        ("`Base` has no type parameters", "¦Base¦<Text>"),
+        ("`X` has no type parameters", "¦X¦<Text>"),
+        ("`Outer.Pl` has no type parameters", "Outer.¦Pl¦<Text>"),
         (
             "`Near` has 2 type parameters, but 1 type arguments are given",
-            "¦Near<Text>¦",
+            "¦Near¦<Text>",
         ),
         (
             "`Plain` has 1 type parameters, but 2 type arguments are given",
-            "¦Plain<Text, Text>¦",
+            "¦Plain¦<Text, Text>",
         ),
         // The inner type comes first.
         (
             "`Near` has 2 type parameters, but 1 type arguments are given",
-            "Base<¦Near<Text>¦>",
+            "Base<¦Near¦<Text>>",
         ),
-        // The number is checked before the kind of the class.
-        ("`Outer.In` has 1 type parameters", "¦Outer.In<Text, Text>¦"),
-        // The span ends inside a `>>` or `>>>`.
-        ("`Near` has 2 type parameters", "Plain<Plain<¦Near<Text>¦>>"),
-        (
-            "`Near` has 2 type parameters",
-            "Plain<Plain<Plain<¦Near<Text>¦>>>",
-        ),
+        ("`Outer.In` has 1 type parameters", "Ext.¦In¦<Text, Text>"),
     ] {
         refuse(&library, SemanticError, message, &[ty]);
     }
-}
-
-#[test]
-fn an_inner_class_of_a_generic_class_takes_no_type_arguments_yet() {
-    let (_root, library) = library();
-    accept(&library, &["Outer.St<Text>", "Ext.St<Text>", "Outer.St"]);
-    refuse(
-        &library,
-        UnsupportedSemantic,
-        "an inner class of a generic class",
-        &[
-            "¦Ext.In<Text>¦",
-            "¦Outer.In<Text>¦",
-            "¦Outer.St.Deep<Text>¦",
-        ],
-    );
 }
 
 #[test]
@@ -311,7 +294,7 @@ fn an_answer_that_is_not_known_is_refused() {
         ],
     );
     let message = "of which a class file is missing";
-    refuse(&library, UnsupportedSemantic, message, &["¦OfGone<Text>¦"]);
+    refuse(&library, UnsupportedSemantic, message, &["¦OfGone¦<Text>"]);
 }
 
 #[test]

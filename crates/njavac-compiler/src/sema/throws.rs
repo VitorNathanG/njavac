@@ -11,7 +11,8 @@ use crate::library::{
     GenericType, JAVA_LANG_THROWABLE, LibraryError, MethodPlace, MethodRecord, Supertype, View, Way,
 };
 use crate::source_type::{
-    CaptureId, Certain, ClassType, ClassUse, Hidden, SourceType, Unknown, UpperType, known_if,
+    CaptureId, Certain, ClassType, ClassUse, Hidden, SourceType, TypeArguments, Unknown, UpperType,
+    known_if,
 };
 use crate::types::{ClassTable, Type};
 use std::iter;
@@ -27,13 +28,17 @@ pub(super) fn resolve_clause(
 
 /// The class of exceptions that `ty` denotes.
 pub(super) fn resolve_exception(ty: &ClassTypeSyntax, scope: Scope<'_>) -> SemaResult<ClassType> {
-    let class = scope.resolve_class_type(ty, ty.span())?.class;
+    let ClassUse { class, arguments } = scope.resolve_class_type(ty, ty.span())?;
     if !is_throwable(scope.classes, UpperType::erased(class))? {
         let message = format!(
             "`{}` is not a subclass of `Throwable`",
             ty.simple_name().text
         );
         return Err(Diagnostic::semantic(ty.span(), message).into());
+    }
+    if arguments != TypeArguments::None {
+        let message = "an exception with type arguments from the class around it is unsupported";
+        return Err(Diagnostic::unsupported_semantic(ty.span(), message).into());
     }
     Ok(class)
 }

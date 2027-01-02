@@ -7,14 +7,13 @@ use super::relation::{IllFormed, check_type_arguments, hidden_in, known_class};
 use super::resolve_type;
 use super::static_import::StaticImport;
 use crate::ast::{
-    Class, ClassTypeSyntax, ExprArena, ExprId, ExprKind, Import, Name, QualifiedName,
-    TypeArgumentKind, TypeArgumentSyntax, TypeSyntax, Unit,
+    Class, ClassTypeSyntax, ExprArena, ExprId, ExprKind, Import, Name, OuterTypeSyntax,
+    QualifiedName, TypeArgumentKind, TypeArgumentSyntax, TypeSyntax, Unit,
 };
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::fxhash::FxHashMap;
 use crate::library::{
-    ACC_STATIC, Access, Body, InnerClassRecord, Library, Selection, View, arguments_in_scope,
-    types_of_parameters,
+    ACC_STATIC, Access, Body, InnerClassRecord, Library, Selection, View, types_of_parameters,
 };
 use crate::source_type::{
     CaptureId, ClassId, ClassType, ClassUse, LevelArguments, SourceType, Substitution,
@@ -65,6 +64,32 @@ pub(super) struct Scope<'a> {
 }
 
 const IN_BODY: &str = "the place is in the body of a class";
+
+/// The class that the first identifiers of a name denote: one identifier for a class in scope, or
+/// those of a package and one more.
+struct FirstClass<'a> {
+    class: ClassType,
+    origin: Origin<'a>,
+}
+
+/// What a class is a member of when its simple name is in scope.
+enum Origin<'a> {
+    /// The class around the place that declares or inherits it, and its entry there.
+    Around(ClassId, &'a InnerClassRecord),
+    /// The classes whose members are imported on demand, each with its entry there.
+    OnDemand(Vec<(ClassType, InnerClassRecord)>),
+    /// Any other import or declaration, which gives only the class.
+    Other,
+}
+
+impl From<ClassType> for FirstClass<'_> {
+    fn from(class: ClassType) -> Self {
+        Self {
+            class,
+            origin: Origin::Other,
+        }
+    }
+}
 
 /// The class with a given name in a given package.
 #[derive(Clone, Copy)]
@@ -474,8 +499,13 @@ impl<'a> Scope<'a> {
         Ok(class)
     }
 
-    /// The member class `name` of `class` (JLS 25 §6.5.5.2).
-    fn member_class(self, class: ClassType, name: &Name) -> SemaResult<Option<ClassType>> {
+    /// The member class `name` of `class` (JLS 25 §6.5.5.2), and the entry of the class file that
+    /// describes it.
+    pub(super) fn member_class(
+        self,
+        class: ClassType,
+        name: &Name,
+    ) -> SemaResult<Option<(ClassType, &'a InnerClassRecord)>> {
         if let Some(header) = self.header {
             header.require_qualifier(class)?;
         }
@@ -483,23 +513,6 @@ impl<'a> Scope<'a> {
             return Ok(None);
         }
         match member_classes(self.classes, class, &name.text, self.access)?[..] {
-            [] => Ok(None),
-            [member] => self
-                .named_member(class, member, &name.text, name.span)
-                .map(Some),
-            _ => Err(ambiguous(name.span, &name.text)),
-        }
-    }
-
-    /// The member class `name` that an expression creates in a value of the class `owner` (JLS 25
-    /// §15.9.1) or that a type names after one of this class (§4.3), and the entry of the class
-    /// file that describes it.
-    pub(super) fn created_member(
-        self,
-        owner: ClassType,
-        name: &Name,
-    ) -> SemaResult<Option<(ClassType, &'a InnerClassRecord)>> {
-        match member_classes(self.classes, owner, &name.text, self.access)?[..] {
             [] => Ok(None),
             [member] => {
                 let class = self.member_type(member, &name.text, name.span)?;
@@ -527,12 +540,12 @@ impl<'a> Scope<'a> {
         } else {
             None
         };
-        self.inner_with_arguments(class, around, name, &created.arguments)
+        self.type_with_arguments(class, around, name, &created.arguments)
     }
 
-    /// The type of the inner class `class`, whose name `name` has `arguments`, if it is well-formed
-    /// (JLS 25 §4.5, §4.8). `around` has the type arguments of a generic class around it.
-    fn inner_with_arguments(
+    /// The type of `class`, whose name `name` has `arguments`, if it is well-formed (JLS 25 §4.5,
+    /// §4.8). `around` has the type arguments of a generic class around it.
+    fn type_with_arguments(
         self,
         class: ClassType,
         around: Option<TypeArguments>,
@@ -545,6 +558,7 @@ impl<'a> Scope<'a> {
         };
         let levels = match around {
             TypeArguments::Known(id) => classes.types().arguments(id).to_vec(),
+            TypeArguments::None if !classes.is_generic(class)? => Vec::new(),
             TypeArguments::None => {
                 let message = format!(
                     "`{}` cannot have type arguments as a member of a raw type",
@@ -619,31 +633,6 @@ impl<'a> Scope<'a> {
         };
         let unknown = |_| TypeArguments::Perhaps(hidden_in(classes, [owner.into()]));
         Ok(arguments.unwrap_or_else(unknown))
-    }
-
-    /// The class of the entry `member` that the name `name` selects in `owner`, which has no type
-    /// arguments. A member class whose enclosing class would give it some is refused.
-    fn named_member(
-        self,
-        owner: ClassType,
-        member: &InnerClassRecord,
-        name: &str,
-        span: Span,
-    ) -> SemaResult<ClassType> {
-        let class = self.member_type(member, name, span)?;
-        // The supertypes are not complete while headers are resolved. There no class can extend an
-        // inner class of a generic class, and only a `static` class or an interface can follow
-        // its name.
-        if self.header.is_none()
-            && self
-                .member_use(ClassUse::erased(owner), member, class)?
-                .arguments
-                != TypeArguments::None
-        {
-            let message = "a type with type arguments from its enclosing class is unsupported";
-            return Err(Diagnostic::unsupported_semantic(span, message).into());
-        }
-        Ok(class)
     }
 
     /// The member classes `name` that an import of the members of `class` gives.
@@ -775,7 +764,7 @@ impl<'a> Scope<'a> {
     }
 
     /// The class in scope with the simple name `name` (JLS 25 §6.4.1).
-    fn find_simple(self, name: &Name) -> SemaResult<Option<ClassType>> {
+    fn find_simple(self, name: &Name) -> SemaResult<Option<FirstClass<'a>>> {
         if !name.can_name_type {
             return Ok(None);
         }
@@ -783,12 +772,17 @@ impl<'a> Scope<'a> {
         let name = &*name.text;
         for around in self.around() {
             if let Some(found) = self.classes.find_local(around.local_class, name) {
-                return Ok(Some(ClassType::Source(found)));
+                return Ok(Some(ClassType::Source(found).into()));
             }
             let class = ClassType::Source(around.class);
             match member_classes(self.classes, class, name, self.access)?[..] {
                 [] => {}
-                [member] => return self.named_member(class, member, name, span).map(Some),
+                [member] => {
+                    return Ok(Some(FirstClass {
+                        class: self.member_type(member, name, span)?,
+                        origin: Origin::Around(around.class, member),
+                    }));
+                }
                 _ => return Err(ambiguous(span, name)),
             }
         }
@@ -801,18 +795,18 @@ impl<'a> Scope<'a> {
                 members.extend(self.static_member_classes(import.class, name)?);
             }
             if let Some(class) = self.only_member(&members, name, span)? {
-                return Ok(Some(class));
+                return Ok(Some(class.into()));
             }
             header.require_known_imports()?;
         }
         let single = self.unit.single.get(name);
         match single.map(|it| it.classes.as_slice()) {
-            Some(&[class]) => return Ok(Some(class)),
+            Some(&[class]) => return Ok(Some(class.into())),
             Some(_) => return Err(ambiguous(span, name)),
             None => {}
         }
         match self.class_of(&self.unit.package, name)? {
-            PackageMember::Class(class) => return Ok(Some(class)),
+            PackageMember::Class(class) => return Ok(Some(class.into())),
             PackageMember::Replaced => return Err(replaced(span, name).into()),
             PackageMember::Missing | PackageMember::Inaccessible | PackageMember::Preview => {}
         }
@@ -838,17 +832,40 @@ impl<'a> Scope<'a> {
                 return Err(ambiguous(span, name));
             }
             // The static imports after these give no inner class.
-            for (&owner, member) in owners.iter().zip(&members) {
-                self.named_member(owner, member, name, span)?;
-            }
-            return Ok(Some(class));
+            let origin = Origin::OnDemand(owners.into_iter().zip(members).collect());
+            return Ok(Some(FirstClass { class, origin }));
         }
         match found {
             PackageMember::Missing | PackageMember::Inaccessible => Ok(None),
             PackageMember::Preview => Err(preview(span, name).into()),
             PackageMember::Replaced => Err(replaced(span, name).into()),
-            PackageMember::Class(class) => Ok(Some(class)),
+            PackageMember::Class(class) => Ok(Some(class.into())),
         }
+    }
+
+    /// Whether none of `imports` declares its member `class`, and one of them inherits it from a
+    /// type with type arguments. An import gives a class and not a member type (JLS 25 §6.5.5.1,
+    /// §7.5.2), but the specification does not say that the name of such a class is raw.
+    fn inherits_arguments(
+        self,
+        class: ClassType,
+        imports: &[(ClassType, InnerClassRecord)],
+    ) -> SemaResult<bool> {
+        let classes = self.classes;
+        let declares = |(owner, member): &(ClassType, InnerClassRecord)| {
+            member.outer.as_deref() == Some(owner.internal_name(classes))
+        };
+        if imports.iter().any(declares) || !classes.is_in_generic_class(class)? {
+            return Ok(false);
+        }
+        for (owner, member) in imports {
+            let owner = ClassUse::erased(*owner);
+            let arguments = self.arguments_around(owner, member, |it| classes.new_capture(it))?;
+            if arguments != TypeArguments::None {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The class of `members`, which imports give for the name `name`.
@@ -906,63 +923,122 @@ impl<'a> Scope<'a> {
     /// Resolve the name of a class where no variable can occur. An error for an unknown class is
     /// reported at `span`, and one for an unknown member of a class at the name of that member.
     pub(super) fn resolve_class(self, name: &QualifiedName, span: Span) -> SemaResult<ClassType> {
-        let first = name.qualifier.first().unwrap_or(&name.name);
-        let simple = self.find_simple(first)?;
-        if name.qualifier.is_empty() {
-            return simple.ok_or_else(|| missing(span, &first.text).into());
-        }
-        let segments: Vec<&Name> = name.segments().collect();
-        let found = match simple {
-            Some(class) => Some((class, 1)),
-            None => self.find_by_package(&segments)?,
-        };
-        let Some((mut class, len)) = found else {
-            return Err(missing(span, &dotted(&segments)).into());
-        };
-        for name in &segments[len..] {
+        let (found, _, members) = self.find_first(name, span)?;
+        let mut class = found.class;
+        for name in members {
             let member = self.member_class(class, name)?;
-            class = member.ok_or_else(|| missing(name.span, &name.text))?;
+            (class, _) = member.ok_or_else(|| missing(name.span, &name.text))?;
         }
         Ok(class)
     }
 
+    /// The first class that `name` names, its own name, and those of member classes after it.
+    fn find_first<'n>(
+        self,
+        name: &'n QualifiedName,
+        span: Span,
+    ) -> SemaResult<(FirstClass<'a>, &'n Name, impl Iterator<Item = &'n Name>)> {
+        let first = name.qualifier.first().unwrap_or(&name.name);
+        let (found, len) = match self.find_simple(first)? {
+            Some(found) => (found, 1),
+            None if name.qualifier.is_empty() => return Err(missing(span, &first.text).into()),
+            None => {
+                let segments: Vec<&Name> = name.segments().collect();
+                let found = self.find_by_package(&segments)?;
+                let found = found.ok_or_else(|| missing(span, &dotted(&segments)));
+                let (class, len) = found?;
+                (class.into(), len)
+            }
+        };
+        let mut names = name.segments().skip(len - 1);
+        let own = names.next().expect("the class has a name");
+        Ok((found, own, names))
+    }
+
     /// The type that `ty`, which is no direct supertype of a class declaration, denotes: a raw type
     /// if it has no type arguments and the class is generic or an inner class of a raw type (JLS 25
-    /// §4.8). Errors of the type itself are reported at `span`.
+    /// §4.8). If no part of the name before the first type arguments denotes a class, the error is
+    /// reported at `span`, or at this name if type arguments follow before a dot.
     pub(super) fn resolve_class_type(
         self,
         ty: &ClassTypeSyntax,
         span: Span,
     ) -> SemaResult<ClassUse> {
-        if !ty.outer.is_empty() {
-            return self.member_of_parameterized_type(ty, span);
-        }
-        let class = self.resolve_class(&ty.name, span)?;
-        if ty.arguments.is_empty() {
-            return Ok(ClassUse::erased(class));
-        }
-        self.parameterized_type(class, Vec::new(), &ty.arguments, span)
+        let Some((first, others)) = ty.outer.split_first() else {
+            return self.named_type(&ty.name, &ty.arguments, span);
+        };
+        self.member_of_parameterized_type(first, others, ty)
     }
 
-    /// `resolve_class_type` for a type with type arguments before a dot.
+    /// The type `first.others.ty`, where `others` and the names of `ty` follow type arguments.
     #[inline(never)]
     fn member_of_parameterized_type(
         self,
+        first: &OuterTypeSyntax,
+        others: &[OuterTypeSyntax],
         ty: &ClassTypeSyntax,
-        span: Span,
     ) -> SemaResult<ClassUse> {
-        let outer = ty.outer.iter().map(|it| (&it.name, &*it.arguments));
-        let mut parts = outer.chain([(&ty.name, &*ty.arguments)]);
-        let (name, arguments) = parts.next().expect("the type has a name");
-        let class = self.resolve_class(name, name.span())?;
-        let mut owner = self.parameterized_type(class, Vec::new(), arguments, span)?;
-        for (names, arguments) in parts {
+        let mut owner = self.named_type(&first.name, &first.arguments, first.name.span())?;
+        let others = others.iter().map(|it| (&it.name, &*it.arguments));
+        for (names, arguments) in others.chain([(&ty.name, &*ty.arguments)]) {
             for name in &names.qualifier {
                 owner = self.member_of_type(owner, name, &[])?;
             }
             owner = self.member_of_type(owner, &names.name, arguments)?;
         }
         Ok(owner)
+    }
+
+    /// The type `name<arguments>`. Each name after a class names a member of the type before it
+    /// (JLS 25 §4.3).
+    fn named_type(
+        self,
+        name: &QualifiedName,
+        arguments: &[TypeArgumentSyntax],
+        span: Span,
+    ) -> SemaResult<ClassUse> {
+        let (found, own_name, mut members) = self.find_first(name, span)?;
+        let Some(mut next) = members.next() else {
+            return self.type_in_scope(found, own_name, arguments);
+        };
+        let mut owner = self.type_in_scope(found, own_name, &[])?;
+        for after in members {
+            owner = self.member_of_type(owner, next, &[])?;
+            next = after;
+        }
+        self.member_of_type(owner, next, arguments)
+    }
+
+    /// The type of the class `found`, which the source calls `name`, with `arguments`. A member of
+    /// a class around the place is one of the type that this class has in its body.
+    fn type_in_scope(
+        self,
+        found: FirstClass<'_>,
+        name: &Name,
+        arguments: &[TypeArgumentSyntax],
+    ) -> SemaResult<ClassUse> {
+        let class = found.class;
+        if let Origin::Around(around, member) = found.origin {
+            let owner = self.classes.type_in_body(around);
+            return self.type_of_member(owner, (class, member), name, arguments);
+        }
+        // A generic class without type arguments is raw.
+        if let Origin::OnDemand(imports) = &found.origin
+            && !(arguments.is_empty() && self.classes.is_generic(class)?)
+            && self.inherits_arguments(class, imports)?
+        {
+            let message = format!(
+                "the type of `{}` through an import of a class that inherits it is unsupported",
+                name.text
+            );
+            return Err(Diagnostic::unsupported_semantic(name.span, message).into());
+        }
+        if arguments.is_empty() {
+            return Ok(ClassUse::erased(class));
+        }
+        let is_in_raw_type = self.classes.is_in_generic_class(class)?;
+        let around = is_in_raw_type.then_some(TypeArguments::None);
+        self.type_with_arguments(class, around, name, arguments)
     }
 
     /// The type `owner.name<arguments>` (JLS 25 §4.3, §4.5.2, §4.8).
@@ -972,14 +1048,27 @@ impl<'a> Scope<'a> {
         name: &Name,
         arguments: &[TypeArgumentSyntax],
     ) -> SemaResult<ClassUse> {
-        let classes = self.classes;
-        let member = self.created_member(owner.class, name)?;
+        let member = self.member_class(owner.class, name)?;
         let (class, member) = member.ok_or_else(|| missing(name.span, &name.text))?;
-        if classes.enclosing_instance(class)?.is_none() {
+        if self.classes.enclosing_instance(class)?.is_none() {
             self.check_static_member(owner, member, name)?;
         }
-        if arguments.is_empty() && classes.is_generic(class)? {
+        if arguments.is_empty() && self.classes.is_generic(class)? {
             require_raw_member(owner, name)?;
+        }
+        self.type_of_member(owner, (class, member), name, arguments)
+    }
+
+    /// The type of `class`, the member `member` of `owner` with the name `name`, with `arguments`.
+    fn type_of_member(
+        self,
+        owner: ClassUse,
+        (class, member): (ClassType, &InnerClassRecord),
+        name: &Name,
+        arguments: &[TypeArgumentSyntax],
+    ) -> SemaResult<ClassUse> {
+        let classes = self.classes;
+        if arguments.is_empty() && classes.is_generic(class)? {
             return Ok(ClassUse::erased(class));
         }
         let is_own = member.outer.as_deref() == Some(owner.class.internal_name(classes));
@@ -1002,13 +1091,13 @@ impl<'a> Scope<'a> {
         };
         if !is_known {
             let message = format!(
-                "the type arguments that `{}` gets from the type before it are unsupported",
+                "the type arguments that `{}` gets from the class around it are unsupported",
                 name.text
             );
             return Err(Diagnostic::unsupported_semantic(name.span, message).into());
         }
         if !arguments.is_empty() {
-            return self.inner_with_arguments(class, around, name, arguments);
+            return self.type_with_arguments(class, around, name, arguments);
         }
         let arguments = around.unwrap_or(TypeArguments::None);
         Ok(ClassUse { class, arguments })
@@ -1038,7 +1127,7 @@ impl<'a> Scope<'a> {
     }
 
     /// The type of `class` with `arguments`, if it is well-formed (JLS 25 §4.5). The classes around
-    /// it have the type arguments `levels`. Outside `resolve_class_type`, which each type needs.
+    /// it have the type arguments `levels`. Outside `named_type`, which each type needs.
     #[inline(never)]
     fn parameterized_type(
         self,
@@ -1077,13 +1166,6 @@ impl<'a> Scope<'a> {
             name_length: declared.record.name.len(),
             arguments: types,
         });
-        if arguments_in_scope(declared, &levels).is_err() {
-            let message = format!(
-                "type arguments for `{}`, an inner class of a generic class, are unsupported",
-                name()
-            );
-            return Err(Diagnostic::unsupported_semantic(span, message).into());
-        }
         let ty = ClassUse {
             class,
             arguments: classes.types().type_arguments(levels),
@@ -1143,14 +1225,15 @@ impl<'a> Scope<'a> {
         })
     }
 
-    /// The class that the longest possible part of the dotted name `chain` names, whose
-    /// first identifier is no variable, and the expression that is this part (JLS 25
-    /// §6.5.2). A field of a class obscures a member class.
+    /// The type of the class that the longest possible part of the dotted name `chain` names, whose
+    /// first identifier is no variable, and the expression that is this part (JLS 25 §6.5.2). A
+    /// field of a class obscures a member class. The name of a class can have no type arguments, so
+    /// no error about missing ones applies.
     pub(super) fn resolve_qualifier(
         self,
         exprs: &ExprArena,
         chain: ExprId,
-    ) -> SemaResult<(ClassType, ExprId)> {
+    ) -> SemaResult<(ClassUse, ExprId)> {
         let mut root = chain;
         while let ExprKind::Select { qualifier, .. } = &exprs[root] {
             root = *qualifier;
@@ -1166,25 +1249,28 @@ impl<'a> Scope<'a> {
         }
         parts.push((first, root));
         parts.reverse();
-        let (mut class, mut len) = match self.find_simple(first)? {
-            Some(class) => (class, 1),
+        let (found, mut len) = match self.find_simple(first)? {
+            Some(found) => (found, 1),
             None => {
                 let segments: Vec<&Name> = parts.iter().map(|&(name, _)| name).collect();
                 let found = self.find_by_package(&segments)?;
-                found.ok_or_else(|| missing(first.span, &dotted(&segments)))?
+                let found = found.ok_or_else(|| missing(first.span, &dotted(&segments)));
+                let (class, len) = found?;
+                (class.into(), len)
             }
         };
+        let mut ty = self.type_in_scope(found, parts[len - 1].0, &[])?;
         while let Some(&(name, _)) = parts.get(len) {
-            if has_recorded_field(self.classes, class, &name.text, self.access)? {
+            if has_recorded_field(self.classes, ty.class, &name.text, self.access)? {
                 break;
             }
-            let Some(member) = self.member_class(class, name)? else {
+            let Some(member) = self.member_class(ty.class, name)? else {
                 break;
             };
-            class = member;
+            ty = self.type_of_member(ty, member, name, &[])?;
             len += 1;
         }
-        Ok((class, parts[len - 1].1))
+        Ok((ty, parts[len - 1].1))
     }
 }
 

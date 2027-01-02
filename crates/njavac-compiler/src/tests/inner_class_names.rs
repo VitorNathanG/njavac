@@ -1,6 +1,7 @@
 //! Names of inner classes of generic classes, the objects that `e.new In()` creates, and the
 //! parameters of the constructors.
 
+use super::class_path::library_failure;
 use super::inheritance::{accept, refuse};
 use super::library_members::refusal;
 use super::library_rules::references_of;
@@ -8,25 +9,45 @@ use crate::diagnostic::DiagnosticCode::{SemanticError, UnsupportedSemantic};
 use crate::library::Library;
 use crate::test_library::class_files::class_path;
 
-const NAME: &str = "a type with type arguments from its enclosing class is unsupported";
-
 /// `D` extends `Outer` with a type argument and `R` extends the raw type. The file of `Gone`
-/// is missing.
+/// is missing, and `Misfit` gives `Outer` one type argument too many.
 const CLASSES: &str = "
     class p/Outer = <T:{O}>{O}
     class p/Outer$In
       get(){O} = ()TT;
       static make()V
+      static field count I
+      put({O})V = (TT;)V
+      static varargs put([{O})V
+      set({O})V = (TT;)V
+      static set({C})V
     static class p/Outer$In$Nested
+    static class p/Outer$In$NestedG = <Q:{O}>{O}
+      static make()V
+      static field count I
+    class p/Outer$Ex : java/lang/Exception
     class p/Outer$Gen = <S:{O}>{O}
+      get(){O} = ()TT;
+      own(){O} = ()TS;
+      static make()V
+      static field count I
+    class p/Outer$Gen$Inner
+      get(){O} = ()TT;
+    class p/Outer$ByT = <U:TT;>{O}
     class p/Outer$Mid
     class p/Outer$Mid$Deep
+      get(){O} = ()TT;
     static class p/Outer$Fixed
     package class p/Outer$Near
     class p/Outer$Choice
       <init>(Lp/Outer;{O})V = (TT;)V
       <init>(Lp/Outer;{C})V
     class p/D : p/Outer = Lp/Outer<{S}>;
+      take(Lp/Outer$In;)V = (Lp/Outer<{S}>.In;)V
+    class p/Misfit : p/Outer = Lp/Outer<{S}{S}>;
+    class p/OfInt : p/Outer = Lp/Outer<{I}>;
+    class p/Box = <A:{O}>{O}
+    class p/Box$E : p/Outer = Lp/Outer<TA;>;
     class q/D : p/Outer = Lp/Outer<{S}>;
     class p/R : p/Outer
     class p/LowD : p/D = <T:{O}>Lp/D;
@@ -50,42 +71,288 @@ fn used(library: &Library, program: &str) -> Vec<String> {
 }
 
 #[test]
-fn names_with_type_arguments_from_the_enclosing_class_are_refused() {
+fn a_name_has_the_type_arguments_of_the_class_that_inherits_it() {
     let (_root, library) = class_path(CLASSES);
-    let refused = [
-        "class X { void f(p.D.¦In[] x) {} }",
-        "class X { boolean f(Object x) { return x instanceof p.D.¦In; } }",
-        "class X extends p.D { void f(¦In x) {} }",
-        "class X extends p.D { void f() { new ¦In(); } }",
-        "import p.D.*; class X { void f(¦In x) {} }",
-        "import p.D.*; import p.Outer.*; class X { void f(¦In x) {} }",
-        "import p.Outer.*; import p.D.*; class X { void f(¦In x) {} }",
-        // `D` has no type parameters, so it is not raw below the raw `LowD`.
-        "class X { void f(p.LowD.¦In x) {} }",
-        "class X { void f(p.DM.¦Deep x) {} }",
-        "class X { void f(p.OfGone.¦Deep x) {} }",
-        // The name before a dot counts too.
-        "class X { void f(p.D.¦Mid.Deep x) {} }",
-        "class X { void f() { p.D.¦In.make(); } }",
-    ];
-    refuse(&library, &[(UnsupportedSemantic, NAME, &refused)]);
+    let methods = "static void o(Object x) {} static void o(String x) {} \
+                   static void o(Integer x) {}";
+    let check = |program: &str, class: &str| {
+        let program = program.replace("{o}", methods);
+        let expected = format!("static X.o:(Ljava/lang/{class};)V");
+        assert_eq!(
+            used(&library, &program).last(),
+            Some(&expected),
+            "{program}"
+        );
+    };
+    for (ty, class) in [
+        ("p.D.In", "String"),
+        ("p.D.Mid.Deep", "String"),
+        ("p.D.Gen<Integer>", "String"),
+        ("p.D.Gen", "Object"),
+        ("p.D.Gen.Inner", "Object"),
+        ("p.Outer.In", "Object"),
+        ("p.R.In", "Object"),
+        ("p.GenD.In", "Object"),
+        // The superclass `D` of the raw type is its own erasure.
+        ("p.LowD.In", "String"),
+        ("p.LowD.Gen<Integer>", "String"),
+        // `DM` extends an inner class of a parameterized type.
+        ("p.DM.Deep", "String"),
+        ("p.Box<Integer>.E.In", "Integer"),
+        ("p.Box.E.In", "Object"),
+    ] {
+        check(
+            &format!("class X {{ {{o}} void f({ty} x) {{ o(x.get()); }} }}"),
+            class,
+        );
+    }
+    for (program, class) in [
+        (
+            "class X extends p.D { {o} void f(In x) { o(x.get()); } }",
+            "String",
+        ),
+        (
+            "class X extends p.D { {o} void f(Gen<X> x) { o(x.get()); } }",
+            "String",
+        ),
+        (
+            "class X extends p.D { {o} void f(Gen<Integer> x) { o(x.own()); } }",
+            "Integer",
+        ),
+        (
+            "class X extends p.R { {o} void f(In x) { o(x.get()); } }",
+            "Object",
+        ),
+        (
+            "class X extends p.D { {o} void f() { o(new In().get()); } }",
+            "String",
+        ),
+        // A member of `X` hides the inherited one.
+        (
+            "class X extends p.D { class In { Integer get() { return 1; } } {o} \
+             class Y { void f(In x) { o(x.get()); } } }",
+            "Integer",
+        ),
+        // Here the name is not one that a class around the place inherits.
+        (
+            "class X extends p.D { {o} void f(p.Outer.In x) { o(x.get()); } }",
+            "Object",
+        ),
+        (
+            "import p.Outer.*; class X { {o} void f(In x) { o(x.get()); } }",
+            "Object",
+        ),
+        (
+            "import p.D.*; import p.Outer.*; class X { {o} void f(In x) { o(x.get()); } }",
+            "Object",
+        ),
+        (
+            "import p.Outer.*; import p.D.*; class X { {o} void f(In x) { o(x.get()); } }",
+            "Object",
+        ),
+        // `R` extends a raw type.
+        (
+            "import p.R.*; class X { {o} void f(In x) { o(x.get()); } }",
+            "Object",
+        ),
+        // A generic class without type arguments is raw, whichever class is imported or around.
+        (
+            "class X extends p.D { {o} void f(Gen x) { o(x.get()); o(new Gen().get()); } }",
+            "Object",
+        ),
+        (
+            "import p.D.*; class X { {o} void f(Gen x) { o(x.get()); } }",
+            "Object",
+        ),
+        (
+            "import p.Outer.In; class X extends p.D { {o} void f(In x) { o(x.get()); } }",
+            "String",
+        ),
+    ] {
+        check(program, class);
+    }
+    // The innermost class around the place that has the member counts.
+    for (superclass, class) in [
+        ("p.OfInt", "Integer"),
+        ("p.R", "Object"),
+        ("Object", "String"),
+    ] {
+        check(
+            &format!(
+                "class X extends p.D {{ {{o}} class Y extends {superclass} {{ \
+                 void f(In x) {{ o(x.get()); }} }} }}"
+            ),
+            class,
+        );
+    }
+    // The parameters of a constructor and of a method have these types, too.
+    for (body, expected) in [
+        (
+            "new Choice(\"x\");",
+            "special p/Outer$Choice.<init>:(Lp/Outer;Ljava/lang/Object;)V",
+        ),
+        ("t(u.texts().new In());", "virtual X.t:(Lp/Outer$In;)V"),
+        ("t(u.ints());", "virtual X.t:(Ljava/lang/Object;)V"),
+    ] {
+        let program = format!(
+            "class X extends p.D {{ void t(In x) {{}} void t(Object x) {{}} \
+             void f(p.Use u) {{ {body} }} }}"
+        );
+        assert_eq!(used(&library, &program).last().unwrap(), expected, "{body}");
+    }
+}
+
+#[test]
+fn a_wrong_use_of_a_name_with_type_arguments_from_a_class_is_refused() {
+    let (_root, library) = class_path(CLASSES);
+    refuse(
+        &library,
+        &[
+            (
+                SemanticError,
+                "`NestedG` needs type arguments as a member of a parameterized type",
+                &["class X { p.D.In.¦NestedG x; }"],
+            ),
+            (
+                SemanticError,
+                "`Gen` cannot have type arguments as a member of a raw type",
+                &[
+                    "class X { p.Outer.¦Gen<X> x; }",
+                    "class X { p.R.¦Gen<X> x; }",
+                    "class X { p.GenD.¦Gen<X> x; }",
+                    "class X extends p.R { ¦Gen<X> x; }",
+                    "import p.Outer.Gen; class X { ¦Gen<X> x; }",
+                ],
+            ),
+            // The specification does not say whether the class is raw.
+            (
+                UnsupportedSemantic,
+                "the type of `In` through an import of a class that inherits it is unsupported",
+                &[
+                    "import p.D.*; class X { ¦In x; }",
+                    "import p.D.*; class X { void f() { ¦In.make(); } }",
+                ],
+            ),
+            (
+                UnsupportedSemantic,
+                "the type of `Gen` through an import of a class that inherits it is unsupported",
+                &["import p.D.*; class X { ¦Gen<X> x; }"],
+            ),
+            (
+                UnsupportedSemantic,
+                "the type arguments that `In` gets from the class around it are unsupported",
+                &[
+                    "class X { p.Misfit.¦In x; }",
+                    "class X extends p.Misfit { Object o = new ¦In(); }",
+                ],
+            ),
+            (
+                SemanticError,
+                "the type argument is not within the bound of the type parameter `U`",
+                &["class X extends p.D { ByT<¦Integer> x; }"],
+            ),
+            (
+                SemanticError,
+                "an array of `p.Outer.In` with a type argument other than `?` cannot be created",
+                &["class X extends p.D { Object o = new ¦In[1]; }"],
+            ),
+            (
+                SemanticError,
+                "`instanceof` cannot test the type arguments of `p.Outer.In` for a value of the type \
+                 `Object`",
+                &["class X { boolean f(Object o) { return ¦o instanceof p.D.In; } }"],
+            ),
+            (
+                SemanticError,
+                "`In` is not a subclass of `Throwable`",
+                &["class X extends p.D { void f() throws ¦In { } }"],
+            ),
+            (
+                UnsupportedSemantic,
+                "an exception with type arguments from the class around it is unsupported",
+                &["class X extends p.D { void f() throws ¦Ex { } }"],
+            ),
+        ],
+    );
+    accept(&library, "class X extends p.D { ByT<String> x; }");
+    // The class file of a class around is missing.
+    let program = "class X { void f(p.OfGone.Deep x) {} }";
+    let (_, reason) = library_failure(&library, program);
+    assert_eq!(reason, "p/Gone: the class is missing");
+}
+
+#[test]
+fn a_method_is_searched_in_the_type_that_the_name_denotes() {
+    let (_root, library) = class_path(CLASSES);
+    // `put(T)` does not take the number as a member of `Outer<String>.In`.
+    for (class, name) in [("X", "p.D.In"), ("X extends p.D", "In")] {
+        let program = format!("class {class} {{ void f() {{ {name}.put(5); }} }}");
+        let expected = "static p/Outer$In.put:([Ljava/lang/Object;)V";
+        assert_eq!(used(&library, &program).last().unwrap(), expected);
+    }
+    refuse(
+        &library,
+        &[
+            (
+                SemanticError,
+                "non-static method `set` cannot be referenced from a static context",
+                &["class X { void f() { p.D.In.¦set(\"\"); } }"],
+            ),
+            (
+                SemanticError,
+                "non-static method `put` cannot be referenced from a static context",
+                &["class X { void f() { p.Outer.In.¦put(5); } }"],
+            ),
+        ],
+    );
+    // A generic class without type arguments is raw here, although no type could have this name.
+    for name in ["p.D.In", "p.D.In.NestedG"] {
+        let program = format!("class X {{ int f() {{ {name}.make(); return {name}.count; }} }}");
+        accept(&library, &program);
+    }
+}
+
+#[test]
+fn a_class_literal_names_the_class_without_type_arguments() {
+    let (_root, library) = class_path(CLASSES);
+    for (name, class) in [
+        ("p.D.In", "p.Outer.In"),
+        ("p.D.In.NestedG", "p.Outer.In.NestedG"),
+        ("In", "p.Outer.In"),
+    ] {
+        let program = format!(
+            "import p.D.*; class X {{ static void o(Object x) {{}} \
+             static void o(Class<{class}> x) {{}} void f() {{ o({name}.class); }} }}"
+        );
+        let expected = "static X.o:(Ljava/lang/Class;)V";
+        assert_eq!(used(&library, &program).last().unwrap(), expected, "{name}");
+    }
+}
+
+#[test]
+fn a_method_overrides_one_with_a_parameter_of_an_inherited_class() {
+    let (_root, library) = class_path(CLASSES);
+    accept(
+        &library,
+        "class X extends p.D { @Override public void take(In x) {} }",
+    );
+    let (code, message) = refusal(
+        &library,
+        "class X extends p.D { public void take(p.OfInt.In x) {} }",
+    );
+    assert_eq!(code, SemanticError, "{message}");
 }
 
 #[test]
 fn names_of_raw_types_and_static_classes_are_accepted() {
     let (_root, library) = class_path(CLASSES);
-    for name in [
-        "p.Outer.In",
-        "p.Outer.Mid.Deep",
-        "p.R.In",
-        "p.GenD.In",
-        "p.D.Gen",
-        "p.D.Fixed",
-        "p.SubPlain.Box",
-    ] {
+    for name in ["p.Outer.Mid.Deep", "p.D.Fixed", "p.SubPlain.Box"] {
         accept(&library, &format!("class X {{ void f({name}[] x) {{}} }}"));
     }
-    accept(&library, "import p.Outer.*; class X { void f(In x) {} }");
+    // Only the class counts in a clause.
+    accept(&library, "import p.D.*; class X extends In.Nested {}");
+    accept(&library, "import p.D.*; class X { void f(Fixed x) {} }");
+    accept(&library, "class X { void f() throws p.Outer.Ex {} }");
     accept(&library, "class X extends p.D.In.Nested {}");
     // `q.D` does not inherit a class with package access.
     let imported = "package p; import p.Outer.Near; class X extends q.D { void f(Near x) {} }";

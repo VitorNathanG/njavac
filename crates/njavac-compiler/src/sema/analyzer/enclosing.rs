@@ -117,7 +117,7 @@ impl MethodAnalyzer<'_, '_, '_> {
         self.refuse_other_class(ty, name)?;
         let classes = self.class.classes;
         let owner = upper.as_class().ok_or_else(|| unknown_symbol(name))?;
-        let member = self.scope.created_member(owner.class, name)?;
+        let member = self.scope.member_class(owner.class, name)?;
         let (class, member) = member.ok_or_else(|| unknown_symbol(name))?;
         if classes.enclosing_instance(class)?.is_none() {
             let message = format!("`{}` is static and takes no enclosing instance", name.text);

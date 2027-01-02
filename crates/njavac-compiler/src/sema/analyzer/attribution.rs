@@ -49,7 +49,7 @@ use super::super::{
     DeclaredField, DirectAttribution, EnclosingInstance, ExprFacts, FieldAccess, InvocationMode,
     MemberValue, MethodOwner, Parameters, ResolvedCall, ResolvedInvocation, ResolvedVar,
     UseConversion, binary_promote, conditional_numeric_type, erasures, is_integral, is_numeric,
-    resolve_type, select_chain_root, unary_promote,
+    resolve_literal_class, resolve_type, select_chain_root, unary_promote,
 };
 use super::type_variables::{MemberKind, kind_of_variable, require_no_type_variable};
 use super::{
@@ -219,11 +219,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         exprs: &ExprArena,
         usage: FieldUse,
     ) -> SemaResult<ActiveTarget> {
-        if let Some((class, part)) = self.resolve_qualifier_class(qualifier, exprs)?
+        if let Some((found, part)) = self.resolve_qualifier_class(qualifier, exprs)?
             && part == qualifier
         {
             let access = FieldAccess::Direct;
-            let class = UpperType::erased(class);
+            let class = UpperType::erased(found.class);
             return self.resolve_member_field(expr, class, name, access, true, usage);
         }
         if let ExprKind::Super(interface) = &exprs[qualifier] {
@@ -300,14 +300,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Ok(())
     }
 
-    /// The class that the start of the dotted name `chain` names, and the expression that
-    /// is this start, or `None` if `chain` is no name or starts with a variable (JLS 25
+    /// The type of the class that the start of the dotted name `chain` names, and the expression
+    /// that is this start, or `None` if `chain` is no name or starts with a variable (JLS 25
     /// §6.5.2).
     fn resolve_qualifier_class(
         &self,
         chain: ExprId,
         exprs: &ExprArena,
-    ) -> SemaResult<Option<(ClassType, ExprId)>> {
+    ) -> SemaResult<Option<(ClassUse, ExprId)>> {
         match select_chain_root(exprs, chain) {
             Some(root) if self.named_variable(root)?.is_none() => {
                 self.scope.resolve_qualifier(exprs, chain).map(Some)
@@ -688,8 +688,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
     }
 
-    /// Validate a class literal (JLS 25 §15.8.2). Its type is `Class` with the type that it names,
-    /// the class that boxes a primitive type, or `Void`.
+    /// Validate a class literal (JLS 25 §15.8.2). Its type is `Class` with the class that it names,
+    /// which has no type arguments, or an array of it, with the class that boxes a primitive type,
+    /// or `Void`.
     #[inline(never)]
     fn validate_class_literal(
         &mut self,
@@ -699,7 +700,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     ) -> SemaResult<SourceType> {
         let named = match ty {
             ReturnTypeSyntax::Void(_) => SourceType::Void,
-            ReturnTypeSyntax::Type(ty) => resolve_type(&ty.base, ty.dims, ty.span, self.scope)?,
+            ReturnTypeSyntax::Type(ty) => resolve_literal_class(ty, self.scope)?,
         };
         let classes = self.class.classes;
         // The class file of the type argument is not needed here.
@@ -1211,9 +1212,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 unreachable!("a name or `super` is followed by a selection")
             };
             let target = match (class, &exprs[base]) {
-                (Some((class, _)), _) => self.resolve_member_field(
+                (Some((found, _)), _) => self.resolve_member_field(
                     step,
-                    UpperType::erased(class),
+                    UpperType::erased(found.class),
                     name,
                     FieldAccess::Direct,
                     true,
@@ -2626,8 +2627,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
 
     pub(super) fn method_access(&self, qualifier: MethodQualifier) -> SemaResult<Access<'c>> {
         Ok(match qualifier {
-            MethodQualifier::ClassName(class) => {
-                self.class.access_through(UpperType::erased(class))?
+            MethodQualifier::ClassName(ty) => {
+                self.class.access_through(UpperType::erased(ty.class))?
             }
             MethodQualifier::Expression(ty) => {
                 self.class.access_through(self.class.classes.upper(ty))?
@@ -2826,7 +2827,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             MethodQualifier::SuperOf(interface) => {
                 classes.declared_supertype(this_class, interface)
             }
-            MethodQualifier::ClassName(class) => ClassUse::erased(class),
+            MethodQualifier::ClassName(ty) => ty,
             // The members of an array are those of `Object`, apart from its own.
             MethodQualifier::Expression(ty) if classes.upper(ty).is_array() => {
                 ClassUse::erased(ClassType::Object)
@@ -4159,8 +4160,8 @@ pub(super) enum MethodQualifier {
     EnclosingSuper(ClassId),
     /// `I.super` with this direct superinterface.
     SuperOf(ClassType),
-    /// The name of a class.
-    ClassName(ClassType),
+    /// The name of a class, which denotes this type (JLS 25 §15.12.1).
+    ClassName(ClassUse),
     /// An expression of this type.
     Expression(SourceType),
 }

@@ -2602,6 +2602,22 @@ fn resolve_type(
         TypeBase::Primitive(ty) => (*ty).into(),
         TypeBase::Class(class) => scope.resolve_class_type(class, span)?.into(),
     };
+    with_dimensions(element, dims, span)
+}
+
+/// Resolve the type that a class literal names, in which no class has type arguments (JLS 25
+/// §15.8.2).
+fn resolve_literal_class(ty: &TypeSyntax, scope: Scope<'_>) -> SemaResult<SourceType> {
+    let element = match &ty.base {
+        TypeBase::Primitive(ty) => (*ty).into(),
+        TypeBase::Class(class) => {
+            ClassUse::erased(scope.resolve_class(&class.name, ty.span)?).into()
+        }
+    };
+    with_dimensions(element, ty.dims, ty.span)
+}
+
+fn with_dimensions(element: SourceElement, dims: usize, span: Span) -> SemaResult<SourceType> {
     let dims = u8::try_from(dims)
         .map_err(|_| Diagnostic::codegen(span, "array type exceeds JVM 255-dimension limit"))?;
     Ok(SourceType::with_dims(element, dims))

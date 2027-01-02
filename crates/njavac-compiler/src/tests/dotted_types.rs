@@ -204,7 +204,11 @@ fn a_wrong_selection_after_type_arguments_is_refused() {
     refused(
         SemanticError,
         "cannot find symbol `Lost`",
-        &["Out<String>.¦Lost", "Out<String>.¦Lost.In"],
+        &[
+            "Out<String>.¦Lost",
+            "Out<String>.¦Lost.In",
+            "¦Lost<String>.In",
+        ],
     );
     refused(
         SemanticError,
@@ -225,7 +229,7 @@ fn a_wrong_selection_after_type_arguments_is_refused() {
     );
     refused(
         UnsupportedSemantic,
-        "the type arguments that `In` gets from the type before it are unsupported",
+        "the type arguments that `In` gets from the class around it are unsupported",
         &[
             "Sub<?>.¦In",
             "SubList<? extends X>.¦In",
@@ -314,7 +318,7 @@ fn a_signature_needs_binary_names_that_begin_with_the_one_of_the_outer_class() {
         &library,
         &[(
             UnsupportedSemantic,
-            "the type arguments that `In` gets from the type before it are unsupported",
+            "the type arguments that `In` gets from the class around it are unsupported",
             &["class X { W<X>.¦In v; }"],
         )],
     );

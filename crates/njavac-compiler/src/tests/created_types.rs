@@ -26,6 +26,10 @@ const CLASSES: &str = "
       <init>({O}{O})V = <U:{O}>(TU;TT;)V
     class Fail = <X:Ljava/lang/Exception;>{O}
       <init>(LL;)V throws java/lang/Exception = (LL<TX;>;)V^TX;
+    class Out = <T:Ljava/lang/Exception;>{O}
+    class Out$Fail
+      <init>(LOut;LL;)V throws java/lang/Exception = (LL;)V^TT;
+    class Early : Out = LOut<Ljava/lang/InterruptedException;>;
     class Num = <N:Ljava/lang/Number;>{O}
     class Plain
     class Plain$In = <T:{O}>{O}
@@ -121,6 +125,12 @@ fn the_type_arguments_give_the_thrown_types() {
     }
     let raw = source("new Fail(raw)", "throws InterruptedException");
     assert_eq!(refusal(&library, &raw).0, SemanticError);
+    // The class around a simple name gives the type arguments.
+    let source = |clause: &str| {
+        format!("class X extends Early {{ void f() {clause} {{ new Fail(null); }} }}")
+    };
+    references(&library, &source("throws InterruptedException"));
+    assert_eq!(refusal(&library, &source("")).0, SemanticError);
 }
 
 #[test]

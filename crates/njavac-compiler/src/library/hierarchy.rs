@@ -1110,6 +1110,9 @@ pub(super) fn is_in_generic_class(
     class: NestedClass<'_>,
     source: SourceClasses<'_>,
 ) -> Result<bool, LibraryError> {
+    if class.enclosing_instance.is_none() {
+        return Ok(false);
+    }
     Scope::of(library, class, source)?.has_outer_parameters(library, class.name)
 }
 

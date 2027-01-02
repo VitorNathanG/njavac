@@ -193,13 +193,13 @@ fn operand(
     let variable = members.named_variable(context.scope, context.environment, root)?;
     let field = match (&exprs[expr], variable) {
         (ExprKind::Select { qualifier, name }, None) => {
-            let (class, part) = context.scope.resolve_qualifier(exprs, *qualifier)?;
+            let (found, part) = context.scope.resolve_qualifier(exprs, *qualifier)?;
             if part != *qualifier {
                 return Ok(Operand::NotConstant);
             }
             let permission =
-                context.field_permission(UpperType::erased(class), FieldAccess::Direct)?;
-            let field = members.find_field(ClassUse::erased(class), name, permission)?;
+                context.field_permission(UpperType::erased(found.class), FieldAccess::Direct)?;
+            let field = members.find_field(ClassUse::erased(found.class), name, permission)?;
             field.ok_or_else(|| unknown_symbol(name))?
         }
         (ExprKind::Select { .. }, Some(_)) => return Ok(Operand::NotConstant),
