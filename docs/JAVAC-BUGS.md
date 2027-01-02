@@ -32,7 +32,7 @@ public class NonAsciiHex {
 #### High-Surrogate Unicode Escape Drops Following Raw Backslash From Parity Tracking (JLS 25 §3.3, §3.10.5, §3.10.6)
 
 - OpenJDK JBS: `JDK-8394548` (reported fixed in JDK 28).
-- Specification rule: JLS 25 §3.3 translates `\uXXXX` only after an even count of preceding backslashes, so `\\uXXXX` represents literal characters rather than a Unicode escape.
+- Specification rule: JLS 25 §3.3 lets a backslash begin a Unicode escape only right after another escape or after an even number of contiguous backslashes in the result, which include those from escapes, so `\\uXXXX` represents literal characters rather than a Unicode escape.
 - Minimal reproducer (`SurrBsStr.java`):
 
 ```java
@@ -45,8 +45,8 @@ public class SurrBsStr {
 ```
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0` and `java -Xverify:all SurrBsStr` prints `len=2 c0=d800 c1=a` instead of length `7`. The same parity shift corrupts text blocks, falsely rejects `"\uD800\\\u005c\u005c"` (`error: illegal escape character` and `unclosed string literal`) and `"\uD800\\\u006e"` (`error: illegal escape character`), and breaks line comments carrying trailing text such as `// \uD800\\u000a class Bad {` (leaking `class Bad {` onto a new line with `error: reached end of file while parsing`). Controls `"\uD7FF\\u006e"` and `"\uDC00\\u006e"` retain length `7`.
-- Required `njavac` behavior: track raw backslash parity uniformly after high-surrogate escapes (so `SurrBsStr` produces length `7`).
-- Current `njavac` status: implemented in `crates/njavac-compiler/src/lexer.rs` across full JLS 25 §3.3 pre-lex Unicode escape translation (resetting raw backslash parity unconditionally after decoded escapes, including high surrogates), verified by compiler tests and the live `-Xverify:all` `JlsFirstUnicodeSurrogateBackslash` boundary check. Text blocks go through the same pass.
+- Required `njavac` behavior: count the backslashes after an escape for a high surrogate like those after any other one (so `SurrBsStr` produces length `7`).
+- Current `njavac` status: implemented in `crates/njavac-compiler/src/lexer.rs` across full JLS 25 §3.3 pre-lex Unicode escape translation (a backslash after any escape, also one for a high surrogate, can begin an escape, and a backslash from an escape counts for the later ones), verified by compiler tests and the live `-Xverify:all` `JlsFirstUnicodeSurrogateBackslash` boundary check. Text blocks go through the same pass.
 
 #### BMP Ignorable Characters Accepted Inside and After Keywords, Literals, `var`, `_`, and Contextual Keywords While Rejecting `i\u200Bf` (JLS 25 §3.8, §3.9)
 

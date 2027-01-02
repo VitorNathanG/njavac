@@ -15,6 +15,8 @@ public class UnicodeAndUtf16Strings {
         char escCharTab = '\u005ct';
         String escQuote = "\u005c"";
         String escSlash = "\u005c\u005c";
+        String escThenThreeU = "\u005c\\\u0041";
+        String escThenTwoU = "\u005c\\u0041";
         String twoBackslashesU = "\\u0041";
         String threeBackslashesU = "\\\u0041";
         String fourBackslashesU = "\\\\u0041";
@@ -23,6 +25,8 @@ public class UnicodeAndUtf16Strings {
         System.out.println((int) escCharTab);
         System.out.println(escQuote);
         System.out.println(escSlash);
+        System.out.println(escThenThreeU);
+        System.out.println(escThenTwoU);
         System.out.println(twoBackslashesU);
         System.out.println(threeBackslashesU);
         System.out.println(fourBackslashesU);

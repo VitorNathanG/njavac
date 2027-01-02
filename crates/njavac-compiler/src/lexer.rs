@@ -82,12 +82,16 @@ fn translate_unicode(source: &str) -> CompileResult<SourceBuf<'_>> {
     let mut lines = Vec::with_capacity(bytes.len() + 1);
 
     let mut i = 0usize;
-    let mut raw_backslashes = 0usize;
+    // The backslashes at the end of the result so far, also those from escapes, and whether its
+    // last character comes from an escape.
+    let mut backslashes = 0usize;
+    let mut follows_escape = false;
     let mut raw_line = 1u32;
 
     while i < bytes.len() {
         let b = bytes[i];
-        if b == b'\\' && raw_backslashes.is_multiple_of(2) && bytes.get(i + 1) == Some(&b'u') {
+        let is_eligible = follows_escape || backslashes.is_multiple_of(2);
+        if b == b'\\' && is_eligible && bytes.get(i + 1) == Some(&b'u') {
             let esc_start = i;
             i += 2; // consume `\` and first `u`
             while bytes.get(i) == Some(&b'u') {
@@ -118,15 +122,22 @@ fn translate_unicode(source: &str) -> CompileResult<SourceBuf<'_>> {
             units.push(val);
             starts.push(esc_start);
             lines.push(raw_line);
-            raw_backslashes = 0;
+            backslashes = if val == u16::from(b'\\') {
+                backslashes + 1
+            } else {
+                0
+            };
+            follows_escape = true;
         } else if b == b'\\' {
             units.push(u16::from(b'\\'));
             starts.push(i);
             lines.push(raw_line);
-            raw_backslashes += 1;
+            backslashes += 1;
+            follows_escape = false;
             i += 1;
         } else {
-            raw_backslashes = 0;
+            backslashes = 0;
+            follows_escape = false;
             let ch = source[i..].chars().next().expect("valid UTF-8 char");
             let ch_len = ch.len_utf8();
             let mut utf16 = [0u16; 2];
@@ -622,6 +633,25 @@ mod tests {
             assert_eq!(error.message, format!("unexpected character: {shown}"));
             let place = Span::new(before.len(), before.len() + found.len());
             assert_eq!(error.span, place, "{source:?}");
+        }
+    }
+
+    #[test]
+    fn a_backslash_from_an_escape_counts_for_the_next_one() {
+        for (source, expected) in [
+            // The last backslash follows three others.
+            (r#""\u005c\\\u006e""#, r"\\u006e"),
+            (r#""\u005c\u005c\\u006e""#, r"\\u006e"),
+            // It follows two or four others, or an escape.
+            (r#""\u005c\\u002f""#, r"\/"),
+            (r#""\u005c\\\\u006e""#, r"\\n"),
+            (r#""\\\u005c\u006e""#, "\\\n"),
+            // An escape for another character ends the row.
+            (r#""\u005c\u006e\\u006e""#, "\n\\u006e"),
+        ] {
+            let tokens = lex(source).expect(source);
+            let literal = TokenKind::StringLit(JavaString::from(expected));
+            assert_eq!(tokens[0].kind, literal, "{source}");
         }
     }
 
