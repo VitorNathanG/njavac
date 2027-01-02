@@ -2,7 +2,7 @@ use super::is_primitive_type;
 use crate::lexer::{ContextualKeyword, Token, TokenKind};
 
 /// Cursor that reads types without a syntax tree, in one pass, to tell a declaration, a pattern
-/// or a cast from an expression, and the creation of an array from that of an object.
+/// or a cast from an expression.
 pub(super) struct TypeLookahead<'a> {
     tokens: &'a [Token],
     pos: usize,
@@ -196,15 +196,6 @@ impl<'a> TypeLookahead<'a> {
             }
             self.bump();
         }
-    }
-
-    /// Match a class or interface type and the `[` after it, which can have annotations.
-    pub(super) fn match_element_of_array(&mut self) -> bool {
-        if self.match_class_type().is_none() {
-            return false;
-        }
-        self.skip_annotations();
-        matches!(self.peek(), Some(TokenKind::LBracket))
     }
 
     fn match_type_arguments(&mut self) -> bool {

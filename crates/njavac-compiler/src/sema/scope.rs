@@ -862,7 +862,7 @@ impl<'a> Scope<'a> {
 
     /// The type that `ty`, which is no direct supertype of a class declaration, denotes: a raw type
     /// if it has no type arguments and the class is generic or an inner class of a raw type (JLS 25
-    /// §4.8). The span is that of the whole type.
+    /// §4.8). Errors of the type itself are reported at `span`.
     pub(super) fn resolve_class_type(
         self,
         ty: &ClassTypeSyntax,

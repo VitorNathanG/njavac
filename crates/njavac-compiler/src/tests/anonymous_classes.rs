@@ -405,8 +405,8 @@ fn declarations_are_checked() {
             ),
             (
                 UnsupportedSyntax,
-                "parameterized type is unsupported",
-                &["class A { Object f = new ¦Comparable<A>() {}; }"],
+                "an anonymous class whose supertype has type arguments is unsupported",
+                &["class A { Object f = new ¦Object<?>() {}; }"],
             ),
             (
                 ParseError,

@@ -131,10 +131,8 @@ fn errors_in_type_arguments_have_a_position() {
             UNSUPPORTED,
             "Object x = this.new ¦In<Q>();",
         ),
-        (UnsupportedSyntax, UNSUPPORTED, "Object x = new ¦L<Q>();"),
         (UnsupportedSyntax, UNSUPPORTED, "Object x = new ¦L<>();"),
-        (UnsupportedSyntax, UNSUPPORTED, "Object x = new ¦L<>[1];"),
-        (UnsupportedSyntax, BEFORE_DOT, "Object x = new L<Q>¦.In[1];"),
+        (UnsupportedSyntax, BEFORE_DOT, "Object x = new L<Q>¦.In();"),
         (
             UnsupportedSyntax,
             UNSUPPORTED,

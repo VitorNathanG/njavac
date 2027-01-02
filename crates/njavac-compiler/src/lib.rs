@@ -203,6 +203,7 @@ mod tests {
     mod classes;
     mod concat;
     mod constant_fields;
+    mod created_types;
     mod declared_arguments;
     mod definite_assignment;
     mod desugar;

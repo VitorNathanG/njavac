@@ -61,8 +61,8 @@ impl QualifiedName {
 #[derive(Clone, Debug)]
 pub struct ClassTypeSyntax {
     pub name: QualifiedName,
-    /// The type arguments after the last identifier. Only the types of fields, parameters, results
-    /// and local variables, and the type arguments in them, can have some.
+    /// The type arguments after the last identifier. The types of fields, parameters, results,
+    /// local variables, and created objects and arrays, and the types inside them, can have some.
     pub arguments: Vec<TypeArgumentSyntax>,
 }
 

@@ -866,12 +866,18 @@ impl Parser {
         Ok(ty)
     }
 
-    /// Parse the type after `new`. Only the element type of an array can have type arguments.
+    /// Parse the type after `new`.
     fn created_type(&mut self) -> CompileResult<TypeBase> {
-        if TypeLookahead::new(&self.tokens, self.pos).match_element_of_array() {
-            return self.class_type_with_arguments().map(TypeBase::Class);
+        if is_primitive_type(self.peek()) {
+            return Ok(TypeBase::Primitive(self.primitive_type()?));
         }
-        self.parse_type_base()
+        let start = self.span();
+        let name = self.class_type_name()?;
+        if matches!(self.peek_kind(1), TokenKind::Gt) {
+            self.refuse_type_arguments(start)?;
+        }
+        let arguments = self.type_arguments()?;
+        Ok(TypeBase::Class(ClassTypeSyntax { name, arguments }))
     }
 
     /// Parse a primitive keyword or a class type.
@@ -905,6 +911,12 @@ impl Parser {
 
     fn class_type_with_arguments(&mut self) -> CompileResult<ClassTypeSyntax> {
         let name = self.class_type_name()?;
+        let arguments = self.type_arguments()?;
+        Ok(ClassTypeSyntax { name, arguments })
+    }
+
+    /// Parse the type arguments after the name of a class, if there are any.
+    fn type_arguments(&mut self) -> CompileResult<Vec<TypeArgumentSyntax>> {
         let mut arguments = Vec::new();
         if matches!(self.peek(), TokenKind::Lt) {
             self.bump();
@@ -923,7 +935,7 @@ impl Parser {
                 ));
             }
         }
-        Ok(ClassTypeSyntax { name, arguments })
+        Ok(arguments)
     }
 
     fn type_argument(&mut self) -> CompileResult<TypeArgumentSyntax> {

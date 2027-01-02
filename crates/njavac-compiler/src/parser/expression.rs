@@ -443,6 +443,12 @@ impl Parser {
     ) -> CompileResult<ExprId> {
         let args = self.arguments()?;
         let body = match self.peek() {
+            TokenKind::LBrace if !class.arguments.is_empty() => {
+                return Err(Diagnostic::unsupported_syntax(
+                    class.span(),
+                    "an anonymous class whose supertype has type arguments is unsupported",
+                ));
+            }
             TokenKind::LBrace => Some(self.anonymous_class(&class, qualifier.is_some())?),
             _ => None,
         };
@@ -502,8 +508,9 @@ impl Parser {
         Ok(args)
     }
 
-    // creation -> 'new' class_type arguments | array_creation
-    // array_creation -> 'new' type ( ('[' expression ']')+ ('[' ']')* | ('[' ']')+ array_initializer )
+    // creation -> 'new' created_type arguments [class_body] | array_creation
+    // array_creation -> 'new' created_type
+    //     ( ('[' expression ']')+ ('[' ']')* | ('[' ']')+ array_initializer )
     // Kept apart from `primary` so other operands do not pay for its frame.
     #[inline(never)]
     fn creation(&mut self, anchor: Anchor) -> CompileResult<ExprId> {

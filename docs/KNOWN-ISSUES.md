@@ -189,7 +189,7 @@ Mitigation: every case is refused before class-file emission. Revisit when addin
 
 ## Array types above 255 dimensions and calls above 255 slots refused where no class file names them
 
-Affected scope and observable limit: a local declaration or array creation whose type has more than 255 dimensions returns `NJC0001` even in code the reference compiler does not emit, for example inside `if (false)`, after `if (true) return;`, in an unselected constant `?:` arm, or in an operand skipped by `false &&`. The reference compiler accepts those programs, because no class-file descriptor is written. The same holds for a call of a signature polymorphic method with more than 255 parameter slots, and for a type argument with more than 255 dimensions in the type of a local variable, which needs no descriptor (JVMS 25 §4.3.2). For the type argument of a field, parameter or result, which a `Signature` attribute would name, the refusal follows [Known `javac` Bugs](JAVAC-BUGS.md).
+Affected scope and observable limit: a local declaration or array creation whose type has more than 255 dimensions returns `NJC0001` even in code the reference compiler does not emit, for example inside `if (false)`, after `if (true) return;`, in an unselected constant `?:` arm, or in an operand skipped by `false &&`. The reference compiler accepts those programs, because no class-file descriptor is written. The same holds for a call of a signature polymorphic method with more than 255 parameter slots, and for a type argument with more than 255 dimensions in the type of a local variable or of a created object or array, which needs no descriptor (JVMS 25 §4.3.2). For the type argument of a field, parameter or result, which a `Signature` attribute would name, the refusal follows [Known `javac` Bugs](JAVAC-BUGS.md).
 
 Evidence: executed differential reproducers for the listed positions; `resolve_type` in `crates/njavac-compiler/src/sema.rs` checks the limit when it resolves a type. Impact 5: avoidable structured refusal. Frequency 1 (estimate over supported compilations): requires more than 255 bracket pairs, or a call with more than 255 parameter slots, in dead code or a type argument.
 
@@ -376,7 +376,7 @@ Mitigation: programs without unchecked casts and unchecked conversions are not a
 Affected scope and observable limit: if `Sub` extends `Outer<String>`, the name `Sub.Inner` of an inner class of `Outer<T>` is the type `Outer<String>.Inner` (JLS 25 §4.8, §8.5). The compiler does not give the name of a member class the type arguments of the class around it, so these valid programs return `NJS1001`:
 
 - Each use of such a name as a type, also as `Inner` in a subclass of `Sub` or after `import p.Sub.*;`, even beside `import p.Outer.*;`, and before a dot, as in `Sub.Inner.make()` (Impact 4, Frequency 1). `Outer.Inner` names the raw type instead, unless only `Sub` is accessible.
-- `new Inner()` in a subclass of `Sub` (Impact 4, Frequency 1).
+- `new Inner()`, and `new Inner<Integer>()` for an `Inner<S>`, in a subclass of `Sub` (Impact 4, Frequency 1).
 - A name with type arguments for an inner class of a generic class, as `Sub.Inner<Integer>` with `class Inner<S>` (`corpus/unsupported/InnerClassThroughSubclass`; Impact 4, Frequency 1). `Outer<String>.Inner` returns `NJP1001`.
 
 An invalid program is accepted (Impact 2, Frequency 1): a name such as `Sub.Inner.Nested` in `extends` or `implements`, where `Nested` is a `static` class or an interface. A type with type arguments cannot stand before it (§4.5.2, §6.5.5.2).
@@ -603,7 +603,7 @@ Mitigation: apart from the refusals named here, valid programs are not affected.
 
 ## Types with two parameterizations of one class in a capture
 
-Affected scope and observable limit: for a field, parameter, result or local variable whose type has an argument `? extends B`, the capture (JLS 25 §5.1.10) has a type variable with two bounds, `B` and the declared bound. If both have a generic supertype in common with different type arguments, §4.4 can be read as an error, while §4.9 and §5.1.10 name none (see [Known `javac` Bugs](JAVAC-BUGS.md)).
+Affected scope and observable limit: for a field, parameter, result, local variable, or created object or array whose type has an argument `? extends B`, the capture (JLS 25 §5.1.10) has a type variable with two bounds, `B` and the declared bound. If both have a generic supertype in common with different type arguments, §4.4 can be read as an error, while §4.9 and §5.1.10 name none (see [Known `javac` Bugs](JAVAC-BUGS.md)).
 
 - Such a type returns `NJS1001`, as `Rows<?, ? extends List<String>>` with `class Rows<A, B extends List<A>>` (`corpus/unsupported/WildcardWithTwoParameterizations`), which the reference compiler accepts, and `Pair<?, ? extends Supplier<String>>` with `class Pair<A, B extends Supplier<A>>` (execution; Impact 4, Frequency 2).
 - It is accepted if `B` itself satisfies the declared bound in its place, or if the declared bound is a subtype of `B`. The reference compiler refuses four of the compared types of this kind, such as `Rec<? extends RL>` with `class Rec<T extends Comparable<List<T>>>` and `class RL implements Comparable<List<RL>>`, and `Sup<?, ? extends Comparator<Object>>` with `class Sup<A, B extends Comparator<? super A>>` (execution; Impact 2, Frequency 1).

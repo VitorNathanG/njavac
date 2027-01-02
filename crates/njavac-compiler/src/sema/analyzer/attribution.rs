@@ -1,6 +1,7 @@
 use crate::ast::{
     BinOp, CmpOp, ExprArena, ExprId, ExprKind, LogOp, Name, NewArrayExpr, NewArrayKind,
-    NewObjectExpr, QualifiedName, ReturnTypeSyntax, TypeSyntax, UnaryOp,
+    NewObjectExpr, QualifiedName, ReturnTypeSyntax, TypeArgumentKind, TypeArgumentSyntax,
+    TypeSyntax, UnaryOp,
 };
 use crate::primitive::PrimitiveType;
 use crate::source_type::{
@@ -3171,6 +3172,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 (Some(ty), created)
             }
             None => {
+                refuse_wildcards(&class.arguments)?;
                 let created = self.scope.resolve_class_type(class, class.span())?;
                 (None, created)
             }
@@ -4911,4 +4913,18 @@ fn require_instantiable(
         return Err(Diagnostic::semantic(name.span, message).into());
     }
     Ok(())
+}
+
+/// Refuse a wildcard among the type arguments of a created class (JLS 25 §15.9).
+/// Outside `validate_new_object`, whose stack frame repeats for nested creations.
+#[inline(never)]
+fn refuse_wildcards(arguments: &[TypeArgumentSyntax]) -> SemaResult<()> {
+    let wildcard = |it: &&TypeArgumentSyntax| !matches!(it.kind, TypeArgumentKind::Type(_));
+    match arguments.iter().find(wildcard) {
+        Some(it) => {
+            let message = "a created object cannot have a wildcard as a type argument";
+            Err(Diagnostic::semantic(it.span, message).into())
+        }
+        None => Ok(()),
+    }
 }
