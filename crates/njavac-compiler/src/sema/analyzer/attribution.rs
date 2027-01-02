@@ -1010,7 +1010,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         exprs: &ExprArena,
     ) -> SemaResult<bool> {
         let Some(found) = self.convert(source, target, Context::Cast, expr, exprs)? else {
-            return Err(self.incompatible(source, target, exprs.span(expr)).into());
+            let error = self.incompatible(source, target, exprs.span(expr));
+            return Err(self.with_cause(error, source, target)?.into());
         };
         if found.step.is_some_and(UseConversion::begins_with_cast) {
             self.take(expr, Type::object(), exprs)?;
@@ -3512,7 +3513,18 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         target: SourceType,
         span: Span,
     ) -> Result<Diagnostic, LibraryError> {
-        let mut error = self.not_assignable(source, target, span);
+        let error = self.not_assignable(source, target, span);
+        self.with_cause(error, source, target)
+    }
+
+    /// `error`, for a value of the type `source` that does not convert to `target`. It names the
+    /// type arguments if the class of the value is that of the target or a subclass.
+    fn with_cause(
+        &self,
+        mut error: Diagnostic,
+        source: SourceType,
+        target: SourceType,
+    ) -> Result<Diagnostic, LibraryError> {
         if target.has_arguments() {
             let value = match source.as_primitive() {
                 Some(primitive) => SourceType::erased(self.wrapper(primitive)?),
@@ -4540,7 +4552,7 @@ impl ResultUse {
         match self {
             _ if result != SourceType::object() => result,
             ResultUse::Discarded => SourceType::Void,
-            ResultUse::Cast(target) => target,
+            ResultUse::Cast(target) => target.with_arguments(TypeArguments::None),
             ResultUse::Value => result,
         }
     }

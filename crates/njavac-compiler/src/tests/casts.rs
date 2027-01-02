@@ -229,6 +229,7 @@ fn a_name_in_parentheses_is_a_type_only_before_an_operand() {
         "Object x = (Object[]) o;",
         "boolean x = !(boolean) !b;",
         "Object x = (Object) (Object) o;",
+        "Object x = (Comparable<Comparable<?>>[]) o;",
     ] {
         let source =
             format!("class C {{ void f(int i, int[] a, boolean b, Object o) {{ {body} }} }}");
@@ -255,10 +256,7 @@ fn a_name_in_parentheses_is_a_type_only_before_an_operand() {
         (
             UnsupportedSyntax,
             "parameterized type is unsupported",
-            &[
-                "Object x = (¦Comparable<String>) o;",
-                "boolean x = o instanceof ¦Comparable<?>;",
-            ],
+            &["boolean x = o instanceof ¦Comparable<?>;"],
         ),
         (
             UnsupportedSyntax,

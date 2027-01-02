@@ -156,7 +156,7 @@ impl Parser {
     // Kept apart from `cast`, whose frame repeats for nested casts.
     #[inline(never)]
     fn reference_cast_type(&mut self) -> CompileResult<Box<TypeSyntax>> {
-        let ty = self.parse_type_syntax()?;
+        let ty = self.type_with_arguments()?;
         self.expect(&TokenKind::RParen)?;
         Ok(Box::new(ty))
     }

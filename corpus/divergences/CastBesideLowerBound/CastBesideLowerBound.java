@@ -8,5 +8,7 @@ public class CastBesideLowerBound {
         System.out.println((int) Source.aboveNumber());
         // The type arguments of the bound `List<Integer>` are not compared.
         System.out.println((TextLists) Source.lists() != null);
+        // The type argument `Integer` is compared with the upper bound `Object`.
+        System.out.println((Comparable<Integer>) Source.aboveNumber());
     }
 }

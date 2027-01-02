@@ -167,6 +167,7 @@ fn the_context_gives_the_result_type() {
             "Ljava/lang/String;",
         ),
         ("return (int[]) v.get();", "[I"),
+        ("return (Kept<Integer>) v.get();", "Ljava/lang/Kept;"),
         ("n = (int) v.get(); return s;", "I"),
         ("l = (long) (int) (v.get()); return s;", "I"),
         ("c = (boolean) v.get(); return s;", "Z"),
@@ -188,10 +189,12 @@ fn the_context_gives_the_result_type() {
 }
 
 #[test]
-fn the_cast_and_the_statement_write_nothing() {
+fn the_statement_and_a_cast_that_the_result_satisfies_write_nothing() {
     for (body, expected) in [
         ("v.get(); return null;", &[0x2a, 0xb6, 0x01, 0xb0][..]),
         ("return (String) v.get();", &[0x2a, 0xb6, 0xb0]),
+        // The result is the raw type, whose conversion to this one is checked.
+        ("return (Kept<?>) v.get();", &[0x2a, 0xb6, 0xc0, 0xb0]),
     ] {
         let class = &accept(&LIBRARY, &program(body))[0];
         let method = class.methods.iter().find(|it| it.name == "f").unwrap();

@@ -1,14 +1,19 @@
 //! Conversions of values (JLS 25 §5).
 
-use super::relation::{CallTypes, Distinctness, Relation, compare_parameterizations};
+use super::library_member::TypeError;
+use super::relation::{
+    CallTypes, Distinctness, Relation, compare_parameterizations, written_erasures,
+};
 use super::subtyping::{
-    PRIMITIVE_TYPES, boxed_value, is_castable, is_comparable_by_class, is_reference_subtype,
+    PRIMITIVE_TYPES, boxed_value, is_castable, is_comparable_by_class, is_reference_subtype, parts,
     unboxed_type,
 };
 use super::{Conversion, PrimitiveConstant, UseConversion, primitive_widens_to};
 use crate::library::LibraryError;
 use crate::primitive::PrimitiveType;
-use crate::source_type::{Capture, Certain, SourceType, TypeArguments, Unknown, UpperType};
+use crate::source_type::{
+    Capture, Certain, SourceType, TypeArguments, Unknown, UpperType, any_holds,
+};
 use crate::types::{ClassTable, Type};
 use std::iter;
 
@@ -32,8 +37,8 @@ pub(super) enum Context<'a, 'c, 'l> {
     /// An argument of a call in a phase of the selection of the method (§5.3), or an assignment to
     /// a type variable, as in the loose phase.
     Invocation(&'a CallTypes<'c, 'l>, Phase),
-    /// A cast (§5.5). Type arguments are compared on a path through a lower bound, and if the cast
-    /// narrows.
+    /// A cast (§5.5). Type arguments are compared on a path through a lower bound, if the cast
+    /// narrows, and if the target has some.
     Cast,
 }
 
@@ -267,7 +272,13 @@ fn boxing(
             return Ok(boxed(source, wrapper, call.relation(own, target)?));
         }
         // A cast permits no narrowing after boxing.
-        Context::Cast => return Ok(boxed(source, wrapper, by_class(target)?)),
+        Context::Cast => {
+            let mut relation = by_class(target)?;
+            if relation == Relation::SUBTYPE {
+                relation = relation_of_arguments(classes, own, target, Holder::None)?;
+            }
+            return Ok(boxed(source, wrapper, relation));
+        }
         Context::Assignment(constant, holder) => (constant, holder),
     };
     if by_class(target)? == Relation::SUBTYPE {
@@ -463,12 +474,56 @@ fn of_reference(
         let found = relation_of_arguments(classes, source, target, holder)?;
         return Ok(Converted::without_step(found));
     }
+    if target.arguments() != TypeArguments::None {
+        return cast_to_arguments(classes, source, target);
+    }
     Ok(Converted::without_step(found))
 }
 
+/// The cast of a reference of the type `source` to a supertype of its class with the type arguments
+/// of `target` (JLS 25 §5.5). It widens, or it narrows from each part of an intersection type if
+/// no type arguments are provably distinct (§5.1.6.1).
+#[inline(never)]
+fn cast_to_arguments(
+    classes: &ClassTable<'_>,
+    source: SourceType,
+    target: SourceType,
+) -> Result<Converted, LibraryError> {
+    let types = Holder::None.types(classes, iter::once(source));
+    let is_subtype = types.relation(source, target)?.is_subtype();
+    if is_subtype == Ok(true) {
+        return Ok(Converted::without_step(Relation::SUBTYPE));
+    }
+    let to = UpperType::of_target(target);
+    let mut narrows = permits_cast(classes, source, to)?;
+    for part in parts(classes, classes.upper(source)).unwrap_or_default() {
+        if !is_castable(classes, part, to)? {
+            narrows = Ok(false);
+        }
+    }
+    // An unchecked conversion to a supertype of the erasure needs no test (§5.1.6.2, §5.1.6.3).
+    let mut is_tested = target.is_array() || classes.types().is_reifiable(target);
+    if !is_tested && let Some((capture, position)) = classes.types().captured_variable(source) {
+        // The erasure is that of the leftmost bound (§4.6).
+        match written_erasures(classes, &capture, position) {
+            Ok(bounds) => is_tested = !is_reference_subtype(classes, bounds[0], to)?,
+            Err(TypeError::Library(error)) => return Err(error),
+            Err(TypeError::NoType(_)) if narrows == Ok(true) => {
+                narrows = Err(Unknown::TypeArguments);
+            }
+            Err(TypeError::NoType(_)) => {}
+        }
+    }
+    Ok(Converted {
+        relation: Relation::of_subtype(any_holds([is_subtype, narrows])),
+        step: is_tested.then(|| UseConversion::Cast(target.erasure(classes))),
+    })
+}
+
 /// `Relation::NO` if the type arguments prevent an assignment of a reference or `null` to a
-/// variable of `holder` that the classes permit (JLS 25 §5.2), and otherwise `Relation::SUBTYPE`,
-/// also if that is not known. Only an error depends on it.
+/// variable of `holder` (JLS 25 §5.2), or the cast of a boxed value (§5.5), that the classes
+/// permit, and otherwise `Relation::SUBTYPE`, also if that is not known. Only an error depends on
+/// it.
 #[inline]
 fn relation_of_arguments(
     classes: &ClassTable<'_>,
@@ -482,7 +537,7 @@ fn relation_of_arguments(
     compare_assigned(classes, source, target, holder)
 }
 
-/// `relation_of_arguments` for a variable whose type has type arguments.
+/// `relation_of_arguments` for a target that has type arguments.
 #[inline(never)]
 fn compare_assigned(
     classes: &ClassTable<'_>,

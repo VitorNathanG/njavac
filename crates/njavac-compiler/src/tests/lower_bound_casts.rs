@@ -54,6 +54,12 @@ const CLASSES: &str = "
     class Holds = <T:{O}>{O}
       field v {O} = TT;
     class Nums : Holds = <T:{N}>LHolds<TT;>;
+    interface Gen = <T:{O}>{O}
+    class Gens : Holds = <T::LGen;>LHolds<TT;>;
+    class RunsGen : Holds = <T::LRuns;:LGen;>LHolds<TT;>;
+    class GenRuns : Holds = <T::LGen;:LRuns;>LHolds<TT;>;
+    class ThroughVariable : Holds = <A::LGen;T:TA;>LHolds<TT;>;
+    class ObjectGen : Holds = <T:{O}:LGen;>LHolds<TT;>;
     class Lib : Gone
     interface Tag
     interface Low : - Tag
@@ -94,6 +100,11 @@ const CLASSES: &str = "
       gone()LValue; = ()LValue<-LGone;>;
       field integers LNums; = LNums<-{I}>;
       lib()LLib;
+      field gens LGens; = LGens<-{S}>;
+      field runsGen LRunsGen; = LRunsGen<-{S}>;
+      field genRuns LGenRuns; = LGenRuns<-{S}>;
+      field throughVariable LThroughVariable; = LThroughVariable<*-{S}>;
+      field objectGen LObjectGen; = LObjectGen<-{S}>;
       field libs LNums; = LNums<-LLib;>;
       field outer LOuter; = LOuter<-{O}>;
       step()LStep; = ()LStep<*{S}>;
@@ -158,6 +169,14 @@ fn a_cast_to_a_type_above_a_lower_bound_checks_only_what_a_use_needs() {
         ("o = (Runs) u.late().last();", vec![]),
         // Another cast to a supertype checks nothing either.
         ("o = (java.io.Serializable) (Number) u.num();", vec![]),
+        // An unchecked conversion checks nothing, and a checked one does (§5.1.6.3).
+        ("o = (Gen<String>) u.gens.v;", vec![]),
+        ("o = (Gen<?>) u.gens.v;", vec!["checkcast Gen"]),
+        // The erasure of the operand is that of the leftmost bound.
+        ("o = (Gen<String>) u.genRuns.v;", vec![]),
+        ("o = (Gen<String>) u.throughVariable.v;", vec![]),
+        ("o = (Gen<String>) u.runsGen.v;", vec!["checkcast Gen"]),
+        ("o = (Gen<String>) u.objectGen.v;", vec!["checkcast Gen"]),
         // These uses take each object. The store to an array checks it itself.
         ("Number[] a = { b ? (Number) u.num() : n };", vec![]),
         ("u.many((Number) u.num());", vec![]),

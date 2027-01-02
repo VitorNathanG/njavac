@@ -62,7 +62,8 @@ impl QualifiedName {
 pub struct ClassTypeSyntax {
     pub name: QualifiedName,
     /// The type arguments after the last identifier. The types of fields, parameters, results,
-    /// local variables, and created objects and arrays, and the types inside them, can have some.
+    /// local variables, created objects and arrays, and casts, and the types inside them, can have
+    /// some.
     pub arguments: Vec<TypeArgumentSyntax>,
 }
 

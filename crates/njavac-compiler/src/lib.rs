@@ -240,6 +240,7 @@ mod tests {
     mod numbers;
     mod objects;
     mod packages;
+    mod parameterized_casts;
     mod parameterized_locals;
     mod parameterized_members;
     mod parameters;
