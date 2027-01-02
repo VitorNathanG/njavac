@@ -206,6 +206,9 @@ fn a_value_throws_what_its_type_arguments_give() {
         // An unchecked conversion of an argument keeps the class, which has no type arguments.
         ("v.run().take(raw)", "", None),
         ("v.io().take(raw)", io, None),
+        // It erases a thrown type variable.
+        ("v.any().take(raw)", io_and_all, None),
+        ("v.any().take(v.run())", io_and_all, Some(NEVER_THROWN)),
         // It erases the type of a call, so that the value is raw.
         ("v.made(raw).m()", "", Some(UNREPORTED)),
         ("v.made(v.run()).m()", "", None),
@@ -225,6 +228,11 @@ fn a_value_throws_what_its_type_arguments_give() {
 #[test]
 fn an_exception_that_is_not_known_is_no_language_error() {
     let (_root, library) = library();
+    // It is open whether the argument needs an unchecked conversion, which erases the type.
+    let open = "class X { void f(boolean c, V v, A[] raws) { \
+                try { v.any().take((c ? raws : v.runs())[0]); } \
+                catch (java.io.IOException e) { } catch (Exception e) { } } }";
+    assert_eq!(refusal(&library, open).0, UnsupportedSemantic);
     let thrown = "an exception of an unknown type thrown by method `m` is unsupported";
     let rethrown = "an exception of an unknown type thrown by `throw` is unsupported";
     let caught = "a `catch` clause for `IOException` is unsupported here, because a thrown type is \

@@ -121,6 +121,22 @@ impl Thrown {
         }
     }
 
+    /// The exception of a call in which an argument needs an unchecked conversion, or can need one.
+    /// The conversion erases its type (JLS 25 §15.12.2.6).
+    pub(super) fn of_unchecked_call(self, needs_conversion: Certain) -> Self {
+        match self.knowledge {
+            Knowledge::Exact(ty) if ty.is_of_type_variable() => match needs_conversion {
+                Ok(true) => Self::exact(self.class),
+                Ok(false) => self,
+                Err(_) => Self {
+                    knowledge: Knowledge::AtMost,
+                    ..self
+                },
+            },
+            _ => self,
+        }
+    }
+
     /// The exception after a handler for a subclass, which can be the only one that is thrown if
     /// the type is not known.
     pub(super) fn after_subclass(self) -> Self {

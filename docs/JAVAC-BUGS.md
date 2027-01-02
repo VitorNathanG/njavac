@@ -1015,7 +1015,8 @@ public class UncheckedKeepsResult {
 ```
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and `java -Xverify:all UncheckedKeepsResult` prints `String`. With the parameter `List<String>`, it prints `Object`, as §15.12.2.6 requires.
-- Required `njavac` behavior: the call has the type `List`, and the program prints `Object`.
+- Same cause for a thrown type, observed with library classes: for `class A<E extends Exception>` with `void w(List<?> l) throws E`, the call `any.w(raw)` on an `A<?>` throws the erasure `Exception`, so that `catch (IOException e)` before `catch (Exception e)` is valid. `javac` refuses the clause, and accepts it for the parameter `List<String>`.
+- Required `njavac` behavior: the call has the type `List`, and the program prints `Object`. The `catch` clause is accepted.
 - Current `njavac` status: implemented for methods of class files, and verified by compiler tests with classes from class files.
 
 #### `? super X` Taken as the Type `X` (JLS 25 §4.5.1, §4.10.2)

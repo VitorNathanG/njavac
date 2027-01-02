@@ -3024,7 +3024,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         receiver: ClassUse,
         callee: Callee<'_>,
     ) -> SemaResult<()> {
+        let needs_conversion = chosen.conversion.is_subtype().map(|it| !it);
         for exception in chosen.exceptions(self.class.classes, receiver)? {
+            let exception = exception.of_unchecked_call(needs_conversion);
             let thrower = || Thrower::Call(callee.to_string());
             self.record_throw(exception, callee.name.span, thrower)?;
         }

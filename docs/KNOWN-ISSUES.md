@@ -348,6 +348,7 @@ Affected scope and observable limit: for `class A<X extends Exception> { void m(
 - a value with a wildcard whose bounds give no type for a value, as described [below](#values-whose-type-is-a-type-variable-of-a-capture);
 - a value that can have a raw type, and one whose type arguments are not known, such as a `?:` over `A<RuntimeException>` and a subclass of it;
 - a constructor of an inner class that throws a type parameter of the enclosing class, and a method of the object that `new In()` or `e.new In()` creates for an inner class `In` if it throws such a type parameter, or if `In` inherits it from a class such as `A<RuntimeException>`;
+- a call on a value with a wildcard, if it is open whether an argument needs an unchecked conversion, which erases the thrown type (§15.12.2.6), as for an element of a `?:` over an `A[]` and an `A<String>[]` (compiler test; Impact 4, Frequency 1);
 - a member of a class that reaches `A` in two ways whose class files come from different versions;
 - a call with an unchecked argument on a value whose wildcard has a wider bound than `X`, as an `A<? extends Throwable>`. The erasure of the type variable is that of its leftmost bound (§4.6, §5.1.10), so the call throws `Throwable`, but it counts as throwing `Exception`, also in the reference compiler (Impact 2, Frequency 1);
 - a method of a class with a type parameter of its own, as in `<E extends X> void m() throws E`. A class that inherits it from `A<RuntimeException>` for a method of an interface without a `throws` clause is refused (§8.4.8.3).
