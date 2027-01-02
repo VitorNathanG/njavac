@@ -491,8 +491,10 @@ fn is_preferred(own: &str, other: &str, call: &str) -> bool {
             "{TYPES}
              interface First
                abstract r(){own_erased} = (){own}
+               abstract r({{O}}){own_erased} = ({{O}}){own}
              interface Second
                abstract r(){other_erased} = (){other}
+               abstract r({{O}}){other_erased} = ({{O}}){other}
              interface Both : - First Second = <U:{{N}}>{{O}}LFirst;LSecond;
              class Use
                any()LBoth; = ()LBoth<*>;
@@ -504,8 +506,9 @@ fn is_preferred(own: &str, other: &str, call: &str) -> bool {
         format!("class X {{ void two(Object a, Object b) {{}} void f(Use u) {{ {call}; }} }}");
     if compile(&library, &[&source]).is_ok() {
         let found = references(&library, &source);
-        let expected = format!("interface Both.r:(){own_erased}");
-        assert!(found.contains(&expected), "{own} for {other}: {found:?}");
+        let is_call =
+            |it: &String| it.starts_with("interface Both.r:(") && it.ends_with(&own_erased);
+        assert!(found.iter().any(is_call), "{own} for {other}: {found:?}");
         return true;
     }
     let (code, message) = refusal(&library, &source);
@@ -556,11 +559,12 @@ fn a_raw_result_can_convert_to_a_type_below_a_lower_bound() {
     for (own, call, expected) in [
         (raw, "u.above().r()", true),
         (raw, "u.any().r()", false),
-        // The bound counts from its capture on.
-        (raw, "two(u.above(), u.any().r())", true),
+        // The bound counts only inside the call.
+        (raw, "two(u.above(), u.any().r())", false),
         (raw, "two(u.any().r(), u.above())", false),
+        (raw, "u.any().r(u.above())", true),
         // A class without type parameters does not convert.
-        ("LOfRaw;", "two(u.above(), u.any().r())", false),
+        ("LOfRaw;", "u.any().r(u.above())", false),
     ] {
         assert_eq!(is_preferred(own, other, call), expected, "{own} in {call}");
     }

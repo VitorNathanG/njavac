@@ -8,7 +8,7 @@ use super::subtyping::{
 use super::{Conversion, PrimitiveConstant, UseConversion, primitive_widens_to};
 use crate::library::LibraryError;
 use crate::primitive::PrimitiveType;
-use crate::source_type::{Capture, Certain, Seen, SourceType, TypeArguments, Unknown, UpperType};
+use crate::source_type::{Capture, Certain, SourceType, TypeArguments, Unknown, UpperType};
 use crate::types::{ClassTable, Type};
 use std::iter;
 
@@ -328,9 +328,7 @@ fn unboxing(
         Context::Assignment(_, holder) if source != SourceType::Null => {
             unboxing_by_path(classes, source, target, holder)
         }
-        Context::Cast if source != SourceType::Null => {
-            unboxing_in_cast(classes, source, target, Seen::All)
-        }
+        Context::Cast if source != SourceType::Null => unboxing_in_cast(classes, source, target),
         Context::Assignment(..) | Context::Invocation(..) | Context::Cast => Ok(Converted::NO),
     }
 }
@@ -348,16 +346,15 @@ fn unboxing_by_path(
     })
 }
 
-/// The cast of a reference to a primitive type (JLS 25 §5.5), with the captures that are `seen`. It
-/// widens to a wrapper class that is a supertype, or narrows to that of `target`. A subtype of a
-/// wrapper class does not narrow to another one, because their supertypes
-/// `Comparable` have distinct type arguments (§4.5.1, §5.1.6.1).
+/// The cast of a reference to a primitive type (JLS 25 §5.5). It widens to a wrapper class that is
+/// a supertype, or narrows to that of `target`. A subtype of a wrapper class does not narrow to
+/// another one, because their supertypes `Comparable` have distinct type arguments (§4.5.1,
+/// §5.1.6.1).
 #[inline(never)]
-pub(super) fn unboxing_in_cast(
+fn unboxing_in_cast(
     classes: &ClassTable<'_>,
     source: SourceType,
     target: PrimitiveType,
-    seen: Seen,
 ) -> Result<Converted, LibraryError> {
     let unboxing = |wrapper, value, is_checked| {
         Converted::by(UseConversion::Unboxing {
@@ -371,7 +368,7 @@ pub(super) fn unboxing_in_cast(
     let open = |reason| Converted::without_step(Relation::unknown(reason));
     // Why it is not known whether the class of `target` is a supertype.
     let mut open_target = None;
-    let paths = Holder::None.types(classes, iter::once(source)).seeing(seen);
+    let paths = Holder::None.types(classes, iter::once(source));
     if paths.can_have_path(source) {
         for value in PRIMITIVE_TYPES {
             if !primitive_widens_to(value, target) || own.is_some_and(|it| it.1 == value) {
@@ -446,7 +443,7 @@ fn of_reference(
     let found = erased_relation(classes, source, to)?;
     // No narrowing conversion exists to a supertype (JLS 25 §5.1.6.1), so a path decides first.
     if matches!(context, Context::Cast) && found == Relation::NO {
-        let is_subtype = is_below_by_path(classes, source, target, Seen::All)?;
+        let is_subtype = is_below_by_path(classes, source, target)?;
         if is_subtype != Ok(false) {
             return Ok(Converted::without_step(Relation::of_subtype(is_subtype)));
         }
@@ -583,9 +580,8 @@ pub(super) fn is_below_by_path(
     classes: &ClassTable<'_>,
     source: SourceType,
     target: SourceType,
-    seen: Seen,
 ) -> Result<Certain, LibraryError> {
-    let paths = Holder::None.types(classes, iter::once(source)).seeing(seen);
+    let paths = Holder::None.types(classes, iter::once(source));
     if !paths.can_have_path(source) {
         return Ok(Ok(false));
     }

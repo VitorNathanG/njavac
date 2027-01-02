@@ -30,6 +30,8 @@ const CLASSES: &str = "
     class Items = <T:{N}>{O}
       field all [{O} = [TT;
       field rows [[{O} = [[TT;
+    class OfString = <T:{S}>{O}
+    class Strings : Holds = <T:{S}>LHolds<TT;>;
     class Keep = <E:{O}>{O}
       field kept {O} = TE;
       put({O})V = (TE;)V
@@ -53,9 +55,6 @@ const CLASSES: &str = "
       field v {O} = TT;
     class Nums : Holds = <T:{N}>LHolds<TT;>;
     class Lib : Gone
-    class Close
-      under()LUnder; = ()LUnder<-{O}>;
-    class Under = <T:LClose;>{O}
     interface Tag
     interface Low : - Tag
     class Held : Holds Low = <T::LTag;>LHolds<TT;>;LLow;
@@ -70,7 +69,6 @@ const CLASSES: &str = "
       a(){O} = ()TA;
     class Two = <A:{I}B:Ljava/lang/Short;>{O}
       a(){I} = ()TA;
-    class Wide = <T:Ljava/lang/Long;>{O}
     class Loop = <T::Ljava/lang/Iterable;>{O}
     class Open = <T::Ljava/lang/AutoCloseable;>{O}
     class Table = <T:{O}>{O}
@@ -79,7 +77,6 @@ const CLASSES: &str = "
       duo()LDuo; = ()LDuo<*-TT;>;
     class Use
       table()LTable; = ()LTable<{O}>;
-      wide()LWide; = ()LWide<-{O}>;
       final field open LOpen; = LOpen<-{O}>;
       field texts LNums; = LNums<-{S}>;
       field dual LDual; = LDual<*-{S}>;
@@ -110,6 +107,8 @@ const CLASSES: &str = "
       items()LItems; = ()LItems<-{S}>;
       textNum()LNum; = ()LNum<-{S}>;
       of()LOf; = ()LOf<-{O}>;
+      ofString()LOfString; = ()LOfString<-{O}>;
+      string()LStrings; = ()LStrings<-{S}>;
       marked()LOf; = ()LOf<-LMark;>;
       twin()LKeep; = ()LKeep<LTwin;>;
       subs()LSubs; = ()LSubs<-LMark;>;
@@ -151,6 +150,7 @@ fn a_cast_to_a_type_above_a_lower_bound_checks_only_what_a_use_needs() {
     let number = "checkcast java/lang/Number";
     let integer = "checkcast java/lang/Integer";
     let runs = "checkcast Runs";
+    let string = "checkcast java/lang/String";
     for (code, expected) in [
         ("o = (Number) u.num();", vec![]),
         ("o = (Runs) u.task();", vec![]),
@@ -335,25 +335,30 @@ fn a_cast_to_a_type_above_a_lower_bound_checks_only_what_a_use_needs() {
             "o = (java.io.Serializable) u.integers.v;",
             vec!["checkcast java/io/Serializable"],
         ),
-        // A value with a lower bound comes after the cast. `null` has each type without a path.
+        // A value with a lower bound is outside of the cast.
+        ("Object c = u.num(), a = (Number) o;", vec![number]),
+        ("Object a = (Number) o, c = u.num();", vec![number]),
         (
-            "Object a = (Number) null, c = u.num();",
-            vec!["checkcast java/lang/Number"],
+            "Object c = u.of(), a = (long) o;",
+            vec!["checkcast java/lang/Long"],
         ),
-        // The later value opens a way through the same class.
-        ("Object a = (int) o, c = u.of();", vec![integer]),
+        ("Object c = u.two(), a = (long) u.duo().a();", vec![integer]),
         // The value of an `Integer` does not widen to `char`.
         (
-            "Object c = u.of(), a = (char) o;",
+            "char c = (char) (u.of() == null ? o : null);",
             vec!["checkcast java/lang/Character"],
         ),
         // A value of a wrapper class is unboxed, whatever paths there are.
-        ("Integer i = 1; Object a = (long) i, c = u.two();", vec![]),
-        // A path to `Close` begins only at the capture of the result.
         (
-            "Object a = ((Close) o).under(), c = u.of();",
-            vec!["checkcast Close"],
+            "Integer i = 1; long l = (long) (u.two() == null ? i : null);",
+            vec![],
         ),
+        // A value that has the class of its bound keeps its cast if the capture that leads to the
+        // value from another class is outside of the use.
+        ("o = u.ofString() + (\"\" + u.string().v);", vec![string]),
+        ("o = u.ofString() + \"\" + u.string().v;", vec![]),
+        ("o = u.ofString() + (\"\" + 1) + u.string().v;", vec![]),
+        ("assert u.ofString() == null : u.string().v;", vec![string]),
     ] {
         assert_eq!(checks(&library, code), expected, "{code}");
     }
@@ -455,6 +460,15 @@ fn instanceof_is_true_for_each_object_whose_cast_checks_nothing() {
             "instanceof java/lang/Integer",
         ),
         ("b = u.num() instanceof Runs;", "instanceof Runs"),
+        // A capture outside of the test, and one in an operand of its value.
+        (
+            "Object c = u.of(), a = u.within().next().v instanceof Number;",
+            "instanceof java/lang/Number",
+        ),
+        (
+            "b = (u.of() == null ? u.within().next().v : null) instanceof Number;",
+            "instanceof java/lang/Object",
+        ),
     ] {
         assert_eq!(checks(&library, code), [expected], "{code}");
     }
@@ -499,6 +513,37 @@ fn a_conversion_that_no_lower_bound_permits_is_refused() {
             "int i = (int) u.num();",
             SemanticError,
             "incompatible types",
+        ),
+        // The capture that permits it is outside of the use.
+        (
+            "Object c = u.of(), a = (int) u.num();",
+            SemanticError,
+            "incompatible types",
+        ),
+        (
+            "o = u.textNum() + (\"\" + (n == \"x\"));",
+            SemanticError,
+            "incomparable types",
+        ),
+        (
+            "Number c = u.num().hashCode(), d = o;",
+            SemanticError,
+            "cannot assign",
+        ),
+        (
+            "Number d = o, c = u.num().hashCode();",
+            SemanticError,
+            "cannot assign",
+        ),
+        (
+            "Number[] a = { u.num().hashCode(), o };",
+            SemanticError,
+            "cannot assign",
+        ),
+        (
+            "Number[] a = { o, u.num().hashCode() };",
+            SemanticError,
+            "cannot assign",
         ),
         (
             "b = u.num() instanceof String;",
@@ -570,45 +615,27 @@ fn a_conversion_whose_path_is_not_known_or_not_used_yet_is_unsupported() {
         ("o = (Runs) u.lost();", UnsupportedSemantic, cause),
         ("b = u.lost() instanceof Runs;", UnsupportedSemantic, cause),
         ("b = u.lost() == n;", UnsupportedSemantic, "this comparison"),
-        // The value with the lower bound comes after the use.
-        (
-            "Object a = (Number) o, c = u.num();",
-            UnsupportedSemantic,
-            cause,
-        ),
-        (
-            "b = o instanceof Number & u.num() == null;",
-            UnsupportedSemantic,
-            cause,
-        ),
         // `Integer` and `Short` are supertypes, and no rule gives them an order.
         ("int i = (int) u.two().a();", UnsupportedSemantic, cause),
-        // A value before or after the cast can make `Object` a subtype of `Integer`.
+        // The value in the condition can make `Object` a subtype of `Integer`.
         (
-            "Object a = (long) o, c = u.of();",
+            "long l = (long) (u.of() == null ? o : null);",
             UnsupportedSemantic,
             cause,
         ),
         (
-            "Object c = u.of(), a = (long) o;",
+            "b = (u.of() == null ? o : null) instanceof Number;",
             UnsupportedSemantic,
             cause,
         ),
-        // `Integer` is a supertype, and the later value can add `Short`.
+        // That in the index can make `Object` a subtype of `Number`.
         (
-            "Object a = (long) u.duo().a(), c = u.two();",
+            "Number[] a = { n }; a[u.num().hashCode()] = o;",
             UnsupportedSemantic,
             cause,
         ),
-        // `Integer` is a supertype, and the later value can add the class of the target.
         (
-            "Object a = (long) u.duo().a(), c = u.wide();",
-            UnsupportedSemantic,
-            cause,
-        ),
-        // Without the earlier value, the class of the operand permits no cast.
-        (
-            "Object c = u.of(), a = (int) u.num();",
+            "Number[] a = { n }; a[u.num().hashCode()] = b ? o : n;",
             UnsupportedSemantic,
             cause,
         ),
@@ -621,6 +648,12 @@ fn a_conversion_whose_path_is_not_known_or_not_used_yet_is_unsupported() {
         // The type `String` names no type variable of the value on which it is selected.
         (
             "o = (Number) u.textNum().toString();",
+            UnsupportedSemantic,
+            cause,
+        ),
+        // An equal capture is outside of the cast.
+        (
+            "Object c = u.textNum(), a = (Number) u.textNum().toString();",
             UnsupportedSemantic,
             cause,
         ),

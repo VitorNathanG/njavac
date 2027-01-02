@@ -56,7 +56,7 @@ impl MethodAnalyzer<'_, '_, '_> {
             let group = Group { class, superclass };
             // The checks of the class do not see the captures of the expression around it.
             let types = self.class.classes.types();
-            let around = types.start_statement();
+            let around = types.start_expression();
             let completed = self.class.complete_group(group, self.expr_facts);
             types.end_statement(around);
             lists = completed?;

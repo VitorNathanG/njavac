@@ -258,10 +258,7 @@ fn other_calls_follow_the_ordinary_rules() {
             (
                 UnsupportedSemantic,
                 "a conditional expression that perhaps is an array as the argument of a signature polymorphic method is unsupported",
-                &[
-                    &row("v.set(c ¦? Below.gone() : null);"),
-                    &row("Object o = v.get(c ¦? s : s), p = Below.gone();"),
-                ],
+                &[&row("v.set(c ¦? Below.gone() : null);")],
             ),
             (
                 SemanticError,

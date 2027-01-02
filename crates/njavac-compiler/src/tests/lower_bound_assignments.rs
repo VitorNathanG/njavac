@@ -263,6 +263,8 @@ fn a_value_that_no_lower_bound_makes_assignable_is_refused() {
         "byte b2 = u.of();",
         // The type variable is no array.
         "Number[] a = u.num();",
+        // A capture in the condition is outside of the statement.
+        "if (u.textNum() == null) return \"x\";",
     ] {
         let (code_found, message) = refusal(&library, &in_method(&format!("{code} return n;")));
         assert_eq!(code_found, SemanticError, "{code}: {message}");

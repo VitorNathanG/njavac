@@ -4,8 +4,8 @@ use crate::ast::{
 };
 use crate::primitive::PrimitiveType;
 use crate::source_type::{
-    AnswerPlace, Capture, Certain, ClassId, ClassType, ClassUse, Hidden, IntersectionId,
-    JAVA_LANG_OBJECT, LevelArguments, Seen, SourceArray, SourceType, TypeArgument, TypeArguments,
+    Capture, Certain, ClassId, ClassType, ClassUse, ExpressionStart, Hidden, IntersectionId,
+    JAVA_LANG_OBJECT, LevelArguments, SourceArray, SourceType, TypeArgument, TypeArguments,
     Unknown, UpperType, all_hold, any_holds, known_if,
 };
 use crate::types::{ClassTable, CodeContext, Type};
@@ -24,8 +24,8 @@ use crate::span::Span;
 use super::super::accessor::FieldUse;
 use super::super::constants::{ConcatFact, ConstantFact, decide_condition, eval_constant};
 use super::super::conversion::{
-    Context, Converted, Holder, Phase, argument_relation, conversion, fits_after, is_below_by_path,
-    permits_cast, reference_comparison, step_of_permitted, unboxing_in_cast, with_cast,
+    Context, Converted, Holder, Phase, argument_relation, conversion, fits_after, permits_cast,
+    reference_comparison, step_of_permitted, with_cast,
 };
 use super::super::exceptions::Thrower;
 use super::super::library_member::{
@@ -248,7 +248,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let upper = self.class.classes.upper(receiver);
         self.require_accessible_type(upper, name)?;
         self.require_no_private_member(receiver, name, MemberKind::Field)?;
-        self.require_known_class(receiver, name)?;
+        self.refuse_other_class(receiver, name)?;
         if upper.is_class_or_intersection() {
             let access = FieldAccess::Expression;
             let mut target =
@@ -526,9 +526,18 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         expected: &Expected,
         exprs: &ExprArena,
     ) -> SemaResult<Option<SourceType>> {
-        let around = self.class.classes.types().start_expression();
+        let types = self.class.classes.types();
+        let around = types.start_expression();
+        let is_operator = matches!(
+            exprs[expr],
+            ExprKind::Conditional { .. } | ExprKind::Paren(_)
+        );
+        if is_operator && matches!(expected, Expected::Assignment(..)) {
+            // The operands of a conditional expression are converted in the assignment around it.
+            types.end_expression(around);
+        }
         let result = self.validate_expr_inside(expr, expected, exprs);
-        self.class.classes.types().end_expression(around);
+        types.end_expression(around);
         result
     }
 
@@ -974,7 +983,6 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         if !self.is_converted(found, source, target, span)? {
             return Err(self.incompatible(source, target, span).into());
         }
-        self.record_cast(found.step, source, target, span);
         let can_lack_class = self.can_lack_class(inner, exprs);
         self.take(inner, Type::object(), exprs)?;
         // A cast that checks nothing succeeds for each object. Without such a value, the test of
@@ -1003,7 +1011,6 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let Some(found) = self.convert(source, target, Context::Cast, expr, exprs)? else {
             return Err(self.incompatible(source, target, exprs.span(expr)).into());
         };
-        self.record_cast(found.step, source, target, exprs.span(expr));
         if found.step.is_some_and(UseConversion::begins_with_cast) {
             self.take(expr, Type::object(), exprs)?;
         }
@@ -1188,7 +1195,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             if let ExprKind::Select { name, .. } = &exprs[step] {
                 self.require_accessible_type(upper, name)?;
                 self.require_no_private_member(ty, name, MemberKind::Field)?;
-                self.require_known_class(ty, name)?;
+                self.refuse_other_class(ty, name)?;
             }
             ty = match &exprs[step] {
                 ExprKind::Select { qualifier, name } if upper.is_class_or_intersection() => {
@@ -1329,10 +1336,12 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 expr: ExprId,
                 op: BinOp,
                 right: ExprId,
+                around: ExpressionStart,
             },
             CombineBinary {
                 expr: ExprId,
                 op: BinOp,
+                around: ExpressionStart,
             },
         }
 
@@ -1365,6 +1374,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             fact
         }
 
+        let types = self.class.classes.types();
         let mut work = vec![Work::Eval(root)];
         let mut stack: Vec<(ExprId, SourceType, ConcatFact, Option<DirectAttribution>)> =
             Vec::new();
@@ -1381,6 +1391,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                             expr,
                             op: *op,
                             right: *right,
+                            around: types.start_expression(),
                         });
                         work.push(Work::Eval(*left));
                     }
@@ -1406,11 +1417,16 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                         stack.push((expr, ty, ConcatFact::Fact(fact), None));
                     }
                 }
-                Work::EvalRight { expr, op, right } => {
-                    work.push(Work::CombineBinary { expr, op });
+                Work::EvalRight {
+                    expr,
+                    op,
+                    right,
+                    around,
+                } => {
+                    work.push(Work::CombineBinary { expr, op, around });
                     work.push(Work::Eval(right));
                 }
-                Work::CombineBinary { expr, op } => {
+                Work::CombineBinary { expr, op, around } => {
                     let (right_expr, right_ty, right_val, right_attr) =
                         stack.pop().expect("missing right binary operand");
                     let (left_expr, left_ty, left_val, left_attr) =
@@ -1461,6 +1477,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                         let fact = self.record_expr_facts(expr, exprs, ty, attribution);
                         stack.push((expr, ty, ConcatFact::Fact(fact), None));
                     }
+                    types.end_expression(around);
                 }
             }
         }
@@ -1630,8 +1647,12 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
         let types = operands.map(|ty| self.class.classes.upper(ty));
         // With `null`, the type is that of the other operand.
-        if !types.contains(&UpperType::NULL) {
-            self.settle_and_record(RepeatableUse::CommonSupertype(operands, exprs.span(expr)))?;
+        if !types.contains(&UpperType::NULL)
+            && can_be_below_lower_bound(self.class.classes, operands)
+        {
+            let message =
+                "a conditional expression whose type can depend on a lower bound is unsupported";
+            return Err(Diagnostic::unsupported_semantic(exprs.span(expr), message).into());
         }
         let ty = least_upper_bound(self.class.classes, &types)?;
         let Some(ty) = ty else {
@@ -2174,7 +2195,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         for &arg in args {
             self.validate_argument(arg, exprs)?;
         }
-        let chosen = self.select_for(candidates, callee, receiver, args, exprs)?;
+        let chosen = self.select_for(&candidates, callee, receiver, args, exprs)?;
         let arguments = Arguments {
             count: args.len(),
             array: chosen.created_array(self.class.classes),
@@ -2187,7 +2208,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     #[inline(never)]
     fn select_for(
         &mut self,
-        candidates: Vec<MethodCandidate<'c>>,
+        candidates: &[MethodCandidate<'c>],
         callee: Callee<'_>,
         receiver: Option<SourceType>,
         args: &[ExprId],
@@ -2202,35 +2223,18 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         if let (Some(ty), false) = (receiver, args.is_empty()) {
             // The captures of the arguments count, too. Without this, a call that no candidate fits
             // would be an error.
-            self.refuse_other_class(ty, callee.name, Seen::All)?;
+            self.refuse_other_class(ty, callee.name)?;
         }
         let mut operands = Vec::with_capacity(args.len());
         for (position, &arg) in args.iter().enumerate() {
             self.add_operands(position, arg, exprs, &mut operands);
         }
         let types_of_operands = operands.iter().map(|it| it.ty);
-        let of_receiver = captures_of_receiver(&candidates);
+        let of_receiver = captures_of_receiver(candidates);
         let classes = self.class.classes;
         let call = CallTypes::new(classes, receiver, of_receiver, types_of_operands);
-        let chosen = self.select_overload(&candidates, callee, &call, &operands)?;
-        let conditional = self.convert_arguments(&chosen, &call, args, &operands, exprs)?;
-        // More subtypes do not change the selection of the only candidate if its arguments are
-        // certainly subtypes.
-        let is_certain = chosen.phase == Phase::Strict && chosen.conversion == Relation::SUBTYPE;
-        if candidates.len() > 1 || !is_certain || conditional.is_some() {
-            self.record_use(RepeatableUse::Selection(MethodSelection {
-                candidates,
-                operands,
-                receiver,
-                name: callee.name.clone(),
-                kind: callee.kind,
-                conditional,
-                chosen: chosen.method.place(),
-                phase: chosen.phase,
-                result: chosen.result,
-                conversion: chosen.conversion,
-            }));
-        }
+        let chosen = self.select_overload(candidates, callee, &call, &operands)?;
+        self.convert_arguments(&chosen, &call, args, &operands, exprs)?;
         Ok(chosen)
     }
 
@@ -2260,8 +2264,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// Convert the arguments for the chosen method. Reference conditional expressions among them
-    /// get their type. Returns the place of one that is the only argument of a signature
-    /// polymorphic method.
+    /// get their type.
     fn convert_arguments(
         &mut self,
         chosen: &Chosen<'_>,
@@ -2269,9 +2272,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         args: &[ExprId],
         operands: &[Operand],
         exprs: &ExprArena,
-    ) -> SemaResult<Option<Span>> {
+    ) -> SemaResult<()> {
         let classes = self.class.classes;
-        let mut conditional = None;
         let is_polymorphic = chosen.method.is_signature_polymorphic(classes)?;
         for operands in operands.chunk_by(|a, b| a.position == b.position) {
             let position = operands[0].position;
@@ -2286,7 +2288,6 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 (true, true) => {
                     let objects = SourceType::with_dims(ClassType::Object.into(), 1);
                     let is_array = if args.len() == 1 {
-                        conditional = Some(exprs.span(arg));
                         is_array_argument(call, operands)?
                     } else {
                         Ok(false)
@@ -2295,7 +2296,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                         Ok(true) => objects.into(),
                         Ok(false) => SourceType::object().into(),
                         Err(_) => {
-                            return Err(perhaps_an_array(exprs.span(arg)).into());
+                            let message = "a conditional expression that perhaps is an array as \
+                                           the argument of a signature polymorphic method is \
+                                           unsupported";
+                            let span = exprs.span(arg);
+                            return Err(Diagnostic::unsupported_semantic(span, message).into());
                         }
                     }
                 }
@@ -2320,7 +2325,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             let context = Context::Invocation(call, phase);
             self.convert_to_place(arg, operands, param.ty, context, place, exprs)?;
         }
-        Ok(conditional)
+        Ok(())
     }
 
     /// Convert the `operands` of `value`, which can be assigned to the type `ty` in `context`, and
@@ -2454,142 +2459,6 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         };
         self.set_conditional_type(then_expr, ty, given, exprs);
         self.set_conditional_type(else_expr, ty, given, exprs);
-    }
-
-    fn record_use(&mut self, of: RepeatableUse<'c>) {
-        let place = self.class.classes.types().answer_place();
-        self.recorded_uses.push(RecordedUse { place, of });
-    }
-
-    /// Refuse a use if the captures so far leave open what it means. Record it for those of later
-    /// expressions.
-    pub(super) fn settle_and_record(&mut self, of: RepeatableUse<'c>) -> SemaResult<()> {
-        self.require_settled(&of, Seen::All)?;
-        self.record_use(of);
-        Ok(())
-    }
-
-    /// Record a cast or `instanceof` of a reference with `step` if a later capture could change the
-    /// step. One of `null`, or of a wrapper class that is unboxed, is not checked again.
-    /// Outside `validate_instance_of`, whose stack frame repeats for nested expressions.
-    #[inline(never)]
-    fn record_cast(
-        &mut self,
-        step: Option<UseConversion>,
-        source: SourceType,
-        target: SourceType,
-        span: Span,
-    ) {
-        let of = match step {
-            Some(UseConversion::Cast(_)) if source != SourceType::Null => {
-                RepeatableUse::Narrowing {
-                    source,
-                    target,
-                    span,
-                }
-            }
-            Some(step @ UseConversion::Unboxing { .. })
-                if source.has_members_of_bounds()
-                    || boxed_value(self.class.classes, source).is_none() =>
-            {
-                RepeatableUse::Unboxing {
-                    step,
-                    source,
-                    target,
-                    span,
-                }
-            }
-            _ => return,
-        };
-        self.record_use(of);
-    }
-
-    /// End a part of the program whose first recorded use is at `first`. Check each use again that
-    /// a later capture could change, and refuse it if this leaves open what it means.
-    #[inline(never)]
-    pub(super) fn settle_again(&mut self, first: usize) -> SemaResult<()> {
-        let last = self.class.classes.types().last_start();
-        let has_later = |it: &&RecordedUse<'_>| last.is_some_and(|last| it.place.precedes(last));
-        for it in self.recorded_uses[first..].iter().take_while(has_later) {
-            self.require_settled(&it.of, Seen::Again(it.place))?;
-        }
-        self.recorded_uses.truncate(first);
-        Ok(())
-    }
-
-    /// Refuse a use if the captures that are `seen` leave open what it means, or change it.
-    fn require_settled(&self, of: &RepeatableUse<'c>, seen: Seen) -> SemaResult<()> {
-        let classes = self.class.classes;
-        match *of {
-            RepeatableUse::Selection(ref selection) => self.select_again(selection, seen),
-            RepeatableUse::Narrowing {
-                source,
-                target,
-                span,
-            } => {
-                let reason = match is_below_by_path(classes, source, target, seen)? {
-                    Ok(false) => return Ok(()),
-                    Ok(true) => Unknown::LowerBound,
-                    Err(reason) => reason,
-                };
-                Err(self
-                    .undecided_conversion(reason, source, target, span)
-                    .into())
-            }
-            RepeatableUse::Unboxing {
-                step,
-                source,
-                target,
-                span,
-            } => {
-                let found = unboxing_in_cast(classes, source, target.primitive(), seen)?;
-                let reason = match found.is_permitted() {
-                    Ok(_) if found.step == Some(step) => return Ok(()),
-                    Ok(_) => Unknown::LowerBound,
-                    Err(reason) => reason,
-                };
-                Err(self
-                    .undecided_conversion(reason, source, target, span)
-                    .into())
-            }
-            RepeatableUse::Member(ty, ref name) => self.refuse_other_class(ty, name, seen),
-            RepeatableUse::CommonSupertype(operands, span) => {
-                if !can_be_below_lower_bound(classes, operands, seen) {
-                    return Ok(());
-                }
-                let message = "a conditional expression whose type can depend on a lower bound is unsupported";
-                Err(Diagnostic::unsupported_semantic(span, message).into())
-            }
-        }
-    }
-
-    fn select_again(&self, it: &MethodSelection<'c>, seen: Seen) -> SemaResult<()> {
-        let classes = self.class.classes;
-        let callee = Callee {
-            kind: it.kind,
-            name: &it.name,
-        };
-        let types = it.operands.iter().map(|it| it.ty);
-        let of_receiver = captures_of_receiver(&it.candidates);
-        let types = CallTypes::new(classes, it.receiver, of_receiver, types).seeing(seen);
-        let again = self.select_overload(&it.candidates, callee, &types, &it.operands)?;
-        // The type of the call depends only on whether the conversion is known to be unchecked.
-        let is_subtype = |it: Relation| it.is_subtype().ok();
-        let has_other_conversion = is_subtype(again.conversion) != is_subtype(it.conversion);
-        if again.method.place() != it.chosen
-            || again.phase != it.phase
-            || again.result != it.result
-            || (has_other_conversion && can_lose_arguments(&again, classes)?)
-        {
-            let reason = NoType::Unknown(Unknown::LowerBound);
-            return Err(undecided_call(callee, reason).into());
-        }
-        if let Some(span) = it.conditional
-            && is_array_argument(&types, &it.operands)?.is_err()
-        {
-            return Err(perhaps_an_array(span).into());
-        }
-        Ok(())
     }
 
     fn select_overload(
@@ -3375,7 +3244,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.require_accessible_type(self.class.classes.upper(receiver), method_name)?;
         self.require_no_private_member(receiver, method_name, MemberKind::Method)?;
         if !args.is_empty() || !self.is_object_method_without_parameters(method_name)? {
-            self.require_known_class(receiver, method_name)?;
+            self.refuse_other_class(receiver, method_name)?;
         }
         if *method_name.text == *"clone"
             && args.is_empty()
@@ -4572,50 +4441,6 @@ struct Fitted {
     accepted: SourceType,
 }
 
-/// A use of which the captures of later expressions could change what it means.
-pub(super) struct RecordedUse<'c> {
-    place: AnswerPlace,
-    of: RepeatableUse<'c>,
-}
-
-pub(super) enum RepeatableUse<'c> {
-    /// The selection of a method or constructor.
-    Selection(MethodSelection<'c>),
-    /// A cast or `instanceof` of a reference that is not known to be a subtype of the target.
-    Narrowing {
-        source: SourceType,
-        target: SourceType,
-        span: Span,
-    },
-    /// A cast to a primitive type with this step, of a reference whose class does not tell the
-    /// wrapper class.
-    Unboxing {
-        step: UseConversion,
-        source: SourceType,
-        target: SourceType,
-        span: Span,
-    },
-    /// The selection of the member with this name from a value of the type, which no lower bound
-    /// gives the members of another class.
-    Member(SourceType, Name),
-    /// A conditional expression whose operands have only the supertypes that their classes tell.
-    CommonSupertype([SourceType; 2], Span),
-}
-
-pub(super) struct MethodSelection<'c> {
-    candidates: Vec<MethodCandidate<'c>>,
-    operands: Vec<Operand>,
-    receiver: Option<SourceType>,
-    name: Name,
-    kind: CalleeKind,
-    chosen: MethodPlace<'c>,
-    phase: Phase,
-    result: Option<SourceType>,
-    /// The place of a `?:` that is the only argument of a signature polymorphic method.
-    conditional: Option<Span>,
-    conversion: Relation,
-}
-
 /// An expression whose value an argument can have.
 struct Operand {
     /// The position of the argument.
@@ -4876,7 +4701,7 @@ fn preferred_candidate(
         let arguments = results[it].arguments();
         matches!(arguments, TypeArguments::Given(_) | TypeArguments::Known(_))
     };
-    let hidden = call.hidden_in(possible.iter().map(|&it| results[it]));
+    let hidden = hidden_in(classes, possible.iter().map(|&it| results[it]));
     let arguments = if possible.iter().all(has_arguments) {
         TypeArguments::Given(hidden)
     } else {
@@ -4961,15 +4786,6 @@ fn relation_of_results(
     call.with_own_conversion(found, result, other)
 }
 
-/// Whether an unchecked conversion changes the type of the call (JLS 25 §15.12.2.6).
-fn can_lose_arguments(chosen: &Chosen<'_>, classes: &ClassTable<'_>) -> Result<bool, LibraryError> {
-    let result = match chosen.result {
-        Some(result) => Ok(result),
-        None => chosen.method.found.result(classes)?,
-    };
-    Ok(result.map_or(true, |it| it.is_reference() && it.has_arguments()))
-}
-
 /// Whether a `?:` with these `operands` is the array of the arguments of a signature polymorphic
 /// method.
 fn is_array_argument(
@@ -4986,12 +4802,6 @@ fn is_array_argument(
         is_array = all_hold([is_array, found.converts()]);
     }
     Ok(is_array)
-}
-
-fn perhaps_an_array(span: Span) -> Diagnostic {
-    let message = "a conditional expression that perhaps is an array as the argument of a signature \
-                   polymorphic method is unsupported";
-    Diagnostic::unsupported_semantic(span, message)
 }
 
 /// Why none of several methods with equivalent signatures is preferred.

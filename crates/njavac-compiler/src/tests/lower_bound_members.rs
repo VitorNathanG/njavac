@@ -25,7 +25,6 @@ const CLASSES: &str = "
     interface Own : - Extra
       varargs over([{O}){S}
       free()I
-      low()LBound; = ()LBound<-LOwn;>;
     interface Ends : - Extra java/lang/AutoCloseable
     interface Mid = <V:LBase;>{O}
     class Duo = <T::LExtra;U:LBase;>{O}
@@ -65,7 +64,6 @@ const CLASSES: &str = "
       visitor()LVisitor; = ()LVisitor<-TT;>;
       below()LBound; = ()LBound<-TT;>;
     class Visitor = <T:LBase;>{O}
-      visit(I)I
     class Gen = <V:{O}>{O}
       m({O}){S} = (TV;){S}
       varargs m([{O}){S}
@@ -105,7 +103,6 @@ const CLASSES: &str = "
       box()LBox; = ()LBox<+LOuter<TA;>.Row;>;
       lost()LOuter$Row; = ()LOuter<TLost;>.Row;
     class Entity = <E:{O}>{O}
-      id()I
     class User : Entity = LEntity<LUser;>;
     class Repo = <T:LEntity<TT;>;>{O}
     class Ofs = <T:LUser;>{O}
@@ -197,33 +194,14 @@ fn a_member_is_refused_if_a_lower_bound_leads_to_another_class() {
         ("u.ofMid().it().over(\"x\");", "over"),
         // It is that of another capture.
         ("u.val().it().over(u.bound());", "over"),
-        ("u.pair(u.bound(), u.val().it().over(\"x\"));", "over"),
+        // The class around the value has it, or is not known.
+        ("u.val().it().over(u.ownRows().row());", "over"),
+        ("u.val().it().over(u.rows().lost().values());", "over"),
         ("(c ? u.one() : u.two()).over(u.bound());", "over"),
         // The lower bound is a type variable that has one itself.
         ("u.val().it().over(u.owns().below());", "over"),
-        // The capture is made after the selection.
-        (
-            "Object a = u.val().it().over(\"x\"), b = u.bound();",
-            "over",
-        ),
-        ("Object a = u.ones().it().g, b = u.toBase();", "g"),
-        ("Object a = u.ones().it().g = 1, b = u.toBase();", "g"),
-        (
-            "Object a = u.ones().it().new In(null), b = u.toBase();",
-            "In",
-        ),
         // The capture is that of an argument for a constructor.
         ("Object o = u.ones().it().new In(u.toBase());", "In"),
-        // The value of which the row is a member has it.
-        (
-            "u.pair(u.ownRows().row(), u.val().it().over(\"x\"));",
-            "over",
-        ),
-        // The type arguments of the first value are not known.
-        (
-            "u.pair(u.rows().lost().values(), u.val().it().over(\"x\"));",
-            "over",
-        ),
         // The class has other type arguments than the bound.
         ("u.ofAny().it().m(\"x\");", "m"),
         ("u.ofRaw().it().m(\"x\");", "m"),
@@ -266,7 +244,10 @@ fn other_members_are_accepted() {
             "Own.over:([Ljava/lang/Object;)Ljava/lang/String;",
         ),
         // The path ends at the raw type of the class, which is a supertype of the bound.
-        ("u.pair(u.toRaw(), u.gens().it().m(\"x\"));", PAIR),
+        (
+            "u.gens().it().m(u.toRaw());",
+            "Gen.m:([Ljava/lang/Object;)Ljava/lang/String;",
+        ),
         // The lower bound is within the declared one. The value stays a `Gen<Integer>`.
         (
             "u.within().it().m(\"x\");",
@@ -278,18 +259,42 @@ fn other_members_are_accepted() {
         ),
         ("u.rows().box().it().size();", "Outer$Row.size:()I"),
         // The class of the value is a subclass of the other one, whatever its type arguments are.
-        ("u.pair(u.repo(), u.users().it().id());", PAIR),
+        (
+            "u.users().it().equals(u.repo());",
+            ".equals:(Ljava/lang/Object;)Z",
+        ),
         // The type of the value is not below the lower bound.
-        ("u.pair(u.bound(), u.ints().it().intValue());", PAIR),
+        (
+            "u.ints().it().equals(u.bound());",
+            ".equals:(Ljava/lang/Object;)Z",
+        ),
         // The lower bound is a type variable, and the value has another one.
         (
-            "u.any().visitor().visit(u.val().it().free());",
-            "Visitor.visit:(I)I",
+            "u.val().it().over(u.any().visitor());",
+            "Own.over:([Ljava/lang/Object;)Ljava/lang/String;",
         ),
-        // The capture of the result leads to the other class, and a later one does not.
+        // The capture that leads to the other class is outside of the selection.
         (
-            "Object a = u.val().it().low(), b = u.toBase();",
-            "Use.toBase:()LBound;",
+            "Object b = u.bound(), a = u.val().it().over(\"x\");",
+            "Own.over:([Ljava/lang/Object;)Ljava/lang/String;",
+        ),
+        ("u.pair(u.val().it().over(\"x\"), u.bound());", PAIR),
+        ("u.pair(u.ownRows().row(), u.val().it().over(\"x\"));", PAIR),
+        (
+            "u.pair(u.rows().lost().values(), u.val().it().over(\"x\"));",
+            PAIR,
+        ),
+        (
+            "int b = u.toBase().hashCode(), a = u.ones().it().g;",
+            "One.g:I",
+        ),
+        (
+            "int b = u.toBase().hashCode(), a = u.ones().it().g = 1;",
+            "One.g:I",
+        ),
+        (
+            "Object b = u.toBase(), a = u.ones().it().new In(null);",
+            "One$In.<init>:(LOne;LBound;)V",
         ),
         // No lower bound counts.
         (

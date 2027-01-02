@@ -281,17 +281,15 @@ pub(crate) struct TypeTable {
     lacks_arguments: Cell<bool>,
     /// The number of the next capture of an expression.
     next_capture: Cell<u32>,
-    /// For a capture, those of the statement and of those around it whose type arguments mention
+    /// For a capture, those of the statement and of the code around it whose type arguments mention
     /// one of its type variables. They have wildcards, and can give this variable more subtypes
     /// and supertypes (JLS 25 §4.10.2).
     later_captures: RefCell<FxHashMap<Capture, Vec<Capture>>>,
-    /// Where the innermost expression that is analyzed began.
+    /// Where the innermost expression or statement that is analyzed began.
     start_of_expression: Cell<ExpressionStart>,
-    /// The captures of the statement and of those around it that have, or can hide, a lower bound,
-    /// by number.
+    /// The captures of the statement and of the code around it that have, or can hide, a lower
+    /// bound, by number.
     lower_captures: RefCell<Vec<LowerCapture>>,
-    /// The number of the first capture of the statement.
-    first_of_statement: Cell<u32>,
 }
 
 /// A capture whose type variables have a lower bound, or can have one that is not known.
@@ -299,53 +297,13 @@ pub(crate) struct TypeTable {
 pub(crate) struct LowerCapture {
     /// The number of the capture after it.
     number: u32,
-    /// Where the last expression that brings it began.
-    start: ExpressionStart,
     /// Nothing if its type arguments or parts of them are not known, which can hide a lower bound.
     pub(crate) known: Option<Capture>,
 }
 
-/// The number of the next capture when the analysis of an expression began.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+/// The number of the next capture when the analysis of an expression or a statement began.
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ExpressionStart(u32);
-
-/// The place among the captures of an answer about subtypes, which takes a number of theirs.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct AnswerPlace(u32);
-
-/// The captures that an answer about subtypes sees.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Seen {
-    All,
-    /// Those that the answer at this place has seen, and those of the expressions after it.
-    Again(AnswerPlace),
-}
-
-impl AnswerPlace {
-    /// Whether the expression with this `start` began after the answer.
-    pub(crate) fn precedes(self, start: ExpressionStart) -> bool {
-        start.0 > self.0
-    }
-}
-
-impl LowerCapture {
-    pub(crate) fn is_seen(&self, seen: Seen) -> bool {
-        match seen {
-            Seen::All => true,
-            Seen::Again(place) => self.number <= place.0 || place.precedes(self.start),
-        }
-    }
-}
-
-/// What the code around a statement needs again after it.
-pub(crate) struct StatementCaptures {
-    /// The number of the first capture of the statement around it.
-    first_around: u32,
-}
-
-fn is_selection_before(capture: &Capture, number: u32) -> bool {
-    matches!(capture.id, CaptureId::Selection(own) if own < number)
-}
 
 impl TypeTable {
     /// The identifier of a new source class, of which there can be 65,536.
@@ -613,11 +571,7 @@ impl TypeTable {
     pub(crate) fn record_value(&self, class: ClassType, arguments: ArgumentsId) {
         self.record_hidden(self.hidden_in_arguments(arguments));
         let levels = self.arguments(arguments);
-        let is_same = |it: &Capture| (it.class, it.arguments) == (class, arguments);
-        let is_recorded = |it: &LowerCapture| it.known.as_ref().is_some_and(is_same);
-        if arguments_of(&levels).any(|it| matches!(it, TypeArgument::Super(_)))
-            && !self.record_again(is_recorded)
-        {
+        if arguments_of(&levels).any(|it| matches!(it, TypeArgument::Super(_))) {
             self.push_lower_capture(Some(Capture {
                 id: CaptureId::Selection(self.take_capture_number()),
                 class,
@@ -626,101 +580,86 @@ impl TypeTable {
         }
     }
 
-    /// Remember that a value of the statement can hide a type variable with a lower bound.
+    /// Remember that a value can hide a type variable with a lower bound.
     pub(crate) fn record_hidden(&self, hidden: Hidden) {
-        if hidden == Hidden::LowerBound && !self.record_again(|it| it.known.is_none()) {
+        if hidden == Hidden::LowerBound {
             self.take_capture_number();
             self.push_lower_capture(None);
         }
     }
 
-    /// Record the capture again if the statement has it already. It then counts for the uses
-    /// before this expression, too. Returns whether the statement has it.
-    fn record_again(&self, is_same: impl Fn(&LowerCapture) -> bool) -> bool {
-        let first = self.first_of_statement.get();
-        let mut recorded = self.lower_captures.borrow_mut();
-        let own = recorded.partition_point(|it| it.number <= first);
-        let Some(found) = recorded[own..].iter_mut().find(|it| is_same(it)) else {
-            return false;
-        };
-        found.start = found.start.max(self.start_of_expression.get());
-        true
-    }
-
-    /// The place of an answer that is given now.
-    pub(crate) fn answer_place(&self) -> AnswerPlace {
-        AnswerPlace(self.take_capture_number())
-    }
-
-    /// Start the analysis of an expression. `end_expression` needs the result.
+    /// Start the analysis of an expression or a statement. The captures before it do not count
+    /// inside. They count again once `end_expression` or `end_statement` gets the result.
     pub(crate) fn start_expression(&self) -> ExpressionStart {
         let start = ExpressionStart(self.next_capture.get());
         self.start_of_expression.replace(start)
     }
 
+    /// End the expression. Its captures count for the one around it, which needs no second equal one.
     pub(crate) fn end_expression(&self, around: ExpressionStart) {
-        self.start_of_expression.set(around);
+        let ended = self.start_of_expression.replace(around);
+        let recorded = self.lower_captures.borrow();
+        let has_captures = recorded.last().is_some_and(|it| it.number > ended.0);
+        drop(recorded);
+        if has_captures {
+            self.forget_copies(ended, around);
+        }
+    }
+
+    /// Forget the captures since the start `ended` that are equal to one between `around` and it.
+    /// They give no other answers, and a long chain of calls would compare them again and again.
+    #[inline(never)]
+    fn forget_copies(&self, ended: ExpressionStart, around: ExpressionStart) {
+        let mut recorded = self.lower_captures.borrow_mut();
+        let first = recorded.partition_point(|it| it.number <= around.0);
+        let own = recorded.partition_point(|it| it.number <= ended.0);
+        if first == own {
+            return;
+        }
+        let since = recorded.split_off(own);
+        let type_of = |it: &LowerCapture| it.known.map(|it| (it.class, it.arguments));
+        let is_new = |it: &LowerCapture| {
+            let mut before = recorded[first..].iter();
+            !before.any(|other| type_of(other) == type_of(it))
+        };
+        let new: Vec<_> = since.into_iter().filter(is_new).collect();
+        recorded.extend(new);
     }
 
     fn push_lower_capture(&self, known: Option<Capture>) {
         let number = self.next_capture.get();
-        let recorded = LowerCapture {
-            number,
-            start: self.start_of_expression.get(),
-            known,
-        };
+        let recorded = LowerCapture { number, known };
         self.lower_captures.borrow_mut().push(recorded);
     }
 
-    /// The start of the last expression of the statement whose capture can change an answer.
-    pub(crate) fn last_start(&self) -> Option<ExpressionStart> {
-        let recorded = self.captures_with_lower_bound();
-        recorded.iter().map(|it| it.start).max()
-    }
-
-    /// The captures of the statement whose type variables have or hide a lower bound. Those of the
-    /// code around it are not among them.
+    /// The captures of the innermost expression so far whose type variables have or hide a lower
+    /// bound. Those before it, and those of the code around it, are not among them.
     pub(crate) fn captures_with_lower_bound(&self) -> Ref<'_, [LowerCapture]> {
-        let first = self.first_of_statement.get();
+        let ExpressionStart(first) = self.start_of_expression.get();
         Ref::map(self.lower_captures.borrow(), |recorded| {
             &recorded[recorded.partition_point(|it| it.number <= first)..]
         })
     }
 
-    /// The captures of the statement and of those around it that mention a type variable of
-    /// `capture`. An expression after the one that made it cannot do so.
-    pub(crate) fn captures_that_mention(&self, capture: &Capture, seen: Seen) -> Vec<Capture> {
+    /// The captures that mention a type variable of `capture`. Only an expression that selects a
+    /// member on the value of the one that made it can make them.
+    pub(crate) fn captures_that_mention(&self, capture: &Capture) -> Vec<Capture> {
         let recorded = self.later_captures.borrow();
-        let mentioning = recorded.get(capture).into_iter().flatten().copied();
-        match seen {
-            Seen::All => mentioning.collect(),
-            Seen::Again(place) => mentioning
-                .filter(|it| is_selection_before(it, place.0))
-                .collect(),
-        }
+        recorded.get(capture).cloned().unwrap_or_default()
     }
 
-    /// Start a statement, or an expression outside of one. The captures of the code around it do
-    /// not count inside. They count again after it, as in the update of a `for`, which is analyzed
-    /// after the body. Return what `end_statement` needs for that.
-    pub(crate) fn start_statement(&self) -> StatementCaptures {
-        let first = self.next_capture.get();
-        StatementCaptures {
-            first_around: self.first_of_statement.replace(first),
-        }
-    }
-
-    /// Forget the captures of the statement. The next one uses their numbers again, so that the
-    /// types with a number stay few. Only the types that it throws get into another statement,
-    /// where they are compared without the captures of later selections.
-    pub(crate) fn end_statement(&self, around: StatementCaptures) {
-        let first = self.first_of_statement.replace(around.first_around);
+    /// End a statement that `start_expression` started, and forget its captures. The next one uses
+    /// their numbers again, so that the types with a number stay few. Only the types that it throws
+    /// get into another statement, where they are compared without the captures of later
+    /// selections.
+    pub(crate) fn end_statement(&self, around: ExpressionStart) {
+        let ExpressionStart(first) = self.start_of_expression.replace(around);
         self.forget_captures_from(first);
         self.next_capture.set(first);
     }
 
     fn forget_captures_from(&self, number: u32) {
-        let is_before = |it: &Capture| is_selection_before(it, number);
+        let is_before = |it: &Capture| matches!(it.id, CaptureId::Selection(own) if own < number);
         let mut lower = self.lower_captures.borrow_mut();
         let kept = lower.partition_point(|it| it.number <= number);
         lower.truncate(kept);

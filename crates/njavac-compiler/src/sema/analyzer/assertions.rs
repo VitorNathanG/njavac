@@ -18,10 +18,13 @@ impl MethodAnalyzer<'_, '_, '_> {
         self.validate_condition(condition, exprs, "assertion")?;
         let has_code = self.expr_facts.assertion_has_code(condition);
         if let Some(message) = message {
+            let types = self.class.classes.types();
+            let around = types.start_expression();
             let ty = self.omit_if(!has_code, |analyzer| {
                 analyzer.validate_expr_value(message, exprs)
             })?;
             self.take_any_object(message, ty, exprs)?;
+            types.end_expression(around);
         }
         if has_code && !self.is_omitted {
             self.live_assertion.get_or_insert(span);

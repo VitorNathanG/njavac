@@ -168,7 +168,7 @@ fn a_lower_bound_counts_if_the_type_that_has_it_is_not_known() {
         "(c ? raw : u.nums()).self().over(\"\")",
         // A call that is perhaps unchecked, whose result has the bound.
         "Take.num(Take.perhaps((c ? raw : u.num()).self()), \"\")",
-        // The lower bound is behind the type of another value in the statement.
+        // The lower bound is behind the type of another value in the argument.
         "Take.num(Take.perhaps((c ? raw : u.num()).self()).toString(), \"\")",
         // More types than the compiler records.
         "Take.num((c ? u.large() : u.largeInt()).x(), \"\")",
@@ -271,9 +271,8 @@ fn a_conditional_whose_type_a_lower_bound_can_change_is_refused() {
         "(c ? u.caps() : u.caps()).over(1)",
         // The operand names no type variable of the value on which it is selected.
         "(c ? u.cells().cell() : u.shape()).over(1)",
-        // The value with the lower bound comes after the conditional expression.
-        "Object a = (c ? u.cell() : u.shape()).toString(), b = u.cells()",
-        "(c ? u.cell() : u.shape()).over(u.cells())",
+        // It is in the condition.
+        "(u.cells() == null ? u.cell() : u.shape()).over(1)",
     ];
     let expected = "a conditional expression whose type can depend on a lower bound";
     refuse(&library, &calls, expected);
@@ -297,10 +296,10 @@ fn a_conditional_whose_type_no_lower_bound_can_change_has_a_type() {
             "(c ? u.cells().get() : \"none\").toString()",
             "Object.toString:",
         ),
-        // The capture of the result has the lower bound, and a later one has another.
+        // The capture with the lower bound is beside the conditional expression.
         (
-            "Object a = (c ? u.cell() : u.shape()).cells(), b = u.nums()",
-            "Use.nums:()LNum;",
+            "for (Object o = u.cells(); c; (c ? u.cell() : u.shape()).over(1)) { }",
+            "Tk.over:",
         ),
         // The target decides the type, and not the operands.
         (

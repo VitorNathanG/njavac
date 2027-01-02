@@ -421,6 +421,36 @@ fn an_exception_that_is_not_known_has_a_bound() {
     }
 }
 
+/// Beside a capture that makes `IOException` a subtype of `Late`, a call of two methods with these
+/// exceptions could throw the first one.
+#[test]
+fn a_capture_outside_a_call_does_not_change_what_it_throws() {
+    let (_root, library) = class_path(
+        "class Late : java/lang/Exception
+         interface P : - java/lang/AutoCloseable
+           abstract close()V throws java/io/IOException
+           abstract m({O})V throws java/io/IOException
+         interface Q : - java/lang/AutoCloseable
+           abstract close()V throws Late
+           abstract m({O})V throws Late
+         abstract class Both : - P Q
+         class Above = <T:LLate;>{O}
+         class V
+           above()LAbove; = ()LAbove<-Ljava/io/IOException;>;
+           both({O})LBoth;",
+    );
+    let method = |code: &str| format!("class X {{ void f(V v) {{ {code} }} }}");
+    for code in [
+        "for (Object o = v.above(); ; v.both(o).m(o)) { }",
+        "for (Object o; ; v.both(null).m(null), v.above()) { }",
+        "try (Both b = v.both(v.above())) { }",
+    ] {
+        check(&library, &method(code), None);
+    }
+    let (code, message) = refusal(&library, &method("v.both(null).m(v.above());"));
+    assert_eq!(code, UnsupportedSemantic, "{message}");
+}
+
 #[test]
 fn a_type_that_is_not_known_can_be_below_a_lower_bound() {
     // A value of the type `T` has no type, because one of its several bounds has a wildcard.

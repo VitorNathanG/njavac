@@ -43,6 +43,7 @@ const CLASSES: &str = "
       field string Ljava/lang/Comparable; = {P}<{S}>;
       field type Ljava/lang/Class; = Ljava/lang/Class<{S}>;
       field array [LList; = [LList<{S}>;
+      field integerValues [Ljava/lang/Comparable; = [{P}<{I}>;
       field integerArray [LList; = [LList<{I}>;
       field ofText LOuter$In; = LOuter<{S}>.In;
       field ofInteger LOuter$In; = LOuter<{I}>.In;
@@ -91,9 +92,12 @@ fn a_value_whose_type_arguments_can_fit_is_assigned_without_a_cast() {
         "u.chars = u.gone;",
         // The array of the raw type is between them.
         "u.array = u.integerArray;",
-        // `String` could be a subtype of the type variable of the other argument, and so of its
-        // bound `Comparable<Integer>`.
-        "u.two(u.textCap(), u.integer = \"a\");",
+        // `String` could be a subtype of the type variable in the index, and so of its bound
+        // `Comparable<Integer>`.
+        "u.integerValues[u.textCap().hashCode()] = \"a\";",
+        "u.integerValues[u.textCap().hashCode()] = b ? \"a\" : \"b\";",
+        "u.integerValues[u.textCap().hashCode()] = (b ? (b ? \"a\" : \"b\") : \"c\");",
+        "u.integer = b ? (u.textCap() == null ? null : null) : (b ? \"a\" : null);",
     ] {
         let found = references(&library, &in_method(code));
         let has_cast = found.iter().any(|it| it.starts_with("checkcast"));
@@ -124,6 +128,11 @@ fn a_value_with_other_type_arguments_is_refused() {
         "u.string = 5;",
         "u.anyAbove().string = 5;",
         "u.integer = \"a\";",
+        // The type variable of a capture outside the assignment does not count.
+        "u.two(u.textCap(), u.integer = \"a\");",
+        "u.two(u.integer = \"a\", u.textCap());",
+        // Nor does one of an operand that comes after the conversion of this one.
+        "u.integer = b ? (b ? \"a\" : null) : (u.textCap() == null ? null : null);",
         "u.strings = b ? u.strings : u.integers;",
         // No chain of conversions can have both `Mid<Integer>` and `List<String>`.
         "u.strings = u.mid;",
