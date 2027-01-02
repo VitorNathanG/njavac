@@ -12,8 +12,8 @@ use crate::library::{
     ACC_FINAL, Body, ClassFileRecord, Kind, LibraryError, Origin, SourceClasses, Supertype,
     direct_supertypes,
 };
-use crate::sema::completion::Completion;
-use crate::source_type::{ClassId, ClassType, JAVA_LANG_OBJECT};
+use crate::sema::completion::{Completion, Group};
+use crate::source_type::{ClassId, ClassType, JAVA_LANG_OBJECT, TypeArguments};
 use crate::span::Span;
 use crate::types::{ClassTable, Parents};
 
@@ -570,7 +570,7 @@ impl Headers<'_> {
             // An import that is provisional for one name does not concern the next one.
             is_provisional: &Cell::new(false),
         };
-        let scope = Scope::in_header(self.classes, unit, header, class, bodies);
+        let scope = Scope::in_header(self.classes, unit, Some(header), class, bodies);
         let parent = scope.resolve_class(&ty.name, ty.span());
         is_provisional.set(is_provisional.get() || header.is_provisional.get());
         parent
@@ -625,22 +625,80 @@ impl Headers<'_> {
         if !record.permitted.is_empty() && !is_permitted {
             return refuse("is sealed and does not permit this type");
         }
-        let property = if is_permitted {
-            "sealed"
-        } else if record.is_generic() || self.classes.is_in_generic_class(parent)? {
-            "generic"
-        } else {
+        if !is_permitted {
             return Ok(kind);
-        };
+        }
         let message = match kind {
-            Kind::Class => format!("extending the {property} class `{source_name}` is unsupported"),
+            Kind::Class => format!("extending the sealed class `{source_name}` is unsupported"),
             Kind::Interface if self.classes.is_interface(class) => {
-                format!("extending the {property} interface `{source_name}` is unsupported")
+                format!("extending the sealed interface `{source_name}` is unsupported")
             }
             Kind::Interface => {
-                format!("implementing the {property} interface `{source_name}` is unsupported")
+                format!("implementing the sealed interface `{source_name}` is unsupported")
             }
         };
         Err(Diagnostic::unsupported_semantic(span, message).into())
     }
+}
+
+/// Check the types in the clauses of the classes of `completion`, once the supertypes and the
+/// imports of all of them are known. A class depends only on the classes that its clauses name (JLS
+/// 25 §8.1.4, §9.1.3), which `resolve_headers` finds.
+pub(super) fn check_clause_types(
+    source_classes: &[Class],
+    scopes: &[UnitScope],
+    classes: &ClassTable<'_>,
+    completion: &Completion,
+) -> Result<(), CompileError> {
+    for id in completion.classes(classes) {
+        let class = &source_classes[id.index()];
+        let unit = &scopes[class.unit];
+        let group = completion.group.filter(|it| it.class == id);
+        check_types_of(class, id, unit, classes, group).map_err(|it| it.in_unit(class.unit))?;
+    }
+    Ok(())
+}
+
+/// Check the types in the clauses of `class`. `group` is given for an anonymous class whose
+/// superclass the qualifier of its creation decides.
+fn check_types_of(
+    class: &Class,
+    id: ClassId,
+    unit: &UnitScope,
+    classes: &ClassTable<'_>,
+    group: Option<Group>,
+) -> SemaResult<()> {
+    let parents = classes.parents(id);
+    // A generic class or a type with type arguments can stand in the middle of a name.
+    let mut needs_type = clauses(class).any(|(_, ty)| !ty.name.qualifier.is_empty());
+    for &parent in std::iter::once(&parents.superclass).chain(&parents.interfaces) {
+        // Only a class file can have a generic class. The simple name of a top-level one denotes
+        // its raw type.
+        if let ClassType::Library(_) = parent {
+            needs_type |= classes.record(parent)?.own_inner_class().is_some();
+        }
+    }
+    if !needs_type {
+        return Ok(());
+    }
+    let bodies = match classes.outer(id) {
+        Some(outer) => classes.bodies(outer)?,
+        None => Vec::new(),
+    };
+    let scope = Scope::in_header(classes, unit, None, id, &bodies);
+    for (_, ty) in clauses(class) {
+        let has_arguments = match group {
+            // The type of the qualifier can give some.
+            Some(group) => classes.is_in_generic_class(group.superclass)?,
+            None => scope.resolve_class_type(ty, ty.span())?.arguments != TypeArguments::None,
+        };
+        if has_arguments {
+            let message = format!(
+                "extending the inner class `{}` of a generic class is unsupported",
+                ty.simple_name().text
+            );
+            return Err(Diagnostic::unsupported_semantic(ty.span(), message).into());
+        }
+    }
+    Ok(())
 }

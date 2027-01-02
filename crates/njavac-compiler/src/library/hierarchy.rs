@@ -435,7 +435,7 @@ fn captures_inside(table: &TypeTable, parts: &[InducedPart<'_>], id: CaptureId) 
 }
 
 /// How the class `own` names a direct supertype with `arguments`. A class file also has those of
-/// enclosing classes, and no source class extends an inner class of a generic class.
+/// enclosing classes, and the supertypes of a source class have none.
 fn link(
     library: &Library,
     source: SourceClasses<'_>,

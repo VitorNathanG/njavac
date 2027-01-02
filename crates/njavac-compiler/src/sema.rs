@@ -1442,6 +1442,7 @@ fn analyze_classes(program: &Program, classes: &ClassTable<'_>) -> Result<Analyz
         let imported = scopes[position].import_static_classes(unit, own_classes, classes);
         imported.map_err(|error| error.in_unit(position))?;
     }
+    header::check_clause_types(&program.classes, &scopes, classes, &early)?;
     let fields = Fields::of_classes(&program.classes);
     let mut all_members = member_places(class_count);
     let lists = early.bodies(classes)?;
@@ -2043,7 +2044,10 @@ impl<'a> ClassContext<'a> {
         let (classes, sources) = (self.classes, self.sources);
         let completion = Completion::of_group(classes, group);
         classes.begin_group(group.class);
-        header::resolve_headers(sources.declarations, sources.units, classes, &completion)
+        let (declarations, units) = (sources.declarations, sources.units);
+        header::resolve_headers(declarations, units, classes, &completion)
+            .map_err(error_in_group)?;
+        header::check_clause_types(declarations, units, classes, &completion)
             .map_err(error_in_group)?;
         let lists = completion.bodies(classes)?;
         let sources = Sources {

@@ -253,11 +253,6 @@ fn a_class_header_is_checked() {
                 ],
             ),
             (
-                UnsupportedSemantic,
-                "extending the generic class `Box` is unsupported",
-                &["class X extends ¦g.Box {}"],
-            ),
-            (
                 UnsupportedSyntax,
                 "parameterized type is unsupported",
                 &["class X extends ¦g.Box<String> {}"],

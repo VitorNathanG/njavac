@@ -16,7 +16,7 @@ use crate::library::{
     ACC_STATIC, Access, Body, InnerClassRecord, Library, Selection, View, types_of_parameters,
 };
 use crate::source_type::{
-    CaptureId, ClassId, ClassType, ClassUse, LevelArguments, SourceType, Substitution,
+    CaptureId, ClassId, ClassType, ClassUse, Hidden, LevelArguments, SourceType, Substitution,
     TypeArgument, TypeArguments,
 };
 use crate::span::Span;
@@ -411,17 +411,18 @@ impl<'a> Scope<'a> {
         }
     }
 
-    /// The clause `header` of `class`, a class of `unit`. The place is in the body of the class
-    /// that declares `class`, if there is one, and in all `bodies`.
+    /// The clauses of `class`, a class of `unit`. The place is in the body of the class that
+    /// declares `class`, if there is one, and in all `bodies`. `header` is given while supertypes
+    /// are resolved.
     pub(super) fn in_header(
         classes: &'a ClassTable<'a>,
         unit: &'a UnitScope,
-        header: Header<'a>,
+        header: Option<Header<'a>>,
         class: ClassId,
         bodies: &'a [Body<'a>],
     ) -> Self {
         let mut scope = Self::outside(classes, unit);
-        scope.header = Some(header);
+        scope.header = header;
         scope.innermost = classes.next_around(&SurroundingClass::new(class, CodeContext::Instance));
         scope.access.bodies = bodies;
         scope
@@ -955,10 +956,10 @@ impl<'a> Scope<'a> {
         Ok((found, own, names))
     }
 
-    /// The type that `ty`, which is no direct supertype of a class declaration, denotes: a raw type
-    /// if it has no type arguments and the class is generic or an inner class of a raw type (JLS 25
-    /// §4.8). If no part of the name before the first type arguments denotes a class, the error is
-    /// reported at `span`, or at this name if type arguments follow before a dot.
+    /// The type that `ty` denotes, once all supertypes are known: a raw type if it has no type
+    /// arguments and the class is generic or an inner class of a raw type (JLS 25 §4.8). If no part
+    /// of the name before the first type arguments denotes a class, the error is reported at
+    /// `span`, or at this name if type arguments follow before a dot.
     pub(super) fn resolve_class_type(
         self,
         ty: &ClassTypeSyntax,
@@ -1001,7 +1002,15 @@ impl<'a> Scope<'a> {
         let Some(mut next) = members.next() else {
             return self.type_in_scope(found, own_name, arguments);
         };
-        let mut owner = self.type_in_scope(found, own_name, &[])?;
+        // Whether an import gives the class type arguments does not matter for each member of it.
+        let mut owner = if !self.classes.is_generic(found.class)? && self.is_undecided(&found)? {
+            ClassUse {
+                class: found.class,
+                arguments: TypeArguments::Perhaps(Hidden::LowerBound),
+            }
+        } else {
+            self.type_in_scope(found, own_name, &[])?
+        };
         for after in members {
             owner = self.member_of_type(owner, next, &[])?;
             next = after;
@@ -1023,9 +1032,8 @@ impl<'a> Scope<'a> {
             return self.type_of_member(owner, (class, member), name, arguments);
         }
         // A generic class without type arguments is raw.
-        if let Origin::OnDemand(imports) = &found.origin
-            && !(arguments.is_empty() && self.classes.is_generic(class)?)
-            && self.inherits_arguments(class, imports)?
+        if !(arguments.is_empty() && self.classes.is_generic(class)?)
+            && self.is_undecided(&found)?
         {
             let message = format!(
                 "the type of `{}` through an import of a class that inherits it is unsupported",
@@ -1039,6 +1047,15 @@ impl<'a> Scope<'a> {
         let is_in_raw_type = self.classes.is_in_generic_class(class)?;
         let around = is_in_raw_type.then_some(TypeArguments::None);
         self.type_with_arguments(class, around, name, arguments)
+    }
+
+    /// Whether the type of `found` is open because only an import of a class that inherits it with
+    /// type arguments gives it. The specification does not say if it then has these.
+    fn is_undecided(self, found: &FirstClass<'_>) -> SemaResult<bool> {
+        match &found.origin {
+            Origin::OnDemand(imports) => self.inherits_arguments(found.class, imports),
+            Origin::Around(..) | Origin::Other => Ok(false),
+        }
     }
 
     /// The type `owner.name<arguments>` (JLS 25 §4.3, §4.5.2, §4.8).
@@ -1117,6 +1134,13 @@ impl<'a> Scope<'a> {
             || !classes.is_generic(classes.class_type(outer)?)?
         {
             return Ok(());
+        }
+        if let TypeArguments::Perhaps(_) = owner.arguments {
+            let message = format!(
+                "the static class `{}` of a generic class in a type that can be raw is unsupported",
+                name.text
+            );
+            return Err(Diagnostic::unsupported_semantic(name.span, message).into());
         }
         let message = format!(
             "the static class `{}` of a generic class cannot be selected from a type with type \

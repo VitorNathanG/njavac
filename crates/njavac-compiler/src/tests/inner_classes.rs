@@ -975,12 +975,12 @@ fn uses_of_inner_classes_of_class_files_are_checked() {
             ),
             (
                 UnsupportedSemantic,
-                "extending the generic class `Item` is unsupported",
+                "extending the inner class `Item` of a generic class is unsupported",
                 &["class X { void f(l.Box b) { b.new ¦Item() {}; } }"],
             ),
             (
                 UnsupportedSemantic,
-                "extending the generic class `Leaf` is unsupported",
+                "extending the inner class `Leaf` of a generic class is unsupported",
                 &["class X { void f(l.Box b) { b.new Item().new ¦Leaf() {}; } }"],
             ),
         ],

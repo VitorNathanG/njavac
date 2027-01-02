@@ -258,11 +258,6 @@ fn the_clauses_name_the_right_kind_of_type() {
                 &["interface I extends ¦l.Mine {}"],
             ),
             (
-                UnsupportedSemantic,
-                "extending the generic interface `Sink` is unsupported",
-                &["interface I extends ¦l.Sink {}"],
-            ),
-            (
                 SemanticError,
                 "interface `I` depends on itself through its supertypes",
                 &[

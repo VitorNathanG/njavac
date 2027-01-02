@@ -406,11 +406,6 @@ fn the_clause_names_interfaces() {
                 &["class X implements ¦l.Mine {}"],
             ),
             (
-                UnsupportedSemantic,
-                "implementing the generic interface `Sink` is unsupported",
-                &["abstract class X implements ¦l.Sink {}"],
-            ),
-            (
                 SemanticError,
                 "cannot find symbol `l.None`",
                 &["class X implements ¦l.None {}"],

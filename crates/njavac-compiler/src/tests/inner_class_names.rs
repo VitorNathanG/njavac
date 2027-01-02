@@ -25,6 +25,8 @@ const CLASSES: &str = "
     static class p/Outer$In$NestedG = <Q:{O}>{O}
       static make()V
       static field count I
+    static class p/Outer$In$NestedG$Part
+    static interface p/Outer$In$NestedG$Face
     class p/Outer$Ex : java/lang/Exception
     class p/Outer$Gen = <S:{O}>{O}
       get(){O} = ()TT;
@@ -33,6 +35,8 @@ const CLASSES: &str = "
       static field count I
     class p/Outer$Gen$Inner
       get(){O} = ()TT;
+    static class p/Outer$Gen$Fixed
+    class p/Outer$Heir : p/Box = Lp/Box<TT;>;
     class p/Outer$ByT = <U:TT;>{O}
     class p/Outer$Mid
     class p/Outer$Mid$Deep
@@ -47,6 +51,7 @@ const CLASSES: &str = "
     class p/Misfit : p/Outer = Lp/Outer<{S}{S}>;
     class p/OfInt : p/Outer = Lp/Outer<{I}>;
     class p/Box = <A:{O}>{O}
+    static class p/Box$Held
     class p/Box$E : p/Outer = Lp/Outer<TA;>;
     class q/D : p/Outer = Lp/Outer<{S}>;
     class p/R : p/Outer
@@ -55,6 +60,7 @@ const CLASSES: &str = "
     class p/DM : p/Outer$Mid = Lp/Outer<{S}>.Mid;
     class p/Plain
     class p/Plain$Box
+    class p/Plain$Gen = <S:{O}>{O}
     class p/SubPlain : p/Plain
     class p/Gone$Mid
       get(){O} = ()TT;
@@ -344,14 +350,91 @@ fn a_method_overrides_one_with_a_parameter_of_an_inherited_class() {
 }
 
 #[test]
+fn a_clause_names_a_type() {
+    let (_root, library) = class_path(CLASSES);
+    for source in [
+        "class X extends p.Outer.In { X(p.Outer o) { o.super(); } }",
+        "class X extends p.R { class Y extends In {} }",
+        "class X extends p.D.Gen { X(p.D o) { o.super(); } }",
+        "import static p.Outer.Fixed; class X extends Fixed {}",
+        "class X { Object o = new p.Outer.In.NestedG.Part() {}; }",
+        "class X { Object f(p.Plain p) { return p.new Gen() {}; } }",
+    ] {
+        accept(&library, source);
+    }
+    refuse(
+        &library,
+        &[
+            (
+                SemanticError,
+                "`NestedG` needs type arguments as a member of a parameterized type",
+                &[
+                    "class X extends p.D.In.¦NestedG {}",
+                    "class X extends p.D.In.¦NestedG.Part {}",
+                    "class X implements p.D.In.¦NestedG.Face {}",
+                    "class X { Object o = new p.D.In.¦NestedG() {}; }",
+                    "class X extends p.D { static class Y extends In.¦NestedG {} }",
+                ],
+            ),
+            // The classes of all clauses come before the types.
+            (
+                SemanticError,
+                "cannot find symbol `p.None`",
+                &["class X extends p.D.In.NestedG {} | class Y extends ¦p.None {}"],
+            ),
+            (
+                UnsupportedSemantic,
+                "extending the inner class `In` of a generic class is unsupported",
+                &[
+                    "class X extends ¦p.D.In { X(p.D o) { o.super(); } }",
+                    "class X extends p.D { class Y extends ¦In {} }",
+                    "class X extends p.D { Object o = new ¦In() {}; }",
+                ],
+            ),
+            (
+                UnsupportedSemantic,
+                "extending the inner class `Deep` of a generic class is unsupported",
+                &["class X extends ¦p.D.Mid.Deep { X(p.D.Mid o) { o.super(); } }"],
+            ),
+            (
+                UnsupportedSemantic,
+                "the type of `In` through an import of a class that inherits it is unsupported",
+                &["import p.D.*; class X extends ¦In {}"],
+            ),
+            (
+                UnsupportedSemantic,
+                "`NestedG` without type arguments in a value that can have a raw type is \
+                 unsupported",
+                &["import p.D.*; class X extends In.¦NestedG {}"],
+            ),
+            (
+                UnsupportedSemantic,
+                "the type arguments that `Deep` gets from the class around it are unsupported",
+                &["import p.D.*; class X { Mid.¦Deep x; }"],
+            ),
+            (
+                UnsupportedSemantic,
+                "the static class `Held` of a generic class in a type that can be raw is unsupported",
+                &["import p.D.*; class X { Heir.¦Held x; }"],
+            ),
+        ],
+    );
+}
+
+#[test]
 fn names_of_raw_types_and_static_classes_are_accepted() {
     let (_root, library) = class_path(CLASSES);
     for name in ["p.Outer.Mid.Deep", "p.D.Fixed", "p.SubPlain.Box"] {
         accept(&library, &format!("class X {{ void f({name}[] x) {{}} }}"));
     }
-    // Only the class counts in a clause.
-    accept(&library, "import p.D.*; class X extends In.Nested {}");
-    accept(&library, "import p.D.*; class X { void f(Fixed x) {} }");
+    // The type of the first class does not matter, or it is raw.
+    for source in [
+        "class X extends In.Nested {}",
+        "class X extends Gen.Fixed {}",
+        "class X { void f(Fixed a, In.Nested b, In.NestedG<X> c, Gen.Fixed d, Gen.Inner e) {} }",
+    ] {
+        accept(&library, &format!("import p.D.*; {source}"));
+    }
     accept(&library, "class X { void f() throws p.Outer.Ex {} }");
     accept(&library, "class X extends p.D.In.Nested {}");
     // `q.D` does not inherit a class with package access.

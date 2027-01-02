@@ -247,6 +247,7 @@ mod tests {
     mod parameterized_members;
     mod parameters;
     mod polymorphic_calls;
+    mod raw_supertypes;
     mod raw_types;
     mod resources;
     mod results;

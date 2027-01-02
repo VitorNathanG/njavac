@@ -439,6 +439,8 @@ fn values_have_type_arguments_if_they_are_certainly_not_raw() {
         // A static member of a raw type keeps its type.
         ") { over(p.Base.made().get());",
         ") { over(p.Base.first.get());",
+        ") { over(p.RawChild.made().get());",
+        ") { over(p.RawChild.first.get());",
         // `Mid` keeps the argument for `Base`, whether `Low` is raw or not.
         "p.Low l) { over(l.next.get());",
         "p.Base b) { over(p.Make.low(b).get());",

@@ -28,8 +28,6 @@ fn class_files() -> (Root, Library) {
         ClassSpec::new(PUBLIC, "l/Missing")
             .extends("java/io/IOException")
             .method(PUBLIC, "<init>", "()V"),
-        ClassSpec::new(PUBLIC | INTERFACE | ABSTRACT, "l/Generic")
-            .signed("<T:Ljava/lang/Object;>Ljava/lang/Object;"),
     ]);
     let library = root.library(&["d"]);
     (root, library)
@@ -397,11 +395,6 @@ fn declarations_are_checked() {
                 SemanticError,
                 "initializer must be able to complete normally",
                 &["class A { Object f = new Object() { ¦{ throw new RuntimeException(); } }; }"],
-            ),
-            (
-                UnsupportedSemantic,
-                "implementing the generic interface `Generic` is unsupported",
-                &["class A { Object f = new ¦l.Generic() {}; }"],
             ),
             (
                 UnsupportedSyntax,
