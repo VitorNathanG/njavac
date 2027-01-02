@@ -27,8 +27,9 @@ use crate::ast::{
     ClassModifiers, ClassPlace, ClassTypeSyntax, ConstructorDecl, ExprArena, ExprId, ExprKind,
     FieldDecl, FieldDeclarator, FieldModifiers, Import, InitializerBlock, LocalKind, LocalPlace,
     MethodBody, MethodDecl, MethodKind, MethodModifiers, Modifier, ModifierKind, Name, Param,
-    Program, QualifiedName, ReturnTypeSyntax, Stmt, StmtKind, TypeBase, TypeSyntax, Unit, VarInit,
-    Visibility, validate_constructor_modifiers, validate_no_duplicate_or_conflicting_access,
+    Program, QualifiedName, ReturnTypeSyntax, Stmt, StmtKind, TypeArgumentKind, TypeArgumentSyntax,
+    TypeBase, TypeSyntax, Unit, VarInit, Visibility, validate_constructor_modifiers,
+    validate_no_duplicate_or_conflicting_access,
 };
 use crate::diagnostic::{CompileResult, Diagnostic, UnitDiagnostic};
 use crate::lexer::{ContextualKeyword, Token, TokenKind};
@@ -45,6 +46,7 @@ pub fn parse(units: Vec<Vec<Token>>) -> Result<Program, UnitDiagnostic> {
         unit: 0,
         tokens: Vec::new(),
         pos: 0,
+        divided: None,
         exprs: ExprArena::default(),
         array_inits: ArrayInitArena::default(),
         local_decl_count: 0,
@@ -57,6 +59,7 @@ pub fn parse(units: Vec<Vec<Token>>) -> Result<Program, UnitDiagnostic> {
         parser.unit = unit;
         parser.tokens = tokens;
         parser.pos = 0;
+        parser.divided = None;
         let parsed = parser.compilation_unit();
         parsed_units.push(parsed.map_err(|diagnostic| diagnostic.in_unit(unit))?);
     }
@@ -74,6 +77,9 @@ struct Parser {
     unit: usize,
     tokens: Vec<Token>,
     pos: usize,
+    /// The position of the last `>>` or `>>>` of which a part has closed type arguments, and the
+    /// span of that part. What is left of it is the token there.
+    divided: Option<(usize, Span)>,
     exprs: ExprArena,
     array_inits: ArrayInitArena,
     local_decl_count: u32,
@@ -137,7 +143,10 @@ impl Parser {
     }
 
     fn previous_span(&self) -> Span {
-        self.tokens[self.pos - 1].span
+        match self.divided {
+            Some((pos, span)) if pos == self.pos => span,
+            _ => self.tokens[self.pos - 1].span,
+        }
     }
 
     fn previous_keyword(&self) -> Option<ContextualKeyword> {
@@ -831,6 +840,22 @@ impl Parser {
     fn parse_type_syntax(&mut self) -> CompileResult<TypeSyntax> {
         let start = self.span();
         let base = self.parse_type_base()?;
+        self.array_type(start, base)
+    }
+
+    /// Parse a type whose last name can have type arguments.
+    fn type_with_arguments(&mut self) -> CompileResult<TypeSyntax> {
+        let start = self.span();
+        let base = if is_primitive_type(self.peek()) {
+            TypeBase::Primitive(self.primitive_type()?)
+        } else {
+            TypeBase::Class(self.class_type_with_arguments()?)
+        };
+        self.array_type(start, base)
+    }
+
+    /// Parse the `[]` pairs after `base`, which begins at `start`.
+    fn array_type(&mut self, start: Span, base: TypeBase) -> CompileResult<TypeSyntax> {
         let mut ty = TypeSyntax {
             base,
             dims: 0,
@@ -850,8 +875,103 @@ impl Parser {
     }
 
     fn class_type(&mut self) -> CompileResult<ClassTypeSyntax> {
+        let start = self.span();
+        let name = self.class_type_name()?;
+        self.refuse_type_arguments(start)?;
+        Ok(ClassTypeSyntax {
+            name,
+            arguments: Vec::new(),
+        })
+    }
+
+    /// Refuse type arguments after the name of a class that begins at `start`.
+    fn refuse_type_arguments(&self, start: Span) -> CompileResult<()> {
+        if matches!(self.peek(), TokenKind::Lt) {
+            return Err(Diagnostic::unsupported_syntax(
+                start.join(self.span()),
+                "parameterized type is unsupported",
+            ));
+        }
+        Ok(())
+    }
+
+    fn class_type_with_arguments(&mut self) -> CompileResult<ClassTypeSyntax> {
+        let name = self.class_type_name()?;
+        let mut arguments = Vec::new();
+        if matches!(self.peek(), TokenKind::Lt) {
+            self.bump();
+            loop {
+                arguments.push(self.type_argument()?);
+                if !matches!(self.peek(), TokenKind::Comma) {
+                    break;
+                }
+                self.bump();
+            }
+            self.end_type_arguments()?;
+            if matches!(self.peek(), TokenKind::Dot) {
+                return Err(Diagnostic::unsupported_syntax(
+                    self.span(),
+                    "type arguments before a `.` are unsupported",
+                ));
+            }
+        }
+        Ok(ClassTypeSyntax { name, arguments })
+    }
+
+    fn type_argument(&mut self) -> CompileResult<TypeArgumentSyntax> {
         self.refuse_annotation()?;
         let start = self.span();
+        let kind = if matches!(self.peek(), TokenKind::Question) {
+            self.bump();
+            match self.peek() {
+                TokenKind::Extends => {
+                    self.bump();
+                    TypeArgumentKind::Extends(self.reference_type()?)
+                }
+                TokenKind::Super => {
+                    self.bump();
+                    TypeArgumentKind::Super(self.reference_type()?)
+                }
+                _ => TypeArgumentKind::Unbounded,
+            }
+        } else {
+            TypeArgumentKind::Type(self.reference_type()?)
+        };
+        let span = start.join(self.previous_span());
+        Ok(TypeArgumentSyntax { kind, span })
+    }
+
+    /// Parse a type argument or the bound of a wildcard.
+    fn reference_type(&mut self) -> CompileResult<TypeSyntax> {
+        let ty = self.type_with_arguments()?;
+        if matches!(ty.base, TypeBase::Primitive(_)) && ty.dims == 0 {
+            return Err(Diagnostic::parse(
+                ty.span,
+                "a primitive type cannot be a type argument or its bound",
+            ));
+        }
+        Ok(ty)
+    }
+
+    /// Consume the `>` after type arguments. Each `>` is a token of its own there (JLS 25 §3.5), so
+    /// one at the start of a `>>` or `>>>` leaves the rest of it as the next token.
+    fn end_type_arguments(&mut self) -> CompileResult<()> {
+        let rest = match self.peek() {
+            TokenKind::Shr => TokenKind::Gt,
+            TokenKind::UShr => TokenKind::Shr,
+            _ => return self.expect(&TokenKind::Gt),
+        };
+        let token = &mut self.tokens[self.pos];
+        let Span { start, end } = token.span;
+        token.kind = rest;
+        token.span = Span::new(start + 1, end);
+        self.divided = Some((self.pos, Span::new(start, start + 1)));
+        Ok(())
+    }
+
+    /// Parse the name of a class or interface where a type is expected.
+    fn class_type_name(&mut self) -> CompileResult<QualifiedName> {
+        self.refuse_annotation()?;
         if !matches!(self.peek(), TokenKind::Ident(_)) {
             return Err(Diagnostic::parse(
                 self.span(),
@@ -866,15 +986,7 @@ impl Parser {
             qualifier.push(std::mem::replace(&mut name, self.expect_name()?));
         }
         check_type_name(&name)?;
-        if matches!(self.peek(), TokenKind::Lt) {
-            return Err(Diagnostic::unsupported_syntax(
-                start.join(self.span()),
-                "parameterized type is unsupported",
-            ));
-        }
-        Ok(ClassTypeSyntax {
-            name: QualifiedName { qualifier, name },
-        })
+        Ok(QualifiedName { qualifier, name })
     }
 
     /// Consume zero or more `[]` pairs and return their count, which saturates

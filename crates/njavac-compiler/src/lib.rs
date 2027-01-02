@@ -239,6 +239,7 @@ mod tests {
     mod numbers;
     mod objects;
     mod packages;
+    mod parameterized_locals;
     mod parameters;
     mod polymorphic_calls;
     mod raw_types;
@@ -256,6 +257,7 @@ mod tests {
     mod units;
     mod unreachable_code;
     mod unrelated_bounds;
+    mod well_formed_types;
 
     use super::{CompileObserver, CompilePhase, CompiledClass, SourceUnit, compile_observed};
     use crate::classfile::{self, DecodedFrame, decode_stack_map};
@@ -2270,16 +2272,6 @@ public class LoopLines {
         for body in [
             "for (int[] _ : arr) {}",
             "for (Outer<A>.Inner<B> x : list) {}",
-            "for (List<String> x : list) {}",
-            "for (Map<String, Integer> x : list) {}",
-            "for (List<List<String>> x : list) {}",
-            "for (List<List<List<String>>> x : list) {}",
-            "for (List<int[]> x : list) {}",
-            "for (List<int[][]> x : list) {}",
-            "for (List<String[]> x : list) {}",
-            "for (List<?> x : list) {}",
-            "for (List<? extends Number> x : list) {}",
-            "for (List<? super Number> x : list) {}",
             "switch (1) { case null: break; }",
             "switch (1) { case null, default: break; }",
             "switch (1) { case null -> {} }",

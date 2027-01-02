@@ -2,12 +2,14 @@
 
 mod call_types;
 mod distinct;
+mod well_formed;
 
 pub(super) use self::call_types::{
     CallTypes, can_be_below_lower_bound, can_reach_other_class, hidden_in, permits_other_classes,
 };
 use self::call_types::{Mark, Pairs, Search, can_be_before_unchecked, known_erasure};
 pub(super) use self::distinct::{Distinctness, compare_parameterizations};
+pub(super) use self::well_formed::{IllFormed, check_type_arguments};
 use super::library_member::{NoType, TypeError};
 use super::subtyping::{class_of, is_interface, is_reference_subtype, parts, unboxed_type};
 use crate::library::{
@@ -333,30 +335,43 @@ pub(super) fn conflict_in_capture(
     let arguments = arguments_in_scope(class, &levels).ok()?;
     let mut bounded = (0..arguments.len()).filter(|&at| is_bounded(&arguments[at]));
     bounded.find_map(|position| {
-        let bounds = written_erasures(classes, &capture, position).ok()?;
-        let [bound, other] = conflict_among(classes, &bounds)?;
+        let [bound, other] = conflict_in_bounds(classes, &capture, position).ok()??;
         // For two classes only their declarations count (§5.1.10).
         let is_certain = !has_lower_bound || !bound.is_array() && !other.is_array();
         is_certain.then_some([bound, other])
     })
 }
 
-/// Two of the erased types `bounds` that certainly have no greatest lower bound: classes or arrays
-/// of which neither is a subtype of the other (JLS 25 §4.9, §5.1.10). The type arguments do not
-/// count, as in §5.1.10: the bounds `Color` and `Enum<E>` of the type variable `E` are no conflict.
-fn conflict_among(classes: &ClassTable<'_>, bounds: &[UpperType]) -> Option<[UpperType; 2]> {
+/// Two bounds of a captured type variable that have no greatest lower bound if no path connects
+/// them: classes or arrays of which neither is a subtype of the other (JLS 25 §4.9, §5.1.10). The
+/// type arguments do not count, as in §5.1.10: the bounds `Color` and `Enum<E>` of the type
+/// variable `E` are no conflict. It is an error if there are none that are known, and not all are
+/// known.
+fn conflict_in_bounds(
+    classes: &ClassTable<'_>,
+    capture: &Capture,
+    position: usize,
+) -> Result<Option<[UpperType; 2]>, TypeError> {
+    let bounds = written_erasures(classes, capture, position)?;
     // Each type is below `Object`, which stands for the class of an interface.
     let has_class = |it: &UpperType| {
         it.is_array() || class_of(*it).is_some_and(|it| !is_interface(classes, it))
     };
-    let bounds: Vec<_> = bounds.iter().copied().filter(has_class).collect();
-    let is_unrelated = |a, b| {
-        is_reference_subtype(classes, a, b) == Ok(false)
-            && is_reference_subtype(classes, b, a) == Ok(false)
+    let bounds: Vec<_> = bounds.into_iter().filter(has_class).collect();
+    let are_related = |a, b| -> Result<bool, LibraryError> {
+        Ok(is_reference_subtype(classes, a, b)? || is_reference_subtype(classes, b, a)?)
     };
-    let mut pairs = (0..bounds.len()).flat_map(|at| (0..at).map(move |before| [before, at]));
-    let pair = pairs.find(|it| is_unrelated(bounds[it[0]], bounds[it[1]]))?;
-    Some(pair.map(|it| bounds[it]))
+    let mut is_known = Ok(None);
+    for (at, &bound) in bounds.iter().enumerate() {
+        for &before in &bounds[..at] {
+            match are_related(before, bound) {
+                Ok(true) => {}
+                Ok(false) => return Ok(Some([before, bound])),
+                Err(error) => is_known = Err(error.into()),
+            }
+        }
+    }
+    is_known
 }
 
 /// The erasure of a captured type variable, or of an array of it with `dims` dimensions, for a
@@ -1550,7 +1565,7 @@ fn upper_bounds(
     bounds
 }
 
-fn known_class<'c>(
+pub(super) fn known_class<'c>(
     classes: &'c ClassTable<'_>,
     class: ClassType,
 ) -> Result<&'c Supertype, Unknown> {

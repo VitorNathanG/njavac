@@ -55,6 +55,12 @@ impl Supertype {
         Ok(table.type_arguments(levels))
     }
 
+    /// The type parameters that the class declares itself.
+    pub(crate) fn own_parameters(&self) -> impl Iterator<Item = &TypeParameterId> {
+        let in_scope = self.scope.types.parameters();
+        in_scope.filter(|it| Some(it.class) == self.scope.class)
+    }
+
     /// Whether a type parameter in scope in the class has a bound other than `Object`, or this is
     /// not known because a class file is missing.
     pub(crate) fn has_bounded_parameter(&self) -> bool {

@@ -4,7 +4,7 @@
 use super::super::subtyping::{class_of, is_reference_subtype, parts};
 use super::{Question, class_use, known_erasure, lower_bound, shared_positions, written_erasures};
 use crate::library::{LibraryError, View};
-use crate::source_type::{ClassType, ClassUse, SourceType, Substitution, UpperType};
+use crate::source_type::{ClassType, ClassUse, SourceType, UpperType};
 use crate::types::ClassTable;
 
 /// What the type arguments say about a conversion between two types. The greatest answer for a pair
@@ -39,7 +39,7 @@ pub(in crate::sema) fn compare_parameterizations(
     let others = parts_of(b);
     for a in parts_of(a) {
         for &b in &others {
-            let of_parts = question.compare_parameterizations(a, b);
+            let of_parts = question.compare_parameterizations(a, b, &Question::compare);
             found = found.max(of_parts.unwrap_or(Distinctness::NotKnown));
         }
     }
@@ -47,11 +47,13 @@ pub(in crate::sema) fn compare_parameterizations(
 }
 
 impl Question<'_, '_> {
-    /// The function `compare_parameterizations` for two types without parts.
-    fn compare_parameterizations(
+    /// The function `compare_parameterizations` for two types without parts. `compare` gives the
+    /// answer for two type arguments.
+    pub(super) fn compare_parameterizations(
         &mut self,
         a: UpperType,
         b: UpperType,
+        compare: &impl Fn(&mut Self, SourceType, SourceType) -> Distinctness,
     ) -> Result<Distinctness, LibraryError> {
         let (Some(a_class), Some(b_class)) = (class_of(a), class_of(b)) else {
             return Ok(Distinctness::Compatible);
@@ -66,7 +68,8 @@ impl Question<'_, '_> {
         let (a, b) = (class_use(a_class, a), class_use(b_class, b));
         let mut found = Distinctness::Compatible;
         for positions in shared_positions(classes, a_class, b_class)? {
-            let answer = positions.and_then(|(a_at, b_at)| self.compare_at((a, a_at), (b, b_at)));
+            let answer =
+                positions.and_then(|(a_at, b_at)| self.compare_at((a, a_at), (b, b_at), compare));
             found = found.max(answer.unwrap_or(Distinctness::NotKnown));
         }
         Ok(found)
@@ -78,6 +81,7 @@ impl Question<'_, '_> {
         &mut self,
         (a, a_at): (ClassUse, usize),
         (b, b_at): (ClassUse, usize),
+        compare: &impl Fn(&mut Self, SourceType, SourceType) -> Distinctness,
     ) -> Result<Distinctness, LibraryError> {
         let (a_view, a_seen) = self.classes.seen(a, a_at)?;
         let (b_view, b_seen) = self.classes.seen(b, b_at)?;
@@ -89,15 +93,12 @@ impl Question<'_, '_> {
             self.types_through(b, b_seen)?,
         );
         Ok(match types {
-            (Ok(a), Ok(b)) => self.compare_all(&a, &b),
+            (Ok(a), Ok(b)) => {
+                let answers = a.types().zip(b.types()).map(|(a, b)| compare(self, a, b));
+                answers.max().unwrap_or(Distinctness::Compatible)
+            }
             _ => Distinctness::NotKnown,
         })
-    }
-
-    fn compare_all(&mut self, a: &Substitution, b: &Substitution) -> Distinctness {
-        let pairs = a.types().zip(b.types());
-        let answers = pairs.map(|(a, b)| self.compare(a, b));
-        answers.max().unwrap_or(Distinctness::Compatible)
     }
 
     /// Compare two type arguments, of which one that is a type variable stands for its bounds.

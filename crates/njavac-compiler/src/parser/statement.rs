@@ -675,7 +675,7 @@ impl Parser {
                 "`var` as the type of a local variable is unsupported",
             ));
         }
-        self.parse_type_syntax()
+        self.type_with_arguments()
     }
 
     /// The name of a local variable or an exception parameter. It can be `_` if `next` follows it.

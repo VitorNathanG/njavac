@@ -61,9 +61,13 @@ impl QualifiedName {
 #[derive(Clone, Debug)]
 pub struct ClassTypeSyntax {
     pub name: QualifiedName,
+    /// The type arguments after the last identifier. Only the type of a local variable, and a type
+    /// argument in it, can have some.
+    pub arguments: Vec<TypeArgumentSyntax>,
 }
 
 impl ClassTypeSyntax {
+    /// The span of the name.
     pub fn span(&self) -> Span {
         self.name.span()
     }
@@ -573,14 +577,14 @@ fn set_flag(flag: &mut bool, m: Modifier) -> Result<(), (Span, String)> {
 }
 
 /// Unresolved base type parsed in a class-member or local declaration.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum TypeBase {
     Primitive(PrimitiveType),
     Class(ClassTypeSyntax),
 }
 
 /// Unresolved syntactic type with array dimension count (`dims == 0` for non-arrays).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct TypeSyntax {
     pub base: TypeBase,
     pub dims: usize,
@@ -595,6 +599,24 @@ impl TypeSyntax {
             self.span = self.span.join(last);
         }
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct TypeArgumentSyntax {
+    pub kind: TypeArgumentKind,
+    pub span: Span,
+}
+
+/// A type argument (JLS 25 §4.5.1). Each type in it is a reference type.
+#[derive(Clone, Debug)]
+pub enum TypeArgumentKind {
+    Type(TypeSyntax),
+    /// `?`
+    Unbounded,
+    /// `? extends` and this type.
+    Extends(TypeSyntax),
+    /// `? super` and this type.
+    Super(TypeSyntax),
 }
 
 /// Unresolved return type of a method declaration, or type of a class literal.

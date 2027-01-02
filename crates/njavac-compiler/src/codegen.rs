@@ -1474,6 +1474,7 @@ mod tests {
                                         can_name_type: true,
                                     },
                                 },
+                                arguments: Vec::new(),
                             }),
                             dims: 1,
                             span: Span::new(6, 14),

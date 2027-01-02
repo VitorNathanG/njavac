@@ -216,6 +216,9 @@ fn annotations_of_variables_and_types_are_unsupported() {
         "try (¦@A X x = null) { }",
         "try { } catch (¦@A final Error e) { }",
         "try { } catch (Error | ¦@A Exception e) { }",
+        "L<¦@A ? super X> x;",
+        "L<? extends ¦@A int[]> x;",
+        "L<X, L<¦@A X>> x;",
     ];
     let members = members.map(|it| format!("class X {{ {it} }}"));
     let statements = statements.map(|it| format!("class X {{ void m() {{ {it} }} }}"));
@@ -224,13 +227,6 @@ fn annotations_of_variables_and_types_are_unsupported() {
             UnsupportedSyntax,
             "an annotation is supported only on a method",
             &[program],
-        );
-    }
-    for ty in ["L<@A ? super X>", "L<? extends @A int[]>"] {
-        assert_refused(
-            UnsupportedSyntax,
-            "parameterized type is unsupported",
-            &[&format!("class X {{ void m() {{ ¦{ty} x; }} }}")],
         );
     }
 }

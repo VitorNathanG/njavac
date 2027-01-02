@@ -85,7 +85,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         let context = Context::Assignment(None, Holder::None);
         let found = conversion(self.class.classes, source, target, context)?;
         if !self.is_converted(found, source, target, span)? {
-            return Err(self.not_assignable(source, target, span).into());
+            return Err(self.assignment_error(source, target, span)?.into());
         }
         // Nothing checks that the elements of an array have an interface. The class of an array
         // whose elements have several bounds tells one of them, or none, and that of an array whose

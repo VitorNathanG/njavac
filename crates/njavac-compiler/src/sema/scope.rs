@@ -3,17 +3,23 @@
 use super::header::Header;
 use super::library_member::{member_classes, member_classes_among};
 use super::member::{Members, has_recorded_field};
-use super::relation::hidden_in;
+use super::relation::{IllFormed, check_type_arguments, hidden_in, known_class};
+use super::resolve_type;
 use super::static_import::StaticImport;
 use crate::ast::{
-    Class, ClassTypeSyntax, ExprArena, ExprId, ExprKind, Import, Name, QualifiedName, Unit,
+    Class, ClassTypeSyntax, ExprArena, ExprId, ExprKind, Import, Name, QualifiedName,
+    TypeArgumentKind, TypeArgumentSyntax, TypeSyntax, Unit,
 };
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::fxhash::FxHashMap;
 use crate::library::{
-    ACC_STATIC, Access, Body, InnerClassRecord, Library, Selection, View, types_of_parameters,
+    ACC_STATIC, Access, Body, InnerClassRecord, Library, Selection, View, arguments_in_scope,
+    types_of_parameters,
 };
-use crate::source_type::{ClassId, ClassType, ClassUse, Substitution, TypeArguments};
+use crate::source_type::{
+    ClassId, ClassType, ClassUse, LevelArguments, SourceType, Substitution, TypeArgument,
+    TypeArguments,
+};
 use crate::span::Span;
 use crate::types::{ClassTable, CodeContext, SurroundingClass, join_package};
 
@@ -550,7 +556,7 @@ impl<'a> Scope<'a> {
     }
 
     /// The class of the entry `member` that the name `name` selects in `owner`, which has no type
-    /// arguments. No type of the source has some, not even from its enclosing class.
+    /// arguments. A member class whose enclosing class would give it some is refused.
     fn named_member(
         self,
         owner: ClassType,
@@ -855,14 +861,115 @@ impl<'a> Scope<'a> {
     }
 
     /// The type that `ty`, which is no direct supertype of a class declaration, denotes: a raw type
-    /// if the class is generic or an inner class of a raw type (JLS 25 §4.8). The span is that of
-    /// the whole type.
+    /// if it has no type arguments and the class is generic or an inner class of a raw type (JLS 25
+    /// §4.8). The span is that of the whole type.
     pub(super) fn resolve_class_type(
         self,
         ty: &ClassTypeSyntax,
         span: Span,
     ) -> SemaResult<ClassUse> {
-        Ok(ClassUse::erased(self.resolve_class(&ty.name, span)?))
+        let class = self.resolve_class(&ty.name, span)?;
+        if ty.arguments.is_empty() {
+            return Ok(ClassUse::erased(class));
+        }
+        self.parameterized_type(class, &ty.arguments, span)
+    }
+
+    /// The type of `class` with `arguments`, if it is well-formed (JLS 25 §4.5). Outside
+    /// `resolve_class_type`, which each type needs.
+    #[inline(never)]
+    fn parameterized_type(
+        self,
+        class: ClassType,
+        arguments: &[TypeArgumentSyntax],
+        span: Span,
+    ) -> SemaResult<ClassUse> {
+        let classes = self.classes;
+        let types = arguments.iter().map(|it| self.type_argument(it));
+        let types: Vec<_> = types.collect::<SemaResult<_>>()?;
+        let name = || SourceType::erased(class).source_name(classes);
+        let Ok(declared) = known_class(classes, class) else {
+            let message = format!(
+                "type arguments for `{}`, of which a class file is missing, are unsupported",
+                name()
+            );
+            return Err(Diagnostic::unsupported_semantic(span, message).into());
+        };
+        let expected = declared.own_parameters().count();
+        if types.len() != expected {
+            let message = if expected == 0 {
+                format!("`{}` has no type parameters", name())
+            } else {
+                let given = types.len();
+                format!(
+                    "`{}` has {expected} type parameters, but {given} type arguments are given",
+                    name()
+                )
+            };
+            return Err(Diagnostic::semantic(span, message).into());
+        }
+        let levels = vec![LevelArguments {
+            name_length: declared.record.name.len(),
+            arguments: types,
+        }];
+        if arguments_in_scope(declared, &levels).is_err() {
+            let message = format!(
+                "type arguments for `{}`, an inner class of a generic class, are unsupported",
+                name()
+            );
+            return Err(Diagnostic::unsupported_semantic(span, message).into());
+        }
+        let ty = ClassUse {
+            class,
+            arguments: classes.types().type_arguments(levels),
+        };
+        check_type_arguments(classes, ty).map_err(|(position, reason)| {
+            let parameter = declared.own_parameters().nth(position);
+            let parameter = &parameter.expect("each type argument has one").name;
+            let span = arguments[position].span;
+            self.ill_formed(reason, parameter, span)
+        })?;
+        Ok(ty)
+    }
+
+    /// The error for a type argument of the type parameter `parameter`. It names no bound with a
+    /// captured type variable, which has no name in the source.
+    fn ill_formed(self, reason: IllFormed, parameter: &str, span: Span) -> Diagnostic {
+        match reason {
+            IllFormed::OutsideBound => Diagnostic::semantic(
+                span,
+                format!(
+                    "the type argument is not within the bound of the type parameter `{parameter}`"
+                ),
+            ),
+            IllFormed::Unrelated(bounds) => {
+                let [bound, other] = bounds.map(|it| it.ty().source_name(self.classes));
+                let message =
+                    format!("the bounds `{bound}` and `{other}` of the wildcard are not related");
+                Diagnostic::semantic(span, message)
+            }
+            IllFormed::TwoParameterizations => Diagnostic::unsupported_semantic(
+                span,
+                "a wildcard whose bounds give one type different type arguments is unsupported",
+            ),
+            IllFormed::NotKnown => Diagnostic::unsupported_semantic(
+                span,
+                format!(
+                    "it is not known whether the type argument is within the bound of the type \
+                     parameter `{parameter}`"
+                ),
+            ),
+        }
+    }
+
+    fn type_argument(self, argument: &TypeArgumentSyntax) -> SemaResult<TypeArgument> {
+        let resolve = |ty: &TypeSyntax| resolve_type(&ty.base, ty.dims, ty.span, self);
+        Ok(match &argument.kind {
+            TypeArgumentKind::Type(ty) => TypeArgument::Exact(resolve(ty)?),
+            TypeArgumentKind::Unbounded => TypeArgument::Unbounded,
+            TypeArgumentKind::Extends(ty) => TypeArgument::extending(resolve(ty)?),
+            TypeArgumentKind::Super(ty) => TypeArgument::Super(resolve(ty)?),
+        })
     }
 
     /// The class that the longest possible part of the dotted name `chain` names, whose

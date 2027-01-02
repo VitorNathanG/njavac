@@ -142,6 +142,11 @@ fn a_method_is_a_member_once_for_each_type_of_its_interface() {
             "Use.t((c ? u.box().pair().it() : u.box().pair().it()).get());",
             "Use.t:(LOwn;)I",
         ),
+        // So it is for the value of a variable whose type the source writes.
+        (
+            "Box<Integer> b = u.box(); Use.t((c ? b.pair().it() : b.pair().it()).get());",
+            "Use.t:(LOwn;)I",
+        ),
         (
             "Use.t((c ? u.bare().it() : u.bare().it()).get());",
             "Use.t:(LOwn;)I",

@@ -328,7 +328,14 @@ impl Parser {
         check_type_name(&name.name)?;
         let first = name.qualifier.first().unwrap_or(&name.name);
         let span = first.span.join(name.name.span);
-        self.class_literal_of_type(TypeBase::Class(ClassTypeSyntax { name }), span, anchor)
+        self.class_literal_of_type(
+            TypeBase::Class(ClassTypeSyntax {
+                name,
+                arguments: Vec::new(),
+            }),
+            span,
+            anchor,
+        )
     }
 
     #[inline(never)]
@@ -416,11 +423,13 @@ impl Parser {
         self.refuse_annotation()?;
         let name = self.expect_name()?;
         check_type_name(&name)?;
+        self.refuse_type_arguments(name.span)?;
         let class = ClassTypeSyntax {
             name: QualifiedName {
                 qualifier: Vec::new(),
                 name,
             },
+            arguments: Vec::new(),
         };
         self.new_object(Some(qualifier), class, anchor)
     }

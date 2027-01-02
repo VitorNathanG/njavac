@@ -1906,13 +1906,17 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     fn unsupported_assignment(&self, target: &ActiveTarget, span: Span) -> Diagnostic {
-        let target = if let ActiveTarget::Field { field, .. } = *target {
-            format!("field `{}`", self.field_facts(field).name)
-        } else {
-            let ty = self.target_type(target);
-            if ty.is_of_type_variable() {
+        let target = match *target {
+            ActiveTarget::Field { field, .. } => {
+                format!("field `{}`", self.field_facts(field).name)
+            }
+            ActiveTarget::Local(local) => {
+                format!("local variable `{}`", self.expr_facts.locals[local].name)
+            }
+            ActiveTarget::ArrayElement(ty) if ty.is_of_type_variable() => {
                 format!("an array element whose type is {}", kind_of_variable(ty))
-            } else {
+            }
+            ActiveTarget::ArrayElement(ty) => {
                 let name = ty.source_name(self.class.classes);
                 format!("an array element of the type `{name}`")
             }
@@ -3497,7 +3501,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// The error for an assignment that the classes of the types or their type arguments prevent.
-    fn assignment_error(
+    pub(super) fn assignment_error(
         &self,
         source: SourceType,
         target: SourceType,
@@ -3516,12 +3520,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Ok(error)
     }
 
-    pub(super) fn not_assignable(
-        &self,
-        source: SourceType,
-        target: SourceType,
-        span: Span,
-    ) -> Diagnostic {
+    fn not_assignable(&self, source: SourceType, target: SourceType, span: Span) -> Diagnostic {
         let source = source.source_name(self.class.classes);
         let target = target.source_name(self.class.classes);
         Diagnostic::semantic(span, format!("cannot assign `{source}` to `{target}`"))
