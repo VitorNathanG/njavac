@@ -99,7 +99,8 @@ pub(super) fn names_of_interfaces(types: &[Supertype]) -> Vec<&str> {
         .collect()
 }
 
-/// Check that no supertype has different type arguments on several ways (JLS 25 §8.1.5).
+/// Check that no two direct supertypes give one supertype different type arguments (JLS 25
+/// §8.1.5).
 pub(super) fn check_type_arguments(
     class: &Class,
     id: ClassId,

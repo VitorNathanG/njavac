@@ -1116,17 +1116,28 @@ pub(super) fn is_in_generic_class(
     Scope::of(library, class, source)?.has_outer_parameters(library, class.name)
 }
 
-/// A supertype that others give different type arguments, or of which one names the raw type
-/// (JLS 25 §8.1.5).
+/// A supertype to which two direct supertypes give different type arguments, or which one of them
+/// makes raw (JLS 25 §8.1.5). One direct supertype alone can have both.
 pub(crate) fn conflicting_supertype<'t>(
     table: &TypeTable,
     types: &'t [Supertype],
 ) -> Option<&'t Supertype> {
     let ways = ways(table, types, Link::Typed(types[0].scope.types.clone()));
-    let mut supertypes = types.iter().zip(&ways);
-    let conflicting =
-        supertypes.find(|(ty, ways)| ty.record.is_generic() && certainly_differ(table, ways));
-    conflicting.map(|(ty, _)| ty)
+    let position = (1..types.len()).find(|&position| {
+        // Of two different ways, a third one cannot equal both.
+        types[position].record.is_generic()
+            && certainly_differ(table, &ways[position])
+            && has_two_parents_with(types, position)
+    });
+    position.map(|it| &types[it])
+}
+
+/// Whether two direct supertypes of the class at the start of `types` are the type at `supertype`
+/// or have it as a supertype.
+fn has_two_parents_with(types: &[Supertype], supertype: usize) -> bool {
+    let parents = types[0].parents.iter();
+    let with = parents.filter(|&&it| it == supertype || is_supertype(types, supertype, it));
+    with.count() > 1
 }
 
 /// The superclass and then the superinterfaces.

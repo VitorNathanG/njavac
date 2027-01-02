@@ -787,6 +787,27 @@ fn a_source_class_checks_exact_types() {
 }
 
 #[test]
+fn one_supertype_can_lead_to_two_types_of_an_interface() {
+    // `Low` has the supertypes `M<Integer>`, from `Ints`, and the raw `M`.
+    let (_root, library) = class_path(
+        "interface M = <T:{O}>{O}
+         interface RawM : - M
+         interface Plain
+         class Ints : - M = {O}LM<{I}>;
+         class Again : Ints M = <T:{O}>LInts;LM<{I}>;
+         class Low : Again",
+    );
+    let source = "class X extends Low implements Plain { }";
+    compile(&library, &[source]).unwrap_or_else(|error| panic!("{error:?}"));
+    let source = "class X extends Low implements RawM { }";
+    let expected = "class `X` inherits `M` with different type arguments";
+    assert_eq!(
+        refusal(&library, source),
+        (SemanticError, expected.to_owned())
+    );
+}
+
+#[test]
 fn an_abstract_method_can_override_one_with_another_result() {
     let (_root, library) = class_path(
         "class Node
