@@ -3210,13 +3210,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
         let class = &new_object.class;
         let name = class.simple_name();
+        refuse_wildcards(&class.arguments)?;
         let (qualifier, created) = match new_object.qualifier {
             Some(qualifier) => {
-                let (ty, created) = self.resolve_inner_class(qualifier, name, exprs)?;
+                let (ty, created) = self.resolve_inner_class(qualifier, class, exprs)?;
                 (Some(ty), created)
             }
             None => {
-                refuse_wildcards(&class.arguments)?;
                 let created = self.scope.resolve_class_type(class, class.span())?;
                 (None, created)
             }

@@ -40,7 +40,8 @@ pub(crate) use hierarchy::{
     CapturedParameter, InducedPart, InducedTypes, NestedClass, SeenSupertype, SourceClasses,
     Supertype, View, Way, arguments_in_scope, bounds_of_parameter, bounds_with_types,
     can_lead_to_raw_type, conflicting_supertype, direct_supertypes, has_raw_chain, is_inherited,
-    is_overridable, is_supertype, types_in_supertype, types_of_parameters, unknown_types,
+    is_overridable, is_supertype, own_bounds_with_types, types_in_supertype, types_of_parameters,
+    unknown_types,
 };
 #[cfg(test)]
 pub(crate) use inflate::{checksum, inflate};

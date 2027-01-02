@@ -127,6 +127,24 @@ public class Table<K, V> {
                 throw failure;
             }
         }
+
+        public class Retry<F extends Exception> {
+            private final F other;
+
+            public Retry(F other, boolean fails) throws F {
+                this.other = other;
+                if (fails) {
+                    throw other;
+                }
+            }
+
+            public void run(boolean again) throws E, F {
+                if (again) {
+                    throw failure;
+                }
+                throw other;
+            }
+        }
     }
 
     public static Source<FileNotFoundException> missing() {

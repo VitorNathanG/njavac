@@ -42,7 +42,9 @@ public class EnclosingArguments {
         System.out.println(Table.ofTexts().first().name() == "key");
         new Shouting().run();
         created();
+        createdWithArguments();
         failing();
+        retrying();
     }
 
     /** Objects that take the type arguments of their enclosing instance. */
@@ -66,6 +68,17 @@ public class EnclosingArguments {
                         + (int) Table.ofTexts().new Row().cell);
     }
 
+    /** Objects with type arguments of their own beside those of their enclosing instance. */
+    static void createdWithArguments() {
+        System.out.println(kind(Table.ofTexts().new Group<Long>(4L).new Entry().key()));
+        System.out.println(kind(Table.ofTexts().new Group<Long>(4L).new Entry().value()));
+        System.out.println(kind(Table.ofTexts().new Group<Long>(4L).new Entry().label()));
+        System.out.println(kind(Table.ofTexts().new Group<String>("label").new Entry().label()));
+        System.out.println(kind(Table.ofNumbers().new Group<Long>(4L).new Entry().key()));
+        int length = Table.ofTexts().new Group<String>("label").new Entry().label().length();
+        System.out.println(length + Table.ofTexts().new Group<Long>(4L).new Entry().value());
+    }
+
     static void failing() {
         try {
             Table.missing().new Reader(false).read();
@@ -75,6 +88,25 @@ public class EnclosingArguments {
         try {
             Table.missing().new Reader(true);
         } catch (FileNotFoundException e) {
+            System.out.println("created " + e.getMessage());
+        }
+    }
+
+    /** Exceptions that the type arguments of both classes name. */
+    static void retrying() {
+        InterruptedException stop = new InterruptedException("stop");
+        for (int i = 0; i < 2; i++) {
+            try {
+                Table.missing().new Retry<InterruptedException>(stop, false).run(i == 0);
+            } catch (FileNotFoundException e) {
+                System.out.println("outer " + e.getMessage());
+            } catch (InterruptedException e) {
+                System.out.println("own " + e.getMessage());
+            }
+        }
+        try {
+            Table.missing().new Retry<InterruptedException>(stop, true);
+        } catch (InterruptedException e) {
             System.out.println("created " + e.getMessage());
         }
     }

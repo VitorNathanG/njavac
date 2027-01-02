@@ -50,7 +50,7 @@ impl MethodAnalyzer<'_, '_, '_> {
         let mut qualifier_type = None;
         let mut outer_type = None;
         if let Some(qualifier) = new_object.qualifier {
-            let (ty, superclass) = self.resolve_inner_class(qualifier, name, exprs)?;
+            let (ty, superclass) = self.resolve_inner_class(qualifier, &new_object.class, exprs)?;
             let superclass = superclass.class;
             qualifier_type = Some(ty);
             let group = Group { class, superclass };

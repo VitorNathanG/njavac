@@ -12,5 +12,6 @@ public class CreatedThroughTypeVariable {
     public static void main(String[] args) {
         // The type of the shelf is a type variable with the bound `Shelf<String>`.
         System.out.println(kind(Shelf.ofAny().shelf().new Book().title()));
+        System.out.println(kind(Shelf.ofAny().shelf().new Page<Integer>().title()));
     }
 }

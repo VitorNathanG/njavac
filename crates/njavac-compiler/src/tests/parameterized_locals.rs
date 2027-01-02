@@ -128,8 +128,8 @@ fn errors_in_type_arguments_have_a_position() {
         (UnsupportedSyntax, BEFORE_DOT, "L<L<Q>¦.In> x;"),
         (
             UnsupportedSyntax,
-            UNSUPPORTED,
-            "Object x = this.new ¦In<Q>();",
+            "an anonymous class whose supertype has type arguments is unsupported",
+            "Object x = this.new ¦In<Q>() { };",
         ),
         (UnsupportedSyntax, UNSUPPORTED, "Object x = new ¦L<>();"),
         (UnsupportedSyntax, BEFORE_DOT, "Object x = new L<Q>¦.In();"),

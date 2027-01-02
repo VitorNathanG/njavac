@@ -3,7 +3,7 @@
 
 use super::class_path::{compile, library_failure, references};
 use super::decode_full_class;
-use super::inheritance::bridges;
+use super::inheritance::{bridges, refuse};
 use super::library_members::refusal;
 use crate::diagnostic::DiagnosticCode::{SemanticError, UnsupportedSemantic};
 use crate::library::Library;
@@ -28,23 +28,37 @@ const CLASSES: &str = "
       take({O})V
     class Outer$Swapped : Outer$Base = LOuter<TB;TA;>.Base;
     class Outer$Flat$Deep = <S:{O}>{O}
+      a(){O} = ()TA;
+      s(){O} = ()TS;
     class Outer$Bare : - List
     class Outer$Alone : Lost
       <init>(LOuter;LList;)V = (LList<TA;>;)V
     class Outer$Make
       <init>(LOuter;LList;{O})V = (LList<TA;>;TB;)V
       <init>(LOuter;{O}{O})V
+    class Outer$Two = <X:{O}Y:TX;>{O}
+      <init>(LOuter;{O}LList;)V = (TX;LList<TY;>;)V
+      x(){O} = ()TX;
+      y(){O} = ()TY;
+      a(){O} = ()TA;
+    class Outer$Lone : Lost = <X:{O}>LLost;
     class OfOuter : Outer = LOuter<{S}{I}>;
     class LowOuter : OfOuter = <X:{O}>LOfOuter;
     class RawOuter : Outer = <X:{O}>LOuter;
     class PassOuter : Outer = <X:{O}>LOuter<{I}TX;>;
     class Has = <Z:LOuter<{S}{I}>;>{O}
       get()LOuter; = ()TZ;
+    class RawHas = <Z:LOuter;>{O}
+      get()LOuter; = ()TZ;
     class Outer$Mid = <C:{O}>{O}
     class Outer$Mid$In
       first(){O} = ()TA;
       second(){O} = ()TB;
       third(){O} = ()TC;
+    class Outer$Mid$Leaf = <D:{O}>{O}
+      b(){O} = ()TB;
+      c(){O} = ()TC;
+      d(){O} = ()TD;
     class Outer$Mid$Turned : Outer$Mid$In = LOuter<TB;TA;>.Mid<TC;>.In;
     class Bound = <A:{O}B:TA;>{O}
     class Bound$Base
@@ -62,7 +76,13 @@ const CLASSES: &str = "
     class Throws$In
       <init>(LThrows;I)V throws java/lang/Exception = (I)V^TE;
       run()V throws java/lang/Exception = ()V^TE;
+    class Throws$Gen = <F:Ljava/lang/Exception;>{O}
+      <init>(LThrows;I)V throws java/lang/Exception = (I)V^TF;
     class Mine : java/lang/Exception
+    class Plain
+    class Plain$Gen = <X:{O}>{O}
+      get(){O} = ()TX;
+    class SubPlain : Plain = <T:{O}>LPlain;
     class Top = <T:{O}>{O}
     class Top$Base
       get(){O} = ()TT;
@@ -89,6 +109,14 @@ const CLASSES: &str = "
       rawOuter()LRawOuter; = ()LRawOuter<{S}>;
       passOuter()LPassOuter; = ()LPassOuter<{S}>;
       has()LHas; = ()LHas<*>;
+      rawHas()LRawHas; = ()LRawHas<*>;
+      two()LOuter$Two; = ()LOuter<{S}{I}>.Two<{N}{I}>;
+      rawList()LList;
+      subPlain()LSubPlain; = ()LSubPlain<{S}>;
+      ofNumber()LBound; = ()LBound<{N}*>;
+      belowNumber()LBound; = ()LBound<+{N}*>;
+      aboveInteger()LBound; = ()LBound<-{I}*>;
+      illFormed()LBound; = ()LBound<{I}{S}>;
       thrower()LThrows; = ()LThrows<LMine;>;
       anyThrower()LThrows; = ()LThrows<*>;
       orphan()LOrphan; = ()LOrphan<{S}>;
@@ -116,6 +144,8 @@ const CLASSES: &str = "
       static of({N})V
       static of({I})V
       static of(Ljava/lang/Long;)V
+      static two(LOuter$Two;)V = (LOuter<{S}{I}>.Two<{N}{I}>;)V
+      static two({O})V
       static list(LList;)V = (LList<{I}>;)V
       static list({O})V";
 
@@ -267,6 +297,168 @@ fn a_generic_member_of_a_parameterized_type_needs_type_arguments() {
     let (code, message) = refusal(&library, &in_method("u.flat().new Deep();"));
     assert_eq!(code, SemanticError, "{message}");
     references(&library, &in_method("new Outer().new Flat().new Deep();"));
+}
+
+#[test]
+fn a_created_member_has_the_type_arguments_of_both_classes() {
+    let (_root, library) = library();
+    let [object, string, integer, number, long] =
+        ["Object", "String", "Integer", "Number", "Long"].map(|it| format!("Ljava/lang/{it};"));
+    let two = "u.outer().new Two<Number, Integer>()";
+    for (call, parameter) in [
+        (&*format!("of({two}.x())"), &number),
+        (&format!("of({two}.y())"), &integer),
+        (&format!("of({two}.a())"), &string),
+        // The same type from a class file.
+        (&format!("two({two})"), &"LOuter$Two;".to_string()),
+        ("two(u.outer().new Two<Number, Number>())", &object),
+        // An unchecked conversion of an argument does not erase the created type.
+        (
+            "of(u.outer().new Two<Number, Integer>(1.5, u.rawList()).y())",
+            &integer,
+        ),
+        // A class without type parameters stands between the two, or a generic one.
+        ("of(u.flat().new Deep<Number>().a())", &string),
+        ("of(u.flat().new Deep<Number>().s())", &number),
+        ("of(u.mid().new Leaf<Number>().b())", &integer),
+        ("of(u.mid().new Leaf<Number>().c())", &long),
+        ("of(u.mid().new Leaf<Number>().d())", &number),
+        // The type arguments of the class around come from a superclass, a capture or a bound.
+        (
+            "of(u.passOuter().new Mid<Long>().new In().second())",
+            &string,
+        ),
+        ("of(u.numbers().new Mid<Long>().new In().first())", &number),
+        (
+            "of(u.has().get().new Mid<Long>().new In().first())",
+            &string,
+        ),
+        (
+            "of(new LowOuter().new Mid<Long>().new In().second())",
+            &integer,
+        ),
+        ("of(new S().new Two<Number, Integer>().a())", &string),
+        // No type of `Plain` is raw.
+        (
+            "of((u == null ? u.subPlain() : new SubPlain()).new Gen<String>().get())",
+            &string,
+        ),
+        // The type arguments of the value are not checked again.
+        ("of(u.illFormed().new In<String>().get())", &string),
+    ] {
+        let source = format!(
+            "{} class S extends OfOuter {{ }}",
+            in_method(&format!("Take.{call};"))
+        );
+        let found = references(&library, &source);
+        let (name, _) = call.split_once('(').unwrap();
+        let expected = format!("static Take.{name}:({parameter})V");
+        assert_eq!(found.last(), Some(&expected), "{call}");
+    }
+    for creation in [
+        "u.ofNumber().new ByA<Integer>()",
+        "u.aboveInteger().new ByA<Integer>()",
+        "u.outer().new Mid<List<?>>()",
+        "u.thrower().new Gen<RuntimeException>(1)",
+    ] {
+        references(&library, &in_method(&format!("{creation};")));
+    }
+}
+
+#[test]
+fn a_created_member_with_wrong_type_arguments_is_refused() {
+    let (_root, library) = library();
+    let refused = |code, message: &str, creations: &[&str]| {
+        for creation in creations {
+            refuse(
+                &library,
+                &[(code, message, &[&in_method(&format!("{creation};"))])],
+            );
+        }
+    };
+    let raw = "`Mid` cannot have type arguments as a member of a raw type";
+    refused(
+        SemanticError,
+        raw,
+        &[
+            "new Outer().new ¦Mid<X>()",
+            "new PassOuter().new ¦Mid<X>()",
+            // The superclass is raw, but not the type.
+            "u.rawOuter().new ¦Mid<X>()",
+            "u.rawHas().get().new ¦Mid<X>()",
+        ],
+    );
+    // `Flat` has no type parameters, but the class around it has some.
+    let raw = "`Deep` cannot have type arguments as a member of a raw type";
+    refused(
+        SemanticError,
+        raw,
+        &["new Outer().new Flat().new ¦Deep<X>()"],
+    );
+    let outside = |parameter| {
+        format!("the type argument is not within the bound of the type parameter `{parameter}`")
+    };
+    refused(
+        SemanticError,
+        &outside("Y"),
+        &["u.outer().new Two<Integer, ¦Number>()"],
+    );
+    refused(
+        SemanticError,
+        &outside("U"),
+        &[
+            "u.ofNumber().new ByA<¦String>()",
+            // The `A` of the bound is that of `Own`.
+            "u.ofNumber().new Own<Integer, ¦Number>()",
+            "u.belowNumber().new ByA<¦Integer>()",
+            "u.aboveInteger().new ByA<¦Number>()",
+        ],
+    );
+    refused(
+        SemanticError,
+        "a created object cannot have a wildcard as a type argument",
+        &[
+            "u.outer().new Two<X, ¦? extends X>()",
+            "missing.new Missing<¦?>()",
+        ],
+    );
+    refused(
+        SemanticError,
+        "`Outer.Mid` has 1 type parameters, but 2 type arguments are given",
+        &["u.outer().new ¦Mid<X, X>()"],
+    );
+    refused(
+        SemanticError,
+        "`Outer.Flat` has no type parameters",
+        &["u.outer().new ¦Flat<X>()"],
+    );
+    refused(
+        SemanticError,
+        "`Stat` is static and takes no enclosing instance",
+        &["new Top().new ¦Stat<X, X>()"],
+    );
+    refused(
+        UnsupportedSemantic,
+        "`Mid` with type arguments in a value whose own type arguments are not known is unsupported",
+        &[
+            "(u == null ? u.outer() : new Outer()).new ¦Mid<X>()",
+            "(u == null ? new Outer() : u.outer()).new ¦Mid<X>()",
+            "(u == null ? u.outer() : u.numbers()).new ¦Mid<X>()",
+        ],
+    );
+    refused(
+        UnsupportedSemantic,
+        "type arguments for `Outer.Lone`, of which a class file is missing, are unsupported",
+        &["u.outer().new ¦Lone<X>()"],
+    );
+    for creation in [
+        "u.outer().new Two<Integer, Integer>(\"\", u.integers())",
+        "u.outer().new Two<Integer, Integer>(1, u.strings())",
+        "u.thrower().new Gen<Mine>(1)",
+    ] {
+        let (code, message) = refusal(&library, &in_method(&format!("{creation};")));
+        assert_eq!(code, SemanticError, "{creation}: {message}");
+    }
 }
 
 #[test]

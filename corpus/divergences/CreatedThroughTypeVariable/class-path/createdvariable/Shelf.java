@@ -13,6 +13,12 @@ public class Shelf<T> {
         }
     }
 
+    public class Page<A> {
+        public T title() {
+            return title;
+        }
+    }
+
     /** A value whose type is a type parameter. */
     public static class Room<S extends Shelf<String>> {
         private final S shelf;

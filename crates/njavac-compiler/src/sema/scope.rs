@@ -491,42 +491,91 @@ impl<'a> Scope<'a> {
         }
     }
 
-    /// The type of the member class `name` that an object of the type `owner` can create
-    /// (JLS 25 §15.9.1, §15.9.3).
+    /// The member class `name` of `owner` that an object creation expression names (JLS 25
+    /// §15.9.1), and the entry of the class file that describes it.
     pub(super) fn created_member(
         self,
-        owner: ClassUse,
+        owner: ClassType,
         name: &Name,
-    ) -> SemaResult<Option<ClassUse>> {
-        match member_classes(self.classes, owner.class, &name.text, self.access)?[..] {
+    ) -> SemaResult<Option<(ClassType, &'a InnerClassRecord)>> {
+        match member_classes(self.classes, owner, &name.text, self.access)?[..] {
             [] => Ok(None),
             [member] => {
                 let class = self.member_type(member, &name.text, name.span)?;
-                self.member_use(owner, member, class).map(Some)
+                Ok(Some((class, member)))
             }
             _ => Err(ambiguous(name.span, &name.text)),
         }
     }
 
-    /// The type that `class`, which `member` describes, has as a member of `owner`. An inner
-    /// class has the type arguments that `owner` gives to its enclosing class (JLS 25 §4.5.2, §4.8,
-    /// §8.5), unless its own are left out, which makes it raw.
-    fn member_use(
+    /// The type of the inner class `class`, which `created` names with type arguments, as the
+    /// member `member` of `owner`, if it is well-formed (JLS 25 §4.5, §4.8). Outside
+    /// `resolve_inner_class`, whose stack frame repeats for nested qualifiers.
+    #[inline(never)]
+    pub(super) fn member_with_arguments(
+        self,
+        owner: ClassUse,
+        member: &InnerClassRecord,
+        class: ClassType,
+        created: &ClassTypeSyntax,
+    ) -> SemaResult<ClassUse> {
+        let classes = self.classes;
+        let name = created.simple_name();
+        let arguments = &created.arguments;
+        if !classes.is_in_generic_class(class)? {
+            return self.parameterized_type(class, Vec::new(), arguments, name.span);
+        }
+        let levels = match self.arguments_around(owner, member)? {
+            TypeArguments::Known(id) => classes.types().arguments(id).to_vec(),
+            TypeArguments::None => {
+                let message = format!(
+                    "`{}` cannot have type arguments as a member of a raw type",
+                    name.text
+                );
+                return Err(Diagnostic::semantic(name.span, message).into());
+            }
+            TypeArguments::Given(_) | TypeArguments::Perhaps(_) => {
+                let message = format!(
+                    "`{}` with type arguments in a value whose own type arguments are not known \
+                     is unsupported",
+                    name.text
+                );
+                return Err(Diagnostic::unsupported_semantic(name.span, message).into());
+            }
+        };
+        self.parameterized_type(class, levels, arguments, name.span)
+    }
+
+    /// The type that `class`, which `member` describes, has without type arguments of its own as a
+    /// member of `owner`. An inner class has the type arguments that `owner` gives to its enclosing
+    /// class (JLS 25 §4.5.2, §4.8, §8.5), unless its own are left out, which makes it raw.
+    pub(super) fn member_use(
         self,
         owner: ClassUse,
         member: &InnerClassRecord,
         class: ClassType,
     ) -> SemaResult<ClassUse> {
         let classes = self.classes;
-        let raw = ClassUse::erased(class);
         if classes.is_generic(class)? || !classes.has_raw_type(class)? {
-            return Ok(raw);
+            return Ok(ClassUse::erased(class));
         }
+        let arguments = self.arguments_around(owner, member)?;
+        Ok(ClassUse { class, arguments })
+    }
+
+    /// The type arguments that `owner` gives to the class that declares `member`, or `None` if it
+    /// sees that class as raw (JLS 25 §4.8).
+    fn arguments_around(
+        self,
+        owner: ClassUse,
+        member: &InnerClassRecord,
+    ) -> SemaResult<TypeArguments> {
+        let classes = self.classes;
         let outer = member.outer.as_deref();
         // The class files of the supertypes of a raw type can be missing.
         let is_own = outer == Some(owner.class.internal_name(classes));
         if is_own && classes.own_view(owner)? == View::Raw {
-            return Ok(raw);
+            return Ok(TypeArguments::None);
         }
         let types = classes.supertypes(owner.class)?;
         let mut names = types.iter().map(|it| it.record.name.as_str());
@@ -535,7 +584,7 @@ impl<'a> Scope<'a> {
         let (view, seen) = classes.seen(owner, position)?;
         let table = classes.types();
         let arguments = match view {
-            View::Raw => return Ok(raw),
+            View::Raw => return Ok(TypeArguments::None),
             View::NotRaw => {
                 let own_types = match owner.arguments {
                     TypeArguments::None => Ok(Substitution::new()),
@@ -549,10 +598,7 @@ impl<'a> Scope<'a> {
             View::Undecided(reason) => Err(reason),
         };
         let unknown = |_| TypeArguments::Perhaps(hidden_in(classes, [owner.into()]));
-        Ok(ClassUse {
-            class,
-            arguments: arguments.unwrap_or_else(unknown),
-        })
+        Ok(arguments.unwrap_or_else(unknown))
     }
 
     /// The class of the entry `member` that the name `name` selects in `owner`, which has no type
@@ -872,15 +918,16 @@ impl<'a> Scope<'a> {
         if ty.arguments.is_empty() {
             return Ok(ClassUse::erased(class));
         }
-        self.parameterized_type(class, &ty.arguments, span)
+        self.parameterized_type(class, Vec::new(), &ty.arguments, span)
     }
 
-    /// The type of `class` with `arguments`, if it is well-formed (JLS 25 §4.5). Outside
-    /// `resolve_class_type`, which each type needs.
+    /// The type of `class` with `arguments`, if it is well-formed (JLS 25 §4.5). The classes around
+    /// it have the type arguments `levels`. Outside `resolve_class_type`, which each type needs.
     #[inline(never)]
     fn parameterized_type(
         self,
         class: ClassType,
+        mut levels: Vec<LevelArguments>,
         arguments: &[TypeArgumentSyntax],
         span: Span,
     ) -> SemaResult<ClassUse> {
@@ -908,10 +955,10 @@ impl<'a> Scope<'a> {
             };
             return Err(Diagnostic::semantic(span, message).into());
         }
-        let levels = vec![LevelArguments {
+        levels.push(LevelArguments {
             name_length: declared.record.name.len(),
             arguments: types,
-        }];
+        });
         if arguments_in_scope(declared, &levels).is_err() {
             let message = format!(
                 "type arguments for `{}`, an inner class of a generic class, are unsupported",

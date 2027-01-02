@@ -867,11 +867,16 @@ impl Parser {
         }
         let start = self.span();
         let name = self.class_type_name()?;
+        let arguments = self.created_arguments(start)?;
+        Ok(TypeBase::Class(ClassTypeSyntax { name, arguments }))
+    }
+
+    /// Parse the type arguments of a created class, whose name begins at `start`.
+    fn created_arguments(&mut self, start: Span) -> CompileResult<Vec<TypeArgumentSyntax>> {
         if matches!(self.peek_kind(1), TokenKind::Gt) {
             self.refuse_type_arguments(start)?;
         }
-        let arguments = self.type_arguments()?;
-        Ok(TypeBase::Class(ClassTypeSyntax { name, arguments }))
+        self.type_arguments()
     }
 
     fn class_type(&mut self) -> CompileResult<ClassTypeSyntax> {

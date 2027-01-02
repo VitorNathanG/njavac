@@ -423,13 +423,13 @@ impl Parser {
         self.refuse_annotation()?;
         let name = self.expect_name()?;
         check_type_name(&name)?;
-        self.refuse_type_arguments(name.span)?;
+        let arguments = self.created_arguments(name.span)?;
         let class = ClassTypeSyntax {
             name: QualifiedName {
                 qualifier: Vec::new(),
                 name,
             },
-            arguments: Vec::new(),
+            arguments,
         };
         self.new_object(Some(qualifier), class, anchor)
     }

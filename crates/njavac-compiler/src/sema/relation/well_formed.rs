@@ -4,7 +4,9 @@ use super::{
     Certain, Distinctness, Pairs, Paths, Question, captured_form, conflict_in_bounds, erased,
     has_lower_bound, known_class,
 };
-use crate::library::{Supertype, arguments_in_scope, bounds_with_types, types_of_parameters};
+use crate::library::{
+    Supertype, arguments_in_scope, bounds_with_types, own_bounds_with_types, types_of_parameters,
+};
 use crate::source_type::{
     Capture, ClassUse, SourceType, Substitution, TypeArgument, TypeArguments, Unknown, UpperType,
     any_holds,
@@ -26,8 +28,8 @@ pub(in crate::sema) enum IllFormed {
     NotKnown,
 }
 
-/// Check the type arguments of `ty`, which fit the number of type parameters of its class. An error
-/// comes with the position of the type argument.
+/// Check the type arguments of the class of `ty` itself, which fit the number of its type
+/// parameters. An error comes with the position of the type argument.
 pub(in crate::sema) fn check_type_arguments(
     classes: &ClassTable<'_>,
     ty: ClassUse,
@@ -57,6 +59,8 @@ pub(in crate::sema) fn check_type_arguments(
         types,
         has_lower_bound,
     };
+    let own = class.own_parameters().count();
+    let arguments = &arguments[..own];
     for (position, &argument) in arguments.iter().enumerate() {
         if let TypeArgument::Exact(ty) = argument {
             check
@@ -97,8 +101,13 @@ impl Check<'_, '_, '_> {
 
     /// Check a type argument that is the type `ty`.
     fn check_type(&mut self, position: usize, ty: SourceType) -> Result<(), IllFormed> {
-        let types = self.types.clone();
-        for bound in self.bounds_with(&types, position)? {
+        let question = &mut self.question;
+        let table = question.classes.types();
+        // The specification does not say what the type parameters of the classes around mean in a
+        // bound. Here they have the type arguments of these classes.
+        let bounds =
+            own_bounds_with_types(table, self.class, &self.types, position, &mut question.work);
+        for bound in bounds.map_err(|_| IllFormed::NotKnown)? {
             match self.question.is_subtype(ty, bound) {
                 Ok(true) => {}
                 Ok(false) => return Err(IllFormed::OutsideBound),

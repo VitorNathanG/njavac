@@ -3,7 +3,7 @@
 
 use super::type_variables::MemberKind;
 use super::{ActiveTarget, MethodAnalyzer, unknown_symbol};
-use crate::ast::{ExprArena, ExprId, ExprKind, Name, QualifiedName};
+use crate::ast::{ClassTypeSyntax, ExprArena, ExprId, ExprKind, Name, QualifiedName};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::InnerClassRecord;
 use crate::sema::EnclosingInstance;
@@ -99,41 +99,40 @@ impl MethodAnalyzer<'_, '_, '_> {
         self.require_accessible_type(ty, name)
     }
 
-    /// The type of `qualifier`, and that of the object that `qualifier.new name()` creates
-    /// (JLS 25 §15.9.1).
+    /// The type of `qualifier`, and that of the object that `qualifier.new created()` creates (JLS
+    /// 25 §15.9.1).
     #[inline(never)]
     pub(super) fn resolve_inner_class(
         &mut self,
         qualifier: ExprId,
-        name: &Name,
+        created: &ClassTypeSyntax,
         exprs: &ExprArena,
     ) -> SemaResult<(SourceType, ClassUse)> {
+        let name = created.simple_name();
         let ty = self.validate_expr_value(qualifier, exprs)?;
         let upper = self.class.classes.upper(ty);
         self.require_enclosing_type(upper, name)?;
         self.require_no_private_member(ty, name, MemberKind::Class)?;
         self.refuse_other_class(ty, name)?;
-        let member = match upper.as_class() {
-            Some(it) => self.scope.created_member(it, name)?,
-            None => None,
-        };
-        let member = member.ok_or_else(|| unknown_symbol(name))?;
-        if self
-            .class
-            .classes
-            .enclosing_instance(member.class)?
-            .is_none()
-        {
+        let classes = self.class.classes;
+        let owner = upper.as_class().ok_or_else(|| unknown_symbol(name))?;
+        let member = self.scope.created_member(owner.class, name)?;
+        let (class, member) = member.ok_or_else(|| unknown_symbol(name))?;
+        if classes.enclosing_instance(class)?.is_none() {
             let message = format!("`{}` is static and takes no enclosing instance", name.text);
             return Err(Diagnostic::semantic(name.span, message).into());
         }
-        // A type variable is no parameterized type, but its bound can be one (JLS 25 §4.3, §4.4).
-        if !ty.is_type_variable()
-            && let Some(owner) = upper.as_class()
-            && self.class.classes.is_generic(member.class)?
-        {
-            require_raw_member(owner, name)?;
-        }
+        let member = if created.arguments.is_empty() {
+            // A type variable is no parameterized type, but its bound can be one (JLS 25 §4.3,
+            // §4.4).
+            if !ty.is_type_variable() && classes.is_generic(class)? {
+                require_raw_member(owner, name)?;
+            }
+            self.scope.member_use(owner, member, class)?
+        } else {
+            self.scope
+                .member_with_arguments(owner, member, class, created)?
+        };
         Ok((ty, member))
     }
 

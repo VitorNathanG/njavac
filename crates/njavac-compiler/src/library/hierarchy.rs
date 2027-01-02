@@ -786,6 +786,26 @@ pub(crate) fn bounds_with_types(
     Err(Unknown::Mismatch)
 }
 
+/// The bounds of the type parameter at `position` of those that `class` declares itself, with
+/// `types` for all type parameters in scope, also for those of the classes around it.
+pub(crate) fn own_bounds_with_types(
+    table: &TypeTable,
+    class: &Supertype,
+    types: &Substitution,
+    position: usize,
+    left: &mut usize,
+) -> Result<Vec<SourceType>, Unknown> {
+    if !class.has_fitting_bounds {
+        return Err(Unknown::Mismatch);
+    }
+    let own = class.scope.levels.first().ok_or(Unknown::Mismatch)?;
+    let parameter = own.parameters.get(position).ok_or(Unknown::Mismatch)?;
+    let bounds = parameter.bounds.iter();
+    bounds
+        .map(|it| types.resolve_within(table, it, left))
+        .collect()
+}
+
 /// The type arguments `levels` of a type of `class` for each type parameter in its scope. There
 /// are none if the numbers differ, as for class files of different versions.
 pub(crate) fn arguments_in_scope(
@@ -800,14 +820,14 @@ pub(crate) fn arguments_in_scope(
         return Err(Unknown::Mismatch);
     }
     let mut arguments = Vec::new();
-    for Level {
-        name, parameters, ..
-    } in &scope.levels
-    {
-        let mut levels = levels.iter();
-        let level = levels.find(|it| it.name_length == name.len());
-        let level = level.filter(|it| it.arguments.len() == parameters.len());
-        arguments.extend(&level.ok_or(Unknown::Mismatch)?.arguments);
+    // The scope begins with the class itself, and a type with the outermost one.
+    for (declared, given) in scope.levels.iter().zip(levels.iter().rev()) {
+        if (declared.name.len(), declared.parameters.len())
+            != (given.name_length, given.arguments.len())
+        {
+            return Err(Unknown::Mismatch);
+        }
+        arguments.extend(&given.arguments);
     }
     Ok(arguments)
 }
