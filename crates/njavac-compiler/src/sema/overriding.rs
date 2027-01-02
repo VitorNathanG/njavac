@@ -11,7 +11,7 @@ use super::library_member::{
     erased_parameters, erased_signature, is_abstract, read_erasure, to_type,
 };
 use super::member::{Members, undecided_methods};
-use super::relation::{CallTypes, converts_unchecked};
+use super::relation::{CallTypes, converts_unchecked, position_in};
 use super::subtyping::is_erased_subtype;
 use super::throws::{erased_exceptions, has_unpermitted_exception, read_exceptions};
 use super::{CONSTRUCTOR_NAME, InvocationMode, MethodHeader, ResolvedInvocation};
@@ -498,12 +498,11 @@ fn check_abstract_methods<'t>(
         return Ok(());
     }
     // A superclass that is not abstract implements all methods of its supertypes.
-    let superclass = classes.record(classes.superclass(id))?;
-    let closed = if is_abstract(superclass) {
+    let superclass = classes.superclass(id);
+    let closed = if is_abstract(classes.record(superclass)?) {
         None
     } else {
-        let mut supertypes = types.iter();
-        supertypes.position(|it| it.record.name == superclass.name)
+        position_in(classes, types, superclass)
     };
     let mut checked: FxHashSet<&str> = FxHashSet::default();
     let mut open: Option<(&MethodRecord, Unknown)> = None;

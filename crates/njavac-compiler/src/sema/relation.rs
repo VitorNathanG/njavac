@@ -685,9 +685,8 @@ impl<'c, 'l> Question<'c, 'l> {
         let position = if from.class == to.class {
             None
         } else {
-            let name = to.class.internal_name(classes);
-            let mut types = classes.supertypes(from.class)?.iter();
-            let Some(position) = types.position(|it| it.record.name == name) else {
+            let types = classes.supertypes(from.class)?;
+            let Some(position) = position_in(classes, types, to.class) else {
                 // An array has more supertypes, and a class file can give these type arguments.
                 return Ok(Relation::unknown(Unknown::Mismatch));
             };
@@ -859,12 +858,11 @@ impl<'c, 'l> Question<'c, 'l> {
         let id = self.new_capture();
         classes.read(class)?;
         let types = classes.supertypes(class)?;
-        let other_name = other_class.internal_name(classes);
-        let position = types.iter().position(|it| it.record.name == other_name);
         // An array has more supertypes, and a class file can give these type arguments.
-        let Some(position) = position else {
+        let Some(position) = position_in(classes, types, other_class) else {
             return Ok(Err(Unknown::Mismatch));
         };
+        let name_length = other_class.internal_name(classes).len();
         let is_raw = own_levels.is_empty() && classes.has_raw_type(class)?;
         let seen = types_in_supertype(table, types, own_use.arguments, position, id);
         let arguments = arguments_in_scope(&types[position], &other_levels);
@@ -884,9 +882,7 @@ impl<'c, 'l> Question<'c, 'l> {
         };
         let Some(seen) = seen else {
             // The text leaves open what holds if only an enclosing class has type parameters.
-            let is_generic = other_levels
-                .iter()
-                .any(|it| it.name_length == other_name.len());
+            let is_generic = other_levels.iter().any(|it| it.name_length == name_length);
             return Ok(without_bounds(known_if(is_generic, false)));
         };
         let seen: Vec<_> = seen.types().zip(arguments).collect();
@@ -1167,9 +1163,8 @@ impl<'c, 'l> Question<'c, 'l> {
             let Some(ClassUse { class, .. }) = other_type.as_class() else {
                 return Ok(false);
             };
-            let name = &classes.record(class)?.name;
-            let mut supertypes = classes.supertypes(own_class)?.iter();
-            let Some(at) = supertypes.position(|it| it.record.name == *name) else {
+            let supertypes = classes.supertypes(own_class)?;
+            let Some(at) = position_in(classes, supertypes, class) else {
                 return Ok(false);
             };
             let given = self.types_for_supertype(class_use(own_class, own), at)?;
@@ -1460,6 +1455,16 @@ impl<'c, 'l> Question<'c, 'l> {
         take_work(&mut self.work)?;
         self.classes.types().equals(a, b)
     }
+}
+
+/// The position of `class` among the supertypes `types`.
+pub(super) fn position_in(
+    classes: &ClassTable<'_>,
+    types: &[Supertype],
+    class: ClassType,
+) -> Option<usize> {
+    let name = class.internal_name(classes);
+    types.iter().position(|it| it.record.name == name)
 }
 
 /// The positions among the supertypes of `a` and of `b` of each type that both have and that can be

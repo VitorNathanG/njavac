@@ -4,7 +4,7 @@
 use std::cmp::Ordering;
 use std::mem::discriminant;
 
-use super::relation::hidden_in;
+use super::relation::{hidden_in, position_in};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::library::{
     ACC_FINAL, Access, CLONEABLE, ClassFileRecord, LibraryError, Origin, SERIALIZABLE, View,
@@ -176,9 +176,7 @@ fn view(classes: &ClassTable<'_>, ty: UpperType, class: ClassType) -> Result<Vie
     if own_class == class {
         return classes.own_view(ty);
     }
-    let name = class.internal_name(classes);
-    let mut supertypes = classes.supertypes(own_class)?.iter();
-    let position = supertypes.position(|it| it.record.name == name);
+    let position = position_in(classes, classes.supertypes(own_class)?, class);
     let view = position.map(|it| classes.seen(ty, it)).transpose()?;
     Ok(view.map_or(View::NotRaw, |(view, _)| view))
 }

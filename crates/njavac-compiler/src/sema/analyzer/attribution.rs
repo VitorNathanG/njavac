@@ -36,7 +36,7 @@ use super::super::library_member::{
 use super::super::member::{Denied, Found, FoundMethod, undecided_methods};
 use super::super::relation::{
     CallTypes, Relation, can_be_below_lower_bound, conflict_in_capture, hidden_in,
-    permits_other_classes, relation,
+    permits_other_classes, position_in, relation,
 };
 use super::super::subtyping::{
     boxed_value, is_castable, is_erased_subtype, is_interface, is_of_interface,
@@ -447,7 +447,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
         let types = classes.supertypes(this_class)?;
         let direct = &types[0].parents;
-        let Some(interface) = position_of(classes, types, class)?.filter(|it| direct.contains(it))
+        let Some(interface) = position_in(classes, types, class).filter(|it| direct.contains(it))
         else {
             return refuse("is not a direct superinterface");
         };
@@ -483,7 +483,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
         let classes = self.class.classes;
         let types = classes.supertypes(ClassType::Source(self.class.this_class()))?;
-        let position = position_of(classes, types, interface)?;
+        let position = position_in(classes, types, interface);
         let position = position.expect("the interface is a direct supertype");
         let member = chosen.method.place().member_of(types);
         let named = NamedMethods::new(classes.types(), types, &name.text);
@@ -4029,16 +4029,6 @@ impl fmt::Display for Callee<'_> {
         };
         write!(f, "{kind} `{}`", self.name.text)
     }
-}
-
-/// The position of `class` among the supertypes `types`.
-fn position_of(
-    classes: &ClassTable<'_>,
-    types: &[Supertype],
-    class: ClassType,
-) -> Result<Option<usize>, LibraryError> {
-    let record = classes.record(class)?;
-    Ok(types.iter().position(|it| it.record.name == record.name))
 }
 
 /// The position of the only one of `candidates` that is neither `abstract` nor `default`, if there
